@@ -1,0 +1,73 @@
+-- Phase-3A Control Plane Schema (PostgreSQL 15+)
+-- Idempotent migration for distributed build jobs, durable SSE events, and immutable artifact cache index.
+
+CREATE TABLE IF NOT EXISTS build_jobs (
+    job_id              TEXT PRIMARY KEY,
+    idempotency_key     TEXT UNIQUE,
+    base_fqbn           TEXT NOT NULL,
+    full_fqbn           TEXT NOT NULL,
+    arch_pool           TEXT NOT NULL,
+    board_options       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source_files        JSONB NOT NULL,
+    no_cache            BOOLEAN NOT NULL DEFAULT FALSE,
+    status              TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    attempt             INTEGER NOT NULL DEFAULT 0,
+    max_attempts        INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
+    worker_id           TEXT NOT NULL DEFAULT '',
+    lease_token         TEXT NOT NULL DEFAULT '',
+    lease_expires_at    TIMESTAMPTZ,
+    build_hash          TEXT NOT NULL DEFAULT '',
+    environment_digest  TEXT NOT NULL DEFAULT '',
+    cache_hit           BOOLEAN NOT NULL DEFAULT FALSE,
+    artifact_key        TEXT NOT NULL DEFAULT '',
+    firmware_name       TEXT NOT NULL DEFAULT '',
+    firmware_size       BIGINT NOT NULL DEFAULT 0,
+    firmware_sha256     TEXT NOT NULL DEFAULT '',
+    flash_bytes         BIGINT NOT NULL DEFAULT 0,
+    flash_max_bytes     BIGINT NOT NULL DEFAULT 0,
+    ram_bytes           BIGINT NOT NULL DEFAULT 0,
+    ram_max_bytes       BIGINT NOT NULL DEFAULT 0,
+    compile_ms          BIGINT NOT NULL DEFAULT 0,
+    log_tail            TEXT NOT NULL DEFAULT '',
+    log_truncated       BOOLEAN NOT NULL DEFAULT FALSE,
+    error_message       TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at          TIMESTAMPTZ,
+    finished_at         TIMESTAMPTZ,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_build_jobs_recovery
+    ON build_jobs (status, lease_expires_at)
+    WHERE status = 'running';
+
+CREATE INDEX IF NOT EXISTS idx_build_jobs_pool_status
+    ON build_jobs (arch_pool, status, created_at);
+
+CREATE TABLE IF NOT EXISTS build_job_events (
+    seq         BIGSERIAL PRIMARY KEY,
+    job_id      TEXT NOT NULL REFERENCES build_jobs(job_id) ON DELETE CASCADE,
+    event_type  TEXT NOT NULL,
+    payload     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_build_job_events_job_seq
+    ON build_job_events (job_id, seq);
+
+CREATE TABLE IF NOT EXISTS artifact_cache_index (
+    build_hash          TEXT PRIMARY KEY,
+    base_fqbn           TEXT NOT NULL,
+    full_fqbn           TEXT NOT NULL,
+    arch_pool           TEXT NOT NULL,
+    environment_digest  TEXT NOT NULL,
+    artifact_key        TEXT NOT NULL,
+    firmware_name       TEXT NOT NULL,
+    firmware_size       BIGINT NOT NULL CHECK (firmware_size > 0),
+    firmware_sha256     TEXT NOT NULL,
+    flash_bytes         BIGINT NOT NULL DEFAULT 0,
+    flash_max_bytes     BIGINT NOT NULL DEFAULT 0,
+    ram_bytes           BIGINT NOT NULL DEFAULT 0,
+    ram_max_bytes       BIGINT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

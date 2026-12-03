@@ -1,0 +1,140 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/api"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
+)
+
+func envOrDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// api-server is the stateless Phase-3A Control Plane HTTP/SSE/BoM/Metrics server.
+// It performs ZERO local compilation — all builds are dispatched via NATS JetStream
+// to isolated architecture Worker pools and tracked durably in PostgreSQL.
+func main() {
+	addr := flag.String("addr", envOrDefault("ACBE_ADDR", ":8080"), "HTTP listen address")
+	pgDSN := flag.String("postgres", envOrDefault("ACBE_POSTGRES_DSN", ""), "PostgreSQL DSN (empty -> in-memory repo for dev)")
+	natsURL := flag.String("nats", envOrDefault("ACBE_NATS_URL", ""), "NATS JetStream URL (empty -> in-memory broker for dev)")
+	storageBackend := flag.String("storage", envOrDefault("ACBE_STORAGE_BACKEND", "local"), "storage backend: local | s3 | minio | oss")
+	storageDir := flag.String("storage-dir", envOrDefault("ACBE_STORAGE_DIR", "./data/storage"), "local storage root directory")
+	s3Endpoint := flag.String("s3-endpoint", envOrDefault("ACBE_S3_ENDPOINT", ""), "S3/MinIO/OSS endpoint URL")
+	s3Region := flag.String("s3-region", envOrDefault("ACBE_S3_REGION", "us-east-1"), "S3/OSS region")
+	s3Bucket := flag.String("s3-bucket", envOrDefault("ACBE_S3_BUCKET", ""), "S3/MinIO/OSS bucket name")
+	s3Prefix := flag.String("s3-prefix", envOrDefault("ACBE_S3_PREFIX", ""), "optional S3 key prefix")
+	s3AK := flag.String("s3-ak", envOrDefault("ACBE_S3_ACCESS_KEY", ""), "S3/MinIO/OSS access key")
+	s3SK := flag.String("s3-sk", envOrDefault("ACBE_S3_SECRET_KEY", ""), "S3/MinIO/OSS secret key")
+	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
+	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
+	flag.Parse()
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var repo jobs.Repository
+	if *pgDSN != "" {
+		pgRepo, err := jobs.NewPostgresRepository(ctx, *pgDSN, true)
+		if err != nil {
+			log.Fatalf("init postgres repository: %v", err)
+		}
+		defer pgRepo.Close()
+		repo = pgRepo
+		log.Printf("connected to PostgreSQL and applied Phase-3A schema")
+	} else {
+		repo = jobs.NewMemoryRepository()
+		log.Printf("WARNING: running with in-memory job repository (set -postgres / ACBE_POSTGRES_DSN for production)")
+	}
+
+	var broker queue.Broker
+	if *natsURL != "" {
+		nb, err := queue.NewNATSBroker(queue.NATSConfig{URL: *natsURL})
+		if err != nil {
+			log.Fatalf("init NATS JetStream broker: %v", err)
+		}
+		if err := nb.EnsureStreams(ctx); err != nil {
+			log.Fatalf("ensure JetStream streams: %v", err)
+		}
+		defer nb.Close()
+		broker = nb
+		log.Printf("connected to NATS JetStream (%s)", *natsURL)
+	} else {
+		mb := queue.NewMemoryBroker(1024)
+		defer mb.Close()
+		broker = mb
+		log.Printf("WARNING: running with in-memory queue broker (set -nats / ACBE_NATS_URL for production)")
+	}
+
+	store, err := storage.NewFromConfig(storage.Config{
+		Backend:  *storageBackend,
+		LocalDir: *storageDir,
+		S3: storage.S3Config{
+			Endpoint:    *s3Endpoint,
+			Region:      *s3Region,
+			Bucket:      *s3Bucket,
+			KeyPrefix:   *s3Prefix,
+			AccessKeyID: *s3AK,
+			SecretKey:   *s3SK,
+		},
+	})
+	if err != nil {
+		log.Fatalf("init object storage (%s): %v", *storageBackend, err)
+	}
+
+	var bomStore *bom.Store
+	if *bomDir != "" {
+		bs, err := bom.NewStore(*bomDir)
+		if err != nil {
+			log.Fatalf("init local BoM store: %v", err)
+		}
+		bomStore = bs
+	}
+
+	reg := metrics.NewRegistry()
+	sweeper := jobs.NewRecoverySweeper(repo, broker, reg, *sweepInterval)
+	go sweeper.Run(ctx)
+
+	srv, err := api.NewServer(api.Config{
+		Repo:     repo,
+		Broker:   broker,
+		Storage:  store,
+		BoMStore: bomStore,
+		Metrics:  reg,
+	})
+	if err != nil {
+		log.Fatalf("init API server: %v", err)
+	}
+
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	log.Printf("Arduino Cloud Build Engine Control Plane API listening on %s (storage=%s)", *addr, *storageBackend)
+	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("HTTP server error: %v", err)
+	}
+}

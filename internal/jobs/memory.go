@@ -1,0 +1,472 @@
+package jobs
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MemoryRepository is a concurrency-safe in-memory implementation of Repository
+// matching exact PostgreSQL state-machine, lease-fencing, event-seq, and recovery semantics.
+type MemoryRepository struct {
+	mu         sync.RWMutex
+	jobs       map[string]*Job
+	idempIndex map[string]string // idempotency_key -> job_id
+	events     map[string][]JobEvent
+	nextSeq    int64
+	cache      map[string]*ArtifactCacheEntry
+	nowFunc    func() time.Time
+}
+
+func NewMemoryRepository() *MemoryRepository {
+	return &MemoryRepository{
+		jobs:       make(map[string]*Job),
+		idempIndex: make(map[string]string),
+		events:     make(map[string][]JobEvent),
+		cache:      make(map[string]*ArtifactCacheEntry),
+		nowFunc:    func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (m *MemoryRepository) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *MemoryRepository) appendEventLocked(jobID, eventType string, payload any, ts time.Time) (*JobEvent, error) {
+	raw, err := marshalEventPayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	m.nextSeq++
+	ev := JobEvent{
+		Seq:       m.nextSeq,
+		JobID:     jobID,
+		EventType: eventType,
+		Payload:   raw,
+		CreatedAt: ts,
+	}
+	m.events[jobID] = append(m.events[jobID], ev)
+	return &ev, nil
+}
+
+func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if in == nil || strings.TrimSpace(in.JobID) == "" {
+		return nil, false, fmt.Errorf("jobs: JobID is required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if in.IdempotencyKey != "" {
+		if existingID, ok := m.idempIndex[in.IdempotencyKey]; ok {
+			return m.jobs[existingID].Clone(), false, nil
+		}
+	}
+	if _, exists := m.jobs[in.JobID]; exists {
+		return nil, false, ErrDuplicateJob
+	}
+
+	ts := m.now()
+	cp := in.Clone()
+	cp.Status = StatusQueued
+	if cp.MaxAttempts <= 0 {
+		cp.MaxAttempts = DefaultMaxAttempts
+	}
+	cp.Attempt = 0
+	cp.CreatedAt = ts
+	cp.UpdatedAt = ts
+
+	m.jobs[cp.JobID] = cp
+	if cp.IdempotencyKey != "" {
+		m.idempIndex[cp.IdempotencyKey] = cp.JobID
+	}
+	_, _ = m.appendEventLocked(cp.JobID, "queued", map[string]any{
+		"status":    cp.Status,
+		"arch_pool": cp.ArchPool,
+		"fqbn":      cp.FullFQBN,
+	}, ts)
+	return cp.Clone(), true, nil
+}
+
+func (m *MemoryRepository) GetJob(ctx context.Context, jobID string) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return j.Clone(), nil
+}
+
+func (m *MemoryRepository) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (*LeaseClaim, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(workerID) == "" || leaseDuration <= 0 {
+		return nil, fmt.Errorf("jobs: workerID and positive leaseDuration are required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if j.Status != StatusQueued {
+		return nil, fmt.Errorf("%w: cannot claim job %s in status %s", ErrInvalidTransition, jobID, j.Status)
+	}
+
+	ts := m.now()
+	exp := ts.Add(leaseDuration)
+	tok := NewLeaseToken()
+
+	j.Status = StatusRunning
+	j.Attempt++
+	j.WorkerID = workerID
+	j.LeaseToken = tok
+	j.LeaseExpiresAt = &exp
+	if j.StartedAt == nil {
+		started := ts
+		j.StartedAt = &started
+	}
+	j.UpdatedAt = ts
+
+	_, _ = m.appendEventLocked(jobID, "started", map[string]any{
+		"status":           j.Status,
+		"worker_id":        workerID,
+		"attempt":          j.Attempt,
+		"lease_expires_at": exp,
+	}, ts)
+
+	return &LeaseClaim{
+		Job:            j.Clone(),
+		LeaseToken:     tok,
+		LeaseExpiresAt: exp,
+	}, nil
+}
+
+func (m *MemoryRepository) RenewLease(ctx context.Context, jobID, workerID, leaseToken string, leaseDuration time.Duration) (time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if leaseDuration <= 0 {
+		return time.Time{}, fmt.Errorf("jobs: leaseDuration must be positive")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return time.Time{}, ErrNotFound
+	}
+	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+		return time.Time{}, ErrLeaseMismatch
+	}
+	ts := m.now()
+	exp := ts.Add(leaseDuration)
+	j.LeaseExpiresAt = &exp
+	j.UpdatedAt = ts
+	return exp, nil
+}
+
+func (m *MemoryRepository) AppendEvent(ctx context.Context, jobID, eventType string, payload any) (*JobEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.jobs[jobID]; !ok {
+		return nil, ErrNotFound
+	}
+	return m.appendEventLocked(jobID, eventType, payload, m.now())
+}
+
+func (m *MemoryRepository) ListEvents(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, ok := m.jobs[jobID]; !ok {
+		return nil, ErrNotFound
+	}
+	evs := m.events[jobID]
+	var out []JobEvent
+	for _, e := range evs {
+		if e.Seq > afterSeq {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, leaseToken string, res CompletionResult) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+		return nil, ErrLeaseMismatch
+	}
+
+	ts := m.now()
+	if res.UpdateCacheIndex && res.BuildHash != "" && res.ArtifactKey != "" && res.FirmwareSHA256 != "" && res.FirmwareSize > 0 {
+		if existing, exists := m.cache[res.BuildHash]; exists {
+			if existing.FirmwareSHA256 != res.FirmwareSHA256 || existing.FirmwareSize != res.FirmwareSize || existing.ArtifactKey != res.ArtifactKey {
+				return nil, fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, res.BuildHash)
+			}
+		} else {
+			m.cache[res.BuildHash] = &ArtifactCacheEntry{
+				BuildHash:         res.BuildHash,
+				BaseFQBN:          j.BaseFQBN,
+				FullFQBN:          j.FullFQBN,
+				ArchPool:          j.ArchPool,
+				EnvironmentDigest: res.EnvironmentDigest,
+				ArtifactKey:       res.ArtifactKey,
+				FirmwareName:      res.FirmwareName,
+				FirmwareSize:      res.FirmwareSize,
+				FirmwareSHA256:    res.FirmwareSHA256,
+				FlashBytes:        res.FlashBytes,
+				FlashMaxBytes:     res.FlashMaxBytes,
+				RAMBytes:          res.RAMBytes,
+				RAMMaxBytes:       res.RAMMaxBytes,
+				CreatedAt:         ts,
+			}
+		}
+	}
+
+	j.Status = StatusSucceeded
+	j.LeaseExpiresAt = nil
+	j.LeaseToken = ""
+	j.BuildHash = res.BuildHash
+	j.EnvironmentDigest = res.EnvironmentDigest
+	j.CacheHit = res.CacheHit
+	j.ArtifactKey = res.ArtifactKey
+	j.FirmwareName = res.FirmwareName
+	j.FirmwareSize = res.FirmwareSize
+	j.FirmwareSHA256 = res.FirmwareSHA256
+	j.FlashBytes = res.FlashBytes
+	j.FlashMaxBytes = res.FlashMaxBytes
+	j.RAMBytes = res.RAMBytes
+	j.RAMMaxBytes = res.RAMMaxBytes
+	j.CompileMS = res.CompileMS
+	j.LogTail = res.LogTail
+	j.LogTruncated = res.LogTruncated
+	j.ErrorMessage = ""
+	fin := ts
+	j.FinishedAt = &fin
+	j.UpdatedAt = ts
+
+	_, _ = m.appendEventLocked(jobID, "succeeded", map[string]any{
+		"status":             j.Status,
+		"build_hash":         j.BuildHash,
+		"environment_digest": j.EnvironmentDigest,
+		"cache_hit":          j.CacheHit,
+		"firmware_name":      j.FirmwareName,
+		"firmware_size":      j.FirmwareSize,
+		"firmware_sha256":    j.FirmwareSHA256,
+		"compile_ms":         j.CompileMS,
+	}, ts)
+	return j.Clone(), nil
+}
+
+func (m *MemoryRepository) FailJob(ctx context.Context, jobID, workerID, leaseToken string, res FailureResult) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+		return nil, ErrLeaseMismatch
+	}
+
+	ts := m.now()
+	j.LeaseExpiresAt = nil
+	j.LeaseToken = ""
+	j.CompileMS = res.CompileMS
+	j.LogTail = res.LogTail
+	j.LogTruncated = res.LogTruncated
+	j.ErrorMessage = res.ErrorMessage
+	j.UpdatedAt = ts
+
+	if res.Retryable && j.Attempt < j.MaxAttempts {
+		j.Status = StatusQueued
+		j.WorkerID = ""
+		_, _ = m.appendEventLocked(jobID, "requeued", map[string]any{
+			"status":  j.Status,
+			"attempt": j.Attempt,
+			"reason":  res.ErrorMessage,
+		}, ts)
+		return j.Clone(), nil
+	}
+
+	j.Status = StatusFailed
+	fin := ts
+	j.FinishedAt = &fin
+	_, _ = m.appendEventLocked(jobID, "failed", map[string]any{
+		"status":        j.Status,
+		"attempt":       j.Attempt,
+		"error_message": j.ErrorMessage,
+	}, ts)
+	return j.Clone(), nil
+}
+
+func (m *MemoryRepository) CancelJob(ctx context.Context, jobID, reason string) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[jobID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if j.Status.IsTerminal() {
+		return nil, fmt.Errorf("%w: job %s is already terminal (%s)", ErrInvalidTransition, jobID, j.Status)
+	}
+	ts := m.now()
+	j.Status = StatusCancelled
+	j.LeaseToken = ""
+	j.LeaseExpiresAt = nil
+	j.ErrorMessage = reason
+	fin := ts
+	j.FinishedAt = &fin
+	j.UpdatedAt = ts
+
+	_, _ = m.appendEventLocked(jobID, "cancelled", map[string]any{
+		"status": j.Status,
+		"reason": reason,
+	}, ts)
+	return j.Clone(), nil
+}
+
+func (m *MemoryRepository) RecoverExpiredLeases(ctx context.Context, now time.Time, limit int) ([]RecoveryAction, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var actions []RecoveryAction
+	for _, j := range m.jobs {
+		if len(actions) >= limit {
+			break
+		}
+		if j.Status != StatusRunning || j.LeaseExpiresAt == nil || j.LeaseExpiresAt.After(now) {
+			continue
+		}
+		j.LeaseToken = ""
+		j.LeaseExpiresAt = nil
+		j.WorkerID = ""
+		j.UpdatedAt = now
+
+		if j.Attempt < j.MaxAttempts {
+			j.Status = StatusQueued
+			j.ErrorMessage = "worker lease expired; automatically requeued"
+			_, _ = m.appendEventLocked(j.JobID, "requeued", map[string]any{
+				"status":  j.Status,
+				"attempt": j.Attempt,
+				"reason":  "lease_expired",
+			}, now)
+			actions = append(actions, RecoveryAction{
+				JobID:    j.JobID,
+				ArchPool: j.ArchPool,
+				Attempt:  j.Attempt,
+				Outcome:  "requeued",
+			})
+		} else {
+			j.Status = StatusFailed
+			j.ErrorMessage = "worker lease expired after max attempts"
+			fin := now
+			j.FinishedAt = &fin
+			_, _ = m.appendEventLocked(j.JobID, "failed", map[string]any{
+				"status":        j.Status,
+				"attempt":       j.Attempt,
+				"error_message": j.ErrorMessage,
+			}, now)
+			actions = append(actions, RecoveryAction{
+				JobID:    j.JobID,
+				ArchPool: j.ArchPool,
+				Attempt:  j.Attempt,
+				Outcome:  "exhausted_failed",
+			})
+		}
+	}
+	return actions, nil
+}
+
+func (m *MemoryRepository) LookupCache(ctx context.Context, buildHash string) (*ArtifactCacheEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.cache[buildHash]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *e
+	return &cp, nil
+}
+
+func (m *MemoryRepository) PutCacheEntry(ctx context.Context, entry *ArtifactCacheEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if entry == nil || entry.BuildHash == "" {
+		return fmt.Errorf("jobs: invalid cache entry")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, exists := m.cache[entry.BuildHash]; exists {
+		if existing.FirmwareSHA256 == entry.FirmwareSHA256 && existing.FirmwareSize == entry.FirmwareSize && existing.ArtifactKey == entry.ArtifactKey {
+			return nil
+		}
+		return fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, entry.BuildHash)
+	}
+	cp := *entry
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = m.now()
+	}
+	m.cache[entry.BuildHash] = &cp
+	return nil
+}
+
+func (m *MemoryRepository) InvalidateCacheEntry(ctx context.Context, buildHash string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.cache, buildHash)
+	return nil
+}

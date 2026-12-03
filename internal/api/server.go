@@ -1,0 +1,532 @@
+package api
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
+)
+
+const maxSubmitBodyBytes = 2 * 1024 * 1024 // 2 MiB hard JSON body limit
+
+// Config wires dependencies into the stateless Control Plane API server.
+// Notice: zero compiler Runner or arduino-cli dependency lives inside the API process.
+type Config struct {
+	Repo            jobs.Repository
+	Broker          queue.Broker
+	Storage         storage.Store
+	BoMStore        *bom.Store // optional local BoM store; falls back to Storage(BoMObjectKey)
+	Metrics         *metrics.Registry
+	SpoolDir        string
+	SSEPollInterval time.Duration
+	SSEKeepalive    time.Duration
+}
+
+// Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
+type Server struct {
+	cfg Config
+	mux *http.ServeMux
+}
+
+func NewServer(cfg Config) (*Server, error) {
+	if cfg.Repo == nil {
+		return nil, errors.New("api: Repo is required")
+	}
+	if cfg.Broker == nil {
+		return nil, errors.New("api: Broker is required")
+	}
+	if cfg.Storage == nil {
+		return nil, errors.New("api: Storage is required")
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.NewRegistry()
+	}
+	if cfg.SSEPollInterval <= 0 {
+		cfg.SSEPollInterval = 100 * time.Millisecond
+	}
+	if cfg.SSEKeepalive <= 0 {
+		cfg.SSEKeepalive = 15 * time.Second
+	}
+
+	s := &Server{cfg: cfg, mux: http.NewServeMux()}
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/readyz", s.handleReady)
+	s.mux.Handle("/metrics", cfg.Metrics.Handler())
+	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
+	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
+	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+type submitJobRequest struct {
+	FQBN           string            `json:"fqbn"`
+	BoardOptions   map[string]string `json:"board_options,omitempty"`
+	Code           string            `json:"code,omitempty"`
+	Files          map[string]string `json:"files,omitempty"`
+	NoCache        bool              `json:"no_cache,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	MaxAttempts    int               `json:"max_attempts,omitempty"`
+}
+
+type jobResponse struct {
+	*jobs.Job
+	Deduplicated bool              `json:"deduplicated,omitempty"`
+	URLs         map[string]string `json:"urls"`
+}
+
+func formatJobResponse(j *jobs.Job, deduplicated bool) jobResponse {
+	urls := map[string]string{
+		"self":     "/v1/jobs/" + j.JobID,
+		"events":   "/v1/jobs/" + j.JobID + "/events",
+		"firmware": "/v1/jobs/" + j.JobID + "/firmware",
+		"cancel":   "/v1/jobs/" + j.JobID + "/cancel",
+	}
+	if j.BuildHash != "" {
+		urls["bom"] = "/v1/bom/" + j.BuildHash
+	}
+	if j.EnvironmentDigest != "" {
+		urls["environment_bom"] = "/v1/bom/" + j.EnvironmentDigest
+	}
+	return jobResponse{Job: j, Deduplicated: deduplicated, URLs: urls}
+}
+
+func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxSubmitBodyBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(rawBody) > maxSubmitBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 2 MiB limit")
+		return
+	}
+
+	var req submitJobRequest
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json payload: "+err.Error())
+		return
+	}
+
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if len(req.IdempotencyKey) > 128 {
+		writeJSONError(w, http.StatusBadRequest, "idempotency_key exceeds 128 characters")
+		return
+	}
+	if req.MaxAttempts < 0 || req.MaxAttempts > 10 {
+		writeJSONError(w, http.StatusBadRequest, "max_attempts must be between 1 and 10")
+		return
+	}
+
+	norm, err := boards.ValidateAndNormalize(req.FQBN, req.BoardOptions, req.Code, req.Files)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	jobIn := &jobs.Job{
+		JobID:          jobs.NewJobID(),
+		IdempotencyKey: req.IdempotencyKey,
+		BaseFQBN:       norm.Spec.BaseFQBN,
+		FullFQBN:       norm.FullFQBN,
+		ArchPool:       norm.Spec.ArchPool,
+		BoardOptions:   norm.BoardOptions,
+		SourceFiles:    norm.Files,
+		NoCache:        req.NoCache,
+		MaxAttempts:    req.MaxAttempts,
+	}
+
+	created, isNew, err := s.cfg.Repo.CreateJob(r.Context(), jobIn)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "create job failed: "+err.Error())
+		return
+	}
+
+	if isNew {
+		pubErr := s.cfg.Broker.PublishJob(r.Context(), queue.JobMessage{
+			JobID:      created.JobID,
+			ArchPool:   created.ArchPool,
+			Attempt:    0,
+			EnqueuedAt: created.CreatedAt,
+		})
+		if pubErr != nil {
+			_, _ = s.cfg.Repo.CancelJob(r.Context(), created.JobID, "queue dispatch failed: "+pubErr.Error())
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+			writeJSONError(w, http.StatusServiceUnavailable, "enqueue job failed: "+pubErr.Error())
+			return
+		}
+		s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+			"arch_pool": string(created.ArchPool),
+			"board":     created.BaseFQBN,
+			"status":    string(jobs.StatusQueued),
+		}, 1)
+	}
+
+	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
+	writeJSON(w, http.StatusAccepted, formatJobResponse(created, !isNew))
+}
+
+func (s *Server) handleJobSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/jobs/")
+	parts := strings.Split(rest, "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeJSONError(w, http.StatusNotFound, "job id required")
+		return
+	}
+	jobID := parts[0]
+
+	if len(parts) == 1 {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		s.handleGetJob(w, r, jobID)
+		return
+	}
+	if len(parts) == 2 {
+		switch parts[1] {
+		case "events":
+			if r.Method != http.MethodGet {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleJobEventsSSE(w, r, jobID)
+			return
+		case "firmware":
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleDownloadFirmware(w, r, jobID)
+			return
+		case "cancel":
+			if r.Method != http.MethodPost {
+				writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			s.handleCancelJob(w, r, jobID)
+			return
+		}
+	}
+	writeJSONError(w, http.StatusNotFound, "unknown job route")
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "get_job", "class": "2xx"}, 1)
+	writeJSON(w, http.StatusOK, formatJobResponse(j, false))
+}
+
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	j, err := s.cfg.Repo.CancelJob(r.Context(), jobID, "cancelled by client")
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		if errors.Is(err, jobs.ErrInvalidTransition) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+		"arch_pool": string(j.ArchPool),
+		"board":     j.BaseFQBN,
+		"status":    string(jobs.StatusCancelled),
+	}, 1)
+	writeJSON(w, http.StatusOK, formatJobResponse(j, false))
+}
+
+func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobID string) {
+	if _, err := s.cfg.Repo.GetJob(r.Context(), jobID); err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	var lastSeq int64
+	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			lastSeq = parsed
+		}
+	} else if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			lastSeq = parsed
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	pollTicker := time.NewTicker(s.cfg.SSEPollInterval)
+	defer pollTicker.Stop()
+	keepaliveTicker := time.NewTicker(s.cfg.SSEKeepalive)
+	defer keepaliveTicker.Stop()
+
+	flushEvents := func() (done bool, err error) {
+		evs, err := s.cfg.Repo.ListEvents(r.Context(), jobID, lastSeq)
+		if err != nil {
+			return true, err
+		}
+		for _, ev := range evs {
+			payload := string(ev.Payload)
+			if payload == "" {
+				payload = "{}"
+			}
+			if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventType, payload); werr != nil {
+				return true, werr
+			}
+			lastSeq = ev.Seq
+		}
+		if len(evs) > 0 {
+			flusher.Flush()
+		}
+		j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+		if err != nil {
+			return true, err
+		}
+		if j.Status.IsTerminal() {
+			// Drain any final event appended concurrently right before terminal transition
+			finalEvs, _ := s.cfg.Repo.ListEvents(r.Context(), jobID, lastSeq)
+			for _, ev := range finalEvs {
+				payload := string(ev.Payload)
+				if payload == "" {
+					payload = "{}"
+				}
+				_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventType, payload)
+				lastSeq = ev.Seq
+			}
+			flusher.Flush()
+			return true, nil
+		}
+		return false, nil
+	}
+
+	if done, _ := flushEvents(); done {
+		return
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-pollTicker.C:
+			if done, _ := flushEvents(); done {
+				return
+			}
+		case <-keepaliveTicker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, jobID string) {
+	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if j.Status != jobs.StatusSucceeded {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("firmware unavailable while job status is %s", j.Status))
+		return
+	}
+	if j.ArtifactKey == "" || j.FirmwareSHA256 == "" || j.FirmwareSize <= 0 {
+		writeJSONError(w, http.StatusInternalServerError, "job succeeded without valid artifact metadata")
+		return
+	}
+
+	// Stream from A5 Object Storage into an O(1)-RAM temp spool file while cryptographically
+	// recomputing SHA-256 and exact byte length BEFORE sending HTTP 200 headers.
+	spool, err := os.CreateTemp(s.cfg.SpoolDir, "acbe-dl-*.tmp")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to allocate download spool")
+		return
+	}
+	spoolPath := spool.Name()
+	defer func() {
+		_ = spool.Close()
+		_ = os.Remove(spoolPath)
+	}()
+
+	res := storage.FetchVerifiedCacheArtifact(r.Context(), s.cfg.Storage, j.ArtifactKey, spool, j.FirmwareSHA256, j.FirmwareSize)
+	if !res.Hit {
+		if res.Invalidated {
+			s.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+				"arch_pool": string(j.ArchPool),
+				"result":    "invalidated_" + res.Reason,
+			}, 1)
+			if j.BuildHash != "" {
+				_ = s.cfg.Repo.InvalidateCacheEntry(r.Context(), j.BuildHash)
+			}
+			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("artifact integrity verification failed (%s): %v", res.Reason, res.Cause))
+			return
+		}
+		if res.Reason == "not_found" {
+			writeJSONError(w, http.StatusNotFound, "firmware artifact missing in object store")
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("artifact fetch error: %v", res.Cause))
+		return
+	}
+
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to rewind verified artifact")
+		return
+	}
+
+	fwName := j.FirmwareName
+	if fwName == "" {
+		fwName = "firmware.bin"
+	}
+	s.cfg.Metrics.ObserveHistogram("acbe_artifact_download_bytes", map[string]string{
+		"arch_pool": string(j.ArchPool),
+		"board":     j.BaseFQBN,
+	}, float64(j.FirmwareSize))
+	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "download_firmware", "class": "2xx"}, 1)
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(j.FirmwareSize, 10))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fwName))
+	w.Header().Set("X-Firmware-SHA256", j.FirmwareSHA256)
+	w.Header().Set("X-Build-Hash", j.BuildHash)
+	w.Header().Set("X-Environment-Digest", j.EnvironmentDigest)
+	w.Header().Set("X-Cache-Hit", strconv.FormatBool(j.CacheHit))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = io.Copy(w, spool)
+	}
+}
+
+// handleGetBoM serves the official Control Plane GET /v1/bom/{digest} endpoint,
+// checking the optional local bom.Store and falling back to A5 Object Storage,
+// ALWAYS cryptographically re-verifying the manifest via bom.VerifyRawManifest.
+func (s *Server) handleGetBoM(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	digest := strings.TrimPrefix(r.URL.Path, "/v1/bom/")
+	normDigest, err := storage.NormalizeSHA256(digest)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid digest format (expected 64 lowercase hex chars)")
+		return
+	}
+
+	var raw []byte
+	if s.cfg.BoMStore != nil {
+		b, getErr := s.cfg.BoMStore.Get(normDigest)
+		if getErr == nil {
+			raw = b
+		} else if !errors.Is(getErr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusInternalServerError, "bom integrity error: "+getErr.Error())
+			return
+		}
+	}
+
+	if raw == nil && s.cfg.Storage != nil {
+		objKey, keyErr := storage.BoMObjectKey(normDigest)
+		if keyErr == nil {
+			var buf bytes.Buffer
+			_, dlErr := storage.DownloadAndVerify(r.Context(), s.cfg.Storage, objKey, &buf, storage.GetOptions{})
+			if dlErr == nil {
+				if verErr := bom.VerifyRawManifest(normDigest, buf.Bytes()); verErr != nil {
+					writeJSONError(w, http.StatusInternalServerError, "bom integrity error: "+verErr.Error())
+					return
+				}
+				raw = buf.Bytes()
+			} else if !errors.Is(dlErr, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusInternalServerError, "bom storage verification error: "+dlErr.Error())
+				return
+			}
+		}
+	}
+
+	if raw == nil {
+		writeJSONError(w, http.StatusNotFound, "bom manifest not found")
+		return
+	}
+
+	sum := sha256.Sum256(raw)
+	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "get_bom", "class": "2xx"}, 1)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-BoM-Schema-Version", strconv.Itoa(bom.SchemaVersion))
+	w.Header().Set("X-BoM-Manifest-SHA256", hex.EncodeToString(sum[:]))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

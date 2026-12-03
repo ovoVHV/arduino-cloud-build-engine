@@ -1,0 +1,327 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
+)
+
+func shaHex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
+	ctx := context.Background()
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(64)
+	defer broker.Close()
+
+	storageRoot := t.TempDir()
+	store, err := storage.NewLocalStore(storageRoot)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	reg := metrics.NewRegistry()
+
+	srv, err := NewServer(Config{
+		Repo:            repo,
+		Broker:          broker,
+		Storage:         store,
+		Metrics:         reg,
+		SpoolDir:        t.TempDir(),
+		SSEPollInterval: 15 * time.Millisecond,
+		SSEKeepalive:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. Reject unsupported board & unknown JSON field
+	respBad, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"rp2040:rp2040:pico","code":"void setup(){} void loop(){}"}`))
+	if err != nil || respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported board, got status=%v err=%v", respBad.StatusCode, err)
+	}
+	_ = respBad.Body.Close()
+
+	// 2. Submit valid ESP32-S3 job with Idempotency-Key
+	submitBody := `{"fqbn":"esp32:esp32:esp32s3","code":"void setup(){Serial.begin(115200);} void loop(){delay(100);}"}`
+	req1, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/jobs", strings.NewReader(submitBody))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Idempotency-Key", "client-submit-001")
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil || resp1.StatusCode != http.StatusAccepted {
+		t.Fatalf("submit failed: status=%v err=%v", resp1.StatusCode, err)
+	}
+	var created struct {
+		JobID        string            `json:"job_id"`
+		Status       jobs.Status       `json:"status"`
+		ArchPool     boards.ArchPool   `json:"arch_pool"`
+		Deduplicated bool              `json:"deduplicated"`
+		URLs         map[string]string `json:"urls"`
+	}
+	_ = json.NewDecoder(resp1.Body).Decode(&created)
+	_ = resp1.Body.Close()
+	if created.JobID == "" || created.Status != jobs.StatusQueued || created.ArchPool != boards.PoolESP32Xtensa || created.Deduplicated {
+		t.Fatalf("unexpected submit response: %+v", created)
+	}
+
+	// Duplicate submission with same Idempotency-Key returns same job_id with deduplicated=true
+	reqDup, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/jobs", strings.NewReader(submitBody))
+	reqDup.Header.Set("Content-Type", "application/json")
+	reqDup.Header.Set("Idempotency-Key", "client-submit-001")
+	respDup, err := http.DefaultClient.Do(reqDup)
+	if err != nil || respDup.StatusCode != http.StatusAccepted {
+		t.Fatalf("dup submit failed: %v", err)
+	}
+	var dupResp struct {
+		JobID        string `json:"job_id"`
+		Deduplicated bool   `json:"deduplicated"`
+	}
+	_ = json.NewDecoder(respDup.Body).Decode(&dupResp)
+	_ = respDup.Body.Close()
+	if dupResp.JobID != created.JobID || !dupResp.Deduplicated {
+		t.Fatalf("expected deduplicated response, got %+v", dupResp)
+	}
+
+	// Firmware download while queued must return 409 Conflict
+	respEarly, _ := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	if respEarly.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for early firmware download, got %d", respEarly.StatusCode)
+	}
+	_ = respEarly.Body.Close()
+
+	// 3. Start SSE stream client BEFORE worker finishes, so we test real live SSE event streaming!
+	type sseEvent struct {
+		id    int64
+		event string
+		data  string
+	}
+	sseDone := make(chan []sseEvent, 1)
+	go func() {
+		resp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/events")
+		if err != nil {
+			sseDone <- nil
+			return
+		}
+		defer resp.Body.Close()
+		var evs []sseEvent
+		var cur sseEvent
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "id: ") {
+				cur.id, _ = strconv.ParseInt(strings.TrimPrefix(line, "id: "), 10, 64)
+			} else if strings.HasPrefix(line, "event: ") {
+				cur.event = strings.TrimPrefix(line, "event: ")
+			} else if strings.HasPrefix(line, "data: ") {
+				cur.data = strings.TrimPrefix(line, "data: ")
+			} else if line == "" && cur.event != "" {
+				evs = append(evs, cur)
+				cur = sseEvent{}
+			}
+		}
+		sseDone <- evs
+	}()
+
+	// 4. Simulated Worker consumes from esp32_xtensa queue, uploads firmware + BoM to A5 Object Store, and completes job!
+	fwPayload := bytes.Repeat([]byte("ESP32S3_VERIFIED_BIN_"), 1024)
+	fwSHA := shaHex(fwPayload)
+	envManifest := &bom.EnvironmentManifest{
+		SchemaVersion:       bom.SchemaVersion,
+		BaseFQBN:            "esp32:esp32:esp32s3",
+		ArchPool:            boards.PoolESP32Xtensa,
+		CoreVersion:         "4.0.0",
+		ArduinoCLIVersion:   "1.6.0",
+		LibraryAuditPolicy:  bom.LibraryAuditPolicy,
+		LibraryExcludedDirs: append([]string(nil), bom.DefaultLibraryExcludedDirs...),
+		ArduinoCLI:          bom.ToolEntry{Name: "arduino-cli", Path: "bin/arduino-cli", Size: 100, SHA256: strings.Repeat("1", 64), Version: "1.6.0"},
+		Compiler:            bom.ToolEntry{Name: "g++", Path: "bin/g++", Size: 200, SHA256: strings.Repeat("2", 64), Version: "14"},
+		Linker:              bom.ToolEntry{Name: "ld", Path: "bin/ld", Size: 200, SHA256: strings.Repeat("3", 64), Version: "2.42"},
+	}
+	envDigest, err := bom.ComputeEnvironmentDigest(envManifest)
+	if err != nil {
+		t.Fatalf("ComputeEnvironmentDigest: %v", err)
+	}
+	envManifest.EnvironmentDigest = envDigest
+	normIn, _ := boards.ValidateAndNormalize("esp32:esp32:esp32s3", nil, "void setup(){Serial.begin(115200);} void loop(){delay(100);}", nil)
+	buildManifest, err := bom.ComputeBuildManifest(envManifest, normIn)
+	if err != nil {
+		t.Fatalf("ComputeBuildManifest: %v", err)
+	}
+	bmBytes, _ := json.MarshalIndent(buildManifest, "", "  ")
+	bomObjKey, _ := storage.BoMObjectKey(buildManifest.BuildHash)
+	if _, err := store.Put(ctx, bomObjKey, bytes.NewReader(bmBytes), storage.PutOptions{ContentType: "application/json"}); err != nil {
+		t.Fatalf("Put BoM to storage: %v", err)
+	}
+	fwKey, _ := storage.FirmwareObjectKey(buildManifest.BuildHash, ".merged.bin")
+	if _, err := store.Put(ctx, fwKey, bytes.NewReader(fwPayload), storage.PutOptions{ContentType: "application/octet-stream"}); err != nil {
+		t.Fatalf("Put firmware to storage: %v", err)
+	}
+
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	workerErrCh := make(chan error, 1)
+	go func() {
+		workerErrCh <- broker.SubscribePool(workerCtx, boards.PoolESP32Xtensa, "sim-worker", func(c context.Context, d queue.Delivery) error {
+			claim, err := repo.ClaimJob(c, d.Message().JobID, "worker-s3-1", 30*time.Second)
+			if err != nil {
+				return err
+			}
+			_, _ = repo.AppendEvent(c, claim.Job.JobID, "log", map[string]string{"line": "Linking ESP32-S3 ELF..."})
+			_, err = repo.CompleteJob(c, claim.Job.JobID, "worker-s3-1", claim.LeaseToken, jobs.CompletionResult{
+				BuildHash:         buildManifest.BuildHash,
+				EnvironmentDigest: envDigest,
+				ArtifactKey:       fwKey,
+				FirmwareName:      "firmware.merged.bin",
+				FirmwareSize:      int64(len(fwPayload)),
+				FirmwareSHA256:    fwSHA,
+				CompileMS:         24000,
+				UpdateCacheIndex:  true,
+			})
+			_ = d.Ack()
+			workerCancel()
+			return err
+		})
+	}()
+
+	var receivedSSE []sseEvent
+	select {
+	case receivedSSE = <-sseDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SSE stream to complete")
+	}
+	if len(receivedSSE) < 4 {
+		t.Fatalf("expected >=4 SSE events (queued, started, log, succeeded), got %+v", receivedSSE)
+	}
+	if receivedSSE[0].event != "queued" || receivedSSE[len(receivedSSE)-1].event != "succeeded" {
+		t.Fatalf("unexpected SSE event sequence: %+v", receivedSSE)
+	}
+
+	// 5. Test SSE Last-Event-ID replay (should return ONLY events after seq of first event)
+	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/jobs/"+created.JobID+"/events", nil)
+	replayReq.Header.Set("Last-Event-ID", strconv.FormatInt(receivedSSE[0].id, 10))
+	replayResp, err := http.DefaultClient.Do(replayReq)
+	if err != nil || replayResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE replay failed: %v", err)
+	}
+	var replayedCount int
+	sc := bufio.NewScanner(replayResp.Body)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "event: ") {
+			replayedCount++
+		}
+	}
+	_ = replayResp.Body.Close()
+	if replayedCount != len(receivedSSE)-1 {
+		t.Fatalf("expected %d replayed events after Last-Event-ID, got %d", len(receivedSSE)-1, replayedCount)
+	}
+
+	// 6. Verified firmware download via GET /v1/jobs/{id}/firmware
+	dlResp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	if err != nil || dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("firmware download failed: status=%v err=%v", dlResp.StatusCode, err)
+	}
+	dlBytes, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	if !bytes.Equal(dlBytes, fwPayload) || dlResp.Header.Get("X-Firmware-SHA256") != fwSHA || dlResp.Header.Get("X-Build-Hash") != buildManifest.BuildHash {
+		t.Fatalf("downloaded firmware mismatch or missing headers")
+	}
+
+	// 7. Official Control Plane GET /v1/bom/{digest} verified from A5 Object Storage!
+	bomResp, err := http.Get(ts.URL + "/v1/bom/" + buildManifest.BuildHash)
+	if err != nil || bomResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/bom/{digest} failed: status=%v err=%v", bomResp.StatusCode, err)
+	}
+	if bomResp.Header.Get("X-BoM-Schema-Version") != "3" {
+		t.Fatalf("missing X-BoM-Schema-Version=3")
+	}
+	_ = bomResp.Body.Close()
+
+	// Tampered BoM manifest stored under valid key MUST be rejected with HTTP 500
+	tamperedBM := *buildManifest
+	tamperedBM.CoreVersion = "9.9.9-evil"
+	tamperedBytes, _ := json.MarshalIndent(&tamperedBM, "", "  ")
+	fakeDigest := strings.Repeat("9", 64)
+	fakeBoMKey, _ := storage.BoMObjectKey(fakeDigest)
+	_, _ = store.Put(ctx, fakeBoMKey, bytes.NewReader(tamperedBytes), storage.PutOptions{ContentType: "application/json"})
+	badBoMResp, err := http.Get(ts.URL + "/v1/bom/" + fakeDigest)
+	if err != nil || badBoMResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on tampered BoM manifest, got status=%v err=%v", badBoMResp.StatusCode, err)
+	}
+	_ = badBoMResp.Body.Close()
+
+	// Cancel endpoint: cancelling succeeded job returns 409; cancelling a fresh queued job succeeds
+	cancelDoneResp, _ := http.Post(ts.URL+"/v1/jobs/"+created.JobID+"/cancel", "", nil)
+	if cancelDoneResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 cancelling terminal job, got %d", cancelDoneResp.StatusCode)
+	}
+	_ = cancelDoneResp.Body.Close()
+
+	respQ2, _ := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`))
+	var q2 struct {
+		JobID string `json:"job_id"`
+	}
+	_ = json.NewDecoder(respQ2.Body).Decode(&q2)
+	_ = respQ2.Body.Close()
+	cancelQ2Resp, _ := http.Post(ts.URL+"/v1/jobs/"+q2.JobID+"/cancel", "", nil)
+	if cancelQ2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 cancelling queued job, got %d", cancelQ2Resp.StatusCode)
+	}
+	_ = cancelQ2Resp.Body.Close()
+
+	// 8. Corrupt firmware on disk -> GET /v1/jobs/{id}/firmware MUST fail closed with 502 and invalidate cache!
+	fwDiskPath := filepath.Join(storageRoot, "objects", filepath.FromSlash(fwKey))
+	corrupt := append([]byte(nil), fwPayload...)
+	corrupt[10] ^= 0xFF
+	if err := os.WriteFile(fwDiskPath, corrupt, 0o644); err != nil {
+		t.Fatalf("corrupt firmware file: %v", err)
+	}
+	corruptResp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	if err != nil || corruptResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on corrupted firmware, got status=%v err=%v", corruptResp.StatusCode, err)
+	}
+	_ = corruptResp.Body.Close()
+	if _, err := repo.LookupCache(ctx, buildManifest.BuildHash); err != jobs.ErrNotFound {
+		t.Fatalf("expected corrupted cache entry to be invalidated, got err=%v", err)
+	}
+
+	// 9. Verify Prometheus Histogram /metrics output
+	metResp, err := http.Get(ts.URL + "/metrics")
+	if err != nil || metResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	metBytes, _ := io.ReadAll(metResp.Body)
+	_ = metResp.Body.Close()
+	metText := string(metBytes)
+	for _, want := range []string{
+		`# TYPE acbe_artifact_download_bytes histogram`,
+		`acbe_artifact_download_bytes_count{arch_pool="esp32_xtensa",board="esp32:esp32:esp32s3"} 1`,
+		`acbe_jobs_total{arch_pool="esp32_xtensa",board="esp32:esp32:esp32s3",status="queued"} 1`,
+		`acbe_cache_lookups_total{arch_pool="esp32_xtensa",result="invalidated_checksum_mismatch"} 1`,
+	} {
+		if !strings.Contains(metText, want) {
+			t.Fatalf("/metrics missing %q\n%s", want, metText)
+		}
+	}
+}

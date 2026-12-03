@@ -1,0 +1,654 @@
+package jobs
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+)
+
+//go:embed migrations/001_phase3a_jobs.sql
+var initialMigrationSQL string
+
+// PostgresRepository implements durable distributed job state management on PostgreSQL using pgx/v5.
+type PostgresRepository struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresRepository connects to PostgreSQL and optionally runs idempotent schema migrations.
+func NewPostgresRepository(ctx context.Context, dsn string, autoMigrate bool) (*PostgresRepository, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, errors.New("jobs: postgres DSN is required")
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: connect postgres: %w", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("jobs: ping postgres: %w", err)
+	}
+	repo := &PostgresRepository{pool: pool}
+	if autoMigrate {
+		if err := repo.Migrate(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
+	}
+	return repo, nil
+}
+
+// Close releases the PostgreSQL connection pool.
+func (p *PostgresRepository) Close() {
+	if p.pool != nil {
+		p.pool.Close()
+	}
+}
+
+// Migrate executes the embedded idempotent Phase-3A DDL migration.
+func (p *PostgresRepository) Migrate(ctx context.Context) error {
+	if _, err := p.pool.Exec(ctx, initialMigrationSQL); err != nil {
+		return fmt.Errorf("jobs: apply postgres migration: %w", err)
+	}
+	return nil
+}
+
+func scanJob(row pgx.Row) (*Job, error) {
+	var j Job
+	var idemp *string
+	var archPool string
+	var status string
+	var optsJSON, filesJSON []byte
+	err := row.Scan(
+		&j.JobID, &idemp, &j.BaseFQBN, &j.FullFQBN, &archPool,
+		&optsJSON, &filesJSON, &j.NoCache,
+		&status, &j.Attempt, &j.MaxAttempts,
+		&j.WorkerID, &j.LeaseToken, &j.LeaseExpiresAt,
+		&j.BuildHash, &j.EnvironmentDigest, &j.CacheHit,
+		&j.ArtifactKey, &j.FirmwareName, &j.FirmwareSize, &j.FirmwareSHA256,
+		&j.FlashBytes, &j.FlashMaxBytes, &j.RAMBytes, &j.RAMMaxBytes,
+		&j.CompileMS, &j.LogTail, &j.LogTruncated, &j.ErrorMessage,
+		&j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if idemp != nil {
+		j.IdempotencyKey = *idemp
+	}
+	j.ArchPool = boards.ArchPool(archPool)
+	j.Status = Status(status)
+	if len(optsJSON) > 0 {
+		_ = json.Unmarshal(optsJSON, &j.BoardOptions)
+	}
+	if len(filesJSON) > 0 {
+		_ = json.Unmarshal(filesJSON, &j.SourceFiles)
+	}
+	return &j, nil
+}
+
+const jobSelectCols = `
+	job_id, idempotency_key, base_fqbn, full_fqbn, arch_pool,
+	board_options, source_files, no_cache,
+	status, attempt, max_attempts,
+	worker_id, lease_token, lease_expires_at,
+	build_hash, environment_digest, cache_hit,
+	artifact_key, firmware_name, firmware_size, firmware_sha256,
+	flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes,
+	compile_ms, log_tail, log_truncated, error_message,
+	created_at, started_at, finished_at, updated_at`
+
+func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
+	if in == nil || strings.TrimSpace(in.JobID) == "" {
+		return nil, false, errors.New("jobs: JobID is required")
+	}
+	maxAtt := in.MaxAttempts
+	if maxAtt <= 0 {
+		maxAtt = DefaultMaxAttempts
+	}
+	optsJSON, err := json.Marshal(in.BoardOptions)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(in.BoardOptions) == 0 {
+		optsJSON = []byte(`{}`)
+	}
+	filesJSON, err := json.Marshal(in.SourceFiles)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var idempPtr *string
+	if in.IdempotencyKey != "" {
+		k := in.IdempotencyKey
+		idempPtr = &k
+	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if idempPtr != nil {
+		existing, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE idempotency_key = $1`, *idempPtr))
+		if err == nil {
+			return existing, false, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, false, err
+		}
+	}
+
+	created, err := scanJob(tx.QueryRow(ctx, `
+		INSERT INTO build_jobs (
+			job_id, idempotency_key, base_fqbn, full_fqbn, arch_pool,
+			board_options, source_files, no_cache, status, attempt, max_attempts
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', 0, $9)
+		RETURNING `+jobSelectCols,
+		in.JobID, idempPtr, in.BaseFQBN, in.FullFQBN, string(in.ArchPool),
+		optsJSON, filesJSON, in.NoCache, maxAtt,
+	))
+	if err != nil {
+		return nil, false, err
+	}
+
+	evPayload, _ := marshalEventPayload(map[string]any{
+		"status":    created.Status,
+		"arch_pool": created.ArchPool,
+		"fqbn":      created.FullFQBN,
+	})
+	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'queued', $2)`,
+		created.JobID, []byte(evPayload)); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	return created, true, nil
+}
+
+func (p *PostgresRepository) GetJob(ctx context.Context, jobID string) (*Job, error) {
+	return scanJob(p.pool.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE job_id = $1`, jobID))
+}
+
+func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (*LeaseClaim, error) {
+	if strings.TrimSpace(workerID) == "" || leaseDuration <= 0 {
+		return nil, errors.New("jobs: workerID and positive leaseDuration required")
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	exp := now.Add(leaseDuration)
+	tok := NewLeaseToken()
+
+	j, err := scanJob(tx.QueryRow(ctx, `
+		UPDATE build_jobs
+		SET status = 'running',
+		    attempt = attempt + 1,
+		    worker_id = $2,
+		    lease_token = $3,
+		    lease_expires_at = $4,
+		    started_at = COALESCE(started_at, $5),
+		    updated_at = $5
+		WHERE job_id = $1 AND status = 'queued'
+		RETURNING `+jobSelectCols,
+		jobID, workerID, tok, exp, now,
+	))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			var status string
+			if err2 := tx.QueryRow(ctx, `SELECT status FROM build_jobs WHERE job_id = $1`, jobID).Scan(&status); err2 != nil {
+				if errors.Is(err2, pgx.ErrNoRows) {
+					return nil, ErrNotFound
+				}
+				return nil, err2
+			}
+			return nil, fmt.Errorf("%w: cannot claim job %s in status %s", ErrInvalidTransition, jobID, status)
+		}
+		return nil, err
+	}
+
+	evPayload, _ := marshalEventPayload(map[string]any{
+		"status":           j.Status,
+		"worker_id":        workerID,
+		"attempt":          j.Attempt,
+		"lease_expires_at": exp,
+	})
+	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'started', $2)`,
+		jobID, []byte(evPayload)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &LeaseClaim{Job: j, LeaseToken: tok, LeaseExpiresAt: exp}, nil
+}
+
+func (p *PostgresRepository) RenewLease(ctx context.Context, jobID, workerID, leaseToken string, leaseDuration time.Duration) (time.Time, error) {
+	now := time.Now().UTC()
+	exp := now.Add(leaseDuration)
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE build_jobs
+		SET lease_expires_at = $4, updated_at = $5
+		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3`,
+		jobID, workerID, leaseToken, exp, now,
+	)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return time.Time{}, ErrLeaseMismatch
+	}
+	return exp, nil
+}
+
+func (p *PostgresRepository) AppendEvent(ctx context.Context, jobID, eventType string, payload any) (*JobEvent, error) {
+	raw, err := marshalEventPayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	var ev JobEvent
+	var payloadBytes []byte
+	err = p.pool.QueryRow(ctx, `
+		INSERT INTO build_job_events (job_id, event_type, payload)
+		VALUES ($1, $2, $3)
+		RETURNING seq, job_id, event_type, payload, created_at`,
+		jobID, eventType, []byte(raw),
+	).Scan(&ev.Seq, &ev.JobID, &ev.EventType, &payloadBytes, &ev.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	ev.Payload = json.RawMessage(payloadBytes)
+	return &ev, nil
+}
+
+func (p *PostgresRepository) ListEvents(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT seq, job_id, event_type, payload, created_at
+		FROM build_job_events
+		WHERE job_id = $1 AND seq > $2
+		ORDER BY seq ASC`,
+		jobID, afterSeq,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JobEvent
+	for rows.Next() {
+		var ev JobEvent
+		var pb []byte
+		if err := rows.Scan(&ev.Seq, &ev.JobID, &ev.EventType, &pb, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		ev.Payload = json.RawMessage(pb)
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, leaseToken string, res CompletionResult) (*Job, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	j, err := scanJob(tx.QueryRow(ctx, `
+		UPDATE build_jobs
+		SET status = 'succeeded',
+		    lease_token = '',
+		    lease_expires_at = NULL,
+		    build_hash = $4,
+		    environment_digest = $5,
+		    cache_hit = $6,
+		    artifact_key = $7,
+		    firmware_name = $8,
+		    firmware_size = $9,
+		    firmware_sha256 = $10,
+		    flash_bytes = $11,
+		    flash_max_bytes = $12,
+		    ram_bytes = $13,
+		    ram_max_bytes = $14,
+		    compile_ms = $15,
+		    log_tail = $16,
+		    log_truncated = $17,
+		    error_message = '',
+		    finished_at = $18,
+		    updated_at = $18
+		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		RETURNING `+jobSelectCols,
+		jobID, workerID, leaseToken,
+		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
+		res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
+		res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
+		res.CompileMS, res.LogTail, res.LogTruncated, now,
+	))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrLeaseMismatch
+		}
+		return nil, err
+	}
+
+	if res.UpdateCacheIndex && res.BuildHash != "" && res.ArtifactKey != "" && res.FirmwareSHA256 != "" && res.FirmwareSize > 0 {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO artifact_cache_index (
+				build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
+				artifact_key, firmware_name, firmware_size, firmware_sha256,
+				flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			ON CONFLICT (build_hash) DO NOTHING`,
+			res.BuildHash, j.BaseFQBN, j.FullFQBN, string(j.ArchPool), res.EnvironmentDigest,
+			res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
+			res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() == 0 {
+			var existKey, existSHA string
+			var existSize int64
+			if err := tx.QueryRow(ctx, `SELECT artifact_key, firmware_sha256, firmware_size FROM artifact_cache_index WHERE build_hash = $1`, res.BuildHash).
+				Scan(&existKey, &existSHA, &existSize); err != nil {
+				return nil, err
+			}
+			if existKey != res.ArtifactKey || existSHA != res.FirmwareSHA256 || existSize != res.FirmwareSize {
+				return nil, fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, res.BuildHash)
+			}
+		}
+	}
+
+	evPayload, _ := marshalEventPayload(map[string]any{
+		"status":             j.Status,
+		"build_hash":         j.BuildHash,
+		"environment_digest": j.EnvironmentDigest,
+		"cache_hit":          j.CacheHit,
+		"firmware_name":      j.FirmwareName,
+		"firmware_size":      j.FirmwareSize,
+		"firmware_sha256":    j.FirmwareSHA256,
+		"compile_ms":         j.CompileMS,
+	})
+	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'succeeded', $2)`,
+		jobID, []byte(evPayload)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, leaseToken string, res FailureResult) (*Job, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	var curAttempt, maxAttempts int
+	err = tx.QueryRow(ctx, `
+		SELECT attempt, max_attempts FROM build_jobs
+		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		FOR UPDATE`,
+		jobID, workerID, leaseToken,
+	).Scan(&curAttempt, &maxAttempts)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrLeaseMismatch
+		}
+		return nil, err
+	}
+
+	requeue := res.Retryable && curAttempt < maxAttempts
+	nextStatus := "failed"
+	eventType := "failed"
+	var finPtr *time.Time
+	nextWorker := workerID
+	if requeue {
+		nextStatus = "queued"
+		eventType = "requeued"
+		nextWorker = ""
+	} else {
+		t := now
+		finPtr = &t
+	}
+
+	j, err := scanJob(tx.QueryRow(ctx, `
+		UPDATE build_jobs
+		SET status = $2,
+		    worker_id = $3,
+		    lease_token = '',
+		    lease_expires_at = NULL,
+		    compile_ms = $4,
+		    log_tail = $5,
+		    log_truncated = $6,
+		    error_message = $7,
+		    finished_at = COALESCE($8, finished_at),
+		    updated_at = $9
+		WHERE job_id = $1
+		RETURNING `+jobSelectCols,
+		jobID, nextStatus, nextWorker, res.CompileMS, res.LogTail, res.LogTruncated, res.ErrorMessage, finPtr, now,
+	))
+	if err != nil {
+		return nil, err
+	}
+
+	evPayload, _ := marshalEventPayload(map[string]any{
+		"status":        j.Status,
+		"attempt":       j.Attempt,
+		"error_message": j.ErrorMessage,
+	})
+	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, $2, $3)`,
+		jobID, eventType, []byte(evPayload)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+func (p *PostgresRepository) CancelJob(ctx context.Context, jobID, reason string) (*Job, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	j, err := scanJob(tx.QueryRow(ctx, `
+		UPDATE build_jobs
+		SET status = 'cancelled',
+		    lease_token = '',
+		    lease_expires_at = NULL,
+		    error_message = $2,
+		    finished_at = $3,
+		    updated_at = $3
+		WHERE job_id = $1 AND status IN ('queued', 'running')
+		RETURNING `+jobSelectCols,
+		jobID, reason, now,
+	))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			var status string
+			if err2 := tx.QueryRow(ctx, `SELECT status FROM build_jobs WHERE job_id = $1`, jobID).Scan(&status); err2 != nil {
+				if errors.Is(err2, pgx.ErrNoRows) {
+					return nil, ErrNotFound
+				}
+				return nil, err2
+			}
+			return nil, fmt.Errorf("%w: job %s is already terminal (%s)", ErrInvalidTransition, jobID, status)
+		}
+		return nil, err
+	}
+
+	evPayload, _ := marshalEventPayload(map[string]any{"status": j.Status, "reason": reason})
+	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'cancelled', $2)`,
+		jobID, []byte(evPayload)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+func (p *PostgresRepository) RecoverExpiredLeases(ctx context.Context, now time.Time, limit int) ([]RecoveryAction, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT job_id, arch_pool, attempt, max_attempts
+		FROM build_jobs
+		WHERE status = 'running' AND lease_expires_at <= $1
+		ORDER BY lease_expires_at ASC
+		LIMIT $2
+		FOR UPDATE SKIP LOCKED`,
+		now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	type expiredRow struct {
+		jobID       string
+		archPool    boards.ArchPool
+		attempt     int
+		maxAttempts int
+	}
+	var expired []expiredRow
+	for rows.Next() {
+		var r expiredRow
+		var poolStr string
+		if err := rows.Scan(&r.jobID, &poolStr, &r.attempt, &r.maxAttempts); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		r.archPool = boards.ArchPool(poolStr)
+		expired = append(expired, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var actions []RecoveryAction
+	for _, r := range expired {
+		if r.attempt < r.maxAttempts {
+			if _, err := tx.Exec(ctx, `
+				UPDATE build_jobs
+				SET status = 'queued', worker_id = '', lease_token = '', lease_expires_at = NULL,
+				    error_message = 'worker lease expired; automatically requeued', updated_at = $2
+				WHERE job_id = $1`, r.jobID, now); err != nil {
+				return nil, err
+			}
+			ev, _ := marshalEventPayload(map[string]any{"status": "queued", "attempt": r.attempt, "reason": "lease_expired"})
+			if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'requeued', $2)`,
+				r.jobID, []byte(ev)); err != nil {
+				return nil, err
+			}
+			actions = append(actions, RecoveryAction{JobID: r.jobID, ArchPool: r.archPool, Attempt: r.attempt, Outcome: "requeued"})
+		} else {
+			if _, err := tx.Exec(ctx, `
+				UPDATE build_jobs
+				SET status = 'failed', worker_id = '', lease_token = '', lease_expires_at = NULL,
+				    error_message = 'worker lease expired after max attempts', finished_at = $2, updated_at = $2
+				WHERE job_id = $1`, r.jobID, now); err != nil {
+				return nil, err
+			}
+			ev, _ := marshalEventPayload(map[string]any{"status": "failed", "attempt": r.attempt, "error_message": "worker lease expired after max attempts"})
+			if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'failed', $2)`,
+				r.jobID, []byte(ev)); err != nil {
+				return nil, err
+			}
+			actions = append(actions, RecoveryAction{JobID: r.jobID, ArchPool: r.archPool, Attempt: r.attempt, Outcome: "exhausted_failed"})
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return actions, nil
+}
+
+func (p *PostgresRepository) LookupCache(ctx context.Context, buildHash string) (*ArtifactCacheEntry, error) {
+	var e ArtifactCacheEntry
+	var poolStr string
+	err := p.pool.QueryRow(ctx, `
+		SELECT build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
+		       artifact_key, firmware_name, firmware_size, firmware_sha256,
+		       flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, created_at
+		FROM artifact_cache_index
+		WHERE build_hash = $1`, buildHash,
+	).Scan(
+		&e.BuildHash, &e.BaseFQBN, &e.FullFQBN, &poolStr, &e.EnvironmentDigest,
+		&e.ArtifactKey, &e.FirmwareName, &e.FirmwareSize, &e.FirmwareSHA256,
+		&e.FlashBytes, &e.FlashMaxBytes, &e.RAMBytes, &e.RAMMaxBytes, &e.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	e.ArchPool = boards.ArchPool(poolStr)
+	return &e, nil
+}
+
+func (p *PostgresRepository) PutCacheEntry(ctx context.Context, entry *ArtifactCacheEntry) error {
+	if entry == nil || entry.BuildHash == "" {
+		return errors.New("jobs: invalid cache entry")
+	}
+	tag, err := p.pool.Exec(ctx, `
+		INSERT INTO artifact_cache_index (
+			build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
+			artifact_key, firmware_name, firmware_size, firmware_sha256,
+			flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		ON CONFLICT (build_hash) DO NOTHING`,
+		entry.BuildHash, entry.BaseFQBN, entry.FullFQBN, string(entry.ArchPool), entry.EnvironmentDigest,
+		entry.ArtifactKey, entry.FirmwareName, entry.FirmwareSize, entry.FirmwareSHA256,
+		entry.FlashBytes, entry.FlashMaxBytes, entry.RAMBytes, entry.RAMMaxBytes,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		existing, err := p.LookupCache(ctx, entry.BuildHash)
+		if err != nil {
+			return err
+		}
+		if existing.FirmwareSHA256 == entry.FirmwareSHA256 && existing.FirmwareSize == entry.FirmwareSize && existing.ArtifactKey == entry.ArtifactKey {
+			return nil
+		}
+		return fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, entry.BuildHash)
+	}
+	return nil
+}
+
+func (p *PostgresRepository) InvalidateCacheEntry(ctx context.Context, buildHash string) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM artifact_cache_index WHERE build_hash = $1`, buildHash)
+	return err
+}
