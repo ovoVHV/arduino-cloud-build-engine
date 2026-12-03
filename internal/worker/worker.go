@@ -1,0 +1,540 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
+)
+
+// CompileRunner abstracts compiler.Runner for clean dependency injection in tests.
+type CompileRunner interface {
+	Compile(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error)
+}
+
+// Config configures a decoupled, single-architecture-pool Worker Agent.
+type Config struct {
+	WorkerID          string
+	ArchPool          boards.ArchPool
+	Slots             int
+	LeaseDuration     time.Duration
+	HeartbeatInterval time.Duration
+	LogLineLimit      int // max SSE log line events persisted per job
+
+	Repo     jobs.Repository
+	Broker   queue.Broker
+	Storage  storage.Store
+	BoMStore *bom.Store // optional local BoM mirror
+	Compiler CompileRunner
+	Metrics  *metrics.Registry
+
+	// Envs maps BaseFQBN -> startup-audited EnvironmentManifest for all boards in ArchPool.
+	// Use CollectPoolEnvironments to populate fail-closed at startup.
+	Envs map[string]*bom.EnvironmentManifest
+}
+
+// CollectPoolEnvironments performs fail-closed BoM v3 auditing for every frozen board
+// belonging to archPool and returns the verified map keyed by BaseFQBN.
+func CollectPoolEnvironments(opts bom.CollectorOptions, archPool boards.ArchPool) (map[string]*bom.EnvironmentManifest, error) {
+	envs := make(map[string]*bom.EnvironmentManifest)
+	for _, fqbn := range boards.SupportedFQBNs() {
+		spec, ok := boards.Lookup(fqbn)
+		if !ok || spec.ArchPool != archPool {
+			continue
+		}
+		env, err := bom.CollectEnvironment(opts, spec)
+		if err != nil {
+			return nil, fmt.Errorf("worker: fail-closed BoM audit for %s: %w", fqbn, err)
+		}
+		envs[fqbn] = env
+	}
+	if len(envs) == 0 {
+		return nil, fmt.Errorf("worker: no supported boards belong to arch_pool %q", archPool)
+	}
+	return envs, nil
+}
+
+// Agent consumes jobs strictly for one ArchPool, renews leases via heartbeats, executes
+// isolated compilations, verifies cache integrity via A5 streaming SHA-256, and uploads
+// immutable firmware artifacts and BoM v3 manifests.
+type Agent struct {
+	cfg Config
+}
+
+func NewAgent(cfg Config) (*Agent, error) {
+	if strings.TrimSpace(cfg.WorkerID) == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "worker"
+		}
+		cfg.WorkerID = fmt.Sprintf("%s-%s-%d", host, cfg.ArchPool, os.Getpid())
+	}
+	if cfg.ArchPool != boards.PoolAVR && cfg.ArchPool != boards.PoolESP32Xtensa && cfg.ArchPool != boards.PoolESP32RISCV {
+		return nil, fmt.Errorf("worker: invalid arch_pool %q", cfg.ArchPool)
+	}
+	if cfg.Slots <= 0 {
+		cfg.Slots = 1
+	}
+	if cfg.LeaseDuration <= 0 {
+		cfg.LeaseDuration = 45 * time.Second
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = cfg.LeaseDuration / 3
+		if cfg.HeartbeatInterval < 50*time.Millisecond {
+			cfg.HeartbeatInterval = 50 * time.Millisecond
+		}
+	}
+	if cfg.LogLineLimit <= 0 {
+		cfg.LogLineLimit = 200
+	}
+	if cfg.Repo == nil || cfg.Broker == nil || cfg.Storage == nil || cfg.Compiler == nil {
+		return nil, errors.New("worker: Repo, Broker, Storage, and Compiler are required")
+	}
+	if len(cfg.Envs) == 0 {
+		return nil, errors.New("worker: startup BoM v3 Envs map cannot be empty (fail-closed)")
+	}
+	for fqbn, env := range cfg.Envs {
+		if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool {
+			return nil, fmt.Errorf("worker: invalid EnvironmentManifest for %s in pool %s", fqbn, cfg.ArchPool)
+		}
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics.NewRegistry()
+	}
+	return &Agent{cfg: cfg}, nil
+}
+
+// PublishEnvironments persists all startup EnvironmentManifests immutably to A5 Object Storage
+// (and optional local BoM store) so GET /v1/bom/{environment_digest} is immediately auditable.
+func (a *Agent) PublishEnvironments(ctx context.Context) error {
+	for _, env := range a.cfg.Envs {
+		if err := a.persistEnvironmentBoM(ctx, env); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *Agent) persistEnvironmentBoM(ctx context.Context, env *bom.EnvironmentManifest) error {
+	raw, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return err
+	}
+	if a.cfg.BoMStore != nil {
+		if err := a.cfg.BoMStore.SaveEnvironment(env); err != nil {
+			return fmt.Errorf("save local env BoM %s: %w", env.EnvironmentDigest, err)
+		}
+	}
+	objKey, err := storage.BoMObjectKey(env.EnvironmentDigest)
+	if err != nil {
+		return err
+	}
+	if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
+		ContentType: "application/json",
+		UserMeta:    map[string]string{"bom_type": "environment", "fqbn": env.BaseFQBN},
+	}); err != nil {
+		return fmt.Errorf("upload env BoM %s to object store: %w", env.EnvironmentDigest, err)
+	}
+	return nil
+}
+
+func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) error {
+	raw, err := json.MarshalIndent(bm, "", "  ")
+	if err != nil {
+		return err
+	}
+	if a.cfg.BoMStore != nil {
+		if err := a.cfg.BoMStore.SaveBuild(bm); err != nil {
+			return fmt.Errorf("save local build BoM %s: %w", bm.BuildHash, err)
+		}
+	}
+	objKey, err := storage.BoMObjectKey(bm.BuildHash)
+	if err != nil {
+		return err
+	}
+	if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
+		ContentType: "application/json",
+		UserMeta:    map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
+	}); err != nil {
+		return fmt.Errorf("upload build BoM %s to object store: %w", bm.BuildHash, err)
+	}
+	return nil
+}
+
+// Run starts Slots concurrent consumer loops for ArchPool and blocks until ctx is cancelled.
+func (a *Agent) Run(ctx context.Context) error {
+	if err := a.PublishEnvironments(ctx); err != nil {
+		return err
+	}
+	consumerName := "worker_" + string(a.cfg.ArchPool)
+	var wg sync.WaitGroup
+	errCh := make(chan error, a.cfg.Slots)
+	for i := 0; i < a.cfg.Slots; i++ {
+		wg.Add(1)
+		slotID := i
+		go func() {
+			defer wg.Done()
+			err := a.cfg.Broker.SubscribePool(ctx, a.cfg.ArchPool, consumerName, func(c context.Context, del queue.Delivery) error {
+				return a.ProcessDelivery(c, slotID, del)
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ProcessDelivery executes a single leased build delivery end-to-end with lease fencing,
+// heartbeat renewal, verified cache lookup/invalidation, isolated compile, and immutable upload.
+func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Delivery) error {
+	msg := del.Message()
+	if msg.ArchPool != a.cfg.ArchPool {
+		log.Printf("worker %s: pool mismatch for job %s (got %s, want %s)", a.cfg.WorkerID, msg.JobID, msg.ArchPool, a.cfg.ArchPool)
+		_ = del.Nak(time.Second)
+		return nil
+	}
+
+	claim, err := a.cfg.Repo.ClaimJob(ctx, msg.JobID, a.cfg.WorkerID, a.cfg.LeaseDuration)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) || errors.Is(err, jobs.ErrInvalidTransition) {
+			// Job was already claimed, cancelled, or completed; drop duplicate queue message cleanly.
+			_ = del.Ack()
+			return nil
+		}
+		return err
+	}
+
+	job := claim.Job
+	queueWait := time.Since(job.CreatedAt).Seconds()
+	if queueWait < 0 {
+		queueWait = 0
+	}
+	a.cfg.Metrics.ObserveHistogram("acbe_job_queue_wait_seconds", map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"board":     job.BaseFQBN,
+	}, queueWait)
+	a.cfg.Metrics.AddGauge("acbe_jobs_inflight", map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"state":     "running",
+	}, 1)
+	defer a.cfg.Metrics.AddGauge("acbe_jobs_inflight", map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"state":     "running",
+	}, -1)
+
+	// Start background heartbeat & fencing watchdog: if lease is lost (e.g. cancelled or stolen),
+	// immediately cancel jobCtx to terminate any in-flight compiler subprocess.
+	jobCtx, cancelJob := context.WithCancel(ctx)
+	defer cancelJob()
+
+	var leaseLost atomic.Bool
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(a.cfg.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+				if _, rerr := a.cfg.Repo.RenewLease(jobCtx, job.JobID, a.cfg.WorkerID, claim.LeaseToken, a.cfg.LeaseDuration); rerr != nil {
+					if errors.Is(rerr, jobs.ErrLeaseMismatch) {
+						leaseLost.Store(true)
+						cancelJob()
+						return
+					}
+					continue
+				}
+				_ = del.InProgress()
+			}
+		}
+	}()
+	stopHeartbeat := func() {
+		cancelJob()
+		<-hbDone
+	}
+
+	env, ok := a.cfg.Envs[job.BaseFQBN]
+	if !ok {
+		stopHeartbeat()
+		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s", a.cfg.WorkerID, job.BaseFQBN),
+			Retryable:    false,
+		})
+		_ = del.Ack()
+		return nil
+	}
+
+	normIn, err := boards.ValidateAndNormalize(job.BaseFQBN, job.BoardOptions, "", job.SourceFiles)
+	if err != nil {
+		stopHeartbeat()
+		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			ErrorMessage: "invalid job source/options: " + err.Error(),
+			Retryable:    false,
+		})
+		_ = del.Ack()
+		return nil
+	}
+
+	bm, err := bom.ComputeBuildManifest(env, normIn)
+	if err != nil {
+		stopHeartbeat()
+		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			ErrorMessage: "BoM v3 manifest computation failed: " + err.Error(),
+			Retryable:    false,
+		})
+		_ = del.Ack()
+		return nil
+	}
+
+	if err := a.persistBuildBoM(jobCtx, bm); err != nil {
+		stopHeartbeat()
+		if leaseLost.Load() {
+			_ = del.Ack()
+			return nil
+		}
+		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+			ErrorMessage: "persist BoM manifest failed: " + err.Error(),
+			Retryable:    true,
+		})
+		return nil
+	}
+
+	// Step 4: Verified cache lookup (unless NoCache is explicitly requested).
+	if job.NoCache {
+		a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+			"arch_pool": string(job.ArchPool),
+			"result":    "bypass_no_cache",
+		}, 1)
+	} else {
+		cacheEntry, cacheErr := a.cfg.Repo.LookupCache(jobCtx, bm.BuildHash)
+		if cacheErr == nil && cacheEntry != nil {
+			// NEVER trust cache index blindly: stream-verify stored artifact SHA-256 & exact size in A5!
+			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, io.Discard, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
+			if res.Hit {
+				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+					"arch_pool": string(job.ArchPool),
+					"result":    "hit",
+				}, 1)
+				stopHeartbeat()
+				if leaseLost.Load() {
+					_ = del.Ack()
+					return nil
+				}
+				_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
+					BuildHash:         bm.BuildHash,
+					EnvironmentDigest: env.EnvironmentDigest,
+					CacheHit:          true,
+					ArtifactKey:       cacheEntry.ArtifactKey,
+					FirmwareName:      cacheEntry.FirmwareName,
+					FirmwareSize:      cacheEntry.FirmwareSize,
+					FirmwareSHA256:    cacheEntry.FirmwareSHA256,
+					FlashBytes:        cacheEntry.FlashBytes,
+					FlashMaxBytes:     cacheEntry.FlashMaxBytes,
+					RAMBytes:          cacheEntry.RAMBytes,
+					RAMMaxBytes:       cacheEntry.RAMMaxBytes,
+					CompileMS:         0,
+					UpdateCacheIndex:  false,
+				})
+				if compErr == nil {
+					a.recordTerminalSuccessMetrics(job, 0)
+				}
+				_ = del.Ack()
+				return nil
+			}
+			if res.Invalidated {
+				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+					"arch_pool": string(job.ArchPool),
+					"result":    "invalidated_" + res.Reason,
+				}, 1)
+				_ = a.cfg.Repo.InvalidateCacheEntry(jobCtx, bm.BuildHash)
+				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "cache_invalidated", map[string]any{
+					"build_hash": bm.BuildHash,
+					"reason":     res.Reason,
+				})
+			} else {
+				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+					"arch_pool": string(job.ArchPool),
+					"result":    "miss",
+				}, 1)
+			}
+		} else {
+			a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
+				"arch_pool": string(job.ArchPool),
+				"result":    "miss",
+			}, 1)
+		}
+	}
+
+	// Step 5: Execute isolated compilation inside sandboxed Runner with live log event forwarding.
+	var logEventsSent atomic.Int32
+	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
+	out, compileErr := a.cfg.Compiler.Compile(jobCtx, compiler.CompileInput{
+		JobID: runnerJobID,
+		Input: normIn,
+		OnLogLine: func(line string) {
+			if int(logEventsSent.Add(1)) <= a.cfg.LogLineLimit {
+				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "log", map[string]string{"line": line})
+			}
+		},
+	})
+
+	if leaseLost.Load() {
+		stopHeartbeat()
+		_ = del.Ack()
+		return nil
+	}
+
+	if compileErr != nil {
+		stopHeartbeat()
+		retryable := errors.Is(ctx.Err(), context.Canceled) // worker shutting down -> requeue
+		failRes := jobs.FailureResult{
+			ErrorMessage: compileErr.Error(),
+			Retryable:    retryable,
+		}
+		if out != nil {
+			failRes.LogTail = out.Logs
+			failRes.LogTruncated = out.LogTruncated
+			failRes.CompileMS = out.CompileTime.Milliseconds()
+		}
+		a.failAndSettle(job, claim.LeaseToken, del, failRes)
+		return nil
+	}
+
+	// Step 6: Upload verified immutable firmware artifact to A5 Object Storage.
+	fwKey, err := storage.FirmwareObjectKey(bm.BuildHash, out.FirmwareExt)
+	if err != nil {
+		stopHeartbeat()
+		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+			ErrorMessage: "compute firmware object key failed: " + err.Error(),
+			CompileMS:    out.CompileTime.Milliseconds(),
+			Retryable:    false,
+		})
+		return nil
+	}
+
+	_, putErr := a.cfg.Storage.Put(jobCtx, fwKey, bytes.NewReader(out.FirmwareBytes), storage.PutOptions{
+		ContentType:    "application/octet-stream",
+		ExpectedSHA256: out.SHA256,
+		ExpectedSize:   out.FirmwareSize,
+		UserMeta: map[string]string{
+			"fqbn":       normIn.Spec.BaseFQBN,
+			"build_hash": bm.BuildHash,
+		},
+	})
+	if putErr != nil {
+		stopHeartbeat()
+		if leaseLost.Load() {
+			_ = del.Ack()
+			return nil
+		}
+		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+			ErrorMessage: "upload firmware to object store failed: " + putErr.Error(),
+			CompileMS:    out.CompileTime.Milliseconds(),
+			LogTail:      out.Logs,
+			LogTruncated: out.LogTruncated,
+			Retryable:    !errors.Is(putErr, storage.ErrConflict),
+		})
+		return nil
+	}
+
+	// Step 7: Commit fenced terminal success and record Prometheus histograms.
+	stopHeartbeat()
+	if leaseLost.Load() {
+		_ = del.Ack()
+		return nil
+	}
+
+	_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
+		BuildHash:         bm.BuildHash,
+		EnvironmentDigest: env.EnvironmentDigest,
+		CacheHit:          false,
+		ArtifactKey:       fwKey,
+		FirmwareName:      out.FirmwareName,
+		FirmwareSize:      out.FirmwareSize,
+		FirmwareSHA256:    out.SHA256,
+		FlashBytes:        out.Usage.FlashBytes,
+		FlashMaxBytes:     out.Usage.FlashMaxBytes,
+		RAMBytes:          out.Usage.RAMBytes,
+		RAMMaxBytes:       out.Usage.RAMMaxBytes,
+		CompileMS:         out.CompileTime.Milliseconds(),
+		LogTail:           out.Logs,
+		LogTruncated:      out.LogTruncated,
+		UpdateCacheIndex:  !job.NoCache,
+	})
+	if compErr != nil {
+		if errors.Is(compErr, jobs.ErrLeaseMismatch) {
+			_ = del.Ack()
+			return nil
+		}
+		_ = del.Nak(2 * time.Second)
+		return compErr
+	}
+
+	a.recordTerminalSuccessMetrics(job, out.CompileTime.Seconds())
+	_ = del.Ack()
+	return nil
+}
+
+func (a *Agent) failAndSettle(job *jobs.Job, leaseToken string, del queue.Delivery, res jobs.FailureResult) {
+	updated, err := a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, leaseToken, res)
+	if err != nil {
+		_ = del.Ack()
+		return
+	}
+	if updated.Status == jobs.StatusQueued {
+		_ = del.Nak(2 * time.Second)
+		return
+	}
+	a.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"board":     job.BaseFQBN,
+		"status":    string(jobs.StatusFailed),
+	}, 1)
+	_ = del.Ack()
+}
+
+func (a *Agent) recordTerminalSuccessMetrics(job *jobs.Job, compileSec float64) {
+	labels := map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"board":     job.BaseFQBN,
+	}
+	if compileSec > 0 {
+		a.cfg.Metrics.ObserveHistogram("acbe_job_compile_duration_seconds", labels, compileSec)
+	}
+	e2e := time.Since(job.CreatedAt).Seconds()
+	if e2e < 0 {
+		e2e = 0
+	}
+	a.cfg.Metrics.ObserveHistogram("acbe_job_end_to_end_seconds", labels, e2e)
+	a.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+		"arch_pool": string(job.ArchPool),
+		"board":     job.BaseFQBN,
+		"status":    string(jobs.StatusSucceeded),
+	}, 1)
+}
