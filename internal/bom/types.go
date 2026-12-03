@@ -1,0 +1,90 @@
+package bom
+
+import "github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+
+const SchemaVersion = 3
+
+// FileEntry records an individual audited file participating in a build identity.
+type FileEntry struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+	Role   string `json:"role"`
+}
+
+// ToolEntry records an audited executable toolchain component.
+type ToolEntry struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	SHA256  string `json:"sha256"`
+	Version string `json:"version"`
+}
+
+// LibraryEntry records every source, header, archive, and metadata file of an installed library.
+type LibraryEntry struct {
+	Name    string      `json:"name"`
+	Scope   string      `json:"scope"` // "core" or "user"
+	Version string      `json:"version,omitempty"`
+	Root    string      `json:"root"`
+	Files   []FileEntry `json:"files"`
+}
+
+// EnvironmentManifest is the complete, auditable, fail-closed BoM v3 representation
+// of a worker's build environment for a specific board target.
+type EnvironmentManifest struct {
+	SchemaVersion      int             `json:"schema_version"`
+	BaseFQBN           string          `json:"base_fqbn"`
+	ArchPool           boards.ArchPool `json:"arch_pool"`
+	CoreVersion        string          `json:"core_version"`
+	ArduinoCLIVersion  string          `json:"arduino_cli_version"`
+	ArduinoCLI         ToolEntry       `json:"arduino_cli"`
+	Compiler           ToolEntry       `json:"compiler"`
+	Linker             ToolEntry       `json:"linker"`
+	Esptool            *ToolEntry      `json:"esptool,omitempty"`
+	Objcopy            *ToolEntry      `json:"objcopy,omitempty"`
+	PlatformConfigs    []FileEntry     `json:"platform_configs"`
+	CoreSources        []FileEntry     `json:"core_sources"`
+	Variants           []FileEntry     `json:"variants"`
+	SDKFlags           []FileEntry     `json:"sdk_flags"`
+	LinkerScripts      []FileEntry     `json:"linker_scripts"`
+	SDKArchives        []FileEntry     `json:"sdk_archives"`
+	ToolScripts        []FileEntry     `json:"tool_scripts"`
+	Libraries          []LibraryEntry  `json:"libraries"`
+	PrecompiledCores   []FileEntry     `json:"precompiled_cores"`
+	PrecompiledHeaders []FileEntry     `json:"precompiled_headers"`
+	Bootloaders        []FileEntry     `json:"bootloaders"`
+	EnvironmentDigest  string          `json:"environment_digest"`
+}
+
+// BuildManifest is the immutable per-build BoM v3 audit record combining the full
+// EnvironmentManifest with normalized sketch sources and board options.
+type BuildManifest struct {
+	SchemaVersion      int               `json:"schema_version"`
+	FQBN               string            `json:"fqbn"`
+	BaseFQBN           string            `json:"base_fqbn"`
+	BoardOptions       map[string]string `json:"board_options,omitempty"`
+	ArchPool           boards.ArchPool   `json:"arch_pool"`
+	CoreVersion        string            `json:"core_version"`
+	ArduinoCLIVersion  string            `json:"arduino_cli_version"`
+	EnvironmentDigest  string            `json:"environment_digest"`
+	SourceDigest       string            `json:"source_digest"`
+	Sources            []FileEntry       `json:"sources"`
+	PlatformConfigs    []FileEntry       `json:"platform_configs"`
+	CoreSources        []FileEntry       `json:"core_sources"`
+	Variants           []FileEntry       `json:"variants"`
+	SDKFlags           []FileEntry       `json:"sdk_flags"`
+	LinkerScripts      []FileEntry       `json:"linker_scripts"`
+	SDKArchives        []FileEntry       `json:"sdk_archives"`
+	ToolScripts        []FileEntry       `json:"tool_scripts"`
+	Libraries          []LibraryEntry    `json:"libraries"`
+	PrecompiledCores   []FileEntry       `json:"precompiled_cores"`
+	PrecompiledHeaders []FileEntry       `json:"precompiled_headers"`
+	Bootloaders        []FileEntry       `json:"bootloaders"`
+	ArduinoCLI         ToolEntry         `json:"arduino_cli"`
+	Compiler           ToolEntry         `json:"compiler"`
+	Linker             ToolEntry         `json:"linker"`
+	Esptool            *ToolEntry        `json:"esptool,omitempty"`
+	Objcopy            *ToolEntry        `json:"objcopy,omitempty"`
+	BuildHash          string            `json:"build_hash"`
+}

@@ -1,0 +1,724 @@
+package bom
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+)
+
+// CollectorOptions controls fail-closed BoM collection behavior.
+type CollectorOptions struct {
+	BaseDir                string
+	RequirePrecompiledCore bool // if true, missing precompiled core.a is a hard error
+	SkipVersionExec        bool // for cross-platform unit tests with fake non-executable binaries
+}
+
+var libraryRelevantExts = map[string]bool{
+	".h":   true,
+	".hpp": true,
+	".hh":  true,
+	".hxx": true,
+	".c":   true,
+	".cpp": true,
+	".cc":  true,
+	".cxx": true,
+	".s":   true,
+	".inc": true,
+	".tpp": true,
+	".inl": true,
+	".a":   true,
+}
+
+var coreSourceExts = map[string]bool{
+	".h":   true,
+	".hpp": true,
+	".c":   true,
+	".cpp": true,
+	".s":   true,
+	".inc": true,
+}
+
+// CollectEnvironment builds a strict fail-closed BoM v3 EnvironmentManifest for spec.
+// Any missing required file, unreadable file, broken symlink, or empty required
+// category returns an error and NEVER produces a partial EnvironmentDigest.
+func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentManifest, error) {
+	if strings.TrimSpace(opts.BaseDir) == "" {
+		return nil, errors.New("bom: BaseDir is required")
+	}
+	baseDir, err := filepath.Abs(opts.BaseDir)
+	if err != nil {
+		return nil, fmt.Errorf("bom: resolve BaseDir: %w", err)
+	}
+
+	m := &EnvironmentManifest{
+		SchemaVersion:      SchemaVersion,
+		BaseFQBN:           spec.BaseFQBN,
+		ArchPool:           spec.ArchPool,
+		PlatformConfigs:    []FileEntry{},
+		CoreSources:        []FileEntry{},
+		Variants:           []FileEntry{},
+		SDKFlags:           []FileEntry{},
+		LinkerScripts:      []FileEntry{},
+		SDKArchives:        []FileEntry{},
+		ToolScripts:        []FileEntry{},
+		Libraries:          []LibraryEntry{},
+		PrecompiledCores:   []FileEntry{},
+		PrecompiledHeaders: []FileEntry{},
+		Bootloaders:        []FileEntry{},
+	}
+
+	// 1. arduino-cli executable (REQUIRED)
+	cliPath := filepath.Join(baseDir, "bin", "arduino-cli")
+	cliTool, err := inspectToolStrict(baseDir, "arduino-cli", cliPath, []string{"version"}, opts.SkipVersionExec)
+	if err != nil {
+		return nil, fmt.Errorf("bom: arduino-cli: %w", err)
+	}
+	m.ArduinoCLI = cliTool
+	m.ArduinoCLIVersion = parseCLIVersion(cliTool.Version)
+
+	// 2. Platform version directory (REQUIRED, must contain exactly one active core version dir)
+	platVer, platVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.PlatSubdir))
+	if err != nil {
+		return nil, fmt.Errorf("bom: platform dir (%s): %w", spec.PlatSubdir, err)
+	}
+	m.CoreVersion = platVer
+
+	// 2a. Platform configs (boards.txt and platform.txt REQUIRED; platform.local.txt and programmers.txt hashed if present)
+	for _, reqCfg := range []string{"boards.txt", "platform.txt"} {
+		fe, err := hashFileStrict(baseDir, filepath.Join(platVerDir, reqCfg), "platform_config", true)
+		if err != nil {
+			return nil, fmt.Errorf("bom: required platform config %s: %w", reqCfg, err)
+		}
+		m.PlatformConfigs = append(m.PlatformConfigs, fe)
+	}
+	for _, optCfg := range []string{"platform.local.txt", "programmers.txt"} {
+		p := filepath.Join(platVerDir, optCfg)
+		if exists, statErr := fileExistsStrict(p); statErr != nil {
+			return nil, fmt.Errorf("bom: stat optional platform config %s: %w", optCfg, statErr)
+		} else if exists {
+			fe, err := hashFileStrict(baseDir, p, "platform_config", false)
+			if err != nil {
+				return nil, fmt.Errorf("bom: optional platform config %s: %w", optCfg, err)
+			}
+			m.PlatformConfigs = append(m.PlatformConfigs, fe)
+		}
+	}
+
+	// 2b. Core source files & Precompiled Headers (.gch)
+	coreSubName := "esp32"
+	if spec.ArchPool == boards.PoolAVR {
+		coreSubName = "arduino"
+	}
+	coreDir := filepath.Join(platVerDir, "cores", coreSubName)
+	coreFiles, err := walkAndHashStrict(baseDir, coreDir, "core_source", func(rel string, d fs.DirEntry) bool {
+		if strings.Contains(filepath.ToSlash(rel), ".gch/") || strings.HasSuffix(rel, ".gch") {
+			return false
+		}
+		return coreSourceExts[strings.ToLower(filepath.Ext(d.Name()))]
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bom: core sources (%s): %w", coreDir, err)
+	}
+	if len(coreFiles) == 0 {
+		return nil, fmt.Errorf("bom: no core source files found in %s", coreDir)
+	}
+	m.CoreSources = coreFiles
+
+	// Precompiled headers (optional directory, fail-closed if present & unreadable)
+	pchDir := filepath.Join(coreDir, "Arduino.h.gch")
+	if exists, statErr := dirExistsStrict(pchDir); statErr != nil {
+		return nil, fmt.Errorf("bom: stat PCH dir: %w", statErr)
+	} else if exists {
+		pchs, err := walkAndHashStrict(baseDir, pchDir, "precompiled_header", func(_ string, d fs.DirEntry) bool {
+			return strings.HasSuffix(strings.ToLower(d.Name()), ".gch")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: hash PCH dir: %w", err)
+		}
+		m.PrecompiledHeaders = pchs
+	}
+
+	// 2c. Variants directory (REQUIRED non-empty)
+	variantDir := filepath.Join(platVerDir, "variants", spec.VariantName)
+	variantFiles, err := walkAndHashStrict(baseDir, variantDir, "variant", func(_ string, d fs.DirEntry) bool {
+		return !strings.HasSuffix(d.Name(), ".bak")
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bom: variants (%s): %w", variantDir, err)
+	}
+	if len(variantFiles) == 0 {
+		return nil, fmt.Errorf("bom: variants directory %s is empty", variantDir)
+	}
+	m.Variants = variantFiles
+
+	// 3. Compiler & Linker binaries (REQUIRED)
+	_, compVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.CompilerSubdir))
+	if err != nil {
+		return nil, fmt.Errorf("bom: compiler dir (%s): %w", spec.CompilerSubdir, err)
+	}
+	compBin := filepath.Join(compVerDir, "bin", spec.CompilerBinName)
+	m.Compiler, err = inspectToolStrict(baseDir, spec.CompilerBinName, compBin, []string{"--version"}, opts.SkipVersionExec)
+	if err != nil {
+		return nil, fmt.Errorf("bom: compiler binary: %w", err)
+	}
+	ldBin := filepath.Join(compVerDir, "bin", spec.LinkerBinName)
+	m.Linker, err = inspectToolStrict(baseDir, spec.LinkerBinName, ldBin, []string{"--version"}, opts.SkipVersionExec)
+	if err != nil {
+		return nil, fmt.Errorf("bom: linker binary: %w", err)
+	}
+
+	// 4. Architecture-specific SDK, linker scripts, esptool / objcopy, bootloaders, and tool scripts
+	if spec.ArchPool == boards.PoolAVR {
+		objBin := filepath.Join(compVerDir, "bin", spec.ObjcopyBinName)
+		objTool, err := inspectToolStrict(baseDir, spec.ObjcopyBinName, objBin, []string{"--version"}, opts.SkipVersionExec)
+		if err != nil {
+			return nil, fmt.Errorf("bom: avr-objcopy binary: %w", err)
+		}
+		m.Objcopy = &objTool
+	} else {
+		// ESP32 family (Xtensa / RISC-V)
+		_, sdkVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.SDKSubdir))
+		if err != nil {
+			return nil, fmt.Errorf("bom: sdk dir (%s): %w", spec.SDKSubdir, err)
+		}
+
+		// 4a. sdkconfig + flags/* (REQUIRED)
+		sdkCfg, err := hashFileStrict(baseDir, filepath.Join(sdkVerDir, "sdkconfig"), "sdk_flag", true)
+		if err != nil {
+			return nil, fmt.Errorf("bom: sdkconfig: %w", err)
+		}
+		flagFiles, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "flags"), "sdk_flag", func(_ string, d fs.DirEntry) bool {
+			name := d.Name()
+			return !strings.HasSuffix(name, ".orig") && !strings.Contains(name, ".bak")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: sdk flags: %w", err)
+		}
+		if len(flagFiles) == 0 {
+			return nil, fmt.Errorf("bom: no SDK flag files in %s/flags", sdkVerDir)
+		}
+		m.SDKFlags = append([]FileEntry{sdkCfg}, flagFiles...)
+
+		// 4b. Linker scripts (.ld) (REQUIRED non-empty)
+		ldFiles, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "ld"), "linker_script", func(_ string, d fs.DirEntry) bool {
+			return strings.HasSuffix(strings.ToLower(d.Name()), ".ld")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: linker scripts: %w", err)
+		}
+		if len(ldFiles) == 0 {
+			return nil, fmt.Errorf("bom: no .ld linker scripts found in %s/ld", sdkVerDir)
+		}
+		m.LinkerScripts = ldFiles
+
+		// 4c. SDK prebuilt static archives (*.a) (REQUIRED non-empty)
+		sdkLibs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "lib"), "sdk_archive", func(_ string, d fs.DirEntry) bool {
+			return strings.HasSuffix(strings.ToLower(d.Name()), ".a")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: sdk archives: %w", err)
+		}
+		if len(sdkLibs) == 0 {
+			return nil, fmt.Errorf("bom: no SDK .a archives found in %s/lib", sdkVerDir)
+		}
+		m.SDKArchives = sdkLibs
+
+		// 4d. esptool binary (REQUIRED)
+		_, espVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.EsptoolSubdir))
+		if err != nil {
+			return nil, fmt.Errorf("bom: esptool dir: %w", err)
+		}
+		esptoolBin := filepath.Join(espVerDir, spec.EsptoolBinName)
+		et, err := inspectToolStrict(baseDir, spec.EsptoolBinName, esptoolBin, []string{"version"}, opts.SkipVersionExec)
+		if err != nil {
+			return nil, fmt.Errorf("bom: esptool binary: %w", err)
+		}
+		m.Esptool = &et
+
+		// 4e. ESP32 build/partition scripts & partition tables (REQUIRED)
+		reqTools := []string{
+			filepath.Join(platVerDir, "tools", "gen_esp32part.py"),
+			filepath.Join(platVerDir, "tools", "configure_link_libs.sh"),
+			filepath.Join(platVerDir, "tools", "partitions", "boot_app0.bin"),
+		}
+		for _, tp := range reqTools {
+			fe, err := hashFileStrict(baseDir, tp, "tool_script", true)
+			if err != nil {
+				return nil, fmt.Errorf("bom: required tool script %s: %w", tp, err)
+			}
+			m.ToolScripts = append(m.ToolScripts, fe)
+		}
+		partCSVs, err := walkAndHashStrict(baseDir, filepath.Join(platVerDir, "tools", "partitions"), "partition_table", func(_ string, d fs.DirEntry) bool {
+			return strings.HasSuffix(strings.ToLower(d.Name()), ".csv")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: partition csvs: %w", err)
+		}
+		if len(partCSVs) == 0 {
+			return nil, fmt.Errorf("bom: no partition .csv files found")
+		}
+		m.ToolScripts = append(m.ToolScripts, partCSVs...)
+
+		cachedBLScript := filepath.Join(baseDir, "bin", "cached-bootloader.sh")
+		if exists, statErr := fileExistsStrict(cachedBLScript); statErr != nil {
+			return nil, fmt.Errorf("bom: stat cached-bootloader.sh: %w", statErr)
+		} else if exists {
+			fe, err := hashFileStrict(baseDir, cachedBLScript, "tool_script", true)
+			if err != nil {
+				return nil, fmt.Errorf("bom: cached-bootloader.sh: %w", err)
+			}
+			m.ToolScripts = append(m.ToolScripts, fe)
+		}
+
+		// 4f. Bootloaders (SDK bin/bootloader_*.elf + cached precompiled bootloaders)
+		sdkBLs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "bin"), "bootloader_elf", func(_ string, d fs.DirEntry) bool {
+			name := strings.ToLower(d.Name())
+			return strings.HasPrefix(name, "bootloader_") && strings.HasSuffix(name, ".elf")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: sdk bootloaders: %w", err)
+		}
+		if len(sdkBLs) == 0 {
+			return nil, fmt.Errorf("bom: no bootloader_*.elf found in %s/bin", sdkVerDir)
+		}
+		m.Bootloaders = append(m.Bootloaders, sdkBLs...)
+
+		cachedBLDir := filepath.Join(baseDir, "precompiled-cores", "bootloaders")
+		if exists, statErr := dirExistsStrict(cachedBLDir); statErr != nil {
+			return nil, fmt.Errorf("bom: stat cached bootloaders dir: %w", statErr)
+		} else if exists {
+			prefix := spec.Chip + "_"
+			cachedBLs, err := walkAndHashStrict(baseDir, cachedBLDir, "bootloader_cached_bin", func(_ string, d fs.DirEntry) bool {
+				return strings.HasPrefix(d.Name(), prefix) && strings.HasSuffix(strings.ToLower(d.Name()), ".bin")
+			})
+			if err != nil {
+				return nil, fmt.Errorf("bom: cached bootloaders: %w", err)
+			}
+			m.Bootloaders = append(m.Bootloaders, cachedBLs...)
+		}
+	}
+
+	// 5. ALL Core Libraries AND ALL User Third-Party Libraries (every .h/.hpp/.c/.cpp/.a/library.properties!)
+	coreLibs, err := collectLibrariesStrict(baseDir, filepath.Join(platVerDir, "libraries"), "core", spec.Chip)
+	if err != nil {
+		return nil, fmt.Errorf("bom: core libraries: %w", err)
+	}
+	m.Libraries = append(m.Libraries, coreLibs...)
+
+	userLibRoot := filepath.Join(baseDir, "user", "libraries")
+	if exists, statErr := dirExistsStrict(userLibRoot); statErr != nil {
+		return nil, fmt.Errorf("bom: stat user libraries dir: %w", statErr)
+	} else if exists {
+		userLibs, err := collectLibrariesStrict(baseDir, userLibRoot, "user", spec.Chip)
+		if err != nil {
+			return nil, fmt.Errorf("bom: user third-party libraries: %w", err)
+		}
+		m.Libraries = append(m.Libraries, userLibs...)
+	}
+
+	// 6. Precompiled core.a archives matching this board
+	coresCacheDir := filepath.Join(baseDir, "precompiled-cores", "cores")
+	if exists, statErr := dirExistsStrict(coresCacheDir); statErr != nil {
+		return nil, fmt.Errorf("bom: stat precompiled-cores/cores: %w", statErr)
+	} else if exists {
+		prefix := strings.ReplaceAll(spec.BaseFQBN, ":", "_") + "_"
+		entries, err := os.ReadDir(coresCacheDir)
+		if err != nil {
+			return nil, fmt.Errorf("bom: read precompiled-cores/cores: %w", err)
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+				continue
+			}
+			coreA := filepath.Join(coresCacheDir, e.Name(), "core.a")
+			fe, err := hashFileStrict(baseDir, coreA, "precompiled_core", true)
+			if err != nil {
+				return nil, fmt.Errorf("bom: precompiled core %s: %w", coreA, err)
+			}
+			m.PrecompiledCores = append(m.PrecompiledCores, fe)
+		}
+	}
+	if opts.RequirePrecompiledCore && len(m.PrecompiledCores) == 0 {
+		return nil, fmt.Errorf("bom: RequirePrecompiledCore=true but no core.a found for %s", spec.BaseFQBN)
+	}
+
+	// Compute deterministic EnvironmentDigest over canonical JSON representation.
+	m.EnvironmentDigest = ""
+	canonBytes, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("bom: marshal environment manifest: %w", err)
+	}
+	envSum := sha256.Sum256(canonBytes)
+	m.EnvironmentDigest = hex.EncodeToString(envSum[:])
+	return m, nil
+}
+
+// ComputeBuildManifest combines a validated EnvironmentManifest with normalized sketch sources
+// and board options to produce the complete Schema v3 BuildManifest & BuildHash.
+func ComputeBuildManifest(env *EnvironmentManifest, in *boards.NormalizedInput) (*BuildManifest, error) {
+	if env == nil || env.EnvironmentDigest == "" {
+		return nil, errors.New("bom: invalid or incomplete EnvironmentManifest (fail-closed)")
+	}
+	if in == nil || len(in.Files) == 0 {
+		return nil, errors.New("bom: empty normalized build input")
+	}
+	if env.BaseFQBN != in.Spec.BaseFQBN {
+		return nil, fmt.Errorf("bom: environment board %q != input board %q", env.BaseFQBN, in.Spec.BaseFQBN)
+	}
+
+	names := make([]string, 0, len(in.Files))
+	for k := range in.Files {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	sources := make([]FileEntry, 0, len(names))
+	srcHasher := sha256.New()
+	for _, n := range names {
+		content := in.Files[n]
+		sum := sha256.Sum256([]byte(content))
+		sumHex := hex.EncodeToString(sum[:])
+		sources = append(sources, FileEntry{
+			Path:   n,
+			Size:   int64(len(content)),
+			SHA256: sumHex,
+			Role:   "source",
+		})
+		fmt.Fprintf(srcHasher, "SRC:%s:%d:%s\n", n, len(content), sumHex)
+	}
+	sourceDigest := hex.EncodeToString(srcHasher.Sum(nil))
+
+	// Deterministic BuildHash over schema version + full FQBN (with sorted options) + env digest + source digest.
+	bh := sha256.New()
+	fmt.Fprintf(bh, "BOM_V%d\nFQBN:%s\nENV:%s\nSRC:%s\n",
+		SchemaVersion, in.FullFQBN, env.EnvironmentDigest, sourceDigest)
+	buildHash := hex.EncodeToString(bh.Sum(nil))
+
+	return &BuildManifest{
+		SchemaVersion:      SchemaVersion,
+		FQBN:               in.FullFQBN,
+		BaseFQBN:           env.BaseFQBN,
+		BoardOptions:       in.BoardOptions,
+		ArchPool:           env.ArchPool,
+		CoreVersion:        env.CoreVersion,
+		ArduinoCLIVersion:  env.ArduinoCLIVersion,
+		EnvironmentDigest:  env.EnvironmentDigest,
+		SourceDigest:       sourceDigest,
+		Sources:            sources,
+		PlatformConfigs:    env.PlatformConfigs,
+		CoreSources:        env.CoreSources,
+		Variants:           env.Variants,
+		SDKFlags:           env.SDKFlags,
+		LinkerScripts:      env.LinkerScripts,
+		SDKArchives:        env.SDKArchives,
+		ToolScripts:        env.ToolScripts,
+		Libraries:          env.Libraries,
+		PrecompiledCores:   env.PrecompiledCores,
+		PrecompiledHeaders: env.PrecompiledHeaders,
+		Bootloaders:        env.Bootloaders,
+		ArduinoCLI:         env.ArduinoCLI,
+		Compiler:           env.Compiler,
+		Linker:             env.Linker,
+		Esptool:            env.Esptool,
+		Objcopy:            env.Objcopy,
+		BuildHash:          buildHash,
+	}, nil
+}
+
+func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntry, error) {
+	entries, err := os.ReadDir(libRoot)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	out := make([]LibraryEntry, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		libDir := filepath.Join(libRoot, e.Name())
+		relRoot, err := relSlash(baseDir, libDir)
+		if err != nil {
+			return nil, err
+		}
+
+		libName := e.Name()
+		libVer := ""
+		lpPath := filepath.Join(libDir, "library.properties")
+		if exists, statErr := fileExistsStrict(lpPath); statErr != nil {
+			return nil, fmt.Errorf("library %s properties stat: %w", e.Name(), statErr)
+		} else if exists {
+			props, err := parseProperties(lpPath)
+			if err != nil {
+				return nil, fmt.Errorf("library %s properties read: %w", e.Name(), err)
+			}
+			if v := props["name"]; v != "" {
+				libName = v
+			}
+			libVer = props["version"]
+		}
+
+		var files []FileEntry
+		err = filepath.WalkDir(libDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr // FAIL CLOSED
+			}
+			relFromLib, err := filepath.Rel(libDir, path)
+			if err != nil {
+				return err
+			}
+			slashRel := filepath.ToSlash(relFromLib)
+			if d.IsDir() {
+				// Skip examples, docs, tests, hidden dirs, and our src_cpp_backup archive dir
+				base := d.Name()
+				if base == "examples" || base == "docs" || base == "test" || base == "tests" ||
+					base == "src_cpp_backup" || strings.HasPrefix(base, ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+
+			name := d.Name()
+			if strings.HasSuffix(name, ".orig") || strings.Contains(name, ".bak") {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			role := ""
+			if name == "library.properties" {
+				role = "library_metadata"
+			} else if ext == ".a" {
+				// Only include archives for this chip (or arch-independent archives directly in src/)
+				if strings.Contains(slashRel, "/src/") || strings.HasPrefix(slashRel, "src/") {
+					parent := filepath.Base(filepath.Dir(path))
+					if parent != "src" && parent != chip && parent != "avr" {
+						return nil
+					}
+				}
+				role = "library_archive"
+			} else if libraryRelevantExts[ext] {
+				role = "library_source"
+			} else {
+				return nil
+			}
+
+			fe, err := hashFileStrict(baseDir, path, role, false)
+			if err != nil {
+				return err // FAIL CLOSED
+			}
+			files = append(files, fe)
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("walk library %s: %w", e.Name(), err)
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		if len(files) == 0 {
+			continue
+		}
+		out = append(out, LibraryEntry{
+			Name:    libName,
+			Scope:   scope,
+			Version: libVer,
+			Root:    relRoot,
+			Files:   files,
+		})
+	}
+	return out, nil
+}
+
+func walkAndHashStrict(baseDir, rootDir, role string, match func(rel string, d fs.DirEntry) bool) ([]FileEntry, error) {
+	info, err := os.Stat(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", rootDir)
+	}
+	var out []FileEntry
+	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr // FAIL CLOSED
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(rootDir, path)
+		if err != nil {
+			return err
+		}
+		if !match(rel, d) {
+			return nil
+		}
+		fe, err := hashFileStrict(baseDir, path, role, false)
+		if err != nil {
+			return err // FAIL CLOSED
+		}
+		out = append(out, fe)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func hashFileStrict(baseDir, absPath, role string, nonEmpty bool) (FileEntry, error) {
+	st, err := os.Stat(absPath)
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("stat %s: %w", absPath, err)
+	}
+	if st.IsDir() {
+		return FileEntry{}, fmt.Errorf("expected file, got directory: %s", absPath)
+	}
+	if nonEmpty && st.Size() == 0 {
+		return FileEntry{}, fmt.Errorf("required file is empty (0 bytes): %s", absPath)
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("open %s: %w", absPath, err)
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("hash %s: %w", absPath, err)
+	}
+	rel, err := relSlash(baseDir, absPath)
+	if err != nil {
+		return FileEntry{}, err
+	}
+	return FileEntry{
+		Path:   rel,
+		Size:   n,
+		SHA256: hex.EncodeToString(h.Sum(nil)),
+		Role:   role,
+	}, nil
+}
+
+func inspectToolStrict(baseDir, name, absPath string, versionArgs []string, skipExec bool) (ToolEntry, error) {
+	fe, err := hashFileStrict(baseDir, absPath, "tool_binary", true)
+	if err != nil {
+		return ToolEntry{}, err
+	}
+	verStr := "unexecuted-test"
+	if !skipExec {
+		out, err := exec.Command(absPath, versionArgs...).CombinedOutput()
+		if err != nil {
+			return ToolEntry{}, fmt.Errorf("exec %s %v failed: %w (out=%q)", absPath, versionArgs, err, strings.TrimSpace(string(out)))
+		}
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(lines) > 0 {
+			verStr = strings.TrimSpace(lines[0])
+		}
+	}
+	return ToolEntry{
+		Name:    name,
+		Path:    fe.Path,
+		Size:    fe.Size,
+		SHA256:  fe.SHA256,
+		Version: verStr,
+	}, nil
+}
+
+func resolveSingleVersionDir(parent string) (string, string, error) {
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return "", "", err
+	}
+	var dirs []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			dirs = append(dirs, e.Name())
+		}
+	}
+	sort.Strings(dirs)
+	if len(dirs) == 0 {
+		return "", "", fmt.Errorf("no version directory found under %s", parent)
+	}
+	if len(dirs) > 1 {
+		return "", "", fmt.Errorf("ambiguous version directories under %s: %v", parent, dirs)
+	}
+	return dirs[0], filepath.Join(parent, dirs[0]), nil
+}
+
+func parseProperties(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	props := make(map[string]string)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			props[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
+		}
+	}
+	return props, sc.Err()
+}
+
+func parseCLIVersion(raw string) string {
+	fields := strings.Fields(raw)
+	for i, f := range fields {
+		if strings.EqualFold(f, "Version:") && i+1 < len(fields) {
+			return fields[i+1]
+		}
+	}
+	return raw
+}
+
+func relSlash(baseDir, absPath string) (string, error) {
+	rel, err := filepath.Rel(baseDir, absPath)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+func fileExistsStrict(p string) (bool, error) {
+	st, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if st.IsDir() {
+		return false, fmt.Errorf("%s is a directory, expected file", p)
+	}
+	return true, nil
+}
+
+func dirExistsStrict(p string) (bool, error) {
+	st, err := os.Stat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !st.IsDir() {
+		return false, fmt.Errorf("%s is a file, expected directory", p)
+	}
+	return true, nil
+}
