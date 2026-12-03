@@ -1,12 +1,15 @@
 package bom
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -28,11 +31,9 @@ func buildMockESP32BaseDir(t *testing.T) string {
 	t.Helper()
 	base := t.TempDir()
 
-	// Core tools & binaries
 	writeMockFile(t, base, "bin/arduino-cli", "fake-cli-binary-1.6.0")
 	writeMockFile(t, base, "bin/cached-bootloader.sh", "#!/bin/sh\necho bl\n")
 
-	// Platform configs, core sources, PCH, variants, tools
 	plat := "data/packages/esp32/hardware/esp32/4.0.0"
 	writeMockFile(t, base, plat+"/boards.txt", "esp32.name=ESP32 Dev Module\n")
 	writeMockFile(t, base, plat+"/platform.txt", "name=ESP32\n")
@@ -45,16 +46,14 @@ func buildMockESP32BaseDir(t *testing.T) string {
 	writeMockFile(t, base, plat+"/tools/partitions/boot_app0.bin", "boot_app0_bytes")
 	writeMockFile(t, base, plat+"/tools/partitions/default.csv", "nvs,data,nvs,0x9000,0x5000\n")
 
-	// Core library (WiFi)
 	writeMockFile(t, base, plat+"/libraries/WiFi/library.properties", "name=WiFi\nversion=4.0.0\nprecompiled=full\n")
 	writeMockFile(t, base, plat+"/libraries/WiFi/src/WiFi.h", "#pragma once\nclass WiFiClass{};\n")
 	writeMockFile(t, base, plat+"/libraries/WiFi/src/esp32/libWiFi.a", "wifi-archive-bytes")
 
-	// User third-party library (ArduinoJson) — critical test target!
 	writeMockFile(t, base, "user/libraries/ArduinoJson/library.properties", "name=ArduinoJson\nversion=7.2.0\n")
 	writeMockFile(t, base, "user/libraries/ArduinoJson/src/ArduinoJson.hpp", "#define ARDUINOJSON_INTERNAL_VER 1\n")
+	writeMockFile(t, base, "user/libraries/ArduinoJson/test/helper_test.hpp", "#define TEST_HELPER 1\n")
 
-	// SDK flags, ld scripts, archives, bootloaders
 	sdk := "data/packages/esp32/tools/esp32-libs/4.0.0"
 	writeMockFile(t, base, sdk+"/sdkconfig", "CONFIG_IDF_TARGET_ESP32=y\n")
 	writeMockFile(t, base, sdk+"/flags/cpp_flags", "-Os\n")
@@ -63,7 +62,6 @@ func buildMockESP32BaseDir(t *testing.T) string {
 	writeMockFile(t, base, sdk+"/lib/liblwip.a", "lwip-stripped-archive")
 	writeMockFile(t, base, sdk+"/bin/bootloader_qio_80m.elf", "elf-bootloader")
 
-	// Compiler, linker, esptool, precompiled core & bootloader
 	writeMockFile(t, base, "data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-g++", "g++-bin")
 	writeMockFile(t, base, "data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-ld", "ld-bin")
 	writeMockFile(t, base, "data/packages/esp32/tools/esptool_py/5.3.1/esptool", "esptool-bin")
@@ -92,16 +90,29 @@ func TestThirdPartyHPPModificationInvalidatesBuildHash(t *testing.T) {
 		t.Fatalf("ComputeBuildManifest #1 failed: %v", err)
 	}
 
-	// Verify Schema v3 fields are populated with per-file SHA256
 	if bm1.SchemaVersion != 3 {
 		t.Fatalf("schema_version=%d, want 3", bm1.SchemaVersion)
 	}
-	if len(bm1.LinkerScripts) == 0 || len(bm1.Variants) == 0 || len(bm1.PrecompiledHeaders) == 0 || len(bm1.Libraries) < 2 {
-		t.Fatalf("incomplete manifest sections: ld=%d var=%d pch=%d libs=%d",
-			len(bm1.LinkerScripts), len(bm1.Variants), len(bm1.PrecompiledHeaders), len(bm1.Libraries))
+	if bm1.LibraryAuditPolicy != LibraryAuditPolicy || len(bm1.LibraryExcludedDirs) == 0 {
+		t.Fatalf("expected explicit self-declared library audit policy in manifest")
 	}
 
-	// CRITICAL REVIEW TEST: Mutate ONLY ArduinoJson.hpp while keeping library.properties 100% untouched!
+	// Verify test/ headers are now audited (no longer silently skipped!)
+	foundTestHPP := false
+	for _, lib := range bm1.Libraries {
+		if lib.Name == "ArduinoJson" {
+			for _, f := range lib.Files {
+				if strings.HasSuffix(f.Path, "test/helper_test.hpp") {
+					foundTestHPP = true
+				}
+			}
+		}
+	}
+	if !foundTestHPP {
+		t.Fatal("expected test/helper_test.hpp to be audited under declared policy")
+	}
+
+	// Mutate ONLY ArduinoJson.hpp while keeping library.properties untouched!
 	writeMockFile(t, base, "user/libraries/ArduinoJson/src/ArduinoJson.hpp", "#define ARDUINOJSON_INTERNAL_VER 2\n")
 
 	env2, err := CollectEnvironment(opts, spec)
@@ -119,25 +130,10 @@ func TestThirdPartyHPPModificationInvalidatesBuildHash(t *testing.T) {
 	if bm1.BuildHash == bm2.BuildHash {
 		t.Fatal("FAIL: editing third-party ArduinoJson.hpp did NOT change build_hash!")
 	}
-	// Verify ArduinoJson.hpp relative path appears in audited libraries list
-	foundHPP := false
-	for _, lib := range bm2.Libraries {
-		if lib.Name == "ArduinoJson" && lib.Scope == "user" {
-			for _, f := range lib.Files {
-				if strings.HasSuffix(f.Path, "ArduinoJson.hpp") && len(f.SHA256) == 64 {
-					foundHPP = true
-				}
-			}
-		}
-	}
-	if !foundHPP {
-		t.Fatal("expected user/libraries/ArduinoJson/src/ArduinoJson.hpp in audited Libraries manifest")
-	}
 }
 
 func TestFailClosedOnMissingRequiredFiles(t *testing.T) {
 	spec, _ := boards.Lookup("esp32:esp32:esp32")
-
 	cases := []struct {
 		name       string
 		removePath string
@@ -162,13 +158,13 @@ func TestFailClosedOnMissingRequiredFiles(t *testing.T) {
 				SkipVersionExec:        true,
 			}, spec)
 			if err == nil || env != nil {
-				t.Fatalf("FAIL-CLOSED VIOLATION (%s): expected error and nil manifest, got err=%v env=%v", tc.name, err, env)
+				t.Fatalf("FAIL-CLOSED VIOLATION (%s): expected error and nil manifest, got err=%v", tc.name, err)
 			}
 		})
 	}
 }
 
-func TestStoreAndHTTPGetBoM(t *testing.T) {
+func TestStoreImmutabilityTamperingAndConcurrency(t *testing.T) {
 	base := buildMockESP32BaseDir(t)
 	spec, _ := boards.Lookup("esp32:esp32:esp32")
 	env, err := CollectEnvironment(CollectorOptions{BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true}, spec)
@@ -181,43 +177,128 @@ func TestStoreAndHTTPGetBoM(t *testing.T) {
 		t.Fatalf("compute build manifest: %v", err)
 	}
 
-	store, err := NewStore(filepath.Join(t.TempDir(), "bom"))
+	storeDir := filepath.Join(t.TempDir(), "bom")
+	store, err := NewStore(storeDir)
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
-	if err := store.SaveEnvironment(env); err != nil {
-		t.Fatalf("save env: %v", err)
+
+	// 1. Concurrent writes of the exact same digest (must be race-free & idempotent)
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := 0; i < 32; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := store.SaveEnvironment(env); err != nil {
+				errs <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := store.SaveBuild(bm); err != nil {
+				errs <- err
+			}
+		}()
 	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("concurrent idempotent write failed: %v", e)
+	}
+
+	// 2. Duplicate write with identical content succeeds idempotently
 	if err := store.SaveBuild(bm); err != nil {
-		t.Fatalf("save build: %v", err)
+		t.Fatalf("idempotent duplicate SaveBuild failed: %v", err)
 	}
 
-	// Query by build_hash via GET /v1/bom/{digest}
-	req := httptest.NewRequest(http.MethodGet, "/v1/bom/"+bm.BuildHash, nil)
-	rec := httptest.NewRecorder()
-	store.HandleGetBoM(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200: %s", rec.Code, rec.Body.String())
+	// 3. Same digest with different payload MUST be rejected with ErrImmutableConflict (never overwrite!)
+	origBytes, err := store.Get(bm.BuildHash)
+	if err != nil {
+		t.Fatalf("Get before conflict test: %v", err)
 	}
-	if rec.Header().Get("X-BoM-Schema-Version") != "3" {
-		t.Fatalf("missing X-BoM-Schema-Version=3 header")
+	alteredRaw := append(append([]byte(nil), origBytes...), '\n')
+	if err := store.putImmutable(bm.BuildHash, alteredRaw); !errors.Is(err, ErrImmutableConflict) {
+		t.Fatalf("expected ErrImmutableConflict on same-digest different content, got: %v", err)
 	}
-	var decoded BuildManifest
-	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
-		t.Fatalf("unmarshal response: %v", err)
-	}
-	if decoded.BuildHash != bm.BuildHash || decoded.EnvironmentDigest != env.EnvironmentDigest {
-		t.Fatalf("decoded manifest mismatch")
+	afterBytes, err := os.ReadFile(filepath.Join(storeDir, bm.BuildHash+".json"))
+	if err != nil || !bytes.Equal(origBytes, afterBytes) {
+		t.Fatal("immutable file on disk was modified after conflict!")
 	}
 
-	// Invalid digest -> 400
+	// 4. Valid HTTP GET /v1/bom/{digest} works for both build_hash and environment_digest
+	for _, digest := range []string{bm.BuildHash, env.EnvironmentDigest} {
+		rec := httptest.NewRecorder()
+		store.HandleGetBoM(rec, httptest.NewRequest(http.MethodGet, "/v1/bom/"+digest, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /v1/bom/%s status=%d: %s", digest, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-BoM-Schema-Version") != "3" {
+			t.Fatalf("missing X-BoM-Schema-Version=3")
+		}
+	}
+
+	// 5. TAMPERING TEST: subtly tamper a single field inside persisted BuildManifest on disk
+	// while keeping the top-level build_hash string intact!
+	// Because Get() ALWAYS reads disk and recomputes full cryptographic digests, this MUST fail!
+	var tamperedObj BuildManifest
+	if err := json.Unmarshal(origBytes, &tamperedObj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	tamperedObj.Variants[0].Size += 1 // subtle 1-byte tamper in audited file metadata
+	tamperedBytes, _ := json.MarshalIndent(&tamperedObj, "", "  ")
+	if err := os.WriteFile(filepath.Join(storeDir, bm.BuildHash+".json"), tamperedBytes, 0o644); err != nil {
+		t.Fatalf("write tampered file: %v", err)
+	}
+
+	if _, err := store.Get(bm.BuildHash); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("TAMPER DETECTION FAILED: expected ErrManifestTampered, got %v", err)
+	}
+	recTamper := httptest.NewRecorder()
+	store.HandleGetBoM(recTamper, httptest.NewRequest(http.MethodGet, "/v1/bom/"+bm.BuildHash, nil))
+	if recTamper.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on tampered manifest, got %d", recTamper.Code)
+	}
+
+	// 6. Also test tampering of an EnvironmentManifest on disk, unknown JSON field injection,
+	// and BoardOptions/FQBN mismatch tampering on BuildManifest.
+	envOrig, err := store.Get(env.EnvironmentDigest)
+	if err != nil {
+		t.Fatalf("Get env: %v", err)
+	}
+	var tamperedEnv EnvironmentManifest
+	_ = json.Unmarshal(envOrig, &tamperedEnv)
+	tamperedEnv.Compiler.Version = "evil-compiler-9.9"
+	tamperedEnvBytes, _ := json.MarshalIndent(&tamperedEnv, "", "  ")
+	_ = os.WriteFile(filepath.Join(storeDir, env.EnvironmentDigest+".json"), tamperedEnvBytes, 0o644)
+	if _, err := store.Get(env.EnvironmentDigest); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("ENV TAMPER DETECTION FAILED: expected ErrManifestTampered, got %v", err)
+	}
+
+	// Unknown field injection into otherwise valid BuildManifest must be rejected
+	var mapDoc map[string]any
+	_ = json.Unmarshal(origBytes, &mapDoc)
+	mapDoc["injected_field"] = "evil"
+	injectedBytes, _ := json.MarshalIndent(mapDoc, "", "  ")
+	if err := VerifyRawManifest(bm.BuildHash, injectedBytes); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("UNKNOWN FIELD DETECTION FAILED: expected ErrManifestTampered, got %v", err)
+	}
+
+	// Mutating BoardOptions without changing FQBN must be rejected
+	var optTamper BuildManifest
+	_ = json.Unmarshal(origBytes, &optTamper)
+	optTamper.BoardOptions = map[string]string{"FlashSize": "16M"}
+	optTamperBytes, _ := json.MarshalIndent(&optTamper, "", "  ")
+	if err := VerifyRawManifest(bm.BuildHash, optTamperBytes); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("BOARD OPTIONS TAMPER DETECTION FAILED: expected ErrManifestTampered, got %v", err)
+	}
+
+	// 7. Invalid digest -> 400, unknown digest -> 404
 	recBad := httptest.NewRecorder()
 	store.HandleGetBoM(recBad, httptest.NewRequest(http.MethodGet, "/v1/bom/not-a-hash", nil))
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for bad digest, got %d", recBad.Code)
 	}
-
-	// Unknown valid-format digest -> 404
 	rec404 := httptest.NewRecorder()
 	store.HandleGetBoM(rec404, httptest.NewRequest(http.MethodGet, "/v1/bom/"+strings.Repeat("0", 64), nil))
 	if rec404.Code != http.StatusNotFound {

@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -17,16 +19,81 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
-// a1-verify validates decoupled A0 (compiler + bwrap + cgroup v2 + bounded logs)
-// together with A1 (Fail-Closed BoM v3 + audit store) on live Linux hardware.
+type goldenFixture struct {
+	SchemaVersion int          `json:"schema_version"`
+	BaselineRef   string       `json:"baseline_ref"`
+	CapturedOn    string       `json:"captured_on"`
+	Cases         []goldenCase `json:"cases"`
+}
+
+type goldenCase struct {
+	Name                 string `json:"name"`
+	FQBN                 string `json:"fqbn"`
+	Code                 string `json:"code"`
+	ExpectedFirmwareName string `json:"expected_firmware_name"`
+	ExpectedSize         int64  `json:"expected_size"`
+	ExpectedSHA256       string `json:"expected_sha256"`
+}
+
+func loadGoldenFixture(path string) (*goldenFixture, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read golden fixture %s: %w", path, err)
+	}
+	var fx goldenFixture
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		return nil, fmt.Errorf("parse golden fixture %s: %w", path, err)
+	}
+	if len(fx.Cases) == 0 {
+		return nil, fmt.Errorf("golden fixture %s contains no cases", path)
+	}
+	covered := make(map[string]bool, len(fx.Cases))
+	for _, c := range fx.Cases {
+		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.FQBN) == "" || strings.TrimSpace(c.Code) == "" {
+			return nil, fmt.Errorf("golden fixture case %+v has empty required fields", c)
+		}
+		if len(c.ExpectedSHA256) != 64 || c.ExpectedSize <= 0 || strings.TrimSpace(c.ExpectedFirmwareName) == "" {
+			return nil, fmt.Errorf("golden fixture case %s has invalid expected firmware metadata", c.Name)
+		}
+		covered[c.FQBN] = true
+	}
+	for _, requiredFQBN := range boards.SupportedFQBNs() {
+		if !covered[requiredFQBN] {
+			return nil, fmt.Errorf("golden fixture %s is missing required frozen board %s", path, requiredFQBN)
+		}
+	}
+	return &fx, nil
+}
+
+func verifyGoldenMatch(tc goldenCase, out *compiler.CompileOutput) error {
+	if out == nil {
+		return errors.New("nil CompileOutput")
+	}
+	if out.FirmwareName != tc.ExpectedFirmwareName {
+		return fmt.Errorf("PARITY MISMATCH [%s/%s]: firmware_name=%q, want %q", tc.Name, tc.FQBN, out.FirmwareName, tc.ExpectedFirmwareName)
+	}
+	if out.FirmwareSize != tc.ExpectedSize {
+		return fmt.Errorf("PARITY MISMATCH [%s/%s]: firmware_size=%d, want %d", tc.Name, tc.FQBN, out.FirmwareSize, tc.ExpectedSize)
+	}
+	if !strings.EqualFold(out.SHA256, tc.ExpectedSHA256) {
+		return fmt.Errorf("PARITY MISMATCH [%s/%s]: sha256=%s, want %s", tc.Name, tc.FQBN, out.SHA256, tc.ExpectedSHA256)
+	}
+	return nil
+}
+
+// a1-verify validates decoupled A0 (compiler + bwrap + cgroup v2 + tmpfs + bounded logs)
+// together with A1/A1.1 (Fail-Closed BoM v3 + immutable re-verified audit store + 4-board Phase-2 parity)
+// on live Linux hardware.
 func main() {
 	baseDir := flag.String("base", "/opt/arduino-cloud-bench", "arduino-cli base dir")
 	tmpDir := flag.String("tmp", "/dev/shm/arduino-jobs-a1", "tmpfs work dir")
 	manifestDir := flag.String("manifests", "/tmp/bom-v3-manifests", "bom store dir")
+	goldenPath := flag.String("golden", "testdata/phase2_regression_golden.json", "path to frozen Phase-2 golden parity JSON")
 	enableCgroup := flag.Bool("cgroup", true, "enable cgroup v2 systemd-run --scope")
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap sandbox")
+	requireTmpfs := flag.Bool("require-tmpfs", true, "enforce that -tmp resides on a Linux tmpfs mount")
 	mode := flag.String("mode", "all", "audit | compile | hpp-test | serve | all")
-	fqbnFlag := flag.String("fqbn", "esp32:esp32:esp32", "target fqbn for compile/hpp-test")
+	fqbnFlag := flag.String("fqbn", "esp32:esp32:esp32", "target fqbn for hpp-test")
 	addr := flag.String("addr", "127.0.0.1:18081", "listen addr for serve mode")
 	flag.Parse()
 
@@ -36,7 +103,7 @@ func main() {
 	}
 
 	if *mode == "audit" || *mode == "all" {
-		fmt.Println("=== [1] A1 BoM v3 Fail-Closed Audit across all 4 frozen boards ===")
+		fmt.Println("=== [1] A1.1 BoM v3 Fail-Closed Audit across all 4 frozen boards ===")
 		for _, fqbn := range boards.SupportedFQBNs() {
 			spec, _ := boards.Lookup(fqbn)
 			t0 := time.Now()
@@ -50,12 +117,17 @@ func main() {
 			if err := store.SaveEnvironment(env); err != nil {
 				log.Fatalf("save env manifest %s: %v", fqbn, err)
 			}
+			// Re-verify persisted EnvironmentManifest directly from disk via Store.Get
+			if _, err := store.Get(env.EnvironmentDigest); err != nil {
+				log.Fatalf("re-verify env manifest %s: %v", fqbn, err)
+			}
 			libFileCount := 0
 			for _, l := range env.Libraries {
 				libFileCount += len(l.Files)
 			}
-			fmt.Printf("  %-20s pool=%-12s core=%-6s env_digest=%s collect=%dms | cfgs=%d coreSrc=%d vars=%d flags=%d ld=%d sdkA=%d libs=%d(%d files) pch=%d bl=%d\n",
+			fmt.Printf("  %-20s pool=%-12s core=%-6s env_digest=%s collect=%dms policy=%s excl=%v | cfgs=%d coreSrc=%d vars=%d flags=%d ld=%d sdkA=%d libs=%d(%d files) pch=%d bl=%d\n",
 				fqbn, env.ArchPool, env.CoreVersion, env.EnvironmentDigest[:16], time.Since(t0).Milliseconds(),
+				env.LibraryAuditPolicy, env.LibraryExcludedDirs,
 				len(env.PlatformConfigs), len(env.CoreSources), len(env.Variants),
 				len(env.SDKFlags), len(env.LinkerScripts), len(env.SDKArchives),
 				len(env.Libraries), libFileCount, len(env.PrecompiledHeaders), len(env.Bootloaders))
@@ -63,9 +135,10 @@ func main() {
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:     *baseDir,
-		TmpBase:     *tmpDir,
-		CompileJobs: 1,
+		BaseDir:      *baseDir,
+		TmpBase:      *tmpDir,
+		RequireTmpfs: *requireTmpfs,
+		CompileJobs:  1,
 		Sandbox: sandbox.Config{
 			BaseDir:        *baseDir,
 			EnableBwrap:    *enableBwrap,
@@ -78,55 +151,58 @@ func main() {
 	}
 
 	if *mode == "compile" || *mode == "all" {
-		fmt.Printf("\n=== [2] A0+A1 Decoupled Compile Regression (bwrap=%v cgroupv2=%v) ===\n", *enableBwrap, *enableCgroup)
-		targets := []struct {
-			fqbn string
-			code string
-		}{
-			{"arduino:avr:uno", `void setup(){pinMode(LED_BUILTIN,OUTPUT);Serial.begin(115200);Serial.println("a0-avr");} void loop(){digitalWrite(LED_BUILTIN,HIGH);delay(200);}`},
-			{"esp32:esp32:esp32", `#include <Arduino.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
-void setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println("a0-esp32");}
-void loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin("http://example.com");h.end();}delay(200);}`},
-			{"esp32:esp32:esp32c3", `#include <Arduino.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
-void setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println("a0-c3");}
-void loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin("http://example.com");h.end();}delay(200);}`},
+		fx, err := loadGoldenFixture(*goldenPath)
+		if err != nil {
+			log.Fatalf("load golden fixture: %v", err)
 		}
-		for i, tc := range targets {
-			in, err := boards.ValidateAndNormalize(tc.fqbn, nil, tc.code, nil)
+		fmt.Printf("\n=== [2] A0+A1.1 4-Board Phase-2 Strict Golden Parity Regression (bwrap=%v cgroupv2=%v tmpfs=%v) ===\n",
+			*enableBwrap, *enableCgroup, *requireTmpfs)
+		fmt.Printf("  Golden fixture: %s (baseline=%s, cases=%d)\n", *goldenPath, fx.BaselineRef, len(fx.Cases))
+
+		for i, tc := range fx.Cases {
+			in, err := boards.ValidateAndNormalize(tc.FQBN, nil, tc.Code, nil)
 			if err != nil {
-				log.Fatalf("validate %s: %v", tc.fqbn, err)
+				log.Fatalf("validate %s: %v", tc.FQBN, err)
 			}
 			env, err := bom.CollectEnvironment(bom.CollectorOptions{BaseDir: *baseDir, RequirePrecompiledCore: true}, in.Spec)
 			if err != nil {
-				log.Fatalf("bom %s: %v", tc.fqbn, err)
+				log.Fatalf("bom %s: %v", tc.FQBN, err)
 			}
 			bm, err := bom.ComputeBuildManifest(env, in)
 			if err != nil {
-				log.Fatalf("build manifest %s: %v", tc.fqbn, err)
+				log.Fatalf("build manifest %s: %v", tc.FQBN, err)
 			}
-			_ = store.SaveBuild(bm)
+			if err := store.SaveBuild(bm); err != nil {
+				log.Fatalf("save build manifest %s: %v", tc.FQBN, err)
+			}
+			// Idempotent retry must succeed
+			if err := store.SaveBuild(bm); err != nil {
+				log.Fatalf("idempotent SaveBuild retry failed for %s: %v", tc.FQBN, err)
+			}
+			if _, err := store.Get(bm.BuildHash); err != nil {
+				log.Fatalf("re-verify persisted build manifest %s: %v", tc.FQBN, err)
+			}
 
 			out, err := runner.Compile(context.Background(), compiler.CompileInput{
 				JobID: fmt.Sprintf("a1reg-%d-%s", i, bm.BuildHash[:8]),
 				Input: in,
 			})
 			if err != nil {
-				log.Fatalf("compile %s failed: %v\nlogs:\n%s", tc.fqbn, err, out.Logs)
+				log.Fatalf("compile %s failed: %v\nlogs:\n%s", tc.FQBN, err, out.Logs)
 			}
-			fmt.Printf("  PASS %-20s build_hash=%s compile=%dms fw=%s(%dB) sha256=%s flash=%d/%d ram=%d/%d logTrunc=%v\n",
-				tc.fqbn, bm.BuildHash[:12], out.CompileTime.Milliseconds(),
-				out.FirmwareName, out.FirmwareSize, out.SHA256[:12],
+			if err := verifyGoldenMatch(tc, out); err != nil {
+				log.Fatalf("STRICT PHASE-2 PARITY FAILED: %v", err)
+			}
+			fmt.Printf("  PASS %-20s case=%-24s build_hash=%s compile=%dms fw=%s(%dB) sha256=%s == PHASE2_GOLDEN flash=%d/%d ram=%d/%d logTrunc=%v\n",
+				tc.FQBN, tc.Name, bm.BuildHash[:12], out.CompileTime.Milliseconds(),
+				out.FirmwareName, out.FirmwareSize, out.SHA256[:16],
 				out.Usage.FlashBytes, out.Usage.FlashMaxBytes,
 				out.Usage.RAMBytes, out.Usage.RAMMaxBytes, out.LogTruncated)
 		}
 	}
 
 	if *mode == "hpp-test" || *mode == "all" {
-		fmt.Println("\n=== [3] Live Third-Party .hpp Edit Invalidation Proof ===")
+		fmt.Println("\n=== [3] Live Third-Party .hpp Edit Invalidation & Immutable Store Proof ===")
 		libDir := filepath.Join(*baseDir, "user", "libraries", "ThirdPartyHeaderTest")
 		srcDir := filepath.Join(libDir, "src")
 		if err := os.MkdirAll(srcDir, 0o755); err != nil {
@@ -187,17 +263,22 @@ void loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin("http://example
 		fmt.Printf("  V2: env=%s build_hash=%s fw_sha=%s size=%dB\n", env2.EnvironmentDigest[:12], bm2.BuildHash[:12], out2.SHA256[:12], out2.FirmwareSize)
 		fmt.Println("  PASS: Editing ONLY third-party .hpp invalidated env_digest & build_hash and produced new firmware!")
 
-		// Verify GET /v1/bom/{digest} returns valid JSON
-		_ = store.SaveBuild(bm2)
+		// Verify immutable store save, idempotent retry, and full cryptographic Get re-verification
+		if err := store.SaveBuild(bm2); err != nil {
+			log.Fatalf("store.SaveBuild failed: %v", err)
+		}
+		if err := store.SaveBuild(bm2); err != nil {
+			log.Fatalf("store.SaveBuild idempotent retry failed: %v", err)
+		}
 		raw, err := store.Get(bm2.BuildHash)
 		if err != nil {
-			log.Fatalf("store.Get failed: %v", err)
+			log.Fatalf("store.Get cryptographic verification failed: %v", err)
 		}
 		var check map[string]any
 		if err := json.Unmarshal(raw, &check); err != nil {
 			log.Fatalf("invalid manifest json: %v", err)
 		}
-		fmt.Printf("  PASS: Persisted & verified Schema v%v BoM manifest (%d bytes) for build_hash=%s\n",
+		fmt.Printf("  PASS: Persisted & cryptographically re-verified Schema v%v BoM manifest (%d bytes) for build_hash=%s\n",
 			check["schema_version"], len(raw), bm2.BuildHash[:16])
 	}
 

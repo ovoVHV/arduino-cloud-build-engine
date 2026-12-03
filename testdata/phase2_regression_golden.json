@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "baseline_ref": "phase2-baseline/server/cloud-compiler-v2.go",
+  "captured_on": "phase2-frozen-live-server-avr1.8.8-esp32_4.0.0",
+  "cases": [
+    {
+      "name": "avr_uno_blink",
+      "fqbn": "arduino:avr:uno",
+      "code": "void setup(){pinMode(LED_BUILTIN,OUTPUT);Serial.begin(115200);Serial.println(\"phase2-golden-avr\");}\nvoid loop(){digitalWrite(LED_BUILTIN,HIGH);delay(250);digitalWrite(LED_BUILTIN,LOW);delay(250);}\n",
+      "expected_firmware_name": "firmware.hex",
+      "expected_size": 5565,
+      "expected_sha256": "d1c348b1fd44fd43b216a665372059a3bddea0801993f5efa01b44f530b185b1"
+    },
+    {
+      "name": "esp32_classic_wifi_http",
+      "fqbn": "esp32:esp32:esp32",
+      "code": "#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\nvoid setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println(\"phase2-golden-esp32\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/golden\");h.end();}delay(250);}\n",
+      "expected_firmware_name": "firmware.merged.bin",
+      "expected_size": 1120672,
+      "expected_sha256": "da1e6f04047132fada02ff13dc4514501d7655d32957e70ff4ecf90401dafcd8"
+    },
+    {
+      "name": "esp32_s3_wifi_http",
+      "fqbn": "esp32:esp32:esp32s3",
+      "code": "#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\nvoid setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println(\"phase2-golden-esp32s3\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/golden-s3\");h.end();}delay(250);}\n",
+      "expected_firmware_name": "firmware.merged.bin",
+      "expected_size": 1087536,
+      "expected_sha256": "430806fed666b01e9dd585c0b52814e6c94236550c89fc4a2f955293ac8d5cf1"
+    },
+    {
+      "name": "esp32_c3_wifi_http",
+      "fqbn": "esp32:esp32:esp32c3",
+      "code": "#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\nvoid setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println(\"phase2-golden-esp32c3\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/golden-c3\");h.end();}delay(250);}\n",
+      "expected_firmware_name": "firmware.merged.bin",
+      "expected_size": 1186704,
+      "expected_sha256": "4ee96e31c8932a9223136dfdc6c99ea447a4e334f30fab59f2e2f64d6b9836bc"
+    }
+  ]
+}

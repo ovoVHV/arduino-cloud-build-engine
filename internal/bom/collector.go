@@ -50,6 +50,137 @@ var coreSourceExts = map[string]bool{
 	".inc": true,
 }
 
+func normalizeEnvSlices(m *EnvironmentManifest) EnvironmentManifest {
+	cp := *m
+	cp.EnvironmentDigest = ""
+	if cp.LibraryExcludedDirs == nil {
+		cp.LibraryExcludedDirs = []string{}
+	}
+	if cp.PlatformConfigs == nil {
+		cp.PlatformConfigs = []FileEntry{}
+	}
+	if cp.CoreSources == nil {
+		cp.CoreSources = []FileEntry{}
+	}
+	if cp.Variants == nil {
+		cp.Variants = []FileEntry{}
+	}
+	if cp.SDKFlags == nil {
+		cp.SDKFlags = []FileEntry{}
+	}
+	if cp.LinkerScripts == nil {
+		cp.LinkerScripts = []FileEntry{}
+	}
+	if cp.SDKArchives == nil {
+		cp.SDKArchives = []FileEntry{}
+	}
+	if cp.ToolScripts == nil {
+		cp.ToolScripts = []FileEntry{}
+	}
+	if cp.Libraries == nil {
+		cp.Libraries = []LibraryEntry{}
+	} else {
+		libs := make([]LibraryEntry, len(cp.Libraries))
+		for i, l := range cp.Libraries {
+			if l.Files == nil {
+				l.Files = []FileEntry{}
+			}
+			libs[i] = l
+		}
+		cp.Libraries = libs
+	}
+	if cp.PrecompiledCores == nil {
+		cp.PrecompiledCores = []FileEntry{}
+	}
+	if cp.PrecompiledHeaders == nil {
+		cp.PrecompiledHeaders = []FileEntry{}
+	}
+	if cp.Bootloaders == nil {
+		cp.Bootloaders = []FileEntry{}
+	}
+	return cp
+}
+
+// ComputeEnvironmentDigest computes the canonical SHA-256 environment digest
+// over all audited fields of an EnvironmentManifest.
+func ComputeEnvironmentDigest(m *EnvironmentManifest) (string, error) {
+	if m == nil {
+		return "", errors.New("bom: nil EnvironmentManifest")
+	}
+	if m.SchemaVersion != SchemaVersion {
+		return "", fmt.Errorf("bom: unsupported schema_version %d", m.SchemaVersion)
+	}
+	cp := normalizeEnvSlices(m)
+	canonBytes, err := json.Marshal(&cp)
+	if err != nil {
+		return "", fmt.Errorf("bom: marshal environment manifest: %w", err)
+	}
+	sum := sha256.Sum256(canonBytes)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ComputeSourceDigest deterministically hashes a slice of source FileEntry records.
+func ComputeSourceDigest(sources []FileEntry) (string, error) {
+	if len(sources) == 0 {
+		return "", errors.New("bom: empty sources list")
+	}
+	ordered := make([]FileEntry, len(sources))
+	copy(ordered, sources)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Path < ordered[j].Path })
+
+	h := sha256.New()
+	for _, s := range ordered {
+		if s.Path == "" || len(s.SHA256) != 64 || s.Size < 0 {
+			return "", fmt.Errorf("bom: invalid source entry %+v", s)
+		}
+		fmt.Fprintf(h, "SRC:%s:%d:%s\n", s.Path, s.Size, s.SHA256)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ComputeBuildHash deterministically combines schema version, canonical FQBN,
+// environment digest, and source digest into the cacheable build identity.
+func ComputeBuildHash(fullFQBN, envDigest, sourceDigest string) (string, error) {
+	if strings.TrimSpace(fullFQBN) == "" || len(envDigest) != 64 || len(sourceDigest) != 64 {
+		return "", errors.New("bom: incomplete inputs for BuildHash (fail-closed)")
+	}
+	bh := sha256.New()
+	fmt.Fprintf(bh, "BOM_V%d\nFQBN:%s\nENV:%s\nSRC:%s\n",
+		SchemaVersion, fullFQBN, envDigest, sourceDigest)
+	return hex.EncodeToString(bh.Sum(nil)), nil
+}
+
+// ExtractEnvironment reconstructs the embedded EnvironmentManifest from a BuildManifest
+// so any persisted BuildManifest can be cryptographically re-verified end-to-end.
+func (bm *BuildManifest) ExtractEnvironment() EnvironmentManifest {
+	return EnvironmentManifest{
+		SchemaVersion:       bm.SchemaVersion,
+		BaseFQBN:            bm.BaseFQBN,
+		ArchPool:            bm.ArchPool,
+		CoreVersion:         bm.CoreVersion,
+		ArduinoCLIVersion:   bm.ArduinoCLIVersion,
+		LibraryAuditPolicy:  bm.LibraryAuditPolicy,
+		LibraryExcludedDirs: bm.LibraryExcludedDirs,
+		ArduinoCLI:          bm.ArduinoCLI,
+		Compiler:            bm.Compiler,
+		Linker:              bm.Linker,
+		Esptool:             bm.Esptool,
+		Objcopy:             bm.Objcopy,
+		PlatformConfigs:     bm.PlatformConfigs,
+		CoreSources:         bm.CoreSources,
+		Variants:            bm.Variants,
+		SDKFlags:            bm.SDKFlags,
+		LinkerScripts:       bm.LinkerScripts,
+		SDKArchives:         bm.SDKArchives,
+		ToolScripts:         bm.ToolScripts,
+		Libraries:           bm.Libraries,
+		PrecompiledCores:    bm.PrecompiledCores,
+		PrecompiledHeaders:  bm.PrecompiledHeaders,
+		Bootloaders:         bm.Bootloaders,
+		EnvironmentDigest:   bm.EnvironmentDigest,
+	}
+}
+
 // CollectEnvironment builds a strict fail-closed BoM v3 EnvironmentManifest for spec.
 // Any missing required file, unreadable file, broken symlink, or empty required
 // category returns an error and NEVER produces a partial EnvironmentDigest.
@@ -63,20 +194,22 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	}
 
 	m := &EnvironmentManifest{
-		SchemaVersion:      SchemaVersion,
-		BaseFQBN:           spec.BaseFQBN,
-		ArchPool:           spec.ArchPool,
-		PlatformConfigs:    []FileEntry{},
-		CoreSources:        []FileEntry{},
-		Variants:           []FileEntry{},
-		SDKFlags:           []FileEntry{},
-		LinkerScripts:      []FileEntry{},
-		SDKArchives:        []FileEntry{},
-		ToolScripts:        []FileEntry{},
-		Libraries:          []LibraryEntry{},
-		PrecompiledCores:   []FileEntry{},
-		PrecompiledHeaders: []FileEntry{},
-		Bootloaders:        []FileEntry{},
+		SchemaVersion:       SchemaVersion,
+		BaseFQBN:            spec.BaseFQBN,
+		ArchPool:            spec.ArchPool,
+		LibraryAuditPolicy:  LibraryAuditPolicy,
+		LibraryExcludedDirs: append([]string(nil), DefaultLibraryExcludedDirs...),
+		PlatformConfigs:     []FileEntry{},
+		CoreSources:         []FileEntry{},
+		Variants:            []FileEntry{},
+		SDKFlags:            []FileEntry{},
+		LinkerScripts:       []FileEntry{},
+		SDKArchives:         []FileEntry{},
+		ToolScripts:         []FileEntry{},
+		Libraries:           []LibraryEntry{},
+		PrecompiledCores:    []FileEntry{},
+		PrecompiledHeaders:  []FileEntry{},
+		Bootloaders:         []FileEntry{},
 	}
 
 	// 1. arduino-cli executable (REQUIRED)
@@ -88,14 +221,14 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	m.ArduinoCLI = cliTool
 	m.ArduinoCLIVersion = parseCLIVersion(cliTool.Version)
 
-	// 2. Platform version directory (REQUIRED, must contain exactly one active core version dir)
+	// 2. Platform version directory (REQUIRED)
 	platVer, platVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.PlatSubdir))
 	if err != nil {
 		return nil, fmt.Errorf("bom: platform dir (%s): %w", spec.PlatSubdir, err)
 	}
 	m.CoreVersion = platVer
 
-	// 2a. Platform configs (boards.txt and platform.txt REQUIRED; platform.local.txt and programmers.txt hashed if present)
+	// 2a. Platform configs
 	for _, reqCfg := range []string{"boards.txt", "platform.txt"} {
 		fe, err := hashFileStrict(baseDir, filepath.Join(platVerDir, reqCfg), "platform_config", true)
 		if err != nil {
@@ -136,7 +269,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	}
 	m.CoreSources = coreFiles
 
-	// Precompiled headers (optional directory, fail-closed if present & unreadable)
 	pchDir := filepath.Join(coreDir, "Arduino.h.gch")
 	if exists, statErr := dirExistsStrict(pchDir); statErr != nil {
 		return nil, fmt.Errorf("bom: stat PCH dir: %w", statErr)
@@ -188,13 +320,11 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.Objcopy = &objTool
 	} else {
-		// ESP32 family (Xtensa / RISC-V)
 		_, sdkVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.SDKSubdir))
 		if err != nil {
 			return nil, fmt.Errorf("bom: sdk dir (%s): %w", spec.SDKSubdir, err)
 		}
 
-		// 4a. sdkconfig + flags/* (REQUIRED)
 		sdkCfg, err := hashFileStrict(baseDir, filepath.Join(sdkVerDir, "sdkconfig"), "sdk_flag", true)
 		if err != nil {
 			return nil, fmt.Errorf("bom: sdkconfig: %w", err)
@@ -211,7 +341,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.SDKFlags = append([]FileEntry{sdkCfg}, flagFiles...)
 
-		// 4b. Linker scripts (.ld) (REQUIRED non-empty)
 		ldFiles, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "ld"), "linker_script", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".ld")
 		})
@@ -223,7 +352,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.LinkerScripts = ldFiles
 
-		// 4c. SDK prebuilt static archives (*.a) (REQUIRED non-empty)
 		sdkLibs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "lib"), "sdk_archive", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".a")
 		})
@@ -235,7 +363,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.SDKArchives = sdkLibs
 
-		// 4d. esptool binary (REQUIRED)
 		_, espVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.EsptoolSubdir))
 		if err != nil {
 			return nil, fmt.Errorf("bom: esptool dir: %w", err)
@@ -247,7 +374,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.Esptool = &et
 
-		// 4e. ESP32 build/partition scripts & partition tables (REQUIRED)
 		reqTools := []string{
 			filepath.Join(platVerDir, "tools", "gen_esp32part.py"),
 			filepath.Join(platVerDir, "tools", "configure_link_libs.sh"),
@@ -282,7 +408,6 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			m.ToolScripts = append(m.ToolScripts, fe)
 		}
 
-		// 4f. Bootloaders (SDK bin/bootloader_*.elf + cached precompiled bootloaders)
 		sdkBLs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "bin"), "bootloader_elf", func(_ string, d fs.DirEntry) bool {
 			name := strings.ToLower(d.Name())
 			return strings.HasPrefix(name, "bootloader_") && strings.HasSuffix(name, ".elf")
@@ -310,7 +435,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 	}
 
-	// 5. ALL Core Libraries AND ALL User Third-Party Libraries (every .h/.hpp/.c/.cpp/.a/library.properties!)
+	// 5. ALL Core Libraries AND ALL User Third-Party Libraries according to self-declared LibraryAuditPolicy.
 	coreLibs, err := collectLibrariesStrict(baseDir, filepath.Join(platVerDir, "libraries"), "core", spec.Chip)
 	if err != nil {
 		return nil, fmt.Errorf("bom: core libraries: %w", err)
@@ -355,14 +480,11 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		return nil, fmt.Errorf("bom: RequirePrecompiledCore=true but no core.a found for %s", spec.BaseFQBN)
 	}
 
-	// Compute deterministic EnvironmentDigest over canonical JSON representation.
-	m.EnvironmentDigest = ""
-	canonBytes, err := json.Marshal(m)
+	digest, err := ComputeEnvironmentDigest(m)
 	if err != nil {
-		return nil, fmt.Errorf("bom: marshal environment manifest: %w", err)
+		return nil, err
 	}
-	envSum := sha256.Sum256(canonBytes)
-	m.EnvironmentDigest = hex.EncodeToString(envSum[:])
+	m.EnvironmentDigest = digest
 	return m, nil
 }
 
@@ -386,58 +508,62 @@ func ComputeBuildManifest(env *EnvironmentManifest, in *boards.NormalizedInput) 
 	sort.Strings(names)
 
 	sources := make([]FileEntry, 0, len(names))
-	srcHasher := sha256.New()
 	for _, n := range names {
 		content := in.Files[n]
 		sum := sha256.Sum256([]byte(content))
-		sumHex := hex.EncodeToString(sum[:])
 		sources = append(sources, FileEntry{
 			Path:   n,
 			Size:   int64(len(content)),
-			SHA256: sumHex,
+			SHA256: hex.EncodeToString(sum[:]),
 			Role:   "source",
 		})
-		fmt.Fprintf(srcHasher, "SRC:%s:%d:%s\n", n, len(content), sumHex)
 	}
-	sourceDigest := hex.EncodeToString(srcHasher.Sum(nil))
-
-	// Deterministic BuildHash over schema version + full FQBN (with sorted options) + env digest + source digest.
-	bh := sha256.New()
-	fmt.Fprintf(bh, "BOM_V%d\nFQBN:%s\nENV:%s\nSRC:%s\n",
-		SchemaVersion, in.FullFQBN, env.EnvironmentDigest, sourceDigest)
-	buildHash := hex.EncodeToString(bh.Sum(nil))
+	sourceDigest, err := ComputeSourceDigest(sources)
+	if err != nil {
+		return nil, err
+	}
+	buildHash, err := ComputeBuildHash(in.FullFQBN, env.EnvironmentDigest, sourceDigest)
+	if err != nil {
+		return nil, err
+	}
 
 	return &BuildManifest{
-		SchemaVersion:      SchemaVersion,
-		FQBN:               in.FullFQBN,
-		BaseFQBN:           env.BaseFQBN,
-		BoardOptions:       in.BoardOptions,
-		ArchPool:           env.ArchPool,
-		CoreVersion:        env.CoreVersion,
-		ArduinoCLIVersion:  env.ArduinoCLIVersion,
-		EnvironmentDigest:  env.EnvironmentDigest,
-		SourceDigest:       sourceDigest,
-		Sources:            sources,
-		PlatformConfigs:    env.PlatformConfigs,
-		CoreSources:        env.CoreSources,
-		Variants:           env.Variants,
-		SDKFlags:           env.SDKFlags,
-		LinkerScripts:      env.LinkerScripts,
-		SDKArchives:        env.SDKArchives,
-		ToolScripts:        env.ToolScripts,
-		Libraries:          env.Libraries,
-		PrecompiledCores:   env.PrecompiledCores,
-		PrecompiledHeaders: env.PrecompiledHeaders,
-		Bootloaders:        env.Bootloaders,
-		ArduinoCLI:         env.ArduinoCLI,
-		Compiler:           env.Compiler,
-		Linker:             env.Linker,
-		Esptool:            env.Esptool,
-		Objcopy:            env.Objcopy,
-		BuildHash:          buildHash,
+		SchemaVersion:       SchemaVersion,
+		FQBN:                in.FullFQBN,
+		BaseFQBN:            env.BaseFQBN,
+		BoardOptions:        in.BoardOptions,
+		ArchPool:            env.ArchPool,
+		CoreVersion:         env.CoreVersion,
+		ArduinoCLIVersion:   env.ArduinoCLIVersion,
+		LibraryAuditPolicy:  env.LibraryAuditPolicy,
+		LibraryExcludedDirs: env.LibraryExcludedDirs,
+		EnvironmentDigest:   env.EnvironmentDigest,
+		SourceDigest:        sourceDigest,
+		Sources:             sources,
+		PlatformConfigs:     env.PlatformConfigs,
+		CoreSources:         env.CoreSources,
+		Variants:            env.Variants,
+		SDKFlags:            env.SDKFlags,
+		LinkerScripts:       env.LinkerScripts,
+		SDKArchives:         env.SDKArchives,
+		ToolScripts:         env.ToolScripts,
+		Libraries:           env.Libraries,
+		PrecompiledCores:    env.PrecompiledCores,
+		PrecompiledHeaders:  env.PrecompiledHeaders,
+		Bootloaders:         env.Bootloaders,
+		ArduinoCLI:          env.ArduinoCLI,
+		Compiler:            env.Compiler,
+		Linker:              env.Linker,
+		Esptool:             env.Esptool,
+		Objcopy:             env.Objcopy,
+		BuildHash:           buildHash,
 	}, nil
 }
 
+// collectLibrariesStrict hashes every matching source/header/archive/metadata file
+// inside every library directory, excluding ONLY the self-declared DefaultLibraryExcludedDirs
+// (".*", "examples", "src_cpp_backup"). Note: docs/, test/, tests/ are NOT skipped so
+// any headers/sources placed there are still audited.
 func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntry, error) {
 	entries, err := os.ReadDir(libRoot)
 	if err != nil {
@@ -483,10 +609,11 @@ func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntr
 			}
 			slashRel := filepath.ToSlash(relFromLib)
 			if d.IsDir() {
-				// Skip examples, docs, tests, hidden dirs, and our src_cpp_backup archive dir
+				if path == libDir {
+					return nil
+				}
 				base := d.Name()
-				if base == "examples" || base == "docs" || base == "test" || base == "tests" ||
-					base == "src_cpp_backup" || strings.HasPrefix(base, ".") {
+				if base == "examples" || base == "src_cpp_backup" || strings.HasPrefix(base, ".") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -501,7 +628,6 @@ func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntr
 			if name == "library.properties" {
 				role = "library_metadata"
 			} else if ext == ".a" {
-				// Only include archives for this chip (or arch-independent archives directly in src/)
 				if strings.Contains(slashRel, "/src/") || strings.HasPrefix(slashRel, "src/") {
 					parent := filepath.Base(filepath.Dir(path))
 					if parent != "src" && parent != chip && parent != "avr" {

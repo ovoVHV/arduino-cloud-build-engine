@@ -19,11 +19,12 @@ import (
 
 // RunnerConfig controls the decoupled compilation kernel.
 type RunnerConfig struct {
-	BaseDir     string         // read-only arduino-cli / data / user / precompiled-cores root
-	TmpBase     string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
-	CompileJobs int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
-	Sandbox     sandbox.Config // bwrap + optional cgroup v2 configuration
-	MaxLogBytes int            // bounded log memory cap (defaults to 256 KiB)
+	BaseDir      string         // read-only arduino-cli / data / user / precompiled-cores root
+	TmpBase      string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
+	RequireTmpfs bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
+	CompileJobs  int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
+	Sandbox      sandbox.Config // bwrap + optional cgroup v2 configuration
+	MaxLogBytes  int            // bounded log memory cap (defaults to 256 KiB)
 }
 
 // CompileInput is a single validated compilation task passed into the kernel.
@@ -63,13 +64,45 @@ type Runner struct {
 	cfg RunnerConfig
 }
 
+var safeJobIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+func validateJobID(jobID string) error {
+	if jobID == "" || strings.TrimSpace(jobID) != jobID {
+		return errors.New("CompileInput.JobID cannot be empty or contain surrounding whitespace")
+	}
+	if !safeJobIDRe.MatchString(jobID) || strings.Contains(jobID, "..") || strings.ContainsAny(jobID, `/\`) {
+		return fmt.Errorf("CompileInput.JobID %q contains invalid or unsafe path characters", jobID)
+	}
+	return nil
+}
+
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if strings.TrimSpace(cfg.BaseDir) == "" {
 		return nil, errors.New("compiler RunnerConfig.BaseDir is required")
 	}
+	absBase, err := filepath.Abs(filepath.Clean(cfg.BaseDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve compiler BaseDir: %w", err)
+	}
+	cfg.BaseDir = absBase
+
 	if strings.TrimSpace(cfg.TmpBase) == "" {
 		cfg.TmpBase = "/dev/shm/arduino-jobs"
 	}
+	absTmp, err := filepath.Abs(filepath.Clean(cfg.TmpBase))
+	if err != nil {
+		return nil, fmt.Errorf("resolve compiler TmpBase: %w", err)
+	}
+	if filepath.Dir(absTmp) == absTmp {
+		return nil, fmt.Errorf("refusing filesystem root as compiler TmpBase: %s", absTmp)
+	}
+	if cfg.RequireTmpfs {
+		if err := verifyTmpfsPathOrAncestor(absTmp); err != nil {
+			return nil, err
+		}
+	}
+	cfg.TmpBase = absTmp
+
 	if cfg.CompileJobs <= 0 {
 		cfg.CompileJobs = 1
 	}
@@ -119,35 +152,74 @@ func resolveLimits(spec boards.Spec, override sandbox.Limits, defaultMaxLog int)
 }
 
 // Compile performs one isolated, stateless compilation and returns immutable firmware bytes + SHA256.
+// It performs defense-in-depth validation of JobID, normalized board/source inputs, tmpfs backing,
+// and workdir path containment even if called directly from queues or RPC layers.
 func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, error) {
 	if in.Input == nil {
 		return nil, errors.New("CompileInput.Input cannot be nil")
 	}
-	if strings.TrimSpace(in.JobID) == "" {
-		return nil, errors.New("CompileInput.JobID cannot be empty")
-	}
-	if err := os.MkdirAll(r.cfg.TmpBase, 0o755); err != nil {
-		return nil, fmt.Errorf("create tmpfs base: %w", err)
+	if err := validateJobID(in.JobID); err != nil {
+		return nil, err
 	}
 
-	jobDir := filepath.Join(r.cfg.TmpBase, in.JobID)
-	sketchDir := filepath.Join(jobDir, "sketch")
-	cacheDir := filepath.Join(jobDir, "cache")
-	outDir := filepath.Join(jobDir, "out")
-	if err := os.MkdirAll(sketchDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create sketch dir: %w", err)
+	// Defense-in-depth: never trust caller-constructed NormalizedInput blindly.
+	validated, err := boards.ValidateAndNormalize(in.Input.Spec.BaseFQBN, in.Input.BoardOptions, "", in.Input.Files)
+	if err != nil {
+		return nil, fmt.Errorf("invalid compile input: %w", err)
+	}
+	if in.Input.FullFQBN != validated.FullFQBN {
+		return nil, fmt.Errorf("compile input FullFQBN mismatch: got %q, want canonical %q", in.Input.FullFQBN, validated.FullFQBN)
+	}
+	if in.Input.Spec != validated.Spec {
+		return nil, fmt.Errorf("compile input board Spec mismatch for %q", validated.Spec.BaseFQBN)
+	}
+
+	absTmpBase, err := filepath.Abs(filepath.Clean(r.cfg.TmpBase))
+	if err != nil {
+		return nil, fmt.Errorf("resolve tmpfs base: %w", err)
+	}
+	if filepath.Dir(absTmpBase) == absTmpBase {
+		return nil, fmt.Errorf("refusing filesystem root as TmpBase: %s", absTmpBase)
+	}
+	if err := os.MkdirAll(absTmpBase, 0o755); err != nil {
+		return nil, fmt.Errorf("create tmpfs base: %w", err)
+	}
+	if r.cfg.RequireTmpfs {
+		if err := verifyTmpfs(absTmpBase); err != nil {
+			return nil, err
+		}
+	}
+
+	jobDir := filepath.Clean(filepath.Join(absTmpBase, in.JobID))
+	if filepath.Dir(jobDir) != absTmpBase || filepath.Base(jobDir) != in.JobID {
+		return nil, fmt.Errorf("refusing job directory outside TmpBase: %s", jobDir)
+	}
+	// Create jobDir exclusively (os.Mkdir) before registering defer os.RemoveAll so we
+	// NEVER remove a pre-existing directory or colliding job workspace.
+	if err := os.Mkdir(jobDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create isolated job dir %s: %w", jobDir, err)
 	}
 	defer os.RemoveAll(jobDir)
 
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	sketchDir := filepath.Join(jobDir, "sketch")
+	cacheDir := filepath.Join(jobDir, "cache")
+	outDir := filepath.Join(jobDir, "out")
+	if err := os.Mkdir(sketchDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create sketch dir: %w", err)
+	}
+	if err := os.Mkdir(cacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.Mkdir(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create output dir: %w", err)
 	}
 
-	for fname, content := range in.Input.Files {
-		if err := os.WriteFile(filepath.Join(sketchDir, fname), []byte(content), 0o644); err != nil {
+	for fname, content := range validated.Files {
+		dst := filepath.Clean(filepath.Join(sketchDir, fname))
+		if filepath.Dir(dst) != sketchDir || filepath.Base(dst) != fname {
+			return nil, fmt.Errorf("refusing sketch file outside sketch dir: %q", fname)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
 			return nil, fmt.Errorf("write sketch file %s: %w", fname, err)
 		}
 	}
@@ -162,14 +234,14 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	cliArgs := []string{
 		"compile",
 		"--config-file", filepath.Join(workRoot, "arduino-cli.yaml"),
-		"--fqbn", in.Input.FullFQBN,
+		"--fqbn", validated.FullFQBN,
 		"--jobs", strconv.Itoa(r.cfg.CompileJobs),
 		"--output-dir", filepath.Join(workRoot, "out"),
 		"--no-color",
 		filepath.Join(workRoot, "sketch"),
 	}
 
-	limits := resolveLimits(in.Input.Spec, in.Limits, r.cfg.MaxLogBytes)
+	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:     in.JobID,
 		JobDir:    jobDir,
@@ -181,7 +253,7 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 
 	out := &CompileOutput{
 		JobID:         in.JobID,
-		FQBN:          in.Input.FullFQBN,
+		FQBN:          validated.FullFQBN,
 		CompileTime:   execRes.Duration,
 		Logs:          execRes.Logs,
 		LogTotalBytes: execRes.LogTotalBytes,
@@ -193,7 +265,7 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 		return out, execRes.Err
 	}
 
-	fwPath, ext, err := locateFirmwareArtifact(outDir, in.Input.Spec.Ext)
+	fwPath, ext, err := locateFirmwareArtifact(outDir, validated.Spec.Ext)
 	if err != nil {
 		return out, err
 	}
