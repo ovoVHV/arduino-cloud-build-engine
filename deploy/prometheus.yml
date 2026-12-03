@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: acbe-api
+    static_configs:
+      - targets: ["api-server:8080"]
+
+  - job_name: acbe-workers
+    static_configs:
+      - targets:
+          - "worker-avr:9091"
+          - "worker-esp32-xtensa:9091"
+          - "worker-esp32-riscv:9091"

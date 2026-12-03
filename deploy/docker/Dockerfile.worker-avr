@@ -1,0 +1,30 @@
+# Thin AVR Worker Pool Image (arduino:avr@1.8.8 ONLY — zero ESP32 toolchains)
+FROM golang:1.24-bookworm AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/worker-agent ./cmd/worker-agent
+
+FROM ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends ca-certificates curl tar gzip bubblewrap && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY phase2-baseline/configs /src/phase2-baseline/configs
+COPY phase2-baseline/scripts/cached-bootloader.sh /src/phase2-baseline/scripts/cached-bootloader.sh
+COPY deploy/scripts/prepare-worker-env.sh /tmp/prepare-worker-env.sh
+RUN chmod +x /tmp/prepare-worker-env.sh && \
+    /tmp/prepare-worker-env.sh avr && \
+    rm -rf /tmp/prepare-worker-env.sh /src
+
+COPY --from=builder /out/worker-agent /usr/local/bin/worker-agent
+ENV ACBE_ARCH_POOL=avr \
+    ACBE_BASE_DIR=/opt/arduino-cloud-bench \
+    ACBE_TMP_BASE=/dev/shm/arduino-jobs \
+    ACBE_METRICS_ADDR=:9091
+EXPOSE 9091
+ENTRYPOINT ["/usr/local/bin/worker-agent"]
+CMD ["-pool", "avr", "-slots", "2", "-require-tmpfs=true", "-bwrap=true", "-cgroup=false"]
