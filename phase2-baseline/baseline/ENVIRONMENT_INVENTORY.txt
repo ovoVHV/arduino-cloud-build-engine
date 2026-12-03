@@ -1,0 +1,45 @@
+# Phase-2 Frozen Baseline Inventory
+
+## Versions
+arduino-cli  Version: 1.6.0 Commit: 50a0e80da Date: 2026-11-10T15:30:50Z
+ID          Installed Latest Name
+arduino:avr 1.8.8     1.8.8  Arduino AVR Boards
+esp32:esp32 4.0.0     4.0.0  esp32
+
+
+## System Tools
+bubblewrap 0.6.1
+ccache version 4.5.1
+
+## Precompiled Cores (SHA256)
+c97592cc7799e3d340dc64498f56f2184790f438678ad030e84ccd91de6ff4b6  precompiled-cores/cores/arduino_avr_uno_66ae6f2b49c75d7dcc9ed7b14d0ed480/core.a
+d954bd2bbfa9d6c68f03cacf973399a4e459b9c940bf28f6b13980fc1ffd4197  precompiled-cores/cores/esp32_esp32_esp32_e660e0a313e81b9f1b6993394b67cadd/core.a
+d3d7f472ff1d90c30b61ce5a77a7472ba7a3771be4836485dde13c2ec0d8bd44  precompiled-cores/cores/esp32_esp32_esp32c3_e660e0a313e81b9f1b6993394b67cadd/core.a
+f27fe6b6075519245bd80c51e99bb6dff8e8cc0d17f59ea3ad290fe8150e2ae4  precompiled-cores/cores/esp32_esp32_esp32s3_e660e0a313e81b9f1b6993394b67cadd/core.a
+70b01ba160d3586e500589fb54e259161fe56ff07f0599862c97caa4992fade4  precompiled-cores/bootloaders/esp32_dio_80m_4MB_qio_80m.bin
+e9a54c782f93755dd80053f50857a5022fe094c553ef54b06441e029da8a9fbb  precompiled-cores/bootloaders/esp32c3_dio_80m_4MB_qio_80m.bin
+9e32220873b34107b3e49cfb9404c4380c7d6a5863cae337f6552bd619343062  precompiled-cores/bootloaders/esp32s3_dio_80m_4MB_qio_80m.bin
+
+## Precompiled ESP32 Static Libraries (SHA256)
+978df5143490d965515f9145610ba8b41374180706f44f64958ec519c473e422  WiFi/src/esp32/libWiFi.a
+db8615d3e49e4f6553dd1759edc7a3434c63d4f00a449f78cd4187a9e8d764a9  WiFi/src/esp32c3/libWiFi.a
+3016508d68bdca444ff2d519c1dcc782544294cf23503c7484297b14ffd8b105  WiFi/src/esp32s3/libWiFi.a
+8b0d0759279a56bbb15e56d9c364de6c33b21cab265b2bb4e01869d5035e40ad  Network/src/esp32/libNetwork.a
+212ff27f3be406af9594afa1e903662c24a9f99aa0d46935f5838ca10e84fc2e  Network/src/esp32c3/libNetwork.a
+b413ce3db6d99ffe5deffbe080874c127c1abc66407dcbc9560d417ad6a4763b  Network/src/esp32s3/libNetwork.a
+cf6bac055499ee80f77ec64c3a4d4e017b71ec6a0d479a435aff7ab00c0b9772  HTTPClient/src/esp32/libHTTPClient.a
+142743f9ed6ef52026080dd3ae924c2355ee969dae65e646aceb0e4f8d96471a  HTTPClient/src/esp32c3/libHTTPClient.a
+5b985364b2e40b4a810553c52e934915f7a1365ea728821e5de45f3673a9f600  HTTPClient/src/esp32s3/libHTTPClient.a
+7b86a72c8fd47bf177bacdb6afe018d53a8efdea3345cb71f9ab6c327ef2e382  NetworkClientSecure/src/esp32/libNetworkClientSecure.a
+dd89ce366c85bafdbc4ed26f40015886f518a06a7656c777e09f0c2ea7c85e80  NetworkClientSecure/src/esp32c3/libNetworkClientSecure.a
+2d748f391f49bf3b641acc83ff214bdf9066ee88b4783bf541e0bb260388d6af  NetworkClientSecure/src/esp32s3/libNetworkClientSecure.a
+
+## Precompiled Header (PCH)
+total 43M
+-rw-r--r-- 1 root root 43M Dec  3 06:53 esp32.gch
+420c01eaf77b4c177299e8798ca337b29eecc2759d9f6f495b712d7833ef7b24  Arduino.h.gch/esp32.gch
+
+## Stripped SDK Archive Directory Sizes
+66M	/opt/arduino-cloud-bench/data/packages/esp32/tools/esp32-libs/4.0.0/lib
+77M	/opt/arduino-cloud-bench/data/packages/esp32/tools/esp32s3-libs/4.0.0/lib
+120M	/opt/arduino-cloud-bench/data/packages/esp32/tools/esp32c3-libs/4.0.0/lib

@@ -1,0 +1,10 @@
+board_manager:
+  additional_urls:
+    - https://espressif.github.io/arduino-esp32/package_esp32_index.json
+directories:
+  data: /opt/arduino-cloud-bench/data
+  downloads: /opt/arduino-cloud-bench/downloads
+  user: /opt/arduino-cloud-bench/user
+build_cache:
+  path: /opt/arduino-cloud-bench/precompiled-cores
+  compilations_before_purge: 0

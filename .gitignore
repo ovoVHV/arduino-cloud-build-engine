@@ -1,0 +1,21 @@
+﻿# Binaries & build artifacts
+bin/
+*.exe
+*-linux
+*.zip
+*.tar.gz
+artifacts/
+
+# Local secrets & env
+.env
+.env.*
+*.key
+*.pem
+id_*
+known_hosts*
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

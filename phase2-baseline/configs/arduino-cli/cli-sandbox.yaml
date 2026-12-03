@@ -1,0 +1,7 @@
+directories:
+  data: /opt/arduino-cloud-bench/data
+  downloads: /tmp/dl-disabled
+  user: /opt/arduino-cloud-bench/user
+build_cache:
+  path: /work/cache
+  compilations_before_purge: 0
