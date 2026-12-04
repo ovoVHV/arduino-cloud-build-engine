@@ -41,6 +41,7 @@ func main() {
 	requireTmpfs := flag.Bool("require-tmpfs", true, "enforce that -tmp resides on a Linux tmpfs mount")
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap filesystem/network sandbox")
 	enableCgroup := flag.Bool("cgroup", true, "enable cgroup v2 hard resource limits via systemd-run")
+	enableFastPath := flag.Bool("fastpath", true, "enable direct sandboxed fast-path with automatic arduino-cli fallback")
 	requirePrecompiled := flag.Bool("require-precompiled", true, "fail closed at startup if precompiled core.a is missing")
 	pgDSN := flag.String("postgres", envOrDefault("ACBE_POSTGRES_DSN", ""), "PostgreSQL DSN (required in distributed mode)")
 	natsURL := flag.String("nats", envOrDefault("ACBE_NATS_URL", ""), "NATS JetStream URL (required in distributed mode)")
@@ -74,10 +75,11 @@ func main() {
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:      *baseDir,
-		TmpBase:      *tmpBase,
-		RequireTmpfs: *requireTmpfs,
-		CompileJobs:  1, // Phase-2 verified optimal per-slot parallelism
+		BaseDir:        *baseDir,
+		TmpBase:        *tmpBase,
+		RequireTmpfs:   *requireTmpfs,
+		EnableFastPath: *enableFastPath,
+		CompileJobs:    1, // Phase-2 verified optimal per-slot parallelism
 		Sandbox: sandbox.Config{
 			BaseDir:        *baseDir,
 			EnableBwrap:    *enableBwrap,

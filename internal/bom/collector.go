@@ -177,6 +177,7 @@ func (bm *BuildManifest) ExtractEnvironment() EnvironmentManifest {
 		PrecompiledCores:    bm.PrecompiledCores,
 		PrecompiledHeaders:  bm.PrecompiledHeaders,
 		Bootloaders:         bm.Bootloaders,
+		FastPathAssets:      bm.FastPathAssets,
 		EnvironmentDigest:   bm.EnvironmentDigest,
 	}
 }
@@ -480,6 +481,22 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		return nil, fmt.Errorf("bom: RequirePrecompiledCore=true but no core.a found for %s", spec.BaseFQBN)
 	}
 
+	// 7. Direct Fast-Path assets (profile.json, link_libs.txt, partitions.bin, composite .gch) if installed
+	fpChipDir := filepath.Join(baseDir, "precompiled-cores", "fastpath", spec.Chip)
+	if exists, statErr := dirExistsStrict(fpChipDir); statErr != nil {
+		return nil, fmt.Errorf("bom: stat fastpath dir: %w", statErr)
+	} else if exists {
+		fpFiles, err := walkAndHashStrict(baseDir, fpChipDir, "fast_path_asset", func(_ string, d fs.DirEntry) bool {
+			return !strings.HasPrefix(d.Name(), ".")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bom: hash fastpath assets (%s): %w", fpChipDir, err)
+		}
+		if len(fpFiles) > 0 {
+			m.FastPathAssets = fpFiles
+		}
+	}
+
 	digest, err := ComputeEnvironmentDigest(m)
 	if err != nil {
 		return nil, err
@@ -551,6 +568,7 @@ func ComputeBuildManifest(env *EnvironmentManifest, in *boards.NormalizedInput) 
 		PrecompiledCores:    env.PrecompiledCores,
 		PrecompiledHeaders:  env.PrecompiledHeaders,
 		Bootloaders:         env.Bootloaders,
+		FastPathAssets:      env.FastPathAssets,
 		ArduinoCLI:          env.ArduinoCLI,
 		Compiler:            env.Compiler,
 		Linker:              env.Linker,

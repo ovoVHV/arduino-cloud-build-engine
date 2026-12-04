@@ -19,12 +19,13 @@ import (
 
 // RunnerConfig controls the decoupled compilation kernel.
 type RunnerConfig struct {
-	BaseDir      string         // read-only arduino-cli / data / user / precompiled-cores root
-	TmpBase      string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
-	RequireTmpfs bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
-	CompileJobs  int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
-	Sandbox      sandbox.Config // bwrap + optional cgroup v2 configuration
-	MaxLogBytes  int            // bounded log memory cap (defaults to 256 KiB)
+	BaseDir        string         // read-only arduino-cli / data / user / precompiled-cores root
+	TmpBase        string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
+	RequireTmpfs   bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
+	EnableFastPath bool           // enable direct sandboxed fast-path with transparent arduino-cli fallback
+	CompileJobs    int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
+	Sandbox        sandbox.Config // bwrap + optional cgroup v2 configuration
+	MaxLogBytes    int            // bounded log memory cap (defaults to 256 KiB)
 }
 
 // CompileInput is a single validated compilation task passed into the kernel.
@@ -57,6 +58,7 @@ type CompileOutput struct {
 	Logs          string        `json:"logs,omitempty"`
 	LogTotalBytes int64         `json:"log_total_bytes"`
 	LogTruncated  bool          `json:"log_truncated"`
+	FastPath      bool          `json:"fast_path,omitempty"`
 }
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
@@ -221,6 +223,22 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 		}
 		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
 			return nil, fmt.Errorf("write sketch file %s: %w", fname, err)
+		}
+	}
+
+	// Optional direct sandboxed fast-path (transparently falls back to full arduino-cli
+	// on any ineligible sketch, missing auto-prototype, or compile error).
+	if r.cfg.EnableFastPath {
+		if fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir); handled {
+			return fpOut, fpErr
+		}
+		// Clean fast-path scratch artifacts before running standard arduino-cli
+		_ = os.Remove(filepath.Join(sketchDir, "sketch.ino.cpp"))
+		_ = os.Remove(filepath.Join(jobDir, "fastpath.sh"))
+		if entries, err := os.ReadDir(outDir); err == nil {
+			for _, e := range entries {
+				_ = os.RemoveAll(filepath.Join(outDir, e.Name()))
+			}
 		}
 	}
 

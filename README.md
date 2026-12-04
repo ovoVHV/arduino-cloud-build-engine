@@ -34,8 +34,20 @@
   - [`internal/worker/`](./internal/worker/) & [`cmd/worker-agent/`](./cmd/worker-agent/) — 按单架构池运行的独立 Worker（启动 Fail-Closed BoM 审计、租约心跳续期与失租即时中止编译、流式验签缓存命中/损坏回退重编、`no_cache` 零缓存直编、SSE 日志推送、固件与 BoM 不可变入库）。
 - **A4（多架构瘦身镜像与本地多机模拟）**：
   - [`deploy/docker/`](./deploy/docker/) — `Dockerfile.api` 与三套按架构裁剪的瘦身 Worker Dockerfile（`worker-avr`、`worker-esp32-xtensa`、`worker-esp32-riscv`）。
-  - [`deploy/scripts/prepare-worker-env.sh`](./deploy/scripts/prepare-worker-env.sh) — 保留全部 Phase-2 优化并剔除无关芯片工具链/SDK 的镜像构建脚本。
+  - [`deploy/scripts/prepare-worker-env.sh`](./deploy/scripts/prepare-worker-env.sh) & [`deploy/scripts/prepare-fastpath.sh`](./deploy/scripts/prepare-fastpath.sh) — 保留全部 Phase-2 优化、裁剪无关芯片工具链/SDK 并离线预生成快路径 Profile 与复合 PCH（`wifi_http.h.gch`）。
   - [`deploy/docker-compose.yml`](./deploy/docker-compose.yml) & [`deploy/prometheus.yml`](./deploy/prometheus.yml) — 一键本地启动 PostgreSQL + NATS JetStream + MinIO + API + 3 架构 Worker 池 + Prometheus。
+- **A6（安全直编译快路径 + 复合 PCH + 纯 Go ESP32 打包）**：
+  - [`internal/compiler/espimage.go`](./internal/compiler/espimage.go) — 纯 Go 实现 ESP32 / ESP32-S3 / ESP32-C3 `elf2image` + `merge-bin`（~30 ms，与 `esptool v5.3.1` 逐字节一致，消除每次 ~2.3s 的 PyInstaller/Python 开销）。
+  - [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — 在 `bwrap + cgroup v2 + tmpfs` 内直连 `g++` + 复合 PCH + `ld` + 纯 Go 打包；遇到自定义板型参数、第三方库、多 `.cpp`、缺失原型或编译错误时透明自动回退标准 `arduino-cli`；全部快路径资产纳入 BoM v3 `fast_path_assets` 严格审计。
+
+## 4C4G 单机零缓存实测性能（开启安全直编译快路径 + `bwrap` + `cgroup v2` + `tmpfs`）
+
+| 板型（0% 缓存、全不同代码） | Phase-2 基线 4C4G | **A6 快路径 4C4G 实测** | 4C4G 提速 | 饱和 Compile P95 | 黄金一致性 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `arduino:avr:uno` | `1.43 次/s` | **`10.81 次/s`（649/min）** | **7.6×** | **0.45 s** | `== PHASE2_GOLDEN` |
+| `esp32:esp32:esp32c3` (WiFi+HTTP) | `0.145 次/s` | **`1.00 次/s`（60/min）** | **6.9×** | **4.27 s** | `== PHASE2_GOLDEN` |
+| `esp32:esp32:esp32` (WiFi+HTTP) | `0.108 次/s` | **`0.36 次/s`（22/min）** | **3.3×** | **11.55 s** | `== PHASE2_GOLDEN` |
+| `esp32:esp32:esp32s3` (WiFi+HTTP) | `36.35 s` 单次 | **`8.49 s` 单次** | **4.3×** | — | `== PHASE2_GOLDEN` |
 
 ## 官方控制面 API 路由
 

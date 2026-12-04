@@ -63,6 +63,7 @@ type EnvironmentManifest struct {
 	PrecompiledCores    []FileEntry     `json:"precompiled_cores"`
 	PrecompiledHeaders  []FileEntry     `json:"precompiled_headers"`
 	Bootloaders         []FileEntry     `json:"bootloaders"`
+	FastPathAssets      []FileEntry     `json:"fast_path_assets,omitempty"`
 	EnvironmentDigest   string          `json:"environment_digest"`
 }
 
@@ -92,6 +93,7 @@ type BuildManifest struct {
 	PrecompiledCores    []FileEntry       `json:"precompiled_cores"`
 	PrecompiledHeaders  []FileEntry       `json:"precompiled_headers"`
 	Bootloaders         []FileEntry       `json:"bootloaders"`
+	FastPathAssets      []FileEntry       `json:"fast_path_assets,omitempty"`
 	ArduinoCLI          ToolEntry         `json:"arduino_cli"`
 	Compiler            ToolEntry         `json:"compiler"`
 	Linker              ToolEntry         `json:"linker"`

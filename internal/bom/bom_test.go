@@ -130,6 +130,21 @@ func TestThirdPartyHPPModificationInvalidatesBuildHash(t *testing.T) {
 	if bm1.BuildHash == bm2.BuildHash {
 		t.Fatal("FAIL: editing third-party ArduinoJson.hpp did NOT change build_hash!")
 	}
+
+	// Verify modifying a fast-path profile asset also invalidates environment_digest & build_hash!
+	writeMockFile(t, base, "precompiled-cores/fastpath/esp32/profile.json", `{"schema_version":1,"v":1}`)
+	envFP1, err := CollectEnvironment(opts, spec)
+	if err != nil || len(envFP1.FastPathAssets) == 0 {
+		t.Fatalf("expected FastPathAssets to be audited: len=%d err=%v", len(envFP1.FastPathAssets), err)
+	}
+	writeMockFile(t, base, "precompiled-cores/fastpath/esp32/profile.json", `{"schema_version":1,"v":2}`)
+	envFP2, err := CollectEnvironment(opts, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment FP2: %v", err)
+	}
+	if envFP1.EnvironmentDigest == envFP2.EnvironmentDigest {
+		t.Fatal("FAIL: editing fastpath profile.json did NOT invalidate environment_digest!")
+	}
 }
 
 func TestFailClosedOnMissingRequiredFiles(t *testing.T) {

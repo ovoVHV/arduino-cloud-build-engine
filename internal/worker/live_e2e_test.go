@@ -52,10 +52,11 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 	reg := metrics.NewRegistry()
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:      baseDir,
-		TmpBase:      tmpBase,
-		RequireTmpfs: true,
-		CompileJobs:  1,
+		BaseDir:        baseDir,
+		TmpBase:        tmpBase,
+		RequireTmpfs:   true,
+		EnableFastPath: true,
+		CompileJobs:    1,
 		Sandbox: sandbox.Config{
 			BaseDir:        baseDir,
 			EnableBwrap:    true,

@@ -91,6 +91,7 @@ func main() {
 	goldenPath := flag.String("golden", "testdata/phase2_regression_golden.json", "path to frozen Phase-2 golden parity JSON")
 	enableCgroup := flag.Bool("cgroup", true, "enable cgroup v2 systemd-run --scope")
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap sandbox")
+	enableFastPath := flag.Bool("fastpath", true, "enable direct sandboxed fast-path with automatic arduino-cli fallback")
 	requireTmpfs := flag.Bool("require-tmpfs", true, "enforce that -tmp resides on a Linux tmpfs mount")
 	mode := flag.String("mode", "all", "audit | compile | hpp-test | serve | all")
 	fqbnFlag := flag.String("fqbn", "esp32:esp32:esp32", "target fqbn for hpp-test")
@@ -135,10 +136,11 @@ func main() {
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:      *baseDir,
-		TmpBase:      *tmpDir,
-		RequireTmpfs: *requireTmpfs,
-		CompileJobs:  1,
+		BaseDir:        *baseDir,
+		TmpBase:        *tmpDir,
+		RequireTmpfs:   *requireTmpfs,
+		EnableFastPath: *enableFastPath,
+		CompileJobs:    1,
 		Sandbox: sandbox.Config{
 			BaseDir:        *baseDir,
 			EnableBwrap:    *enableBwrap,
@@ -193,8 +195,8 @@ func main() {
 			if err := verifyGoldenMatch(tc, out); err != nil {
 				log.Fatalf("STRICT PHASE-2 PARITY FAILED: %v", err)
 			}
-			fmt.Printf("  PASS %-20s case=%-24s build_hash=%s compile=%dms fw=%s(%dB) sha256=%s == PHASE2_GOLDEN flash=%d/%d ram=%d/%d logTrunc=%v\n",
-				tc.FQBN, tc.Name, bm.BuildHash[:12], out.CompileTime.Milliseconds(),
+			fmt.Printf("  PASS %-20s case=%-24s build_hash=%s compile=%dms fastpath=%v fw=%s(%dB) sha256=%s == PHASE2_GOLDEN flash=%d/%d ram=%d/%d logTrunc=%v\n",
+				tc.FQBN, tc.Name, bm.BuildHash[:12], out.CompileTime.Milliseconds(), out.FastPath,
 				out.FirmwareName, out.FirmwareSize, out.SHA256[:16],
 				out.Usage.FlashBytes, out.Usage.FlashMaxBytes,
 				out.Usage.RAMBytes, out.Usage.RAMMaxBytes, out.LogTruncated)

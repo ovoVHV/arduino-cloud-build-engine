@@ -16,9 +16,12 @@ RUN apt-get update -qq && \
 COPY phase2-baseline/configs /src/phase2-baseline/configs
 COPY phase2-baseline/scripts/cached-bootloader.sh /src/phase2-baseline/scripts/cached-bootloader.sh
 COPY deploy/scripts/prepare-worker-env.sh /tmp/prepare-worker-env.sh
-RUN chmod +x /tmp/prepare-worker-env.sh && \
+COPY deploy/scripts/prepare-fastpath.sh /tmp/prepare-fastpath.sh
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 && rm -rf /var/lib/apt/lists/* && \
+    chmod +x /tmp/prepare-worker-env.sh /tmp/prepare-fastpath.sh && \
     /tmp/prepare-worker-env.sh avr && \
-    rm -rf /tmp/prepare-worker-env.sh /src
+    /tmp/prepare-fastpath.sh avr && \
+    rm -rf /tmp/prepare-worker-env.sh /tmp/prepare-fastpath.sh /src
 
 COPY --from=builder /out/worker-agent /usr/local/bin/worker-agent
 ENV ACBE_ARCH_POOL=avr \
