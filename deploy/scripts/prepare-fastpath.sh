@@ -116,7 +116,8 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
     chip_dir = os.path.join(fp_root, chip)
     os.makedirs(chip_dir, exist_ok=True)
 
-    # Normalize compile args: replace sketch.ino.cpp / sketch.ino.cpp.o, drop -MMD dependency file generation
+    # Normalize compile args: resolve .. paths, copy any @response files under tmp into chip_dir,
+    # drop tmp -I dirs and -MMD, and substitute canonical placeholders.
     norm_compile = []
     skip_next = False
     for a in compile_cmd[1:]:
@@ -132,14 +133,25 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
         if a.endswith("sketch.ino.cpp"):
             norm_compile.append("{{SKETCH_CPP}}")
             continue
-        # Ensure local sketch headers (#include "foo.h") are discoverable inside /work/sketch
+        if a.startswith("-I") and (tmp in a):
+            continue
+        if a.startswith("@") and (tmp in a):
+            src_rsp = a[1:]
+            dst_rsp = os.path.join(chip_dir, os.path.basename(src_rsp))
+            if os.path.isfile(src_rsp):
+                shutil.copy2(src_rsp, dst_rsp)
+            else:
+                open(dst_rsp, "w").close()
+            norm_compile.append("@" + dst_rsp)
+            continue
+        if ".." in a and os.path.exists(a):
+            a = os.path.realpath(a)
         norm_compile.append(a)
     norm_compile = ["-I{{SKETCH_DIR}}"] + norm_compile
 
     # Normalize link args
     norm_link = []
     skip_next = False
-    link_libs_dst = ""
     for a in link_cmd[1:]:
         if skip_next:
             skip_next = False
@@ -151,17 +163,19 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
         if a.endswith("sketch.ino.cpp.o"):
             norm_link.append("{{SKETCH_OBJ}}")
             continue
-        if a.startswith("@") and ("link_libs.txt" in a):
+        if a.startswith("@") and (tmp in a):
             src_ll = a[1:]
-            link_libs_dst = os.path.join(chip_dir, "link_libs.txt")
-            shutil.copy2(src_ll, link_libs_dst)
-            norm_link.append("@" + link_libs_dst)
+            dst_ll = os.path.join(chip_dir, os.path.basename(src_ll))
+            shutil.copy2(src_ll, dst_ll)
+            norm_link.append("@" + dst_ll)
             continue
-        if a.startswith("-L") and a[2:].startswith(cache_dir):
+        if a.startswith("-L") and (tmp in a):
             norm_link.append("-L{{OUT_DIR}}")
             continue
         if a.startswith("-Wl,-Map=") or a.endswith(".map"):
             continue
+        if ".." in a and os.path.exists(a):
+            a = os.path.realpath(a)
         norm_link.append(a)
 
     profile = {
@@ -198,18 +212,18 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
         shutil.copy2(os.path.join(out_dir, "sketch.ino.partitions.bin"), part_dst)
         shutil.copy2(os.path.join(base, "data/packages/esp32/hardware/esp32/4.0.0/tools/partitions/boot_app0.bin"), app0_dst)
 
-        # Build composite WiFi+HTTP PCH (wifi_http.h.gch) using exact compiler flags!
+        # Build composite WiFi+HTTP PCH (wifi_http.h.gch) using the cleaned, persistent norm_compile flags!
         pch_hdr = os.path.join(chip_dir, "wifi_http.h")
         pch_gch = pch_hdr + ".gch"
         with open(pch_hdr, "w") as f:
             f.write("#pragma once\n#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n")
         pch_cmd = [compile_cmd[0]]
         skip_next = False
-        for a in compile_cmd[1:]:
+        for a in norm_compile:
             if skip_next:
                 skip_next = False
                 continue
-            if a == "-MMD":
+            if a == "-I{{SKETCH_DIR}}":
                 continue
             if a == "-c":
                 pch_cmd.extend(["-x", "c++-header"])
@@ -218,7 +232,7 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
                 pch_cmd.extend(["-o", pch_gch])
                 skip_next = True
                 continue
-            if a.endswith("sketch.ino.cpp"):
+            if a == "{{SKETCH_CPP}}":
                 pch_cmd.append(pch_hdr)
                 continue
             pch_cmd.append(a)
@@ -239,6 +253,12 @@ for chip, fqbn, code, bl_off, flash_max, ram_max in targets:
             "boot_app0_offset": 0xE000,
             "app_offset": 0x10000,
         })
+
+    # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
+    for field in ("compile_args", "link_args", "objcopy_args"):
+        for tok in profile.get(field, []):
+            if tmp in tok or "/../" in tok:
+                sys.exit(f"FAIL-CLOSED: leaked ephemeral or unnormalized path in {chip}.{field}: {tok}")
 
     prof_path = os.path.join(chip_dir, "profile.json")
     with open(prof_path, "w") as f:
