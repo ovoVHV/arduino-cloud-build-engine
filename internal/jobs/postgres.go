@@ -27,7 +27,20 @@ func NewPostgresRepository(ctx context.Context, dsn string, autoMigrate bool) (*
 	if strings.TrimSpace(dsn) == "" {
 		return nil, errors.New("jobs: postgres DSN is required")
 	}
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: parse postgres DSN: %w", err)
+	}
+	if cfg.MaxConns < 32 {
+		cfg.MaxConns = 32
+	}
+	if cfg.MinConns < 2 {
+		cfg.MinConns = 2
+	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: connect postgres: %w", err)
 	}
@@ -651,4 +664,57 @@ func (p *PostgresRepository) PutCacheEntry(ctx context.Context, entry *ArtifactC
 func (p *PostgresRepository) InvalidateCacheEntry(ctx context.Context, buildHash string) error {
 	_, err := p.pool.Exec(ctx, `DELETE FROM artifact_cache_index WHERE build_hash = $1`, buildHash)
 	return err
+}
+
+func (p *PostgresRepository) QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT arch_pool, status, COUNT(*)
+		FROM build_jobs
+		WHERE status IN ('queued', 'running')
+		GROUP BY arch_pool, status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[boards.ArchPool]PoolQueueStats)
+	for rows.Next() {
+		var poolStr, statusStr string
+		var cnt int
+		if err := rows.Scan(&poolStr, &statusStr, &cnt); err != nil {
+			return nil, err
+		}
+		pool := boards.ArchPool(poolStr)
+		st := out[pool]
+		switch Status(statusStr) {
+		case StatusQueued:
+			st.Queued = cnt
+		case StatusRunning:
+			st.Running = cnt
+		}
+		out[pool] = st
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresRepository) QueuePosition(ctx context.Context, jobID string) (int, error) {
+	var pos int
+	err := p.pool.QueryRow(ctx, `
+		SELECT (
+			SELECT COUNT(*) + 1
+			FROM build_jobs q
+			WHERE q.status = 'queued'
+			  AND q.arch_pool = target.arch_pool
+			  AND (q.created_at < target.created_at OR (q.created_at = target.created_at AND q.job_id < target.job_id))
+		)
+		FROM build_jobs target
+		WHERE target.job_id = $1 AND target.status = 'queued'`,
+		jobID,
+	).Scan(&pos)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return pos, nil
 }

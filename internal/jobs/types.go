@@ -144,6 +144,19 @@ type RecoveryAction struct {
 	Outcome  string // "requeued" or "exhausted_failed"
 }
 
+// PoolQueueStats reports live queued and running job counts for one architecture pool.
+type PoolQueueStats struct {
+	Queued  int `json:"queued"`
+	Running int `json:"running"`
+}
+
+// QueueObserver is an optional Repository capability used by the Control Plane API
+// to expose live queue depth, per-job queue position, and backpressure protection.
+type QueueObserver interface {
+	QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error)
+	QueuePosition(ctx context.Context, jobID string) (int, error)
+}
+
 // Repository defines the durable state-machine persistence contract (PostgreSQL in prod, Memory in unit tests).
 type Repository interface {
 	CreateJob(ctx context.Context, job *Job) (*Job, bool, error) // returns (job, createdNew, err)

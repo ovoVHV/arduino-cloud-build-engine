@@ -6,18 +6,21 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
 // MemoryRepository is a concurrency-safe in-memory implementation of Repository
 // matching exact PostgreSQL state-machine, lease-fencing, event-seq, and recovery semantics.
 type MemoryRepository struct {
-	mu         sync.RWMutex
-	jobs       map[string]*Job
-	idempIndex map[string]string // idempotency_key -> job_id
-	events     map[string][]JobEvent
-	nextSeq    int64
-	cache      map[string]*ArtifactCacheEntry
-	nowFunc    func() time.Time
+	mu            sync.RWMutex
+	jobs          map[string]*Job
+	idempIndex    map[string]string // idempotency_key -> job_id
+	events        map[string][]JobEvent
+	nextSeq       int64
+	lastCreatedAt time.Time
+	cache         map[string]*ArtifactCacheEntry
+	nowFunc       func() time.Time
 }
 
 func NewMemoryRepository() *MemoryRepository {
@@ -75,6 +78,10 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 	}
 
 	ts := m.now()
+	if !ts.After(m.lastCreatedAt) {
+		ts = m.lastCreatedAt.Add(time.Nanosecond)
+	}
+	m.lastCreatedAt = ts
 	cp := in.Clone()
 	cp.Status = StatusQueued
 	if cp.MaxAttempts <= 0 {
@@ -469,4 +476,49 @@ func (m *MemoryRepository) InvalidateCacheEntry(ctx context.Context, buildHash s
 	defer m.mu.Unlock()
 	delete(m.cache, buildHash)
 	return nil
+}
+
+func (m *MemoryRepository) QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[boards.ArchPool]PoolQueueStats)
+	for _, j := range m.jobs {
+		if j.Status != StatusQueued && j.Status != StatusRunning {
+			continue
+		}
+		st := out[j.ArchPool]
+		if j.Status == StatusQueued {
+			st.Queued++
+		} else {
+			st.Running++
+		}
+		out[j.ArchPool] = st
+	}
+	return out, nil
+}
+
+func (m *MemoryRepository) QueuePosition(ctx context.Context, jobID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	target, ok := m.jobs[jobID]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if target.Status != StatusQueued {
+		return 0, nil
+	}
+	pos := 1
+	for _, j := range m.jobs {
+		if j.Status == StatusQueued && j.ArchPool == target.ArchPool &&
+			(j.CreatedAt.Before(target.CreatedAt) || (j.CreatedAt.Equal(target.CreatedAt) && j.JobID < target.JobID)) {
+			pos++
+		}
+	}
+	return pos, nil
 }

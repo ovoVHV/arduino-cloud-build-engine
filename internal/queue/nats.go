@@ -127,7 +127,7 @@ func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, co
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       b.ackWait,
 		MaxDeliver:    b.maxDeliver,
-		MaxAckPending: 64,
+		MaxAckPending: 256,
 	})
 	if err != nil {
 		return fmt.Errorf("queue: ensure consumer %s: %w", consumerName, err)

@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,14 +32,54 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+func envIntOrDefault(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func parsePools(poolSingle, poolsCSV string) ([]boards.ArchPool, error) {
+	raw := strings.TrimSpace(poolsCSV)
+	if raw == "" {
+		raw = strings.TrimSpace(poolSingle)
+	}
+	if raw == "" {
+		return nil, fmt.Errorf("at least one architecture pool is required")
+	}
+	seen := make(map[boards.ArchPool]bool)
+	var out []boards.ArchPool
+	for _, part := range strings.Split(raw, ",") {
+		p := boards.ArchPool(strings.TrimSpace(part))
+		if p == "" {
+			continue
+		}
+		if p != boards.PoolAVR && p != boards.PoolESP32Xtensa && p != boards.PoolESP32RISCV {
+			return nil, fmt.Errorf("unsupported arch pool %q (allowed: avr, esp32_xtensa, esp32_riscv)", p)
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no valid architecture pools specified")
+	}
+	return out, nil
+}
+
 // worker-agent is the decoupled Phase-3A compilation worker process.
-// Each worker instance binds strictly to ONE architecture pool (avr, esp32_xtensa, or esp32_riscv),
-// audits its own toolchain via fail-closed BoM v3 at startup, pulls leased jobs from NATS JetStream,
-// runs isolated bwrap + cgroup v2 + tmpfs compiles, and uploads verified artifacts to A5 Object Storage.
+// It supports both dedicated single-pool mode (-pool esp32_xtensa) for multi-node clusters
+// and shared-gate multi-pool mode (-pools avr,esp32_xtensa,esp32_riscv -max-compiles 4)
+// for single-server 4C4G deployments without OOM risk.
 func main() {
-	poolFlag := flag.String("pool", envOrDefault("ACBE_ARCH_POOL", "esp32_xtensa"), "architecture pool: avr | esp32_xtensa | esp32_riscv")
-	workerID := flag.String("worker-id", envOrDefault("ACBE_WORKER_ID", ""), "unique worker identifier (defaults to hostname-pool-pid)")
-	slots := flag.Int("slots", 2, "concurrent compile slots (each runs arduino-cli --jobs 1)")
+	poolFlag := flag.String("pool", envOrDefault("ACBE_ARCH_POOL", "esp32_xtensa"), "single architecture pool: avr | esp32_xtensa | esp32_riscv")
+	poolsFlag := flag.String("pools", envOrDefault("ACBE_ARCH_POOLS", ""), "optional comma-separated architecture pools sharing one host compile gate (e.g. avr,esp32_xtensa,esp32_riscv)")
+	workerID := flag.String("worker-id", envOrDefault("ACBE_WORKER_ID", ""), "unique worker identifier prefix (defaults to hostname-pool-pid)")
+	slots := flag.Int("slots", envIntOrDefault("ACBE_SLOTS", 2), "concurrent consumer slots per pool")
+	maxCompiles := flag.Int("max-compiles", envIntOrDefault("ACBE_MAX_COMPILES", 0), "host-wide simultaneous compile cap across all pools (0 -> slots)")
 	baseDir := flag.String("base", envOrDefault("ACBE_BASE_DIR", "/opt/arduino-cloud-bench"), "read-only arduino-cli/core/SDK base dir")
 	tmpBase := flag.String("tmp", envOrDefault("ACBE_TMP_BASE", "/dev/shm/arduino-jobs"), "tmpfs ephemeral job workspace root")
 	requireTmpfs := flag.Bool("require-tmpfs", true, "enforce that -tmp resides on a Linux tmpfs mount")
@@ -61,17 +105,25 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	archPool := boards.ArchPool(*poolFlag)
-	log.Printf("auditing BoM v3 environment for arch_pool=%s base=%s...", archPool, *baseDir)
-	envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
-		BaseDir:                *baseDir,
-		RequirePrecompiledCore: *requirePrecompiled,
-	}, archPool)
+	pools, err := parsePools(*poolFlag, *poolsFlag)
 	if err != nil {
-		log.Fatalf("FAIL-CLOSED startup BoM v3 audit failed: %v", err)
+		log.Fatalf("invalid pool config: %v", err)
 	}
-	for fqbn, env := range envs {
-		log.Printf("  audited %-20s core=%s env_digest=%s", fqbn, env.CoreVersion, env.EnvironmentDigest[:16])
+
+	poolEnvs := make(map[boards.ArchPool]map[string]*bom.EnvironmentManifest, len(pools))
+	for _, archPool := range pools {
+		log.Printf("auditing BoM v3 environment for arch_pool=%s base=%s...", archPool, *baseDir)
+		envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
+			BaseDir:                *baseDir,
+			RequirePrecompiledCore: *requirePrecompiled,
+		}, archPool)
+		if err != nil {
+			log.Fatalf("FAIL-CLOSED startup BoM v3 audit failed (%s): %v", archPool, err)
+		}
+		for fqbn, env := range envs {
+			log.Printf("  audited %-20s pool=%-12s core=%s env_digest=%s", fqbn, archPool, env.CoreVersion, env.EnvironmentDigest[:16])
+		}
+		poolEnvs[archPool] = envs
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
@@ -90,6 +142,26 @@ func main() {
 	if err != nil {
 		log.Fatalf("init compiler runner: %v", err)
 	}
+	defer runner.WaitPendingMaterializations()
+
+	// Purge any orphaned tmpfs job dirs left behind by a prior SIGKILL before claiming work.
+	if cleaned := runner.CleanupStaleWorkDirs(0); cleaned > 0 {
+		log.Printf("cleaned %d orphaned tmpfs work dirs in %s at startup", cleaned, *tmpBase)
+	}
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if n := runner.CleanupStaleWorkDirs(10 * time.Minute); n > 0 {
+					log.Printf("reaped %d stale tmpfs work dirs in %s", n, *tmpBase)
+				}
+			}
+		}
+	}()
 
 	if *pgDSN == "" || *natsURL == "" {
 		log.Fatalf("both -postgres (ACBE_POSTGRES_DSN) and -nats (ACBE_NATS_URL) are required for worker-agent")
@@ -136,21 +208,40 @@ func main() {
 	}
 
 	reg := metrics.NewRegistry()
-	agent, err := worker.NewAgent(worker.Config{
-		WorkerID:      *workerID,
-		ArchPool:      archPool,
-		Slots:         *slots,
-		LeaseDuration: *leaseDur,
-		Repo:          pgRepo,
-		Broker:        nb,
-		Storage:       store,
-		BoMStore:      bomStore,
-		Compiler:      runner,
-		Metrics:       reg,
-		Envs:          envs,
-	})
-	if err != nil {
-		log.Fatalf("init worker agent: %v", err)
+
+	capCompiles := *maxCompiles
+	if capCompiles <= 0 {
+		capCompiles = *slots
+	}
+	var compileGate worker.CompileGate
+	if len(pools) > 1 || *maxCompiles > 0 {
+		compileGate = worker.NewPriorityCompileGate(capCompiles, 15*time.Second)
+	}
+
+	agents := make([]*worker.Agent, 0, len(pools))
+	for _, archPool := range pools {
+		wid := *workerID
+		if wid != "" && len(pools) > 1 {
+			wid = fmt.Sprintf("%s-%s", wid, archPool)
+		}
+		agent, err := worker.NewAgent(worker.Config{
+			WorkerID:      wid,
+			ArchPool:      archPool,
+			Slots:         *slots,
+			LeaseDuration: *leaseDur,
+			CompileGate:   compileGate,
+			Repo:          pgRepo,
+			Broker:        nb,
+			Storage:       store,
+			BoMStore:      bomStore,
+			Compiler:      runner,
+			Metrics:       reg,
+			Envs:          poolEnvs[archPool],
+		})
+		if err != nil {
+			log.Fatalf("init worker agent (%s): %v", archPool, err)
+		}
+		agents = append(agents, agent)
 	}
 
 	if *metricsAddr != "" {
@@ -175,9 +266,27 @@ func main() {
 		}()
 	}
 
-	log.Printf("worker-agent starting (pool=%s slots=%d bwrap=%v cgroupv2=%v tmpfs=%v)", archPool, *slots, *enableBwrap, *enableCgroup, *requireTmpfs)
-	if err := agent.Run(ctx); err != nil {
-		log.Fatalf("worker-agent exited with error: %v", err)
+	log.Printf("worker-agent starting (pools=%v slots_per_pool=%d max_compiles=%d bwrap=%v cgroupv2=%v fastpath=%v tmpfs=%v)",
+		pools, *slots, capCompiles, *enableBwrap, *enableCgroup, *enableFastPath, *requireTmpfs)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(agents))
+	for _, ag := range agents {
+		wg.Add(1)
+		a := ag
+		go func() {
+			defer wg.Done()
+			if err := a.Run(ctx); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for runErr := range errCh {
+		if runErr != nil {
+			log.Fatalf("worker-agent exited with error: %v", runErr)
+		}
 	}
 	log.Printf("worker-agent shut down cleanly")
 }

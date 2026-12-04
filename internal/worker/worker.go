@@ -44,6 +44,15 @@ type Config struct {
 	Compiler CompileRunner
 	Metrics  *metrics.Registry
 
+	// CompileSem is an optional shared host-level semaphore capping simultaneous compiler
+	// sandboxes across multiple architecture pools running on the same server (preventing
+	// OOM/CPU thrashing while allowing cache hits to complete immediately without blocking).
+	CompileSem chan struct{}
+
+	// CompileGate is an optional priority-aware host compile concurrency gate (takes precedence
+	// over CompileSem when set, preventing short AVR builds from waiting behind long ESP32 links).
+	CompileGate CompileGate
+
 	// Envs maps BaseFQBN -> startup-audited EnvironmentManifest for all boards in ArchPool.
 	// Use CollectPoolEnvironments to populate fail-closed at startup.
 	Envs map[string]*bom.EnvironmentManifest
@@ -391,7 +400,50 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		}
 	}
 
-	// Step 5: Execute isolated compilation inside sandboxed Runner with live log event forwarding.
+	// Step 5: Acquire optional host-wide compile slot gate (cache hits above bypassed this),
+	// then execute isolated compilation inside sandboxed Runner with live log forwarding.
+	var releaseSlot func()
+	if a.cfg.CompileGate != nil {
+		rel, gateErr := a.cfg.CompileGate.Acquire(jobCtx, a.cfg.ArchPool)
+		if gateErr != nil {
+			stopHeartbeat()
+			if leaseLost.Load() {
+				_ = del.Ack()
+				return nil
+			}
+			a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+				ErrorMessage: "worker shutting down while waiting for compile slot",
+				Retryable:    true,
+			})
+			return nil
+		}
+		releaseSlot = rel
+		defer releaseSlot()
+	} else if a.cfg.CompileSem != nil {
+		select {
+		case a.cfg.CompileSem <- struct{}{}:
+			released := false
+			releaseSlot = func() {
+				if !released {
+					released = true
+					<-a.cfg.CompileSem
+				}
+			}
+			defer releaseSlot()
+		case <-jobCtx.Done():
+			stopHeartbeat()
+			if leaseLost.Load() {
+				_ = del.Ack()
+				return nil
+			}
+			a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+				ErrorMessage: "worker shutting down while waiting for compile slot",
+				Retryable:    true,
+			})
+			return nil
+		}
+	}
+
 	var logEventsSent atomic.Int32
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
 	out, compileErr := a.cfg.Compiler.Compile(jobCtx, compiler.CompileInput{
@@ -403,6 +455,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			}
 		},
 	})
+	if releaseSlot != nil {
+		// Release compile slot immediately after compiler finishes (before object-storage upload!)
+		releaseSlot()
+	}
 
 	if leaseLost.Load() {
 		stopHeartbeat()

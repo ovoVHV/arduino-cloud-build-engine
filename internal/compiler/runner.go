@@ -119,6 +119,40 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return &Runner{cfg: cfg}, nil
 }
 
+// CleanupStaleWorkDirs removes orphaned ephemeral job/library/profile directories inside TmpBase
+// (e.g., left behind after an abrupt SIGKILL). Never removes hidden directories such as .fastpath-runtime.
+func (r *Runner) CleanupStaleWorkDirs(maxAge time.Duration) int {
+	entries, err := os.ReadDir(r.cfg.TmpBase)
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-maxAge)
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !strings.HasPrefix(name, "job_") && !strings.HasPrefix(name, "libbuild-") && !strings.HasPrefix(name, "dynprof-") {
+			continue
+		}
+		if maxAge > 0 {
+			info, err := e.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+		}
+		target := filepath.Clean(filepath.Join(r.cfg.TmpBase, name))
+		if filepath.Dir(target) != r.cfg.TmpBase {
+			continue
+		}
+		if err := os.RemoveAll(target); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
 // RenderCLIConfig produces the exact Phase-2 verified per-job arduino-cli.yaml.
 // Deliberately omits --build-path during compilation so build_cache.extra_paths
 // serves precompiled core.a archives (arduino-cli v1.0.4+ semantics).

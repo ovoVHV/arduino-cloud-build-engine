@@ -35,6 +35,8 @@ type Config struct {
 	SpoolDir        string
 	SSEPollInterval time.Duration
 	SSEKeepalive    time.Duration
+	CORSOrigin      string // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
+	MaxQueueDepth   int    // backpressure limit on total queued jobs (defaults to 500; <0 disables)
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
@@ -57,16 +59,20 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.Metrics = metrics.NewRegistry()
 	}
 	if cfg.SSEPollInterval <= 0 {
-		cfg.SSEPollInterval = 100 * time.Millisecond
+		cfg.SSEPollInterval = 250 * time.Millisecond
 	}
 	if cfg.SSEKeepalive <= 0 {
 		cfg.SSEKeepalive = 15 * time.Second
+	}
+	if cfg.MaxQueueDepth == 0 {
+		cfg.MaxQueueDepth = 500
 	}
 
 	s := &Server{cfg: cfg, mux: http.NewServeMux()}
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
 	s.mux.Handle("/metrics", cfg.Metrics.Handler())
+	s.mux.HandleFunc("/v1/boards", s.handleListBoards)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)
@@ -74,7 +80,57 @@ func NewServer(cfg Config) (*Server, error) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.CORSOrigin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var poolStats map[boards.ArchPool]jobs.PoolQueueStats
+	if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+		poolStats, _ = obs.QueueStats(r.Context())
+	}
+	type boardEntry struct {
+		BaseFQBN     string              `json:"base_fqbn"`
+		ArchPool     boards.ArchPool     `json:"arch_pool"`
+		Chip         string              `json:"chip"`
+		FirmwareExt  string              `json:"firmware_ext"`
+		FlashOffset  string              `json:"flash_offset,omitempty"`
+		Queue        jobs.PoolQueueStats `json:"queue"`
+	}
+	fqbns := boards.SupportedFQBNs()
+	out := make([]boardEntry, 0, len(fqbns))
+	for _, f := range fqbns {
+		spec, _ := boards.Lookup(f)
+		offset := ""
+		if spec.Ext == ".merged.bin" {
+			offset = "0x0"
+		}
+		out = append(out, boardEntry{
+			BaseFQBN:    spec.BaseFQBN,
+			ArchPool:    spec.ArchPool,
+			Chip:        spec.Chip,
+			FirmwareExt: spec.Ext,
+			FlashOffset: offset,
+			Queue:       poolStats[spec.ArchPool],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"boards":          out,
+		"max_queue_depth": s.cfg.MaxQueueDepth,
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -97,11 +153,12 @@ type submitJobRequest struct {
 
 type jobResponse struct {
 	*jobs.Job
-	Deduplicated bool              `json:"deduplicated,omitempty"`
-	URLs         map[string]string `json:"urls"`
+	Deduplicated  bool              `json:"deduplicated,omitempty"`
+	QueuePosition int               `json:"queue_position,omitempty"`
+	URLs          map[string]string `json:"urls"`
 }
 
-func formatJobResponse(j *jobs.Job, deduplicated bool) jobResponse {
+func formatJobResponse(j *jobs.Job, deduplicated bool, queuePos int) jobResponse {
 	urls := map[string]string{
 		"self":     "/v1/jobs/" + j.JobID,
 		"events":   "/v1/jobs/" + j.JobID + "/events",
@@ -114,7 +171,7 @@ func formatJobResponse(j *jobs.Job, deduplicated bool) jobResponse {
 	if j.EnvironmentDigest != "" {
 		urls["environment_bom"] = "/v1/bom/" + j.EnvironmentDigest
 	}
-	return jobResponse{Job: j, Deduplicated: deduplicated, URLs: urls}
+	return jobResponse{Job: j, Deduplicated: deduplicated, QueuePosition: queuePos, URLs: urls}
 }
 
 func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +216,24 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Queue backpressure guard for extreme floods while easily admitting 100+ simultaneous bursts.
+	if s.cfg.MaxQueueDepth > 0 && req.IdempotencyKey == "" {
+		if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+			if stats, serr := obs.QueueStats(r.Context()); serr == nil {
+				totalQueued := 0
+				for _, st := range stats {
+					totalQueued += st.Queued
+				}
+				if totalQueued >= s.cfg.MaxQueueDepth {
+					w.Header().Set("Retry-After", "5")
+					s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+					writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("build queue busy (%d queued, max %d); retry shortly", totalQueued, s.cfg.MaxQueueDepth))
+					return
+				}
+			}
+		}
+	}
+
 	jobIn := &jobs.Job{
 		JobID:          jobs.NewJobID(),
 		IdempotencyKey: req.IdempotencyKey,
@@ -197,8 +272,14 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}, 1)
 	}
 
+	qPos := 0
+	if created.Status == jobs.StatusQueued {
+		if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+			qPos, _ = obs.QueuePosition(r.Context(), created.JobID)
+		}
+	}
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
-	writeJSON(w, http.StatusAccepted, formatJobResponse(created, !isNew))
+	writeJSON(w, http.StatusAccepted, formatJobResponse(created, !isNew, qPos))
 }
 
 func (s *Server) handleJobSubroutes(w http.ResponseWriter, r *http.Request) {
@@ -256,8 +337,14 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	qPos := 0
+	if j.Status == jobs.StatusQueued {
+		if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+			qPos, _ = obs.QueuePosition(r.Context(), j.JobID)
+		}
+	}
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "get_job", "class": "2xx"}, 1)
-	writeJSON(w, http.StatusOK, formatJobResponse(j, false))
+	writeJSON(w, http.StatusOK, formatJobResponse(j, false, qPos))
 }
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID string) {
@@ -279,7 +366,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID s
 		"board":     j.BaseFQBN,
 		"status":    string(jobs.StatusCancelled),
 	}, 1)
-	writeJSON(w, http.StatusOK, formatJobResponse(j, false))
+	writeJSON(w, http.StatusOK, formatJobResponse(j, false, 0))
 }
 
 func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobID string) {
@@ -316,15 +403,20 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	pollTicker := time.NewTicker(s.cfg.SSEPollInterval)
-	defer pollTicker.Stop()
+	runningInterval := s.cfg.SSEPollInterval
+	queuedInterval := s.cfg.SSEPollInterval * 3
+	if queuedInterval > 750*time.Millisecond {
+		queuedInterval = 750 * time.Millisecond
+	}
+	pollTimer := time.NewTimer(runningInterval)
+	defer pollTimer.Stop()
 	keepaliveTicker := time.NewTicker(s.cfg.SSEKeepalive)
 	defer keepaliveTicker.Stop()
 
-	flushEvents := func() (done bool, err error) {
+	flushEvents := func() (done bool, status jobs.Status, err error) {
 		evs, err := s.cfg.Repo.ListEvents(r.Context(), jobID, lastSeq)
 		if err != nil {
-			return true, err
+			return true, "", err
 		}
 		for _, ev := range evs {
 			payload := string(ev.Payload)
@@ -332,7 +424,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 				payload = "{}"
 			}
 			if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.EventType, payload); werr != nil {
-				return true, werr
+				return true, "", werr
 			}
 			lastSeq = ev.Seq
 		}
@@ -341,7 +433,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 		}
 		j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
 		if err != nil {
-			return true, err
+			return true, "", err
 		}
 		if j.Status.IsTerminal() {
 			// Drain any final event appended concurrently right before terminal transition
@@ -355,23 +447,40 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 				lastSeq = ev.Seq
 			}
 			flusher.Flush()
-			return true, nil
+			return true, j.Status, nil
 		}
-		return false, nil
+		return false, j.Status, nil
 	}
 
-	if done, _ := flushEvents(); done {
+	nextInterval := func(st jobs.Status) time.Duration {
+		if st == jobs.StatusQueued {
+			return queuedInterval
+		}
+		return runningInterval
+	}
+
+	done, curStatus, _ := flushEvents()
+	if done {
 		return
 	}
+	if !pollTimer.Stop() {
+		select {
+		case <-pollTimer.C:
+		default:
+		}
+	}
+	pollTimer.Reset(nextInterval(curStatus))
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-pollTicker.C:
-			if done, _ := flushEvents(); done {
+		case <-pollTimer.C:
+			done, st, _ := flushEvents()
+			if done {
 				return
 			}
+			pollTimer.Reset(nextInterval(st))
 		case <-keepaliveTicker.C:
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
@@ -456,6 +565,12 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("X-Build-Hash", j.BuildHash)
 	w.Header().Set("X-Environment-Digest", j.EnvironmentDigest)
 	w.Header().Set("X-Cache-Hit", strconv.FormatBool(j.CacheHit))
+	if strings.HasSuffix(fwName, ".merged.bin") {
+		w.Header().Set("X-Flash-Offset", "0x0")
+		w.Header().Set("X-Firmware-Ext", ".merged.bin")
+	} else if strings.HasSuffix(fwName, ".hex") {
+		w.Header().Set("X-Firmware-Ext", ".hex")
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = io.Copy(w, spool)

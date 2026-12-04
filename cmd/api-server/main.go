@@ -41,6 +41,8 @@ func main() {
 	s3AK := flag.String("s3-ak", envOrDefault("ACBE_S3_ACCESS_KEY", ""), "S3/MinIO/OSS access key")
 	s3SK := flag.String("s3-sk", envOrDefault("ACBE_S3_SECRET_KEY", ""), "S3/MinIO/OSS secret key")
 	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
+	corsOrigin := flag.String("cors-origin", envOrDefault("ACBE_CORS_ORIGIN", "*"), "CORS Access-Control-Allow-Origin header (empty to disable)")
+	maxQueueDepth := flag.Int("max-queue", 500, "maximum queued jobs before returning HTTP 429 backpressure")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
 	flag.Parse()
 
@@ -110,11 +112,13 @@ func main() {
 	go sweeper.Run(ctx)
 
 	srv, err := api.NewServer(api.Config{
-		Repo:     repo,
-		Broker:   broker,
-		Storage:  store,
-		BoMStore: bomStore,
-		Metrics:  reg,
+		Repo:          repo,
+		Broker:        broker,
+		Storage:       store,
+		BoMStore:      bomStore,
+		Metrics:       reg,
+		CORSOrigin:    *corsOrigin,
+		MaxQueueDepth: *maxQueueDepth,
 	})
 	if err != nil {
 		log.Fatalf("init API server: %v", err)

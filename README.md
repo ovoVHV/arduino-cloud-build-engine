@@ -65,10 +65,28 @@
 | **自定义 `BoardOptions`** (`huge_app,FlashMode=qio,FlashSize=4M`) | 强制回退 CLI | 动态物化后多库直走 FastPath **`4.0–7.4 s`** | **全板型选项支持** |
 | **常见语法错误直返**（缺 `;` 等） | 失败后回退 CLI `~15 s` | AVR **`121 ms`** / ESP32-C3 **`285 ms`** / ESP32 **`296 ms`** | **~40× 更快报错反馈** |
 
+- **A8（百人并发编译上传生产加固、单机多池优先级门控与实机 100 人全链路压测）**：
+  - [`internal/worker/gate.go`](./internal/worker/gate.go) & [`cmd/worker-agent/main.go`](./cmd/worker-agent/main.go) — 单机多架构池模式（`-pools avr,esp32_xtensa,esp32_riscv -max-compiles 4`）共享防饥饿优先级编译门控（`PriorityCompileGate`：`avr > esp32_riscv > esp32_xtensa`，等待超过 `15s` 自动防饥饿提权；缓存命中绕过门控 `~5ms` 直返），加上启动与周期性 `tmpfs` 孤儿目录清理（`CleanupStaleWorkDirs`）。
+  - [`internal/api/server.go`](./internal/api/server.go) & [`internal/jobs/`](./internal/jobs/) — 浏览器/WebSerial 上传直连支持（CORS 预检、`X-Flash-Offset: 0x0`、`X-Firmware-Ext`、`GET /v1/boards` 实时队列水位、`queue_position` 排队位次、HTTP `429` 队列背压保护、排队期自适应降频 SSE 轮询与 PostgreSQL `pgxpool MaxConns=32`）。
+  - [`cmd/loadtest/main.go`](./cmd/loadtest/main.go) & [`deploy/scripts/install-single-node-4c4g.sh`](./deploy/scripts/install-single-node-4c4g.sh) — 一键 4C4G `systemd` 生产部署脚本与百人并发端到端（`POST -> SSE -> 下载 -> SHA-256 逐字节校验`）压测工具。
+
+## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
+
+测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。
+
+| 100 人同时不同代码压测场景（0% 缓存） | 成功率 / 唯一固件数 | 总耗时 / 吞吐 | Compile P50 / P95 | 端到端 E2E P50 / P95 / Max | 下载总量 / 峰值内存 |
+| --- | --- | ---: | ---: | ---: | --- |
+| **100 人 AVR 多库**（`Wire+SPI+EEPROM+SoftwareSerial`） | **100/100**（100 唯一） | **`20.98 s`**（`4.77/s`, `286/min`） | **`0.69 s` / `1.06 s`** | **`11.08 s` / `20.11 s` / `20.96 s`** | `1.21 MB` / `≤1.25 GB` |
+| **100 人四板型混合课堂**（50 AVR + 30 C3 + 10 ESP32 + 10 S3，含防饥饿优先级调度） | **100/100**（100 唯一） | **`98.90 s`**（`1.01/s`, `61/min`） | **`2.61 s` / `14.97 s`** | **整体 P50 `31.26 s`**（AVR P50 **`19.86 s`** / P95 **`35.89 s`**） | `37.07 MB` / **`1.20 GB`** |
+| **100 人全 ESP32-C3**（50% 传感器多库 + 50% WebServer 6 大库） | **100/100**（100 唯一） | **`112.33 s`**（`0.89/s`, `53/min`） | **`4.14 s` / `5.68 s`** | **`54.73 s` / `108.29 s` / `112.32 s`** | `75.91 MB` / **`1.20 GB`** |
+
+- 全程 **0 失败、0 SSE 断流、0 OOM、0 `tmpfs` 残留**，4C4G 峰值内存仅占用 **1.20–1.25 GB / 3.89 GB（31%）**。
+
 ## 官方控制面 API 路由
 
 | 方法与路径 | 说明 |
 | --- | --- |
+| `GET /v1/boards` | 查询支持板型、固件后缀、ESP32 WebSerial 烧录偏移（`0x0`）与实时队列水位 |
 | `POST /v1/jobs` | 异步提交编译任务（支持 `Idempotency-Key` 幂等去重与 `no_cache: true` 零缓存构建），返回 `202 Accepted` |
 | `GET /v1/jobs/{id}` | 查询任务状态、重试次数、固件摘要、Flash/RAM 占用与关联 URL |
 | `GET /v1/jobs/{id}/events` | **SSE** 实时事件流，支持 `Last-Event-ID` / `?after_seq=` 断线重放，终态自动结束 |
