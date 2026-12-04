@@ -31,12 +31,13 @@ type Config struct {
 
 // ExecRequest describes a single sandboxed command execution.
 type ExecRequest struct {
-	JobID      string
-	JobDir     string // host tmpfs directory bound to /work inside bwrap
-	Binary     string // path to arduino-cli
-	Args       []string
-	Limits     Limits
-	OnLogLine  func(string)
+	JobID        string
+	JobDir       string   // host tmpfs directory bound to /work inside bwrap
+	Binary       string   // path to arduino-cli or compiler script
+	Args         []string
+	ExtraROBinds []string // optional additional host directories mounted read-only at the same path
+	Limits       Limits
+	OnLogLine    func(string)
 }
 
 // ExecResult captures bounded execution outcome and telemetry.
@@ -98,6 +99,13 @@ func (c Config) BuildCommand(ctx context.Context, req ExecRequest) (cmd *exec.Cm
 		}
 		if _, err := os.Stat("/lib64"); err == nil {
 			bwrapArgs = append(bwrapArgs, "--ro-bind", "/lib64", "/lib64")
+		}
+		for _, extra := range req.ExtraROBinds {
+			if strings.TrimSpace(extra) != "" {
+				if _, err := os.Stat(extra); err == nil {
+					bwrapArgs = append(bwrapArgs, "--ro-bind", extra, extra)
+				}
+			}
 		}
 		if c.UseCCache {
 			ccDir := filepath.Join(c.BaseDir, "ccache")

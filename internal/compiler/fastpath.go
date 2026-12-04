@@ -17,34 +17,55 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
-// FastPathProfile holds an offline-captured, BoM-v3-audited direct compilation recipe
-// for a single board target (bypassing arduino-cli startup and multi-round gcc -E discovery).
+// FastPathProfile holds an offline-captured (or dynamically materialized), BoM-v3-audited
+// direct compilation recipe for a board target.
+//   - SchemaVersion 1: legacy A6.1 fixed-allowlist profile (single .ino, default options)
+//   - SchemaVersion 2: A7 universal profile (C++/C/ASM, bundled & 3rd-party precompiled libs,
+//     multi-file .ino/.cpp/.c, arduino-ctags prototypes, multi-tier PCH, custom BoardOptions)
 type FastPathProfile struct {
-	SchemaVersion       int      `json:"schema_version"`
-	Chip                string   `json:"chip"`
-	BaseFQBN            string   `json:"base_fqbn"`
-	CompilerBin         string   `json:"compiler_bin"`
-	CompileArgs         []string `json:"compile_args"`
-	PCHHeader           string   `json:"pch_header,omitempty"`
-	PCHTriggerHeaders   []string `json:"pch_trigger_headers,omitempty"`
-	LinkerBin           string   `json:"linker_bin"`
-	LinkArgs            []string `json:"link_args"`
-	ObjcopyBin          string   `json:"objcopy_bin,omitempty"`
-	ObjcopyArgs         []string `json:"objcopy_args,omitempty"`
-	BootloaderPath      string   `json:"bootloader_path,omitempty"`
-	BootloaderOffset    int      `json:"bootloader_offset,omitempty"`
-	PartitionsPath      string   `json:"partitions_path,omitempty"`
-	PartitionsOffset    int      `json:"partitions_offset,omitempty"`
-	BootApp0Path        string   `json:"boot_app0_path,omitempty"`
-	BootApp0Offset      int      `json:"boot_app0_offset,omitempty"`
-	AppOffset           int      `json:"app_offset,omitempty"`
-	FlashMaxBytes       int64    `json:"flash_max_bytes,omitempty"`
-	RAMMaxBytes         int64    `json:"ram_max_bytes,omitempty"`
-	AllowedAngleHeaders []string `json:"allowed_angle_headers"`
+	SchemaVersion       int                            `json:"schema_version"`
+	Chip                string                         `json:"chip"`
+	BaseFQBN            string                         `json:"base_fqbn"`
+	FullFQBN            string                         `json:"full_fqbn,omitempty"`
+	CompilerBin         string                         `json:"compiler_bin"`
+	CompileArgs         []string                       `json:"compile_args"`
+	CCompilerBin        string                         `json:"c_compiler_bin,omitempty"`
+	CCompileArgs        []string                       `json:"c_compile_args,omitempty"`
+	SCompilerBin        string                         `json:"s_compiler_bin,omitempty"`
+	SCompileArgs        []string                       `json:"s_compile_args,omitempty"`
+	ARBin               string                         `json:"ar_bin,omitempty"`
+	CTagsBin            string                         `json:"ctags_bin,omitempty"`
+	CorePCHHeader       string                         `json:"core_pch_header,omitempty"`
+	PCHHeader           string                         `json:"pch_header,omitempty"`
+	PCHTriggerHeaders   []string                       `json:"pch_trigger_headers,omitempty"`
+	LinkerBin           string                         `json:"linker_bin"`
+	LinkArgs            []string                       `json:"link_args"`
+	ObjcopyBin          string                         `json:"objcopy_bin,omitempty"`
+	ObjcopyArgs         []string                       `json:"objcopy_args,omitempty"`
+	BootloaderPath      string                         `json:"bootloader_path,omitempty"`
+	BootloaderOffset    int                            `json:"bootloader_offset,omitempty"`
+	PartitionsPath      string                         `json:"partitions_path,omitempty"`
+	PartitionsOffset    int                            `json:"partitions_offset,omitempty"`
+	BootApp0Path        string                         `json:"boot_app0_path,omitempty"`
+	BootApp0Offset      int                            `json:"boot_app0_offset,omitempty"`
+	AppOffset           int                            `json:"app_offset,omitempty"`
+	FlashMode           string                         `json:"flash_mode,omitempty"`
+	FlashFreq           string                         `json:"flash_freq,omitempty"`
+	FlashSize           string                         `json:"flash_size,omitempty"`
+	FlashMaxBytes       int64                          `json:"flash_max_bytes,omitempty"`
+	RAMMaxBytes         int64                          `json:"ram_max_bytes,omitempty"`
+	SystemIncludeDirs   []string                       `json:"system_include_dirs,omitempty"`
+	Defines             []string                       `json:"defines,omitempty"`
+	AllowedAngleHeaders []string                       `json:"allowed_angle_headers,omitempty"`
+	PrecompiledLibs     map[string]PrecompiledLibEntry `json:"precompiled_libs,omitempty"`
 }
 
 func loadFastPathProfile(baseDir, chip string) (*FastPathProfile, error) {
 	profPath := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "profile.json")
+	return loadFastPathProfileFromPath(profPath, chip)
+}
+
+func loadFastPathProfileFromPath(profPath, chip string) (*FastPathProfile, error) {
 	raw, err := os.ReadFile(profPath)
 	if err != nil {
 		return nil, err
@@ -53,7 +74,7 @@ func loadFastPathProfile(baseDir, chip string) (*FastPathProfile, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("parse fastpath profile %s: %w", profPath, err)
 	}
-	if p.SchemaVersion != 1 || p.Chip != chip || p.CompilerBin == "" || p.LinkerBin == "" {
+	if (p.SchemaVersion != 1 && p.SchemaVersion != 2) || p.Chip != chip || p.CompilerBin == "" || p.LinkerBin == "" {
 		return nil, fmt.Errorf("incomplete fastpath profile %s", profPath)
 	}
 	return &p, nil
@@ -115,9 +136,7 @@ func stripCComments(src string) string {
 	return b.String()
 }
 
-// checkFastPathEligibility returns (eligible, useCompositePCH).
-// Any custom board options, extra .c/.cpp translation units, or non-allowlisted #include
-// headers safely return (false, false) so Runner falls back transparently to arduino-cli.
+// checkFastPathEligibility evaluates legacy Schema v1 fast-path eligibility.
 func checkFastPathEligibility(in *boards.NormalizedInput, prof *FastPathProfile) (eligible bool, usePCH bool) {
 	if in == nil || prof == nil || len(in.BoardOptions) > 0 {
 		return false, false
@@ -126,8 +145,6 @@ func checkFastPathEligibility(in *boards.NormalizedInput, prof *FastPathProfile)
 		return false, false
 	}
 
-	// Only single sketch.ino + optional local .h/.hpp headers use fast-path;
-	// multi-.c/.cpp sketches fall back to arduino-cli cleanly.
 	for name := range in.Files {
 		if name == "sketch.ino" {
 			continue
@@ -205,6 +222,24 @@ func expandProfileArgs(args []string, repl map[string]string) []string {
 	return out
 }
 
+func expandLinkArgs(args []string, scalarRepl map[string]string, sliceRepl map[string][]string) []string {
+	out := make([]string, 0, len(args)+16)
+	for _, a := range args {
+		if items, ok := sliceRepl[a]; ok {
+			out = append(out, items...)
+			continue
+		}
+		v := a
+		for k, val := range scalarRepl {
+			if strings.Contains(v, k) {
+				v = strings.ReplaceAll(v, k, val)
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 func prepareSketchCPP(sketchCode string) string {
 	cleaned := stripCComments(sketchCode)
 	hasArduinoH := false
@@ -218,6 +253,69 @@ func prepareSketchCPP(sketchCode string) string {
 		return sketchCode
 	}
 	return "#include <Arduino.h>\n#line 1 \"sketch.ino\"\n" + sketchCode
+}
+
+// isDefinitiveUserCompileError returns true ONLY when compiler diagnostics from a clean
+// v2 fast-path compile phase unambiguously indicate a genuine user C/C++ syntax or type error
+// (never a missing header, missing prototype, PCH issue, or linker error).
+func isDefinitiveUserCompileError(logs string, userFiles map[string]string) bool {
+	if !strings.Contains(logs, "error:") {
+		return false
+	}
+	mentionsUserFile := false
+	for fn := range userFiles {
+		if strings.Contains(logs, fn+":") {
+			mentionsUserFile = true
+			break
+		}
+	}
+	if !mentionsUserFile {
+		return false
+	}
+
+	// Any ambiguous diagnostic that full arduino-cli might resolve -> ALWAYS fall back!
+	fallbackSignals := []string{
+		"No such file or directory",
+		"was not declared in this scope",
+		"default argument given for parameter",
+		"redefinition of default argument",
+		"redefinition of ",
+		"invalid-pch",
+		"precompiled header",
+		"undefined reference",
+		"does not name a type",
+		"collect2:",
+		"ld returned",
+	}
+	for _, sig := range fallbackSignals {
+		if strings.Contains(logs, sig) {
+			return false
+		}
+	}
+
+	// Require at least one unambiguous C/C++ syntax/type error signature.
+	definitiveSignals := []string{
+		"expected '",
+		"expected ",
+		"invalid conversion from",
+		"cannot convert",
+		"stray '",
+		"unterminated ",
+		"too few arguments to function",
+		"too many arguments to function",
+		"lvalue required",
+		"invalid operands of types",
+		"has no member named",
+		"expected primary-expression",
+		"expected unqualified-id",
+		"missing terminating",
+	}
+	for _, sig := range definitiveSignals {
+		if strings.Contains(logs, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseELFMemoryUsage computes flash and static RAM usage directly from the compiled ELF
@@ -263,7 +361,6 @@ func parseELFMemoryUsage(chip, elfPath string, flashMax, ramMax int64) MemoryUsa
 		if sec.Type != elf.SHT_NOBITS {
 			u.FlashBytes += int64(sec.Size)
 		}
-		// DRAM static usage (not flash-mapped and not IRAM instruction regions)
 		if !spec.isFlashMapped(addr) && addr < 0x40000000 {
 			u.RAMBytes += int64(sec.Size)
 		}
@@ -271,15 +368,300 @@ func parseELFMemoryUsage(chip, elfPath string, flashMax, ramMax int64) MemoryUsa
 	return u
 }
 
+func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *ResolvedLibraries, skipPCH bool) string {
+	if skipPCH || prof == nil {
+		return ""
+	}
+	// Check if composite WiFi+HTTP PCH is triggered by any included header or resolved library
+	if prof.PCHHeader != "" {
+		if _, err := os.Stat(prof.PCHHeader + ".gch"); err == nil {
+			triggers := make(map[string]bool, len(prof.PCHTriggerHeaders))
+			for _, h := range prof.PCHTriggerHeaders {
+				triggers[h] = true
+			}
+			triggered := false
+			for _, content := range files {
+				cleaned := stripCComments(content)
+				for _, m := range includeDirectiveRe.FindAllStringSubmatch(cleaned, -1) {
+					if triggers[strings.TrimSpace(m[2])] {
+						triggered = true
+						break
+					}
+				}
+				if triggered {
+					break
+				}
+			}
+			if !triggered && resolved != nil {
+				for _, lib := range resolved.Libs {
+					if lib.DirName == "WiFi" || lib.DirName == "HTTPClient" || lib.DirName == "WebServer" {
+						triggered = true
+						break
+					}
+				}
+			}
+			if triggered {
+				return prof.PCHHeader
+			}
+		}
+	}
+	// Otherwise use base core.h.gch (Arduino.h) if available
+	if prof.CorePCHHeader != "" {
+		if _, err := os.Stat(prof.CorePCHHeader + ".gch"); err == nil {
+			return prof.CorePCHHeader
+		}
+	}
+	return ""
+}
+
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
-// Returns (output, true, nil) on fast-path success, or (nil, false, nil) when the caller
-// should transparently fall back to standard arduino-cli (e.g., ineligible sketch, missing
-// Arduino auto-prototypes, or syntax error needing standard arduino-cli diagnostics).
+// Returns (output, true, err) when handled by fast-path (success, timeout/cancel, or unambiguous
+// fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
+// standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
-	prof, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
+	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
 		return nil, false, nil
 	}
+
+	prof := baseProf
+	var extraROBinds []string
+	seenBind := make(map[string]bool)
+	addROBind := func(dir string) {
+		if dir != "" && !seenBind[dir] {
+			seenBind[dir] = true
+			extraROBinds = append(extraROBinds, dir)
+		}
+	}
+
+	// Custom BoardOptions: use cached dynamic profile if materialized; otherwise fall back to
+	// arduino-cli for Request #1 (Runner will trigger background materialization on success).
+	if len(validated.BoardOptions) > 0 {
+		dynProf, dynBind, ok := r.loadDynamicFastPathProfile(baseProf, validated)
+		if !ok {
+			return nil, false, nil
+		}
+		prof = dynProf
+		addROBind(dynBind)
+	}
+
+	// Dispatch legacy Schema v1 profiles cleanly
+	if prof.SchemaVersion == 1 {
+		return r.tryCompileFastPathV1(ctx, in, validated, prof, jobDir, sketchDir, outDir)
+	}
+
+	// --- Schema v2: A7 Universal Precompiled Fast-Path Engine ---
+	t0 := time.Now()
+
+	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
+	reg, err := DiscoverLibraries(r.cfg.BaseDir, validated.Spec)
+	if err != nil {
+		return nil, false, nil
+	}
+	resolved, err := ResolveSketchLibraries(validated.Files, prof, validated.Spec, reg)
+	if err != nil {
+		return nil, false, nil
+	}
+	if resolved.HasUnconditionalMiss {
+		// An unconditional #include could not be found in core/SDK/installed libs:
+		// fall back to arduino-cli for canonical resolution or diagnostics.
+		return nil, false, nil
+	}
+
+	// 2. Ensure every resolved library has verified precompiled artifacts (0ms on hit; compiles once on miss)
+	depHasher := sha256.New()
+	for _, lib := range resolved.Libs {
+		fmt.Fprintf(depHasher, "%s=%s\n", lib.Key, lib.ContentHash)
+	}
+	depContentHash := hex.EncodeToString(depHasher.Sum(nil))[:16]
+
+	var libObjs []string
+	var precompiledLinkArgs []string
+	for _, lib := range resolved.Libs {
+		art, err := r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, depContentHash)
+		if err != nil {
+			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
+			return nil, false, nil
+		}
+		addROBind(art.ExtraROBind)
+		if art.ArchivePath != "" {
+			libObjs = append(libObjs, art.ArchivePath)
+		}
+		libObjs = append(libObjs, art.ObjFiles...)
+		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
+	}
+
+	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
+	prep, err := PreprocessSketchFiles(ctx, validated.Files, prof.CTagsBin, jobDir)
+	if err != nil {
+		return nil, false, nil
+	}
+	cppHostPath := filepath.Join(sketchDir, "sketch.ino.cpp")
+	if err := os.WriteFile(cppHostPath, []byte(prep.SketchCPPContent), 0o644); err != nil {
+		return nil, false, nil
+	}
+
+	// 4. Build single-sandbox fastpath.sh covering sketch.ino.cpp + extra .cpp/.c + link (+ avr objcopy)
+	workRoot := r.cfg.Sandbox.WorkRoot(jobDir)
+	workSketchDir := filepath.ToSlash(filepath.Join(workRoot, "sketch"))
+	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
+	phaseFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_phase"))
+
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\nset -e\n")
+	fmt.Fprintf(&script, "echo compile > %s\n", shellSingleQuote(phaseFileWork))
+
+	var sketchObjs []string
+
+	// 4a. Compile sketch.ino.cpp
+	sketchObjWork := workOutDir + "/sketch.ino.cpp.o"
+	sketchObjs = append(sketchObjs, sketchObjWork)
+	sketchRepl := map[string]string{
+		"{{SKETCH_DIR}}": workSketchDir,
+		"{{OUT_DIR}}":    workOutDir,
+		"{{SKETCH_CPP}}": workSketchDir + "/sketch.ino.cpp",
+		"{{SRC_FILE}}":   workSketchDir + "/sketch.ino.cpp",
+		"{{SKETCH_OBJ}}": sketchObjWork,
+		"{{OBJ_FILE}}":   sketchObjWork,
+	}
+	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
+	compArgs = append(compArgs, resolved.IncludeFlags...)
+	if pchHdr := selectBestPCH(prof, validated.Files, resolved, prep.HasPreIncludeDefine); pchHdr != "" {
+		compArgs = append([]string{"-include", pchHdr}, compArgs...)
+	}
+	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
+	script.WriteByte('\n')
+
+	// 4b. Compile extra user .cpp files
+	for _, cppName := range prep.ExtraCPPFiles {
+		objWork := workOutDir + "/" + cppName + ".o"
+		sketchObjs = append(sketchObjs, objWork)
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": workSketchDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": workSketchDir + "/" + cppName,
+			"{{SRC_FILE}}":   workSketchDir + "/" + cppName,
+			"{{SKETCH_OBJ}}": objWork,
+			"{{OBJ_FILE}}":   objWork,
+		}
+		args := expandProfileArgs(prof.CompileArgs, repl)
+		args = append(args, resolved.IncludeFlags...)
+		script.WriteString(formatShellCmd(prof.CompilerBin, args))
+		script.WriteByte('\n')
+	}
+
+	// 4c. Compile extra user .c files
+	for _, cName := range prep.ExtraCFiles {
+		if prof.CCompilerBin == "" || len(prof.CCompileArgs) == 0 {
+			return nil, false, nil
+		}
+		objWork := workOutDir + "/" + cName + ".o"
+		sketchObjs = append(sketchObjs, objWork)
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": workSketchDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": workSketchDir + "/" + cName,
+			"{{SRC_FILE}}":   workSketchDir + "/" + cName,
+			"{{SKETCH_OBJ}}": objWork,
+			"{{OBJ_FILE}}":   objWork,
+		}
+		args := expandProfileArgs(prof.CCompileArgs, repl)
+		args = append(args, resolved.IncludeFlags...)
+		script.WriteString(formatShellCmd(prof.CCompilerBin, args))
+		script.WriteByte('\n')
+	}
+
+	// 4d. Link sketch objects + precompiled library objects/archives + core.a + SDK libs
+	fmt.Fprintf(&script, "echo link > %s\n", shellSingleQuote(phaseFileWork))
+	libObjLinkSlice := libObjs
+	if len(libObjs) > 32 {
+		rspHost := filepath.Join(jobDir, "lib_objs.rsp")
+		var rspBuf strings.Builder
+		for _, lo := range libObjs {
+			rspBuf.WriteString(lo)
+			rspBuf.WriteByte('\n')
+		}
+		if err := os.WriteFile(rspHost, []byte(rspBuf.String()), 0o644); err != nil {
+			return nil, false, nil
+		}
+		libObjLinkSlice = []string{"@" + filepath.ToSlash(filepath.Join(workRoot, "lib_objs.rsp"))}
+	}
+	linkScalarRepl := map[string]string{
+		"{{SKETCH_DIR}}": workSketchDir,
+		"{{OUT_DIR}}":    workOutDir,
+		"{{SKETCH_OBJ}}": sketchObjWork,
+		"{{ELF}}":        workOutDir + "/sketch.ino.elf",
+		"{{HEX}}":        workOutDir + "/sketch.ino.hex",
+	}
+	linkSliceRepl := map[string][]string{
+		"{{SKETCH_OBJS}}":           sketchObjs,
+		"{{LIB_OBJS}}":              libObjLinkSlice,
+		"{{PRECOMPILED_LIB_FLAGS}}": precompiledLinkArgs,
+	}
+	linkArgs := expandLinkArgs(prof.LinkArgs, linkScalarRepl, linkSliceRepl)
+	script.WriteString(formatShellCmd(prof.LinkerBin, linkArgs))
+	script.WriteByte('\n')
+
+	// 4e. AVR objcopy -> .hex
+	if validated.Spec.Chip == "avr" && prof.ObjcopyBin != "" {
+		fmt.Fprintf(&script, "echo objcopy > %s\n", shellSingleQuote(phaseFileWork))
+		ocArgs := expandProfileArgs(prof.ObjcopyArgs, linkScalarRepl)
+		script.WriteString(formatShellCmd(prof.ObjcopyBin, ocArgs))
+		script.WriteByte('\n')
+	}
+
+	scriptHostPath := filepath.Join(jobDir, "fastpath.sh")
+	if err := os.WriteFile(scriptHostPath, []byte(script.String()), 0o755); err != nil {
+		return nil, false, nil
+	}
+
+	// 5. Execute inside single bwrap + cgroup v2 sandbox
+	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
+	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
+		JobID:        in.JobID,
+		JobDir:       jobDir,
+		Binary:       "/bin/sh",
+		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "fastpath.sh"))},
+		ExtraROBinds: extraROBinds,
+		Limits:       limits,
+		OnLogLine:    in.OnLogLine,
+	})
+	if execRes.Err != nil {
+		if execRes.TimedOut || ctx.Err() != nil {
+			return &CompileOutput{
+				JobID:         in.JobID,
+				FQBN:          validated.FullFQBN,
+				CompileTime:   time.Since(t0),
+				Logs:          execRes.Logs,
+				LogTotalBytes: execRes.LogTotalBytes,
+				LogTruncated:  execRes.LogTruncated,
+				FastPath:      true,
+			}, true, execRes.Err
+		}
+		// Smart fast-path error reporting: return definitive user syntax/type errors immediately (< 1s)
+		// without burning 15s re-running arduino-cli!
+		phaseRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_phase"))
+		phase := strings.TrimSpace(string(phaseRaw))
+		if phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown &&
+			isDefinitiveUserCompileError(execRes.Logs, validated.Files) {
+			return &CompileOutput{
+				JobID:         in.JobID,
+				FQBN:          validated.FullFQBN,
+				CompileTime:   time.Since(t0),
+				Logs:          execRes.Logs,
+				LogTotalBytes: execRes.LogTotalBytes,
+				LogTruncated:  execRes.LogTruncated,
+				FastPath:      true,
+			}, true, execRes.Err
+		}
+		// Ambiguous compile/link failure -> transparent fallback to full arduino-cli
+		return nil, false, nil
+	}
+
+	return r.packFastPathFirmware(in, validated, prof, outDir, t0, execRes)
+}
+
+func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	eligible, usePCH := checkFastPathEligibility(validated, prof)
 	if !eligible {
 		return nil, false, nil
@@ -310,7 +692,6 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	}
 	linkArgs := expandProfileArgs(prof.LinkArgs, repl)
 
-	// Run compile + link (+ AVR objcopy) inside ONE single bwrap + cgroup v2 sandbox invocation!
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\nset -e\n")
 	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
@@ -339,7 +720,6 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		OnLogLine: in.OnLogLine,
 	})
 	if execRes.Err != nil {
-		// If parent context cancelled or timed out, return error directly without fallback retry.
 		if execRes.TimedOut || ctx.Err() != nil {
 			return &CompileOutput{
 				JobID:         in.JobID,
@@ -351,11 +731,13 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 				FastPath:      true,
 			}, true, execRes.Err
 		}
-		// Compile/link failed (e.g. missing Arduino auto-prototype or syntax error):
-		// transparently fall back to full arduino-cli!
 		return nil, false, nil
 	}
 
+	return r.packFastPathFirmware(in, validated, prof, outDir, t0, execRes)
+}
+
+func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, outDir string, t0 time.Time, execRes sandbox.ExecResult) (*CompileOutput, bool, error) {
 	elfHostPath := filepath.Join(outDir, "sketch.ino.elf")
 	var fwBytes []byte
 	var fwExt string
@@ -368,7 +750,11 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		fwBytes = b
 		fwExt = ".hex"
 	} else {
-		appBin, err := ConvertESP32ELFToAppBin(validated.Spec.Chip, elfHostPath)
+		appBin, err := ConvertESP32ELFToAppBinWithOptions(validated.Spec.Chip, elfHostPath, ESPImageOptions{
+			FlashMode: prof.FlashMode,
+			FlashFreq: prof.FlashFreq,
+			FlashSize: prof.FlashSize,
+		})
 		if err != nil {
 			return nil, false, nil
 		}

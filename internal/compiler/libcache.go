@@ -1,0 +1,1416 @@
+package compiler
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
+)
+
+// LibraryInfo describes a discovered Arduino library (platform-bundled or user/libraries).
+type LibraryInfo struct {
+	Key                 string // "core:<dir>" or "user:<dir>"
+	Scope               string // "core" or "user"
+	DirName             string
+	Name                string
+	RootDir             string
+	IncludeDir          string
+	HasUtilityDir       bool
+	ArchScore           int // 2 = exact arch match, 1 = wildcard "*" or empty
+	DotALinkage         bool
+	PrecompiledFull     bool
+	PrecompiledLibDir   string
+	PrecompiledLibNames []string
+	LDFlags             []string
+	Depends             []string
+	Headers             map[string]bool // top-level header filenames and relative paths under IncludeDir
+	SourceFiles         []string        // sorted .c/.cpp/.cc/.cxx/.S/.s files to compile
+	AllScanFiles        []string        // headers + sources scanned for transitive #include deps
+	ContentHash         string          // fail-closed SHA-256 over all BoM-relevant files
+}
+
+// ResolvedLibraries holds the full transitive set of libraries required by a sketch.
+type ResolvedLibraries struct {
+	Libs                  []*LibraryInfo
+	IncludeFlags          []string
+	UnresolvedIncludes    []string
+	HasUnconditionalMiss  bool
+	HasConditionalUnknown bool
+}
+
+// CompiledLibraryArtifact describes linker inputs for one precompiled or on-demand compiled library.
+type CompiledLibraryArtifact struct {
+	Library             *LibraryInfo
+	ObjFiles            []string
+	ArchivePath         string
+	PrecompiledLinkArgs []string
+	ExtraROBind         string
+	FromCache           bool
+}
+
+// PrecompiledLibEntry records an offline-precompiled bundled library inside profile.json.
+type PrecompiledLibEntry struct {
+	Scope        string   `json:"scope"`
+	DirName      string   `json:"dir_name"`
+	ContentHash  string   `json:"content_hash"`
+	DotALinkage  bool     `json:"dot_a_linkage,omitempty"`
+	ObjFiles     []string `json:"obj_files,omitempty"`
+	ArchivePath  string   `json:"archive_path,omitempty"`
+	Incompatible bool     `json:"incompatible,omitempty"`
+}
+
+type includeRef struct {
+	Delim       string // "<" or `"`
+	Header      string
+	Conditional bool
+}
+
+var (
+	ppDirectiveRe = regexp.MustCompile(`^\s*#\s*([a-zA-Z_]+)\s*(.*)$`)
+	definedExprRe = regexp.MustCompile(`(!)?\s*defined\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\s+([A-Za-z_][A-Za-z0-9_]*))`)
+	identRe       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// extractActiveIncludes parses #include directives from C/C++ source while respecting
+// comments and basic preprocessor conditionals (#ifdef/#ifndef/#if defined/#if 0/#else/#endif)
+// evaluated against initialDefines (board/profile -D macros).
+func extractActiveIncludes(src string, initialDefines map[string]bool) []includeRef {
+	cleaned := stripCComments(src)
+	defines := make(map[string]bool, len(initialDefines)+16)
+	for k, v := range initialDefines {
+		if v {
+			defines[k] = true
+		}
+	}
+
+	type condFrame struct {
+		parentActive bool
+		active       bool
+		branchTaken  bool
+		unknown      bool
+	}
+	var stack []condFrame
+	isActive := func() (bool, bool) {
+		if len(stack) == 0 {
+			return true, false
+		}
+		top := stack[len(stack)-1]
+		if !top.parentActive {
+			return false, false
+		}
+		if top.unknown {
+			return true, true
+		}
+		return top.active, false
+	}
+
+	var refs []includeRef
+	lines := strings.Split(cleaned, "\n")
+	for _, line := range lines {
+		m := ppDirectiveRe.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		dir := m[1]
+		rest := strings.TrimSpace(m[2])
+		parentAct, parentUnk := isActive()
+
+		switch dir {
+		case "define":
+			if parentAct && !parentUnk {
+				fields := strings.Fields(rest)
+				if len(fields) > 0 {
+					name := fields[0]
+					if idx := strings.IndexByte(name, '('); idx > 0 {
+						name = name[:idx]
+					}
+					if identRe.MatchString(name) {
+						defines[name] = true
+					}
+				}
+			}
+		case "undef":
+			if parentAct && !parentUnk {
+				fields := strings.Fields(rest)
+				if len(fields) > 0 && identRe.MatchString(fields[0]) {
+					delete(defines, fields[0])
+				}
+			}
+		case "ifdef":
+			sym := firstToken(rest)
+			if !parentAct {
+				stack = append(stack, condFrame{parentActive: false})
+			} else if parentUnk || sym == "" {
+				stack = append(stack, condFrame{parentActive: true, active: true, unknown: true})
+			} else {
+				v := defines[sym]
+				stack = append(stack, condFrame{parentActive: true, active: v, branchTaken: v})
+			}
+		case "ifndef":
+			sym := firstToken(rest)
+			if !parentAct {
+				stack = append(stack, condFrame{parentActive: false})
+			} else if parentUnk || sym == "" {
+				stack = append(stack, condFrame{parentActive: true, active: true, unknown: true})
+			} else {
+				v := !defines[sym]
+				stack = append(stack, condFrame{parentActive: true, active: v, branchTaken: v})
+			}
+		case "if":
+			if !parentAct {
+				stack = append(stack, condFrame{parentActive: false})
+			} else if parentUnk {
+				stack = append(stack, condFrame{parentActive: true, active: true, unknown: true})
+			} else if val, ok := evalSimplePPExpr(rest, defines); ok {
+				stack = append(stack, condFrame{parentActive: true, active: val, branchTaken: val})
+			} else {
+				stack = append(stack, condFrame{parentActive: true, active: true, unknown: true})
+			}
+		case "elif":
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if !top.parentActive {
+					top.active = false
+				} else if top.unknown {
+					top.active = true
+				} else if top.branchTaken {
+					top.active = false
+				} else if val, ok := evalSimplePPExpr(rest, defines); ok {
+					top.active = val
+					if val {
+						top.branchTaken = true
+					}
+				} else {
+					top.unknown = true
+					top.active = true
+				}
+			}
+		case "else":
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if !top.parentActive {
+					top.active = false
+				} else if top.unknown {
+					top.active = true
+				} else {
+					top.active = !top.branchTaken
+					top.branchTaken = true
+				}
+			}
+		case "endif":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		case "include":
+			if !parentAct {
+				continue
+			}
+			im := includeDirectiveRe.FindStringSubmatch(line)
+			if len(im) == 3 {
+				hdr := strings.TrimSpace(im[2])
+				if hdr != "" {
+					refs = append(refs, includeRef{
+						Delim:       im[1],
+						Header:      hdr,
+						Conditional: parentUnk || len(stack) > 0,
+					})
+				}
+			}
+		}
+	}
+	return refs
+}
+
+func firstToken(s string) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+// evalSimplePPExpr evaluates common Arduino preprocessor expressions such as
+// "0", "1", "defined(ESP32)", "!defined(ARDUINO_ARCH_AVR)", and "||"/"&&" chains.
+func evalSimplePPExpr(expr string, defines map[string]bool) (bool, bool) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return false, false
+	}
+	if expr == "0" {
+		return false, true
+	}
+	if expr == "1" {
+		return true, true
+	}
+	// Split on || first (lowest precedence)
+	if strings.Contains(expr, "||") {
+		parts := strings.Split(expr, "||")
+		anyUnknown := false
+		for _, p := range parts {
+			v, ok := evalSimplePPExpr(p, defines)
+			if !ok {
+				anyUnknown = true
+				continue
+			}
+			if v {
+				return true, true
+			}
+		}
+		if anyUnknown {
+			return false, false
+		}
+		return false, true
+	}
+	// Split on && next
+	if strings.Contains(expr, "&&") {
+		parts := strings.Split(expr, "&&")
+		anyUnknown := false
+		for _, p := range parts {
+			v, ok := evalSimplePPExpr(p, defines)
+			if !ok {
+				anyUnknown = true
+				continue
+			}
+			if !v {
+				return false, true
+			}
+		}
+		if anyUnknown {
+			return false, false
+		}
+		return true, true
+	}
+	// Strip outer balanced parentheses if wrapping whole expression
+	for strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")") && isBalancedOuterParens(expr) {
+		expr = strings.TrimSpace(expr[1 : len(expr)-1])
+	}
+	if m := definedExprRe.FindStringSubmatch(expr); len(m) == 4 && strings.TrimSpace(m[0]) == expr {
+		sym := m[2]
+		if sym == "" {
+			sym = m[3]
+		}
+		v := defines[sym]
+		if m[1] == "!" {
+			v = !v
+		}
+		return v, true
+	}
+	if strings.HasPrefix(expr, "!") {
+		inner := strings.TrimSpace(expr[1:])
+		if identRe.MatchString(inner) {
+			return !defines[inner], true
+		}
+	}
+	if identRe.MatchString(expr) {
+		// Bare macro name in #if FOO: only definitely false if known undefined? No, could be 0 or 1;
+		// treat as unknown unless explicitly present in defines with non-zero truthiness.
+		return false, false
+	}
+	return false, false
+}
+
+func isBalancedOuterParens(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+			if depth == 0 && i < len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+// buildProfileDefines extracts active macro names from profile compile args + profile Defines + target arch.
+func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]bool {
+	defs := map[string]bool{
+		"__cplusplus": true,
+	}
+	if spec.ArchPool == boards.PoolAVR {
+		defs["__AVR__"] = true
+		defs["ARDUINO_ARCH_AVR"] = true
+		defs["__AVR_ATmega328P__"] = true
+	} else {
+		defs["ESP32"] = true
+		defs["ARDUINO_ARCH_ESP32"] = true
+		defs["ESP_PLATFORM"] = true
+		switch spec.Chip {
+		case "esp32":
+			defs["CONFIG_IDF_TARGET_ESP32"] = true
+		case "esp32s3":
+			defs["CONFIG_IDF_TARGET_ESP32S3"] = true
+		case "esp32c3":
+			defs["CONFIG_IDF_TARGET_ESP32C3"] = true
+		}
+	}
+	for _, d := range prof.Defines {
+		addDefineToken(defs, d)
+	}
+	for _, a := range prof.CompileArgs {
+		if strings.HasPrefix(a, "-D") {
+			addDefineToken(defs, a[2:])
+		}
+	}
+	return defs
+}
+
+func addDefineToken(defs map[string]bool, tok string) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return
+	}
+	name := tok
+	val := "1"
+	if eq := strings.IndexByte(tok, '='); eq > 0 {
+		name = tok[:eq]
+		val = strings.TrimSpace(tok[eq+1:])
+	}
+	if !identRe.MatchString(name) {
+		return
+	}
+	if val == "0" {
+		// Still "defined" for #ifdef, wait: #ifdef FOO is true even for -DFOO=0!
+		defs[name] = true
+		return
+	}
+	defs[name] = true
+}
+
+var libSourceExts = map[string]bool{
+	".c":   true,
+	".cpp": true,
+	".cc":  true,
+	".cxx": true,
+	".s":   true,
+}
+
+var libHeaderExts = map[string]bool{
+	".h":   true,
+	".hpp": true,
+	".hh":  true,
+	".hxx": true,
+}
+
+var bomLibHashExts = map[string]bool{
+	".h": true, ".hpp": true, ".hh": true, ".hxx": true,
+	".c": true, ".cpp": true, ".cc": true, ".cxx": true,
+	".s": true, ".inc": true, ".tpp": true, ".inl": true, ".a": true,
+}
+
+// LibraryRegistry holds all compatible platform-bundled and user third-party libraries for a board.
+type LibraryRegistry struct {
+	TargetArch string
+	Chip       string
+	Libs       []*LibraryInfo
+	ByKey      map[string]*LibraryInfo
+	ByName     map[string][]*LibraryInfo
+	ByHeader   map[string][]*LibraryInfo
+}
+
+func targetArchForSpec(spec boards.Spec) string {
+	if spec.ArchPool == boards.PoolAVR {
+		return "avr"
+	}
+	return "esp32"
+}
+
+// DiscoverLibraries scans both platform-bundled libraries and user/libraries according to
+// Arduino Library Specification 1.5.
+func DiscoverLibraries(baseDir string, spec boards.Spec) (*LibraryRegistry, error) {
+	arch := targetArchForSpec(spec)
+	reg := &LibraryRegistry{
+		TargetArch: arch,
+		Chip:       spec.Chip,
+		ByKey:      make(map[string]*LibraryInfo),
+		ByName:     make(map[string][]*LibraryInfo),
+		ByHeader:   make(map[string][]*LibraryInfo),
+	}
+
+	// 1. Platform bundled libraries
+	platParent := filepath.Join(baseDir, spec.PlatSubdir)
+	if entries, err := os.ReadDir(platParent); err == nil {
+		var verDirs []string
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				verDirs = append(verDirs, e.Name())
+			}
+		}
+		sort.Strings(verDirs)
+		if len(verDirs) == 1 {
+			coreLibRoot := filepath.Join(platParent, verDirs[0], "libraries")
+			if err := scanLibraryRoot(coreLibRoot, "core", arch, spec.Chip, reg); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// 2. User / third-party libraries
+	userLibRoot := filepath.Join(baseDir, "user", "libraries")
+	if st, err := os.Stat(userLibRoot); err == nil && st.IsDir() {
+		if err := scanLibraryRoot(userLibRoot, "user", arch, spec.Chip, reg); err != nil {
+			return nil, err
+		}
+	}
+
+	return reg, nil
+}
+
+func scanLibraryRoot(rootDir, scope, targetArch, chip string, reg *LibraryRegistry) error {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read library root %s: %w", rootDir, err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		libDir := filepath.Join(rootDir, e.Name())
+		info, ok := inspectSingleLibrary(libDir, e.Name(), scope, targetArch, chip)
+		if !ok {
+			continue
+		}
+		reg.Libs = append(reg.Libs, info)
+		reg.ByKey[info.Key] = info
+		lowName := strings.ToLower(info.Name)
+		reg.ByName[lowName] = append(reg.ByName[lowName], info)
+		lowDir := strings.ToLower(info.DirName)
+		if lowDir != lowName {
+			reg.ByName[lowDir] = append(reg.ByName[lowDir], info)
+		}
+		for hdr := range info.Headers {
+			reg.ByHeader[hdr] = append(reg.ByHeader[hdr], info)
+		}
+	}
+	return nil
+}
+
+func inspectSingleLibrary(libDir, dirName, scope, targetArch, chip string) (*LibraryInfo, bool) {
+	props := parseLibProperties(filepath.Join(libDir, "library.properties"))
+	archScore := matchLibArch(props["architectures"], targetArch)
+	if archScore == 0 {
+		return nil, false
+	}
+
+	name := strings.TrimSpace(props["name"])
+	if name == "" {
+		name = dirName
+	}
+
+	srcSub := filepath.Join(libDir, "src")
+	isV15 := false
+	incDir := libDir
+	if st, err := os.Stat(srcSub); err == nil && st.IsDir() {
+		isV15 = true
+		incDir = srcSub
+	}
+	hasUtil := false
+	if st, err := os.Stat(filepath.Join(incDir, "utility")); err == nil && st.IsDir() {
+		hasUtil = true
+	}
+
+	info := &LibraryInfo{
+		Key:           scope + ":" + dirName,
+		Scope:         scope,
+		DirName:       dirName,
+		Name:          name,
+		RootDir:       libDir,
+		IncludeDir:    incDir,
+		HasUtilityDir: hasUtil,
+		ArchScore:     archScore,
+		DotALinkage:   strings.EqualFold(strings.TrimSpace(props["dot_a_linkage"]), "true"),
+		Headers:       make(map[string]bool),
+	}
+
+	if depsRaw := strings.TrimSpace(props["depends"]); depsRaw != "" {
+		for _, dep := range strings.Split(depsRaw, ",") {
+			dep = strings.TrimSpace(dep)
+			if idx := strings.IndexByte(dep, '('); idx > 0 {
+				dep = strings.TrimSpace(dep[:idx])
+			}
+			if dep != "" {
+				info.Depends = append(info.Depends, dep)
+			}
+		}
+	}
+
+	// Check vendor precompiled=full / precompiled=true archives under IncludeDir/<chip>/
+	preVal := strings.ToLower(strings.TrimSpace(props["precompiled"]))
+	if preVal == "full" || preVal == "true" {
+		archArchiveDir := filepath.Join(incDir, chip)
+		if st, err := os.Stat(archArchiveDir); err == nil && st.IsDir() {
+			if aEntries, err := os.ReadDir(archArchiveDir); err == nil {
+				for _, ae := range aEntries {
+					if !ae.IsDir() && strings.HasPrefix(ae.Name(), "lib") && strings.HasSuffix(ae.Name(), ".a") {
+						libStem := strings.TrimSuffix(strings.TrimPrefix(ae.Name(), "lib"), ".a")
+						if libStem != "" {
+							info.PrecompiledLibNames = append(info.PrecompiledLibNames, libStem)
+						}
+					}
+				}
+				sort.Strings(info.PrecompiledLibNames)
+			}
+			if len(info.PrecompiledLibNames) > 0 {
+				info.PrecompiledLibDir = archArchiveDir
+				if preVal == "full" {
+					info.PrecompiledFull = true
+				}
+			}
+		}
+	}
+	if ldRaw := strings.TrimSpace(props["ldflags"]); ldRaw != "" {
+		for _, tok := range strings.Fields(ldRaw) {
+			// Accept only safe linker flags like -lFoo, -lm, -Wl,...
+			if strings.HasPrefix(tok, "-l") || strings.HasPrefix(tok, "-L") || strings.HasPrefix(tok, "-Wl,") {
+				info.LDFlags = append(info.LDFlags, tok)
+			}
+		}
+	}
+
+	// Walk IncludeDir for headers and source files
+	_ = filepath.WalkDir(incDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path == incDir {
+				return nil
+			}
+			base := d.Name()
+			if strings.HasPrefix(base, ".") || base == "examples" || base == "extras" || base == "src_cpp_backup" {
+				return filepath.SkipDir
+			}
+			if !isV15 {
+				// Arduino 1.0 layout only compiles root and utility/
+				rel, _ := filepath.Rel(incDir, path)
+				slashRel := filepath.ToSlash(rel)
+				if slashRel != "utility" && !strings.HasPrefix(slashRel, "utility/") {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(incDir, path)
+		if err != nil {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		name := d.Name()
+		if strings.HasSuffix(name, ".orig") || strings.Contains(name, ".bak") {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if libHeaderExts[ext] {
+			info.Headers[slashRel] = true
+			if !strings.Contains(slashRel, "/") {
+				info.Headers[name] = true
+			}
+			info.AllScanFiles = append(info.AllScanFiles, path)
+		} else if libSourceExts[ext] {
+			if !info.PrecompiledFull {
+				info.SourceFiles = append(info.SourceFiles, path)
+			}
+			info.AllScanFiles = append(info.AllScanFiles, path)
+		}
+		return nil
+	})
+
+	// Also honor explicit includes= from library.properties
+	if incProp := strings.TrimSpace(props["includes"]); incProp != "" {
+		for _, h := range strings.Split(incProp, ",") {
+			h = strings.TrimSpace(h)
+			if h != "" {
+				info.Headers[h] = true
+			}
+		}
+	}
+
+	sort.Strings(info.SourceFiles)
+	sort.Strings(info.AllScanFiles)
+	if len(info.Headers) == 0 && len(info.SourceFiles) == 0 && !info.PrecompiledFull {
+		return nil, false
+	}
+	return info, true
+}
+
+func parseLibProperties(path string) map[string]string {
+	out := make(map[string]string)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			k := strings.TrimSpace(line[:idx])
+			v := strings.TrimSpace(line[idx+1:])
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func matchLibArch(archProp, targetArch string) int {
+	archProp = strings.TrimSpace(archProp)
+	if archProp == "" {
+		return 1
+	}
+	best := 0
+	for _, part := range strings.Split(archProp, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == targetArch {
+			return 2
+		}
+		if p == "*" {
+			best = 1
+		}
+	}
+	return best
+}
+
+// ComputeLibraryContentHash computes a strict fail-closed SHA-256 over all BoM-relevant files
+// in lib.RootDir (matching internal/bom exclusion policy: .*, examples, src_cpp_backup).
+func ComputeLibraryContentHash(lib *LibraryInfo) (string, error) {
+	if lib.ContentHash != "" {
+		return lib.ContentHash, nil
+	}
+	type fileRec struct {
+		rel  string
+		path string
+	}
+	var recs []fileRec
+	err := filepath.WalkDir(lib.RootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path == lib.RootDir {
+				return nil
+			}
+			base := d.Name()
+			if base == "examples" || base == "src_cpp_backup" || strings.HasPrefix(base, ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasSuffix(name, ".orig") || strings.Contains(name, ".bak") {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if name != "library.properties" && !bomLibHashExts[ext] {
+			return nil
+		}
+		rel, err := filepath.Rel(lib.RootDir, path)
+		if err != nil {
+			return err
+		}
+		recs = append(recs, fileRec{rel: filepath.ToSlash(rel), path: path})
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("walk library %s for hash: %w", lib.DirName, err)
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].rel < recs[j].rel })
+
+	h := sha256.New()
+	for _, r := range recs {
+		f, err := os.Open(r.path)
+		if err != nil {
+			return "", fmt.Errorf("open library file %s: %w", r.path, err)
+		}
+		fh := sha256.New()
+		n, copyErr := io.Copy(fh, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return "", fmt.Errorf("hash library file %s: %w", r.path, copyErr)
+		}
+		fmt.Fprintf(h, "%s:%d:%s\n", r.rel, n, hex.EncodeToString(fh.Sum(nil)))
+	}
+	lib.ContentHash = hex.EncodeToString(h.Sum(nil))
+	return lib.ContentHash, nil
+}
+
+// pickBestLibrary selects the highest-priority library providing hdr following Arduino CLI rules:
+// 1. Exact stem match with library folder/name
+// 2. Exact architecture match over wildcard "*"
+// 3. User library ("user") over platform bundled ("core")
+// 4. Deterministic lexicographic DirName tie-breaker.
+func (reg *LibraryRegistry) pickBestLibrary(hdr string) *LibraryInfo {
+	cands := reg.ByHeader[hdr]
+	if len(cands) == 0 {
+		return nil
+	}
+	if len(cands) == 1 {
+		return cands[0]
+	}
+	stem := strings.TrimSuffix(filepath.Base(hdr), filepath.Ext(hdr))
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if compareLibCandidate(c, best, stem) > 0 {
+			best = c
+		}
+	}
+	return best
+}
+
+func compareLibCandidate(a, b *LibraryInfo, headerStem string) int {
+	aExact := strings.EqualFold(a.DirName, headerStem) || strings.EqualFold(a.Name, headerStem)
+	bExact := strings.EqualFold(b.DirName, headerStem) || strings.EqualFold(b.Name, headerStem)
+	if aExact != bExact {
+		if aExact {
+			return 1
+		}
+		return -1
+	}
+	if a.ArchScore != b.ArchScore {
+		if a.ArchScore > b.ArchScore {
+			return 1
+		}
+		return -1
+	}
+	if a.Scope != b.Scope {
+		if a.Scope == "user" {
+			return 1
+		}
+		return -1
+	}
+	if a.DirName < b.DirName {
+		return 1
+	}
+	return -1
+}
+
+// isSystemHeader checks whether hdr exists in any of the profile's core/SDK/toolchain include dirs
+// or falls under well-known system header prefixes.
+func isSystemHeader(hdr string, sysIncludeDirs []string) bool {
+	if hdr == "" || strings.Contains(hdr, "..") {
+		return false
+	}
+	for _, dir := range sysIncludeDirs {
+		if dir == "" {
+			continue
+		}
+		p := filepath.Join(dir, filepath.FromSlash(hdr))
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveSketchLibraries transitively resolves all Arduino libraries required by sketch files.
+func ResolveSketchLibraries(
+	files map[string]string,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	reg *LibraryRegistry,
+) (*ResolvedLibraries, error) {
+	defines := buildProfileDefines(prof, spec)
+	sysDirs := prof.SystemIncludeDirs
+
+	// Deterministic file iteration order
+	fnames := make([]string, 0, len(files))
+	for k := range files {
+		fnames = append(fnames, k)
+	}
+	sort.Strings(fnames)
+
+	res := &ResolvedLibraries{}
+	seenLib := make(map[string]bool)
+	seenUnresolved := make(map[string]bool)
+
+	var visitLib func(lib *LibraryInfo)
+	var resolveRef func(ref includeRef, localFiles map[string]bool, ownerLib *LibraryInfo)
+
+	visitLib = func(lib *LibraryInfo) {
+		if lib == nil || seenLib[lib.Key] {
+			return
+		}
+		seenLib[lib.Key] = true
+		res.Libs = append(res.Libs, lib)
+
+		// Depth-first traversal matching arduino-cli's exact include/library link order!
+		for _, depName := range lib.Depends {
+			cands := reg.ByName[strings.ToLower(depName)]
+			if len(cands) > 0 {
+				best := cands[0]
+				for _, c := range cands[1:] {
+					if compareLibCandidate(c, best, depName) > 0 {
+						best = c
+					}
+				}
+				visitLib(best)
+			}
+		}
+
+		for _, p := range lib.AllScanFiles {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			fileDir := filepath.Dir(p)
+			refs := extractActiveIncludes(string(raw), defines)
+			for _, ref := range refs {
+				if ref.Delim == `"` {
+					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(ref.Header))); err == nil {
+						continue
+					}
+				}
+				resolveRef(ref, nil, lib)
+			}
+		}
+	}
+
+	resolveRef = func(ref includeRef, localFiles map[string]bool, ownerLib *LibraryInfo) {
+		hdr := filepath.ToSlash(strings.TrimSpace(ref.Header))
+		if hdr == "" {
+			return
+		}
+		// Local file in sketch or owning library
+		if ref.Delim == `"` {
+			if localFiles != nil && localFiles[hdr] {
+				return
+			}
+			if ownerLib != nil {
+				if ownerLib.Headers[hdr] {
+					return
+				}
+				if _, err := os.Stat(filepath.Join(ownerLib.IncludeDir, filepath.FromSlash(hdr))); err == nil {
+					return
+				}
+				if ownerLib.HasUtilityDir {
+					if _, err := os.Stat(filepath.Join(ownerLib.IncludeDir, "utility", filepath.FromSlash(hdr))); err == nil {
+						return
+					}
+				}
+			}
+		}
+		// Core / Variant / SDK / C/C++ stdlib header
+		if isSystemHeader(hdr, sysDirs) {
+			return
+		}
+		// Check owning library headers even for <...>
+		if ownerLib != nil && ownerLib.Headers[hdr] {
+			return
+		}
+		// Match installed Arduino library (user or platform bundled)
+		if lib := reg.pickBestLibrary(hdr); lib != nil {
+			visitLib(lib)
+			return
+		}
+		// Check well-known SDK/C++ headers as fallback when SystemIncludeDirs is empty (v1 profile)
+		for _, pfx := range safeSDKHeaderPrefixes {
+			if strings.HasPrefix(hdr, pfx) {
+				return
+			}
+		}
+		// Only record unresolved headers from user sketch files (libraries often have optional #ifdef includes)
+		if ownerLib == nil {
+			if !seenUnresolved[hdr] {
+				seenUnresolved[hdr] = true
+				res.UnresolvedIncludes = append(res.UnresolvedIncludes, hdr)
+			}
+			if ref.Conditional {
+				res.HasConditionalUnknown = true
+			} else {
+				res.HasUnconditionalMiss = true
+			}
+		}
+	}
+
+	sketchLocalSet := make(map[string]bool, len(files))
+	for k := range files {
+		sketchLocalSet[k] = true
+	}
+
+	// Scan all user sketch files in deterministic order (sketch.ino first, then remaining sorted)
+	if content, ok := files["sketch.ino"]; ok {
+		for _, ref := range extractActiveIncludes(content, defines) {
+			resolveRef(ref, sketchLocalSet, nil)
+		}
+	}
+	for _, fn := range fnames {
+		if fn == "sketch.ino" {
+			continue
+		}
+		for _, ref := range extractActiveIncludes(files[fn], defines) {
+			resolveRef(ref, sketchLocalSet, nil)
+		}
+	}
+
+	// Compute fail-closed content SHA-256 for every resolved library & deduplicate -I flags
+	seenInc := make(map[string]bool, len(res.Libs))
+	for _, lib := range res.Libs {
+		if _, err := ComputeLibraryContentHash(lib); err != nil {
+			return nil, err
+		}
+		if !seenInc[lib.IncludeDir] {
+			seenInc[lib.IncludeDir] = true
+			res.IncludeFlags = append(res.IncludeFlags, "-I"+lib.IncludeDir)
+		}
+	}
+	return res, nil
+}
+
+// Singleflight group to deduplicate concurrent on-demand library compilations.
+type libFlightCall struct {
+	wg  sync.WaitGroup
+	art *CompiledLibraryArtifact
+	err error
+}
+
+var (
+	libFlightMu    sync.Mutex
+	libFlightCalls = make(map[string]*libFlightCall)
+)
+
+// resolveRuntimeCacheRoot chooses a writable persistent root for on-demand compiled libraries
+// and dynamic FQBN profiles. Prefers BaseDir/precompiled-cores/fastpath-runtime (already
+// mounted read-only inside bwrap); falls back to TmpBase/.fastpath-runtime if BaseDir is RO.
+func (r *Runner) resolveRuntimeCacheRoot() (root string, needsExtraROBind bool) {
+	preferred := filepath.Join(r.cfg.BaseDir, "precompiled-cores", "fastpath-runtime")
+	if ensureWritableDir(preferred) {
+		return preferred, false
+	}
+	fallback := filepath.Join(r.cfg.TmpBase, ".fastpath-runtime")
+	_ = os.MkdirAll(fallback, 0o755)
+	return fallback, true
+}
+
+func ensureWritableDir(dir string) bool {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false
+	}
+	probe := filepath.Join(dir, ".acbe_write_probe")
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	_ = os.Remove(probe)
+	return true
+}
+
+func profileCompileSignature(prof *FastPathProfile) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "v%d|%s|%s|%s|%s|%s\n",
+		prof.SchemaVersion, prof.Chip, prof.BaseFQBN,
+		prof.CompilerBin, prof.CCompilerBin, prof.SCompilerBin)
+	for _, a := range prof.CompileArgs {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	for _, a := range prof.CCompileArgs {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+type runtimeLibMeta struct {
+	ContentHash string   `json:"content_hash"`
+	DotALinkage bool     `json:"dot_a_linkage,omitempty"`
+	ObjFiles    []string `json:"obj_files,omitempty"`
+	ArchivePath string   `json:"archive_path,omitempty"`
+}
+
+// EnsureLibraryCompiled returns precompiled linker artifacts for lib.
+// Resolution order:
+//  1. Header-only library -> no linker artifacts needed (0 ms).
+//  2. Vendor precompiled=full library -> direct -L<dir> -l<name> + ldflags (0 ms).
+//  3. Offline pre-warmed bundled library in profile.json whose ContentHash matches disk (0 ms).
+//  4. Content-addressed runtime cache under fastpath-runtime/libs/<key>/ (0 ms).
+//  5. On-demand sandboxed singleflight compilation into fastpath-runtime/libs/<key>/ (compiled ONCE, cached forever until source changes!).
+func (r *Runner) EnsureLibraryCompiled(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	lib *LibraryInfo,
+	allIncludeFlags []string,
+	depContentHash string,
+) (*CompiledLibraryArtifact, error) {
+	// 1. Vendor precompiled=full
+	if lib.PrecompiledFull {
+		var args []string
+		args = append(args, "-L"+lib.PrecompiledLibDir)
+		for _, ln := range lib.PrecompiledLibNames {
+			args = append(args, "-l"+ln)
+		}
+		args = append(args, lib.LDFlags...)
+		return &CompiledLibraryArtifact{
+			Library:             lib,
+			PrecompiledLinkArgs: args,
+			FromCache:           true,
+		}, nil
+	}
+
+	// 2. Header-only library
+	if len(lib.SourceFiles) == 0 {
+		return &CompiledLibraryArtifact{
+			Library:             lib,
+			PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+			FromCache:           true,
+		}, nil
+	}
+
+	// 3. Offline pre-warmed bundled library in profile.json (strict ContentHash verification!)
+	if prof.PrecompiledLibs != nil {
+		if pre, ok := prof.PrecompiledLibs[lib.Key]; ok && !pre.Incompatible && pre.ContentHash == lib.ContentHash {
+			if pre.DotALinkage && pre.ArchivePath != "" {
+				if st, err := os.Stat(pre.ArchivePath); err == nil && st.Size() > 0 {
+					return &CompiledLibraryArtifact{
+						Library:             lib,
+						ArchivePath:         pre.ArchivePath,
+						PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+						FromCache:           true,
+					}, nil
+				}
+			} else if len(pre.ObjFiles) > 0 {
+				allExist := true
+				for _, of := range pre.ObjFiles {
+					if st, err := os.Stat(of); err != nil || st.Size() == 0 {
+						allExist = false
+						break
+					}
+				}
+				if allExist {
+					return &CompiledLibraryArtifact{
+						Library:             lib,
+						ObjFiles:            append([]string(nil), pre.ObjFiles...),
+						PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+						FromCache:           true,
+					}, nil
+				}
+			}
+		}
+	}
+
+	// 4. Content-addressed runtime cache (keyed by profile compile flags + lib content hash + dep header hash)
+	cacheRoot, needsExtraBind := r.resolveRuntimeCacheRoot()
+	keyHash := sha256.Sum256([]byte(profileCompileSignature(prof) + "|" + lib.Key + "|" + lib.ContentHash + "|" + depContentHash))
+	safeName := sanitizeCacheToken(lib.DirName)
+	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
+	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
+	extraBind := ""
+	if needsExtraBind {
+		extraBind = cacheRoot
+	}
+
+	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
+		return art, nil
+	}
+
+	// 5. On-demand singleflight compilation inside sandbox
+	libFlightMu.Lock()
+	if call, exists := libFlightCalls[cacheKey]; exists {
+		libFlightMu.Unlock()
+		call.wg.Wait()
+		return call.art, call.err
+	}
+	call := &libFlightCall{}
+	call.wg.Add(1)
+	libFlightCalls[cacheKey] = call
+	libFlightMu.Unlock()
+
+	defer func() {
+		call.wg.Done()
+		libFlightMu.Lock()
+		delete(libFlightCalls, cacheKey)
+		libFlightMu.Unlock()
+	}()
+
+	// Re-check disk inside singleflight
+	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
+		call.art = art
+		return art, nil
+	}
+
+	art, err := r.compileLibraryToCache(ctx, prof, spec, lib, allIncludeFlags, cacheRoot, finalDir, extraBind)
+	call.art = art
+	call.err = err
+	return art, err
+}
+
+func loadRuntimeLibArtifact(dir string, lib *LibraryInfo, extraBind string) (*CompiledLibraryArtifact, bool) {
+	metaPath := filepath.Join(dir, "meta.json")
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil, false
+	}
+	var meta runtimeLibMeta
+	if err := json.Unmarshal(raw, &meta); err != nil || meta.ContentHash != lib.ContentHash {
+		return nil, false
+	}
+	if meta.DotALinkage {
+		if meta.ArchivePath == "" {
+			return nil, false
+		}
+		if st, err := os.Stat(meta.ArchivePath); err != nil || st.Size() == 0 {
+			return nil, false
+		}
+		return &CompiledLibraryArtifact{
+			Library:             lib,
+			ArchivePath:         meta.ArchivePath,
+			PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+			ExtraROBind:         extraBind,
+			FromCache:           true,
+		}, true
+	}
+	if len(meta.ObjFiles) == 0 {
+		return nil, false
+	}
+	for _, of := range meta.ObjFiles {
+		if st, err := os.Stat(of); err != nil || st.Size() == 0 {
+			return nil, false
+		}
+	}
+	return &CompiledLibraryArtifact{
+		Library:             lib,
+		ObjFiles:            meta.ObjFiles,
+		PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+		ExtraROBind:         extraBind,
+		FromCache:           true,
+	}, true
+}
+
+func (r *Runner) compileLibraryToCache(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	lib *LibraryInfo,
+	allIncludeFlags []string,
+	cacheRoot, finalDir, extraBind string,
+) (*CompiledLibraryArtifact, error) {
+	libsParent := filepath.Join(cacheRoot, "libs")
+	if err := os.MkdirAll(libsParent, 0o755); err != nil {
+		return nil, fmt.Errorf("create runtime libs dir: %w", err)
+	}
+
+	// Ephemeral sandbox work directory inside TmpBase
+	randID := randomHex(6)
+	workJobID := fmt.Sprintf("libbuild-%s-%s", sanitizeCacheToken(lib.DirName), randID)
+	if len(workJobID) > 60 {
+		workJobID = workJobID[:60]
+	}
+	absTmpBase, err := filepath.Abs(filepath.Clean(r.cfg.TmpBase))
+	if err != nil {
+		return nil, err
+	}
+	_ = os.MkdirAll(absTmpBase, 0o755)
+	workJobDir := filepath.Join(absTmpBase, workJobID)
+	if err := os.Mkdir(workJobDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create lib build work dir: %w", err)
+	}
+	defer os.RemoveAll(workJobDir)
+
+	outDir := filepath.Join(workJobDir, "out")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	workRoot := r.cfg.Sandbox.WorkRoot(workJobDir)
+	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
+
+	// Build include flags for this library (own IncludeDir + utility/ + all resolved library include dirs)
+	var incFlags []string
+	seenInc := make(map[string]bool)
+	addInc := func(flag string) {
+		if !seenInc[flag] {
+			seenInc[flag] = true
+			incFlags = append(incFlags, flag)
+		}
+	}
+	addInc("-I" + lib.IncludeDir)
+	if lib.HasUtilityDir {
+		addInc("-I" + filepath.Join(lib.IncludeDir, "utility"))
+	}
+	for _, f := range allIncludeFlags {
+		addInc(f)
+	}
+
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\nset -e\n")
+	var relObjNames []string
+	var workObjPaths []string
+
+	for idx, srcPath := range lib.SourceFiles {
+		ext := strings.ToLower(filepath.Ext(srcPath))
+		objName := fmt.Sprintf("%03d_%s.o", idx, sanitizeCacheToken(filepath.Base(srcPath)))
+		relObjNames = append(relObjNames, objName)
+		workObjPath := workOutDir + "/" + objName
+		workObjPaths = append(workObjPaths, workObjPath)
+
+		var bin string
+		var templateArgs []string
+		switch ext {
+		case ".c":
+			bin = prof.CCompilerBin
+			templateArgs = prof.CCompileArgs
+		case ".s":
+			bin = prof.SCompilerBin
+			templateArgs = prof.SCompileArgs
+		default:
+			bin = prof.CompilerBin
+			templateArgs = prof.CompileArgs
+		}
+		if bin == "" || len(templateArgs) == 0 {
+			return nil, fmt.Errorf("profile missing compiler recipe for extension %s", ext)
+		}
+
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": lib.IncludeDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": srcPath,
+			"{{SRC_FILE}}":   srcPath,
+			"{{SKETCH_OBJ}}": workObjPath,
+			"{{OBJ_FILE}}":   workObjPath,
+		}
+		args := expandProfileArgs(templateArgs, repl)
+		// Strip -I{{SKETCH_DIR}} duplicate and append library include flags cleanly
+		cleanedArgs := make([]string, 0, len(args)+len(incFlags))
+		for _, a := range args {
+			if a == "-I"+lib.IncludeDir {
+				continue
+			}
+			cleanedArgs = append(cleanedArgs, a)
+		}
+		cleanedArgs = append(incFlags, cleanedArgs...)
+		script.WriteString(formatShellCmd(bin, cleanedArgs))
+		script.WriteByte('\n')
+	}
+
+	archiveName := ""
+	if lib.DotALinkage && prof.ARBin != "" {
+		archiveName = "lib" + sanitizeCacheToken(lib.DirName) + ".a"
+		arArgs := append([]string{"rcs", workOutDir + "/" + archiveName}, workObjPaths...)
+		script.WriteString(formatShellCmd(prof.ARBin, arArgs))
+		script.WriteByte('\n')
+	}
+
+	scriptPath := filepath.Join(workJobDir, "buildlib.sh")
+	if err := os.WriteFile(scriptPath, []byte(script.String()), 0o755); err != nil {
+		return nil, err
+	}
+
+	limits := resolveLimits(spec, sandbox.Limits{}, r.cfg.MaxLogBytes)
+	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
+		JobID:  workJobID,
+		JobDir: workJobDir,
+		Binary: "/bin/sh",
+		Args:   []string{filepath.ToSlash(filepath.Join(workRoot, "buildlib.sh"))},
+		Limits: limits,
+	})
+	if execRes.Err != nil {
+		return nil, fmt.Errorf("on-demand precompile library %s failed: %w\n%s", lib.Name, execRes.Err, execRes.Logs)
+	}
+
+	// Atomically copy compiled artifacts from tmpfs workJobDir into persistent finalDir
+	stageDir := filepath.Join(libsParent, ".stage_"+filepath.Base(finalDir)+"_"+randID)
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	meta := runtimeLibMeta{
+		ContentHash: lib.ContentHash,
+		DotALinkage: lib.DotALinkage && archiveName != "",
+	}
+	if meta.DotALinkage {
+		if err := copyFileExact(filepath.Join(outDir, archiveName), filepath.Join(stageDir, archiveName)); err != nil {
+			return nil, err
+		}
+		meta.ArchivePath = filepath.Join(finalDir, archiveName)
+	} else {
+		for _, objName := range relObjNames {
+			if err := copyFileExact(filepath.Join(outDir, objName), filepath.Join(stageDir, objName)); err != nil {
+				return nil, err
+			}
+			meta.ObjFiles = append(meta.ObjFiles, filepath.Join(finalDir, objName))
+		}
+	}
+	metaBytes, err := json.MarshalIndent(&meta, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "meta.json"), metaBytes, 0o644); err != nil {
+		return nil, err
+	}
+
+	if err := os.Rename(stageDir, finalDir); err != nil {
+		// Another worker/process may have raced to populate the identical content-addressed cache key.
+		if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
+			return art, nil
+		}
+		return nil, fmt.Errorf("persist compiled library %s: %w", lib.Name, err)
+	}
+
+	return &CompiledLibraryArtifact{
+		Library:             lib,
+		ObjFiles:            meta.ObjFiles,
+		ArchivePath:         meta.ArchivePath,
+		PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+		ExtraROBind:         extraBind,
+		FromCache:           false,
+	}, nil
+}
+
+func copyFileExact(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+var unsafeCacheTokenRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sanitizeCacheToken(s string) string {
+	c := unsafeCacheTokenRe.ReplaceAllString(s, "_")
+	c = strings.Trim(c, "._-")
+	if c == "" {
+		return "lib"
+	}
+	if len(c) > 32 {
+		c = c[:32]
+	}
+	return c
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

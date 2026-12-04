@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -63,7 +64,8 @@ type CompileOutput struct {
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
-	cfg RunnerConfig
+	cfg  RunnerConfig
+	bgWG sync.WaitGroup
 }
 
 var safeJobIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -235,6 +237,8 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 		// Clean fast-path scratch artifacts before running standard arduino-cli
 		_ = os.Remove(filepath.Join(sketchDir, "sketch.ino.cpp"))
 		_ = os.Remove(filepath.Join(jobDir, "fastpath.sh"))
+		_ = os.Remove(filepath.Join(jobDir, ".fp_phase"))
+		_ = os.Remove(filepath.Join(jobDir, "lib_objs.rsp"))
 		if entries, err := os.ReadDir(outDir); err == nil {
 			for _, e := range entries {
 				_ = os.RemoveAll(filepath.Join(outDir, e.Name()))
@@ -301,6 +305,12 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	out.FirmwareBytes = fwBytes
 	out.FirmwareSize = int64(len(fwBytes))
 	out.SHA256 = hex.EncodeToString(sum[:])
+
+	// Warm up a cached dynamic FastPathProfile asynchronously on first-ever custom BoardOptions
+	// compile so all subsequent requests with these BoardOptions execute on Fast-Path.
+	if r.cfg.EnableFastPath && len(validated.BoardOptions) > 0 {
+		r.TriggerDynamicProfileWarmup(validated)
+	}
 	return out, nil
 }
 

@@ -7,7 +7,64 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 )
+
+// ESPImageOptions configures SPI flash header fields matching `esptool elf2image`.
+type ESPImageOptions struct {
+	FlashMode string // "qio", "qout", "dio" (default), "dout"
+	FlashFreq string // "80m" (default), "40m", "26m", "20m"
+	FlashSize string // "1MB", "2MB", "4MB" (default), "8MB", "16MB", "32MB"
+}
+
+func encodeESPFlashMode(mode string) (byte, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "dio":
+		return 0x02, nil
+	case "qio":
+		return 0x00, nil
+	case "qout":
+		return 0x01, nil
+	case "dout":
+		return 0x03, nil
+	default:
+		return 0, fmt.Errorf("espimage: unsupported flash_mode %q", mode)
+	}
+}
+
+func encodeESPFlashFreq(freq string) (byte, error) {
+	switch strings.ToLower(strings.TrimSpace(freq)) {
+	case "", "80m", "80":
+		return 0x0F, nil
+	case "40m", "40":
+		return 0x00, nil
+	case "26m", "26":
+		return 0x01, nil
+	case "20m", "20":
+		return 0x02, nil
+	default:
+		return 0, fmt.Errorf("espimage: unsupported flash_freq %q", freq)
+	}
+}
+
+func encodeESPFlashSize(sz string) (byte, error) {
+	switch strings.ToUpper(strings.TrimSpace(sz)) {
+	case "1MB", "1M":
+		return 0x00, nil
+	case "2MB", "2M":
+		return 0x10, nil
+	case "", "4MB", "4M":
+		return 0x20, nil
+	case "8MB", "8M":
+		return 0x30, nil
+	case "16MB", "16M":
+		return 0x40, nil
+	case "32MB", "32M":
+		return 0x50, nil
+	default:
+		return 0, fmt.Errorf("espimage: unsupported flash_size %q", sz)
+	}
+}
 
 const (
 	espImageMagic       = 0xE9
@@ -67,9 +124,27 @@ type imageSegment struct {
 // --flash-mode dio --flash-freq 80m --flash-size 4MB --elf-sha256-offset 0xb0`
 // bit-for-bit in pure Go without launching PyInstaller/Python.
 func ConvertESP32ELFToAppBin(chip, elfPath string) ([]byte, error) {
+	return ConvertESP32ELFToAppBinWithOptions(chip, elfPath, ESPImageOptions{})
+}
+
+// ConvertESP32ELFToAppBinWithOptions converts an ESP32/S3/C3 ELF executable into an
+// ESP-IDF application binary with explicit SPI flash mode/frequency/size header encoding.
+func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptions) ([]byte, error) {
 	spec, ok := espChipImageSpecs[chip]
 	if !ok {
 		return nil, fmt.Errorf("espimage: unsupported chip %q", chip)
+	}
+	spiModeByte, err := encodeESPFlashMode(opts.FlashMode)
+	if err != nil {
+		return nil, err
+	}
+	spiFreqByte, err := encodeESPFlashFreq(opts.FlashFreq)
+	if err != nil {
+		return nil, err
+	}
+	spiSizeByte, err := encodeESPFlashSize(opts.FlashSize)
+	if err != nil {
+		return nil, err
 	}
 	rawELF, err := os.ReadFile(elfPath)
 	if err != nil {
@@ -195,8 +270,8 @@ func ConvertESP32ELFToAppBin(chip, elfPath string) ([]byte, error) {
 	out := make([]byte, espHeaderTotalBytes, totalEst)
 	out[0] = espImageMagic
 	out[1] = byte(len(emitted))
-	out[2] = espSPIModeDIO
-	out[3] = espSPISize4MB | espSPIFreq80M
+	out[2] = spiModeByte
+	out[3] = spiSizeByte | spiFreqByte
 	binary.LittleEndian.PutUint32(out[4:8], uint32(ef.Entry))
 
 	// Extended 16-byte ESP32 header (bytes 8..23)

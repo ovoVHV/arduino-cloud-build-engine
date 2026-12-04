@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -41,21 +42,21 @@ func TestCheckFastPathEligibilityAndCommentStripping(t *testing.T) {
 		t.Fatalf("expected Blink eligible=true pch=false, got ok=%v pch=%v", ok, pch)
 	}
 
-	// 3. Third-party library header -> NOT eligible (must fall back to arduino-cli)
+	// 3. Third-party library header -> NOT eligible in v1
 	inTP, _ := boards.ValidateAndNormalize("esp32:esp32:esp32", nil,
 		"#include <ArduinoJson.hpp>\nvoid setup(){} void loop(){}\n", nil)
 	if ok, _ := checkFastPathEligibility(inTP, prof); ok {
-		t.Fatal("expected third-party library sketch to fall back to arduino-cli")
+		t.Fatal("expected third-party library sketch to fall back in v1")
 	}
 
-	// 4. Custom BoardOptions -> NOT eligible (must fall back to arduino-cli)
+	// 4. Custom BoardOptions -> NOT eligible in v1
 	inOpt, _ := boards.ValidateAndNormalize("esp32:esp32:esp32", map[string]string{"PartitionScheme": "huge_app"},
 		"void setup(){} void loop(){}\n", nil)
 	if ok, _ := checkFastPathEligibility(inOpt, prof); ok {
-		t.Fatal("expected custom board_options sketch to fall back to arduino-cli")
+		t.Fatal("expected custom board_options sketch to fall back in v1")
 	}
 
-	// 5. Sketch + local helper.h header -> eligible!
+	// 5. Sketch + local helper.h header -> eligible in v1
 	inLocalH, _ := boards.ValidateAndNormalize("esp32:esp32:esp32", nil, "", map[string]string{
 		"sketch.ino": "#include \"helper.h\"\nvoid setup(){} void loop(){}\n",
 		"helper.h":   "#pragma once\n#include <stdint.h>\nstatic inline int add1(int x){return x+1;}\n",
@@ -64,19 +65,217 @@ func TestCheckFastPathEligibilityAndCommentStripping(t *testing.T) {
 		t.Fatalf("expected sketch + local .h eligible=true pch=false, got ok=%v pch=%v", ok, pch)
 	}
 
-	// 6. Multi-.cpp sketch -> NOT eligible (must fall back to arduino-cli)
+	// 6. Multi-.cpp sketch -> NOT eligible in v1
 	inMultiCPP, _ := boards.ValidateAndNormalize("esp32:esp32:esp32", nil, "", map[string]string{
 		"sketch.ino": "void setup(){} void loop(){}\n",
 		"extra.cpp":  "int helper(){return 42;}\n",
 	})
 	if ok, _ := checkFastPathEligibility(inMultiCPP, prof); ok {
-		t.Fatal("expected multi-.cpp sketch to fall back to arduino-cli")
+		t.Fatal("expected multi-.cpp sketch to fall back in v1")
+	}
+}
+
+func TestExtractActiveIncludesConditionals(t *testing.T) {
+	src := `
+#include <Arduino.h>
+#ifdef ARDUINO_ARCH_AVR
+  #include <SoftwareSerial.h>
+#elif defined(ESP32)
+  #include <WiFi.h>
+#else
+  #include <OtherBoard.h>
+#endif
+#if 0
+  #include <DisabledLib.h>
+#endif
+// #include <CommentedOut.h>
+/* #include <BlockCommented.h> */
+#define USE_EXTRA
+#ifdef USE_EXTRA
+  #include <Wire.h>
+#endif
+`
+	avrRefs := extractActiveIncludes(src, map[string]bool{"ARDUINO_ARCH_AVR": true})
+	var avrHdrs []string
+	for _, r := range avrRefs {
+		avrHdrs = append(avrHdrs, r.Header)
+	}
+	gotAVR := strings.Join(avrHdrs, ",")
+	if gotAVR != "Arduino.h,SoftwareSerial.h,Wire.h" {
+		t.Fatalf("AVR active includes = %q, want Arduino.h,SoftwareSerial.h,Wire.h", gotAVR)
+	}
+
+	espRefs := extractActiveIncludes(src, map[string]bool{"ESP32": true})
+	var espHdrs []string
+	for _, r := range espRefs {
+		espHdrs = append(espHdrs, r.Header)
+	}
+	gotESP := strings.Join(espHdrs, ",")
+	if gotESP != "Arduino.h,WiFi.h,Wire.h" {
+		t.Fatalf("ESP32 active includes = %q, want Arduino.h,WiFi.h,Wire.h", gotESP)
+	}
+}
+
+func TestLibraryRegistryDiscoveryResolutionAndInvalidation(t *testing.T) {
+	base := t.TempDir()
+	// Core AVR bundled Wire + SPI + EEPROM
+	wireSrc := filepath.Join(base, "data/packages/arduino/hardware/avr/1.8.8/libraries/Wire/src")
+	_ = os.MkdirAll(filepath.Join(wireSrc, "utility"), 0o755)
+	_ = os.WriteFile(filepath.Join(base, "data/packages/arduino/hardware/avr/1.8.8/libraries/Wire/library.properties"),
+		[]byte("name=Wire\narchitectures=avr\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wireSrc, "Wire.h"), []byte("#pragma once\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wireSrc, "Wire.cpp"), []byte("#include \"Wire.h\"\n#include \"utility/twi.h\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wireSrc, "utility/twi.h"), []byte("#pragma once\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wireSrc, "utility/twi.c"), []byte("void twi_init(){}\n"), 0o644)
+
+	// User third-party library MySensor depending on Wire
+	mySrc := filepath.Join(base, "user/libraries/MySensor/src")
+	_ = os.MkdirAll(mySrc, 0o755)
+	_ = os.WriteFile(filepath.Join(base, "user/libraries/MySensor/library.properties"),
+		[]byte("name=MySensor\narchitectures=*\n"), 0o644)
+	hppPath := filepath.Join(mySrc, "MySensor.hpp")
+	_ = os.WriteFile(hppPath, []byte("#pragma once\n#include <Wire.h>\nint readVal();\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(mySrc, "MySensor.cpp"), []byte("#include \"MySensor.hpp\"\nint readVal(){return 1;}\n"), 0o644)
+
+	// Fake system include dir with Arduino.h
+	sysDir := filepath.Join(base, "sysinc")
+	_ = os.MkdirAll(sysDir, 0o755)
+	_ = os.WriteFile(filepath.Join(sysDir, "Arduino.h"), []byte("#pragma once\n"), 0o644)
+
+	spec, _ := boards.Lookup("arduino:avr:uno")
+	prof := &FastPathProfile{
+		SchemaVersion:     2,
+		Chip:              "avr",
+		BaseFQBN:          "arduino:avr:uno",
+		SystemIncludeDirs: []string{sysDir},
+	}
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatalf("DiscoverLibraries: %v", err)
+	}
+	res1, err := ResolveSketchLibraries(map[string]string{
+		"sketch.ino": "#include <Arduino.h>\n#include <MySensor.hpp>\nvoid setup(){readVal();}\nvoid loop(){}\n",
+	}, prof, spec, reg)
+	if err != nil {
+		t.Fatalf("ResolveSketchLibraries: %v", err)
+	}
+	if res1.HasUnconditionalMiss {
+		t.Fatalf("unexpected unresolved includes: %v", res1.UnresolvedIncludes)
+	}
+	if len(res1.Libs) != 2 || res1.Libs[0].DirName != "MySensor" || res1.Libs[1].DirName != "Wire" {
+		t.Fatalf("expected transitive [MySensor, Wire], got %d libs", len(res1.Libs))
+	}
+	h1 := res1.Libs[0].ContentHash
+	if len(h1) != 64 {
+		t.Fatalf("expected 64-hex ContentHash, got %q", h1)
+	}
+
+	// Mutate MySensor.hpp by 1 byte -> ContentHash MUST change immediately!
+	_ = os.WriteFile(hppPath, []byte("#pragma once\n#include <Wire.h>\nint readVal(); // v2\n"), 0o644)
+	reg2, _ := DiscoverLibraries(base, spec)
+	res2, err := ResolveSketchLibraries(map[string]string{
+		"sketch.ino": "#include <Arduino.h>\n#include <MySensor.hpp>\nvoid setup(){readVal();}\nvoid loop(){}\n",
+	}, prof, spec, reg2)
+	if err != nil {
+		t.Fatalf("ResolveSketchLibraries after edit: %v", err)
+	}
+	if res2.Libs[0].ContentHash == h1 {
+		t.Fatal("expected library ContentHash to invalidate after editing MySensor.hpp")
+	}
+}
+
+func TestPreprocessSketchFilesMultiInoAndPrototypes(t *testing.T) {
+	files := map[string]string{
+		"sketch.ino": `struct Point { int x; };
+void setup() {
+  sayHi("ok");
+  int r = addNums(1, 2);
+  (void)r;
+}
+void loop() {}
+void sayHi(const char* msg, int count = 1) {
+  (void)msg; (void)count;
+}
+`,
+		"helpers.ino": `static int addNums(int a, int b) {
+  return a + b;
+}
+`,
+		"util.cpp": "int utilFn(){ return 7; }\n",
+		"low.c":    "int cFn(void){ return 3; }\n",
+	}
+	prep, err := PreprocessSketchFiles(context.Background(), files, "", t.TempDir())
+	if err != nil {
+		t.Fatalf("PreprocessSketchFiles: %v", err)
+	}
+	if len(prep.ExtraCPPFiles) != 1 || prep.ExtraCPPFiles[0] != "util.cpp" {
+		t.Fatalf("ExtraCPPFiles=%v", prep.ExtraCPPFiles)
+	}
+	if len(prep.ExtraCFiles) != 1 || prep.ExtraCFiles[0] != "low.c" {
+		t.Fatalf("ExtraCFiles=%v", prep.ExtraCFiles)
+	}
+	if !strings.Contains(prep.SketchCPPContent, "void sayHi(const char* msg, int count = 1);") {
+		t.Fatalf("missing sayHi prototype with default arg in:\n%s", prep.SketchCPPContent)
+	}
+	if !strings.Contains(prep.SketchCPPContent, "void sayHi(const char* msg, int count) {") {
+		t.Fatalf("expected default arg stripped from sayHi definition in:\n%s", prep.SketchCPPContent)
+	}
+	if !strings.Contains(prep.SketchCPPContent, "static int addNums(int a, int b);") {
+		t.Fatalf("missing static addNums prototype in:\n%s", prep.SketchCPPContent)
+	}
+	// Prototypes must appear AFTER struct Point and BEFORE void setup()
+	idxStruct := strings.Index(prep.SketchCPPContent, "struct Point")
+	idxProto := strings.Index(prep.SketchCPPContent, "void sayHi(const char* msg, int count = 1);")
+	idxSetup := strings.Index(prep.SketchCPPContent, "void setup()")
+	if !(idxStruct < idxProto && idxProto < idxSetup) {
+		t.Fatalf("prototype placement wrong: struct=%d proto=%d setup=%d", idxStruct, idxProto, idxSetup)
+	}
+}
+
+func TestIsDefinitiveUserCompileError(t *testing.T) {
+	files := map[string]string{"sketch.ino": "void setup(){ int x = 1 }\nvoid loop(){}\n"}
+	if !isDefinitiveUserCompileError("sketch.ino:1:25: error: expected ';' before '}' token\n", files) {
+		t.Fatal("expected syntax error to be classified as definitive")
+	}
+	if isDefinitiveUserCompileError("sketch.ino:1:10: fatal error: Foo.h: No such file or directory\n", files) {
+		t.Fatal("missing header must fall back to arduino-cli, not return fast error")
+	}
+	if isDefinitiveUserCompileError("sketch.ino:2:3: error: 'helperBelow' was not declared in this scope\n", files) {
+		t.Fatal("undeclared identifier must fall back to arduino-cli")
+	}
+	if isDefinitiveUserCompileError("sketch.ino:2:3: error: 'MyType' does not name a type\n", files) {
+		t.Fatal("unknown type must fall back to arduino-cli")
+	}
+	if isDefinitiveUserCompileError("sketch.ino.cpp.o: undefined reference to `foo'\ncollect2: error: ld returned 1 exit status\n", files) {
+		t.Fatal("linker error must fall back to arduino-cli")
+	}
+}
+
+func TestExpandLinkArgsAndSplitShellWords(t *testing.T) {
+	got := expandLinkArgs(
+		[]string{"-Wl,--start-group", "{{SKETCH_OBJS}}", "{{LIB_OBJS}}", "core.a", "{{PRECOMPILED_LIB_FLAGS}}", "-Wl,--end-group", "-o", "{{ELF}}"},
+		map[string]string{"{{ELF}}": "/work/out/sketch.ino.elf"},
+		map[string][]string{
+			"{{SKETCH_OBJS}}":           {"/work/out/sketch.ino.cpp.o", "/work/out/util.cpp.o"},
+			"{{LIB_OBJS}}":              nil,
+			"{{PRECOMPILED_LIB_FLAGS}}": {"-L/libs/WiFi", "-lWiFi"},
+		},
+	)
+	want := "-Wl,--start-group /work/out/sketch.ino.cpp.o /work/out/util.cpp.o core.a -L/libs/WiFi -lWiFi -Wl,--end-group -o /work/out/sketch.ino.elf"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("expandLinkArgs:\ngot:  %s\nwant: %s", strings.Join(got, " "), want)
+	}
+
+	words := splitShellWords(`/usr/bin/g++ -DARDUINO_BOARD="ESP32 DEV" -I'/opt/a b' -o sketch.o`)
+	if len(words) != 5 || words[1] != `-DARDUINO_BOARD=ESP32 DEV` || words[2] != `-I/opt/a b` {
+		t.Fatalf("splitShellWords=%#v", words)
 	}
 }
 
 // TestLiveFastPathConcurrencyBench benchmarks real 4-slot zero-cache throughput through
-// Runner (bwrap + cgroup v2 + tmpfs + fastpath) and verifies automatic fallback on
-// forward-referenced Arduino functions when ACBE_LIVE_BASE & ACBE_LIVE_BENCH=1 are set.
+// Runner (bwrap + cgroup v2 + tmpfs + Schema v2 Universal Fast-Path) and verifies ALL
+// universal scenarios when ACBE_LIVE_BASE & ACBE_LIVE_BENCH=1 are set.
 func TestLiveFastPathConcurrencyBench(t *testing.T) {
 	baseDir := strings.TrimSpace(os.Getenv("ACBE_LIVE_BASE"))
 	if baseDir == "" || os.Getenv("ACBE_LIVE_BENCH") != "1" {
@@ -102,23 +301,36 @@ func TestLiveFastPathConcurrencyBench(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	defer runner.WaitPendingMaterializations()
 
-	// 1. Verify automatic fallback to arduino-cli on a sketch calling a function defined BELOW setup() without prototype!
-	fwdSketch := "void setup(){Serial.begin(115200);helperBelow();}\nvoid loop(){delay(100);}\nvoid helperBelow(){pinMode(LED_BUILTIN,OUTPUT);}\n"
+	// 1. Forward-referenced functions + default args + struct above setup() -> FastPath=true via ctags!
+	fwdSketch := "struct Pair { int a; int b; };\nvoid setup(){Serial.begin(115200);Pair p{1,2};sayPair(p);helperBelow();}\nvoid loop(){delay(100);}\nvoid sayPair(Pair p, int scale = 2){Serial.println((p.a+p.b)*scale);}\nstatic void helperBelow(){pinMode(LED_BUILTIN,OUTPUT);}\n"
 	inFwd, err := boards.ValidateAndNormalize("arduino:avr:uno", nil, fwdSketch, nil)
 	if err != nil {
 		t.Fatalf("validate fwd: %v", err)
 	}
-	outFwd, err := runner.Compile(context.Background(), CompileInput{JobID: "fp-fallback-fwd", Input: inFwd})
+	outFwd, err := runner.Compile(context.Background(), CompileInput{JobID: "fp-v2-fwd", Input: inFwd})
 	if err != nil {
-		t.Fatalf("expected forward-ref fallback to succeed, got err=%v logs=%s", err, outFwd.Logs)
+		t.Fatalf("forward-ref fastpath failed: %v\nlogs=%s", err, outFwd.Logs)
 	}
-	if outFwd.FastPath {
-		t.Fatal("expected forward-ref sketch without prototype to fall back to arduino-cli (FastPath=false)")
+	if !outFwd.FastPath {
+		t.Fatal("expected Schema v2 ctags preprocessor to handle forward-ref sketch on FastPath=true")
 	}
-	t.Logf("FALLBACK PASS: forward-ref sketch auto-fell-back to arduino-cli cleanly (%dms, %dB)", outFwd.CompileTime.Milliseconds(), outFwd.FirmwareSize)
+	t.Logf("A7 PASS [forward-ref + default-arg]: FastPath=true (%dms, %dB)", outFwd.CompileTime.Milliseconds(), outFwd.FirmwareSize)
 
-	// 2. 4-slot zero-cache unique-code saturation benchmarks across AVR, ESP32-C3, and ESP32 Classic!
+	// 2. Fast syntax error reporting (< 1s, FastPath=true without fallback)
+	badSketch := "void setup(){ int x = 1 }\nvoid loop(){}\n"
+	inBad, _ := boards.ValidateAndNormalize("arduino:avr:uno", nil, badSketch, nil)
+	outBad, err := runner.Compile(context.Background(), CompileInput{JobID: "fp-v2-syntaxerr", Input: inBad})
+	if err == nil {
+		t.Fatal("expected syntax error to fail")
+	}
+	if !outBad.FastPath || outBad.CompileTime > 2*time.Second {
+		t.Fatalf("expected fast syntax error on FastPath=true <2s, got FastPath=%v time=%dms", outBad.FastPath, outBad.CompileTime.Milliseconds())
+	}
+	t.Logf("A7 PASS [fast syntax error]: FastPath=true (%dms)", outBad.CompileTime.Milliseconds())
+
+	// 3. 4-slot zero-cache saturation benchmarks (including MULTI-LIBRARY real sketches!)
 	suites := []struct {
 		name  string
 		fqbn  string
@@ -127,30 +339,30 @@ func TestLiveFastPathConcurrencyBench(t *testing.T) {
 		tmpl  func(i int) string
 	}{
 		{
-			name:  "AVR_Uno_40_Unique",
+			name:  "AVR_MultiLib_40_Unique",
 			fqbn:  "arduino:avr:uno",
 			count: 40,
 			slots: 4,
 			tmpl: func(i int) string {
-				return fmt.Sprintf("void setup(){pinMode(LED_BUILTIN,OUTPUT);Serial.begin(115200);Serial.println(\"avr-fp-%d\");}\nvoid loop(){digitalWrite(LED_BUILTIN,HIGH);delay(%d);digitalWrite(LED_BUILTIN,LOW);delay(%d);}\n", i, 100+i, 150+i)
+				return fmt.Sprintf("#include <Wire.h>\n#include <SPI.h>\n#include <EEPROM.h>\n#include <SoftwareSerial.h>\nSoftwareSerial sw(10,11);\nvoid setup(){Wire.begin();SPI.begin();sw.begin(9600);EEPROM.read(%d);Serial.begin(115200);Serial.println(\"avr-ml-%d\");}\nvoid loop(){delay(%d);}\n", i%16, i, 100+i)
 			},
 		},
 		{
-			name:  "ESP32C3_WiFiHTTP_20_Unique",
+			name:  "ESP32C3_MultiLib_WebServer_20_Unique",
 			fqbn:  "esp32:esp32:esp32c3",
 			count: 20,
 			slots: 4,
 			tmpl: func(i int) string {
-				return fmt.Sprintf("#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\nvoid setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println(\"c3-fp-%d\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/c3/%d\");h.end();}delay(%d);}\n", i, i, 100+i)
+				return fmt.Sprintf("#include <WiFi.h>\n#include <WebServer.h>\n#include <Wire.h>\n#include <SPI.h>\n#include <Preferences.h>\n#include <LittleFS.h>\nWebServer srv(80);\nPreferences prefs;\nvoid setup(){Serial.begin(115200);Wire.begin();SPI.begin();prefs.begin(\"app%d\");LittleFS.begin();WiFi.mode(WIFI_STA);srv.begin();}\nvoid loop(){srv.handleClient();delay(%d);}\n", i, 10+i)
 			},
 		},
 		{
-			name:  "ESP32_Classic_WiFiHTTP_12_Unique",
+			name:  "ESP32_Classic_MultiLib_WebServer_12_Unique",
 			fqbn:  "esp32:esp32:esp32",
 			count: 12,
 			slots: 4,
 			tmpl: func(i int) string {
-				return fmt.Sprintf("#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\nvoid setup(){Serial.begin(115200);WiFi.mode(WIFI_STA);Serial.println(\"esp32-fp-%d\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/e32/%d\");h.end();}delay(%d);}\n", i, i, 100+i)
+				return fmt.Sprintf("#include <WiFi.h>\n#include <WebServer.h>\n#include <Wire.h>\n#include <SPI.h>\n#include <Preferences.h>\n#include <LittleFS.h>\nWebServer srv(80);\nPreferences prefs;\nvoid setup(){Serial.begin(115200);Wire.begin();SPI.begin();prefs.begin(\"app%d\");LittleFS.begin();WiFi.mode(WIFI_STA);srv.begin();}\nvoid loop(){srv.handleClient();delay(%d);}\n", i, 10+i)
 			},
 		},
 	}

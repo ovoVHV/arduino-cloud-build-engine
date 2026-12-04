@@ -36,18 +36,34 @@
   - [`deploy/docker/`](./deploy/docker/) — `Dockerfile.api` 与三套按架构裁剪的瘦身 Worker Dockerfile（`worker-avr`、`worker-esp32-xtensa`、`worker-esp32-riscv`）。
   - [`deploy/scripts/prepare-worker-env.sh`](./deploy/scripts/prepare-worker-env.sh) & [`deploy/scripts/prepare-fastpath.sh`](./deploy/scripts/prepare-fastpath.sh) — 保留全部 Phase-2 优化、裁剪无关芯片工具链/SDK 并离线预生成快路径 Profile 与复合 PCH（`wifi_http.h.gch`）。
   - [`deploy/docker-compose.yml`](./deploy/docker-compose.yml) & [`deploy/prometheus.yml`](./deploy/prometheus.yml) — 一键本地启动 PostgreSQL + NATS JetStream + MinIO + API + 3 架构 Worker 池 + Prometheus。
-- **A6（安全直编译快路径 + 复合 PCH + 纯 Go ESP32 打包）**：
-  - [`internal/compiler/espimage.go`](./internal/compiler/espimage.go) — 纯 Go 实现 ESP32 / ESP32-S3 / ESP32-C3 `elf2image` + `merge-bin`（~30 ms，与 `esptool v5.3.1` 逐字节一致，消除每次 ~2.3s 的 PyInstaller/Python 开销）。
-  - [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — 在 `bwrap + cgroup v2 + tmpfs` 内直连 `g++` + 复合 PCH + `ld` + 纯 Go 打包；遇到自定义板型参数、第三方库、多 `.cpp`、缺失原型或编译错误时透明自动回退标准 `arduino-cli`；全部快路径资产纳入 BoM v3 `fast_path_assets` 严格审计。
+- **A6 / A7（全场景预编译快路径引擎 + 双层 PCH + 纯 Go ESP32 打包）**：
+  - [`internal/compiler/espimage.go`](./internal/compiler/espimage.go) — 纯 Go 实现 ESP32 / ESP32-S3 / ESP32-C3 `elf2image`（支持自定义 `FlashMode`/`FlashFreq`/`FlashSize`）+ `merge-bin`（~30 ms，与 `esptool v5.3.1` 逐字节一致，消除每次 ~2.3s 的 PyInstaller/Python 开销）。
+  - [`internal/compiler/libcache.go`](./internal/compiler/libcache.go) — 全场景库注册与预编译缓存：支持全部内置库（AVR `4/4`、ESP32/S3/C3 `39/39` 全部离线预编译）与任意 `user/libraries/*` 第三方库（首次沙箱内单飞按需预编译，按 BoM 内容 SHA-256 寻址持久化，后续不同用户代码 0ms 复用，改 `.hpp` 立即失效）；支持 `#ifdef`/`#ifndef`/`#if defined()` 条件解析与 Arduino DFS 依赖解析。
+  - [`internal/compiler/preprocess.go`](./internal/compiler/preprocess.go) — 多 `.ino` 拼接、多文件 `.cpp`/`.c`/`.h`/`.hpp` 编译、以及基于内置 `arduino-ctags`（~5ms）的 `.ino` 函数原型自动生成（支持前置调用、默认参数与 `static` 函数）。
+  - [`internal/compiler/profile_materialize.go`](./internal/compiler/profile_materialize.go) & [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — Schema v2 通用快路径执行器：双层 PCH（`core.h.gch` + `wifi_http.h.gch`）、自定义 `BoardOptions`（如 `PartitionScheme=huge_app,FlashMode=qio`）首次自动物化并持久化动态 Profile、明确用户语法错误 `<400ms` 快速直返、以及任意未识别场景透明回退标准 `arduino-cli`；全部静态快路径资产纳入 BoM v3 `fast_path_assets` 严格审计。
 
-## 4C4G 单机零缓存实测性能（开启安全直编译快路径 + `bwrap` + `cgroup v2` + `tmpfs`）
+## 4C4G 单机零缓存实测性能（开启 A7 全场景预编译快路径 + `bwrap` + `cgroup v2` + `tmpfs`）
 
-| 板型（0% 缓存、全不同代码） | Phase-2 基线 4C4G | **A6 快路径 4C4G 实测** | 4C4G 提速 | 饱和 Compile P50 / P95 | 黄金一致性 |
+### 1. 标准单文件与 Phase-2 黄金回归（0% 缓存、全不同代码）
+
+| 板型（0% 缓存、全不同代码） | Phase-2 基线 4C4G | **A6/A7 快路径 4C4G 实测** | 4C4G 提速 | 饱和 Compile P50 / P95 | 黄金一致性 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `arduino:avr:uno` | `1.43 次/s` | **`6.45 次/s`（387/min，单次 0.47s）** | **4.5× 吞吐** | **`0.58 s` / `0.85 s`** | `== PHASE2_GOLDEN` |
 | `esp32:esp32:esp32c3` (WiFi+HTTP) | `0.145 次/s` | **`0.94 次/s`（56/min，单次 3.35s）** | **6.5× 吞吐** | **`4.27 s` / `5.08 s`** | `== PHASE2_GOLDEN` |
 | `esp32:esp32:esp32` (WiFi+HTTP) | `0.108 次/s` | **`0.23 次/s`（14/min，单次 12.60s）** | **2.1× 吞吐** | **`16.96 s` / `19.32 s`** | `== PHASE2_GOLDEN` |
 | `esp32:esp32:esp32s3` (WiFi+HTTP) | `36.35 s` 单次 | **`12.75 s` 单次** | **2.9× 单次** | — | `== PHASE2_GOLDEN` |
+
+### 2. 真实复杂多库、第三方库、多文件与自定义板参（0% 缓存、全不同代码）
+
+| 复杂真实场景（全不同代码、0% 缓存） | 原生 `arduino-cli` | **A7 全场景预编译 4C4G 实测** | 实测提速 / 结论 |
+| --- | ---: | ---: | --- |
+| **AVR 多库 4 槽饱和** (`Wire+SPI+EEPROM+SoftwareSerial`, 40/40) | 单次 `3.66–5.28 s` | **`5.96 次/s`（357/min），P50 `0.63 s` / P95 `0.82 s`** | **7.2× 单次，100% 字节一致** |
+| **ESP32-C3 多库 WebServer 4 槽饱和** (`WiFi+WebServer+Wire+SPI+Preferences+LittleFS`, 20/20) | 单次 **`124.20 s`** | **`0.91 次/s`（55/min），P50 `4.34 s` / P95 `4.96 s`** | **~26× 单次提速** |
+| **ESP32 多库 WebServer 4 槽饱和** (`WiFi+WebServer+Wire+SPI+Preferences+LittleFS`, 12/12) | 单次 **`126.66 s`** | **`0.19 次/s`（12/min），P50 `19.35 s` / P95 `25.04 s`** | **~9× 单次提速，P95 < 30s** |
+| **全新第三方 `.cpp+.hpp` 库** (`AcbeDynamicSensor` + `Wire`) | 每次全量重编 | AVR **`0.52–0.58 s`** / ESP32-C3 **`1.71–1.77 s`** | **自动按需预编译 + `.hpp` 改即失效** |
+| **多文件工程** (`.ino+tab2.ino+.cpp+.c+.h` + `#ifdef` + 前置函数) | 强制回退 CLI | AVR **`0.46 s`**（字节一致）/ ESP32-C3 **`2.84 s`** | **0 回退直走 FastPath** |
+| **自定义 `BoardOptions`** (`huge_app,FlashMode=qio,FlashSize=4M`) | 强制回退 CLI | 动态物化后多库直走 FastPath **`4.0–7.4 s`** | **全板型选项支持** |
+| **常见语法错误直返**（缺 `;` 等） | 失败后回退 CLI `~15 s` | AVR **`121 ms`** / ESP32-C3 **`285 ms`** / ESP32 **`296 ms`** | **~40× 更快报错反馈** |
 
 ## 官方控制面 API 路由
 

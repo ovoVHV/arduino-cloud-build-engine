@@ -43,6 +43,33 @@ func TestMergeESP32BinBasicAndOverlapRejection(t *testing.T) {
 	}
 }
 
+func TestESPImageOptionEncodings(t *testing.T) {
+	if b, err := encodeESPFlashMode("qio"); err != nil || b != 0x00 {
+		t.Fatalf("qio=%x err=%v", b, err)
+	}
+	if b, err := encodeESPFlashMode("dio"); err != nil || b != 0x02 {
+		t.Fatalf("dio=%x err=%v", b, err)
+	}
+	if b, err := encodeESPFlashFreq("40m"); err != nil || b != 0x00 {
+		t.Fatalf("40m=%x err=%v", b, err)
+	}
+	if b, err := encodeESPFlashFreq("80m"); err != nil || b != 0x0F {
+		t.Fatalf("80m=%x err=%v", b, err)
+	}
+	if b, err := encodeESPFlashSize("8MB"); err != nil || b != 0x30 {
+		t.Fatalf("8MB=%x err=%v", b, err)
+	}
+	if b, err := encodeESPFlashSize("16M"); err != nil || b != 0x40 {
+		t.Fatalf("16M=%x err=%v", b, err)
+	}
+	if _, err := encodeESPFlashMode("bogus"); err == nil {
+		t.Fatal("expected error for invalid flash mode")
+	}
+	if _, err := encodeESPFlashSize("99MB"); err == nil {
+		t.Fatal("expected error for invalid flash size")
+	}
+}
+
 // TestLiveESPImageParityAgainstEsptool verifies that pure-Go ConvertESP32ELFToAppBin and
 // MergeESP32Bin produce 100% bit-for-bit identical output to esptool v5.3.1 across
 // ESP32 Classic, ESP32-S3, and ESP32-C3 when ACBE_LIVE_BASE is set.
