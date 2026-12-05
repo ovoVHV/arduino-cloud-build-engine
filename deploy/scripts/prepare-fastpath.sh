@@ -17,7 +17,7 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$FP_ROOT" "$TMP"
 
 python3 -u - "$POOL" "$BASE" "$FP_ROOT" "$TMP" << 'PYEOF'
-import concurrent.futures, glob, hashlib, json, os, re, shlex, shutil, subprocess, sys, time
+import concurrent.futures, glob, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, time
 
 pool, base, fp_root, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
@@ -575,6 +575,9 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         def build_pch(hdr_name, hdr_body, extra_inc):
             hdr_path = os.path.join(chip_dir, hdr_name)
             gch_path = hdr_path + ".gch"
+            if os.path.isfile(hdr_path) and os.path.isfile(gch_path) and open(hdr_path, "r").read() == hdr_body:
+                print(f"  reused {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
+                return hdr_path
             open(hdr_path, "w").write(hdr_body)
             pch_cmd = [cpp_cmd[0]]
             skip = False
@@ -613,11 +616,24 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
             "#pragma once\n#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n",
             wifi_incs,
         )
+        iot_full_incs = [
+            f"-I{os.path.join(plat_libs_root, lib, 'src')}"
+            for lib in ("WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer", "FS", "Wire", "SPI", "Preferences")
+            if os.path.isdir(os.path.join(plat_libs_root, lib, "src"))
+        ]
+        iot_full_pch = build_pch(
+            "iot_full.h",
+            "#pragma once\n#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n"
+            "#include <WebServer.h>\n#include <Wire.h>\n#include <SPI.h>\n#include <Preferences.h>\n",
+            iot_full_incs,
+        )
 
         profile.update({
             "core_pch_header": core_pch,
             "pch_header": wifi_pch,
             "pch_trigger_headers": ["WiFi.h", "HTTPClient.h", "WiFiClient.h", "NetworkClient.h", "WebServer.h"],
+            "iot_full_pch_header": iot_full_pch,
+            "iot_full_pch_trigger_headers": ["WebServer.h", "Wire.h", "SPI.h", "Preferences.h", "FS.h"],
             "bootloader_path": bl_dst,
             "bootloader_offset": bl_off,
             "partitions_path": part_dst,
@@ -803,6 +819,417 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     incompat_libs = [v["dir_name"] for v in precompiled_libs.values() if v.get("incompatible")]
     profile["precompiled_libs"] = dict(sorted(precompiled_libs.items()))
     print(f"  precompiled {ok_libs}/{len(discovered)} bundled libraries in {time.monotonic()-t_board:.1f}s (chip-incompatible skipped: {incompat_libs})")
+
+    # --- A10: Offline Split-Link Base+Overlay Runtimes (core + wifi tiers) for all 6 ESP32 chips ---
+    # Builds private sections.ld with +192 KiB IROM / +128 KiB DROM virtual reservations (0 bytes
+    # wasted in flash, 0 SDK mutations, strictly 1 IROM + 1 DROM for stock ESP-IDF bootloader).
+    if chip != "avr":
+        ESP_FLASH_RANGES = {
+            "esp32":   ((0x400D0000, 0x40400000), (0x3F400000, 0x3F800000)),
+            "esp32s2": ((0x40080000, 0x40800000), (0x3F000000, 0x3F3F0000)),
+            "esp32s3": ((0x42000000, 0x44000000), (0x3C000000, 0x3E000000)),
+            "esp32c3": ((0x42000000, 0x42800000), (0x3C000000, 0x3C800000)),
+            "esp32c5": ((0x42000000, 0x43000000), (0x42000000, 0x43000000)),
+            "esp32c6": ((0x42000000, 0x43000000), (0x42000000, 0x43000000)),
+        }
+        def is_flash_addr(c, addr):
+            (i0, i1), (d0, d1) = ESP_FLASH_RANGES[c]
+            return (i0 <= addr < i1) or (d0 <= addr < d1)
+
+        def parse_elf32_segments(elf_path, chip_name):
+            raw = open(elf_path, "rb").read()
+            assert raw[:4] == b"\x7fELF" and raw[4] == 1 and raw[5] == 1, f"not ELF32-LE: {elf_path}"
+            entry = struct.unpack_from("<I", raw, 24)[0]
+            e_shoff = struct.unpack_from("<I", raw, 32)[0]
+            e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", raw, 46)
+            shstr_hdr = e_shoff + e_shstrndx * e_shentsize
+            shstr_off, shstr_sz = struct.unpack_from("<II", raw, shstr_hdr + 16)
+            shstr = raw[shstr_off:shstr_off + shstr_sz]
+            def sname(idx):
+                end = shstr.find(b"\x00", idx)
+                return shstr[idx:end].decode("utf-8", errors="ignore")
+            raw_segs = []
+            ram_total = 0
+            for i in range(e_shnum):
+                off = e_shoff + i * e_shentsize
+                sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from("<IIIIII", raw, off)
+                if (sh_flags & 0x2) == 0 or sh_size == 0:  # SHF_ALLOC
+                    continue
+                nm = sname(sh_name)
+                if not is_flash_addr(chip_name, sh_addr):
+                    if sh_addr < 0x40000000 or (chip_name in ("esp32c5", "esp32c6") and 0x40800000 <= sh_addr < 0x40900000):
+                        ram_total += sh_size
+                if sh_type == 8:  # SHT_NOBITS
+                    continue
+                sec_data = raw[sh_offset:sh_offset + sh_size]
+                rem = len(sec_data) % 4
+                if rem:
+                    sec_data = sec_data + b"\x00" * (4 - rem)
+                raw_segs.append({
+                    "addr": sh_addr,
+                    "data": sec_data,
+                    "has_desc": nm in (".flash.appdesc", ".dram0.bootdesc"),
+                })
+            raw_segs.sort(key=lambda s: s["addr"])
+            merged = []
+            for s in raw_segs:
+                if merged:
+                    last = merged[-1]
+                    if last["addr"] + len(last["data"]) == s["addr"] and is_flash_addr(chip_name, last["addr"]) == is_flash_addr(chip_name, s["addr"]):
+                        last["data"] = last["data"] + s["data"]
+                        last["has_desc"] = last["has_desc"] or s["has_desc"]
+                        continue
+                merged.append(dict(s))
+            return entry, merged, ram_total
+
+        ld_bin = link_cmd[0].replace("-g++", "-ld")
+        nm_bin = link_cmd[0].replace("-g++", "-nm")
+        objcopy_bin = link_cmd[0].replace("-g++", "-objcopy")
+        core_a_path = next((tok for tok in norm_link if tok.endswith("/core.a")), "")
+
+        # Resolve exact multilib libm.a & libgcc.a matching this chip's ABI flags
+        abi_flags = [a for a in norm_cpp if a.startswith(("-march=", "-mabi=", "-mcpu=", "-mlongcalls", "-mtext-section-literals"))]
+        def resolve_compiler_lib(name):
+            rp = subprocess.run([cpp_cmd[0]] + abi_flags + [f"-print-file-name={name}"], capture_output=True, text=True, check=True).stdout.strip()
+            return os.path.realpath(rp) if os.path.isfile(rp) else ""
+        libm_path = resolve_compiler_lib("libm.a")
+        libgcc_path = resolve_compiler_lib("libgcc.a")
+
+        # Locate stock sections.ld (qio_qspi on S3, ld/ on all other chips) and build private patched copy in tmp!
+        stock_sections_ld = os.path.join(sdk_dir, "ld", "sections.ld")
+        if not os.path.isfile(stock_sections_ld):
+            stock_sections_ld = os.path.join(sdk_dir, "qio_qspi", "sections.ld")
+        assert os.path.isfile(stock_sections_ld), f"missing sections.ld for {chip}"
+        raw_sec_ld = open(stock_sections_ld, errors="ignore").read()
+        patched_sec_ld = raw_sec_ld.replace(
+            "_instruction_reserved_end = ABSOLUTE(.);",
+            "_instruction_reserved_end = ABSOLUTE(. + 0x30000);",
+            1,
+        )
+        patched_sec_ld = patched_sec_ld.replace(
+            ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text);",
+            ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text) + 0x30000;",
+            1,
+        )
+        if "_rodata_reserved_end = ABSOLUTE(.);" in patched_sec_ld:
+            patched_sec_ld = patched_sec_ld.replace(
+                "_rodata_reserved_end = ABSOLUTE(.);",
+                "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+                1,
+            )
+        else:
+            patched_sec_ld = patched_sec_ld.replace(
+                "_rodata_reserved_end = .;",
+                "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+                1,
+            )
+        split_ld_tmp_dir = os.path.join(d, "split_ld_override")
+        os.makedirs(split_ld_tmp_dir, exist_ok=True)
+        open(os.path.join(split_ld_tmp_dir, "sections.ld"), "w").write(patched_sec_ld)
+
+        OVERLAY_ENTRY_SRC = """#include <stdint.h>
+extern void setup();
+extern void loop();
+extern "C" {
+  extern const uint8_t __acbe_data_load[];
+  extern uint8_t __acbe_data_start[];
+  extern uint8_t __acbe_data_end[];
+  extern void (*__acbe_init_start[])(void);
+  extern void (*__acbe_init_end[])(void);
+}
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+__attribute__((section(".acbe_hdr"), used))
+extern const AcbeUserHeader __acbe_user_hdr = {
+  0x41434245u, &setup, &loop,
+  __acbe_data_load, __acbe_data_start, __acbe_data_end,
+  __acbe_init_start, __acbe_init_end
+};
+"""
+
+        CORE_STUB_BODY = """#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <Preferences.h>
+#include <EEPROM.h>
+#include <string.h>
+#include <stdint.h>
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
+alignas(16) uint8_t __acbe_user_ram[32768];
+extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
+static volatile int __acbe_never_true = 0;
+extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
+  if (__acbe_never_true == 1234567) {
+    __acbe_user_ram[0] = 1;
+    Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.println(1.5); Serial.printf("%d %s %f\\n", 1, "a", 1.5); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
+    String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
+    Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
+    SPI.begin(); SPI.transfer(0); SPI.transfer16(0);
+    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
+    EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); delay(1); delayMicroseconds(1); millis(); micros();
+    void *m = operator new(16); operator delete(m);
+  }
+}
+static const AcbeUserHeader *g_acbe_hdr = nullptr;
+void setup() {
+  __acbe_keep_refs();
+  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
+  g_acbe_hdr = hdr;
+  if (hdr && hdr->magic == 0x41434245u) {
+    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
+    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
+    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
+    if (hdr->setup_fn) hdr->setup_fn();
+  }
+}
+void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
+"""
+
+        WIFI_STUB_BODY = """#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <string.h>
+#include <stdint.h>
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
+alignas(16) uint8_t __acbe_user_ram[32768];
+extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
+static volatile int __acbe_never_true = 0;
+extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
+  if (__acbe_never_true == 1234567) {
+    __acbe_user_ram[0] = 1;
+    Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.printf("%d %s\\n", 1, "a"); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
+    String s("x"); s += String(123); s.toInt();
+    Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
+    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
+    WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
+    HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
+    WebServer srv(80); srv.on("/", [](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); srv.begin(); srv.handleClient();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); delay(1); delayMicroseconds(1); millis(); micros();
+    void *m = operator new(16); operator delete(m);
+  }
+}
+static const AcbeUserHeader *g_acbe_hdr = nullptr;
+void setup() {
+  __acbe_keep_refs();
+  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
+  g_acbe_hdr = hdr;
+  if (hdr && hdr->magic == 0x41434245u) {
+    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
+    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
+    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
+    if (hdr->setup_fn) hdr->setup_fn();
+  }
+}
+void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
+"""
+
+        SPLIT_TIERS = [
+            ("core", CORE_STUB_BODY, ["Wire", "SPI", "Preferences", "EEPROM"], []),
+            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "Preferences"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"]),
+        ]
+        for tier, stub_body, obj_libs, pre_libs in SPLIT_TIERS:
+            t_sp = time.monotonic()
+            tier_dir = os.path.join(chip_dir, "split", tier)
+            os.makedirs(tier_dir, exist_ok=True)
+            tier_tmp = os.path.join(d, f"split_{tier}")
+            os.makedirs(tier_tmp, exist_ok=True)
+
+            stub_cpp = os.path.join(tier_tmp, "base_stub.cpp")
+            stub_obj = os.path.join(tier_tmp, "base_stub.o")
+            open(stub_cpp, "w").write(stub_body)
+            tier_incs = [f"-I{os.path.join(plat_libs_root, ln, 'src')}" for ln in (obj_libs + pre_libs) if os.path.isdir(os.path.join(plat_libs_root, ln, "src"))]
+            c_args = [a.replace("{{SKETCH_DIR}}", tier_tmp).replace("{{SRC_FILE}}", stub_cpp).replace("{{OBJ_FILE}}", stub_obj) for a in norm_cpp] + tier_incs
+            subprocess.run([cpp_cmd[0]] + c_args, check=True)
+
+            entry_cpp = os.path.join(tier_tmp, "overlay_entry.cpp")
+            entry_obj = os.path.join(tier_dir, "overlay_entry.o")
+            open(entry_cpp, "w").write(OVERLAY_ENTRY_SRC)
+            e_args = [a.replace("{{SKETCH_DIR}}", tier_tmp).replace("{{SRC_FILE}}", entry_cpp).replace("{{OBJ_FILE}}", entry_obj) for a in norm_cpp]
+            subprocess.run([cpp_cmd[0]] + e_args, check=True)
+
+            tier_lib_objs = []
+            for ln in obj_libs:
+                ent = precompiled_libs.get("core:" + ln)
+                if ent and not ent.get("incompatible"):
+                    if ent.get("archive_path"):
+                        tier_lib_objs.append(ent["archive_path"])
+                    tier_lib_objs.extend(ent.get("obj_files", []))
+            tier_pre_flags = []
+            for ln in pre_libs:
+                tier_pre_flags.extend([f"-L{os.path.join(plat_libs_root, ln, 'src', chip)}", f"-l{ln}", f"-l{ln}"])
+
+            base_elf = os.path.join(tier_tmp, "base.elf")
+            # Insert -L<split_ld_tmp_dir> FIRST so GNU ld picks up our private virtual-offset sections.ld!
+            b_link = [f"-L{split_ld_tmp_dir}"]
+            for a in norm_link:
+                if a == "{{SKETCH_OBJS}}":
+                    b_link.append(stub_obj)
+                elif a == "{{LIB_OBJS}}":
+                    b_link.extend(tier_lib_objs)
+                elif a == "{{PRECOMPILED_LIB_FLAGS}}":
+                    b_link.extend(tier_pre_flags)
+                else:
+                    b_link.append(a.replace("{{ELF}}", base_elf).replace("{{OUT_DIR}}", tier_tmp))
+            b_link.extend(["-Wl,-u,__acbe_user_ram", "-Wl,-u,__acbe_user_hdr_addr"])
+            subprocess.run([link_cmd[0]] + b_link, check=True)
+
+            entry_pt, segs, ram_total = parse_elf32_segments(base_elf, chip)
+            flash_indices = [idx for idx, s in enumerate(segs) if is_flash_addr(chip, s["addr"])]
+            assert len(flash_indices) == 2, f"{chip}/{tier}: expected 2 flash segments (DROM+IROM), got {len(flash_indices)}"
+            drom_idx = next(idx for idx in flash_indices if segs[idx]["has_desc"])
+            irom_idx = next(idx for idx in flash_indices if idx != drom_idx)
+
+            drom_end = segs[drom_idx]["addr"] + len(segs[drom_idx]["data"])
+            irom_end = segs[irom_idx]["addr"] + len(segs[irom_idx]["data"])
+            user_drom_vma = (drom_end + 15) & ~15
+            user_irom_vma = (irom_end + 15) & ~15
+            user_drom_max = 0x1E000  # 120 KiB (inside +128 KiB reserved DROM virtual window)
+            user_irom_max = 0x28000  # 160 KiB (inside +192 KiB reserved IROM virtual window)
+            user_ram_max = 32768     # 32 KiB static __acbe_user_ram arena
+
+            # Fail-closed virtual MMU non-overlap proof for shared-offset chips (S3/C3/C5/C6)!
+            if chip in ("esp32s3", "esp32c3", "esp32c5", "esp32c6"):
+                irom_virt_limit = (user_irom_vma & 0x00FFFFFF) + user_irom_max
+                drom_virt_start = segs[drom_idx]["addr"] & 0x00FFFFFF
+                assert irom_virt_limit <= drom_virt_start, (
+                    f"FAIL-CLOSED MMU OVERLAP on {chip}/{tier}: irom_end+160KB=0x{irom_virt_limit:x} > drom_start=0x{drom_virt_start:x}"
+                )
+
+            nm_out = subprocess.run([nm_bin, base_elf], capture_output=True, text=True, check=True).stdout
+            syms = {}
+            for l in nm_out.splitlines():
+                p = l.split()
+                if len(p) >= 3 and p[2] in ("__acbe_user_ram", "__acbe_user_hdr_addr"):
+                    syms[p[2]] = int(p[0], 16)
+            user_ram_addr = syms["__acbe_user_ram"]
+            hdr_ptr_vma = syms["__acbe_user_hdr_addr"]
+
+            # Pack logical segments into base_segments.bin and verify 0xDEADBEEF placeholder exists at hdr_ptr_vma!
+            seg_descs = []
+            blob_parts = []
+            cur_off = 0
+            verified_hdr_slot = False
+            for s in segs:
+                data = bytearray(s["data"])
+                if s["addr"] <= hdr_ptr_vma and hdr_ptr_vma + 4 <= s["addr"] + len(data):
+                    rel = hdr_ptr_vma - s["addr"]
+                    val = struct.unpack_from("<I", data, rel)[0]
+                    assert val == 0xDEADBEEF, f"{chip}/{tier}: expected 0xDEADBEEF at hdr_ptr_vma, got 0x{val:08x}"
+                    verified_hdr_slot = True
+                seg_descs.append({
+                    "addr": s["addr"],
+                    "offset": cur_off,
+                    "length": len(data),
+                    "has_desc": bool(s["has_desc"]),
+                })
+                blob_parts.append(bytes(data))
+                cur_off += len(data)
+            assert verified_hdr_slot, f"{chip}/{tier}: __acbe_user_hdr_addr not found in base segments"
+
+            base_segs_blob = b"".join(blob_parts)
+            base_segs_path = os.path.join(tier_dir, "base_segments.bin")
+            open(base_segs_path, "wb").write(base_segs_blob)
+            base_segs_sha = hashlib.sha256(base_segs_blob).hexdigest()
+
+            sym_elf_path = os.path.join(tier_dir, "base.sym.elf")
+            subprocess.run([objcopy_bin, "--strip-symbol=_Z5setupv", "--strip-symbol=_Z4loopv", base_elf, sym_elf_path], check=True)
+
+            overlay_ld_path = os.path.join(tier_dir, "overlay.ld")
+            open(overlay_ld_path, "w").write(f"""MEMORY {{
+  user_drom (R)  : ORIGIN = 0x{user_drom_vma:08x}, LENGTH = 0x{user_drom_max:x}
+  user_irom (RX) : ORIGIN = 0x{user_irom_vma:08x}, LENGTH = 0x{user_irom_max:x}
+  user_ram  (RW) : ORIGIN = 0x{user_ram_addr:08x}, LENGTH = 0x{user_ram_max:x}
+}}
+SECTIONS {{
+  .acbe_hdr : {{ KEEP(*(.acbe_hdr)) }} > user_drom
+  .rodata : ALIGN(16) {{
+    *(.rodata .rodata.* .srodata .srodata.* .gnu.linkonce.r.* .rodata1 .gcc_except_table .gcc_except_table.*)
+  }} > user_drom
+  .init_array : ALIGN(4) {{
+    __acbe_init_start = .;
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+    KEEP(*(.init_array .ctors))
+    __acbe_init_end = .;
+  }} > user_drom
+  .eh_frame : ALIGN(4) {{ KEEP(*(.eh_frame*)) }} > user_drom
+  __acbe_data_load = ALIGN(16);
+  .data : AT(__acbe_data_load) {{
+    __acbe_data_start = .;
+    *(.data .data.* .sdata .sdata.* .gnu.linkonce.d.* .data1)
+    __acbe_data_end = .;
+  }} > user_ram
+  .text : ALIGN(16) {{
+    *(.literal .literal.* .text .text.* .stub .gnu.warning .gnu.linkonce.literal.* .gnu.linkonce.t.*)
+  }} > user_irom
+  .bss (NOLOAD) : ALIGN(16) {{
+    *(.bss .bss.* .sbss .sbss.* .gnu.linkonce.b.* COMMON)
+  }} > user_ram
+  /DISCARD/ : {{ *(.comment .note* .xtensa* .riscv.attributes .eh_frame_hdr .fini_array* .dtors*) }}
+}}
+""")
+
+            meta = {
+                "schema_version": 1,
+                "chip": chip,
+                "tier": tier,
+                "entry": entry_pt,
+                "ld_bin": ld_bin,
+                "core_a_path": core_a_path,
+                "libm_path": libm_path,
+                "libgcc_path": libgcc_path,
+                "sym_elf_path": sym_elf_path,
+                "overlay_ld_path": overlay_ld_path,
+                "overlay_entry_obj": entry_obj,
+                "base_segments_path": base_segs_path,
+                "base_segments_sha256": base_segs_sha,
+                "base_flash_bytes": len(base_segs_blob),
+                "base_ram_bytes": max(0, ram_total - user_ram_max),
+                "drom_seg_idx": drom_idx,
+                "irom_seg_idx": irom_idx,
+                "user_drom_vma": user_drom_vma,
+                "user_drom_max": user_drom_max,
+                "user_irom_vma": user_irom_vma,
+                "user_irom_max": user_irom_max,
+                "user_ram_addr": user_ram_addr,
+                "user_ram_max": user_ram_max,
+                "hdr_ptr_vma": hdr_ptr_vma,
+                "baked_libs": sorted(obj_libs + pre_libs),
+                "segments": seg_descs,
+            }
+            open(os.path.join(tier_dir, "meta.json"), "w").write(json.dumps(meta, indent=2))
+            print(f"  built split/{tier}: base={len(base_segs_blob)/1024:.0f}KiB user_irom=0x{user_irom_vma:08x} user_drom=0x{user_drom_vma:08x} user_ram=0x{user_ram_addr:08x} ({time.monotonic()-t_sp:.1f}s)")
 
     # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
     for field in ("compile_args", "c_compile_args", "s_compile_args", "link_args", "objcopy_args"):

@@ -22,9 +22,10 @@ import (
 type RunnerConfig struct {
 	BaseDir        string         // read-only arduino-cli / data / user / precompiled-cores root
 	TmpBase        string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
-	RequireTmpfs   bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
-	EnableFastPath bool           // enable direct sandboxed fast-path with transparent arduino-cli fallback
-	CompileJobs    int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
+	RequireTmpfs    bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
+	EnableFastPath  bool           // enable direct sandboxed fast-path with transparent arduino-cli fallback
+	EnableSplitLink bool           // enable A10 ESP32 Split-Link Base+Overlay sub-second linking (auto-fallback to full-link)
+	CompileJobs     int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
 	Sandbox        sandbox.Config // bwrap + optional cgroup v2 configuration
 	MaxLogBytes    int            // bounded log memory cap (defaults to 256 KiB)
 }
@@ -60,6 +61,7 @@ type CompileOutput struct {
 	LogTotalBytes int64         `json:"log_total_bytes"`
 	LogTruncated  bool          `json:"log_truncated"`
 	FastPath      bool          `json:"fast_path,omitempty"`
+	SplitLink     bool          `json:"split_link,omitempty"`
 }
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.

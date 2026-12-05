@@ -35,10 +35,12 @@ type FastPathProfile struct {
 	SCompileArgs        []string                       `json:"s_compile_args,omitempty"`
 	ARBin               string                         `json:"ar_bin,omitempty"`
 	CTagsBin            string                         `json:"ctags_bin,omitempty"`
-	CorePCHHeader       string                         `json:"core_pch_header,omitempty"`
-	PCHHeader           string                         `json:"pch_header,omitempty"`
-	PCHTriggerHeaders   []string                       `json:"pch_trigger_headers,omitempty"`
-	LinkerBin           string                         `json:"linker_bin"`
+	CorePCHHeader            string                         `json:"core_pch_header,omitempty"`
+	PCHHeader                string                         `json:"pch_header,omitempty"`
+	PCHTriggerHeaders        []string                       `json:"pch_trigger_headers,omitempty"`
+	IOTFullPCHHeader         string                         `json:"iot_full_pch_header,omitempty"`
+	IOTFullPCHTriggerHeaders []string                       `json:"iot_full_pch_trigger_headers,omitempty"`
+	LinkerBin                string                         `json:"linker_bin"`
 	LinkArgs            []string                       `json:"link_args"`
 	ObjcopyBin          string                         `json:"objcopy_bin,omitempty"`
 	ObjcopyArgs         []string                       `json:"objcopy_args,omitempty"`
@@ -376,23 +378,46 @@ func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *Res
 	if skipPCH || prof == nil {
 		return ""
 	}
-	// Check if composite WiFi+HTTP PCH is triggered by any included header or resolved library
-	if prof.PCHHeader != "" {
-		if _, err := os.Stat(prof.PCHHeader + ".gch"); err == nil {
-			triggers := make(map[string]bool, len(prof.PCHTriggerHeaders))
-			for _, h := range prof.PCHTriggerHeaders {
-				triggers[h] = true
-			}
+	includedHeaders := make(map[string]bool)
+	for _, content := range files {
+		cleaned := stripCComments(content)
+		for _, m := range includeDirectiveRe.FindAllStringSubmatch(cleaned, -1) {
+			includedHeaders[strings.TrimSpace(m[2])] = true
+		}
+	}
+	// Tier 3: Super IoT PCH (Arduino + WiFi + HTTP + WebServer + Wire + SPI + Preferences)
+	if prof.IOTFullPCHHeader != "" {
+		if _, err := os.Stat(prof.IOTFullPCHHeader + ".gch"); err == nil {
 			triggered := false
-			for _, content := range files {
-				cleaned := stripCComments(content)
-				for _, m := range includeDirectiveRe.FindAllStringSubmatch(cleaned, -1) {
-					if triggers[strings.TrimSpace(m[2])] {
+			for _, h := range prof.IOTFullPCHTriggerHeaders {
+				if includedHeaders[h] {
+					triggered = true
+					break
+				}
+			}
+			if !triggered && resolved != nil {
+				for _, lib := range resolved.Libs {
+					switch lib.DirName {
+					case "WebServer", "Wire", "SPI", "Preferences", "FS":
 						triggered = true
+					}
+					if triggered {
 						break
 					}
 				}
-				if triggered {
+			}
+			if triggered {
+				return prof.IOTFullPCHHeader
+			}
+		}
+	}
+	// Tier 2: Composite WiFi+HTTP PCH
+	if prof.PCHHeader != "" {
+		if _, err := os.Stat(prof.PCHHeader + ".gch"); err == nil {
+			triggered := false
+			for _, h := range prof.PCHTriggerHeaders {
+				if includedHeaders[h] {
+					triggered = true
 					break
 				}
 			}
@@ -409,7 +434,7 @@ func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *Res
 			}
 		}
 	}
-	// Otherwise use base core.h.gch (Arduino.h) if available
+	// Tier 1: Base core.h.gch (Arduino.h)
 	if prof.CorePCHHeader != "" {
 		if _, err := os.Stat(prof.CorePCHHeader + ".gch"); err == nil {
 			return prof.CorePCHHeader
@@ -509,9 +534,27 @@ func resolveESPPackagingParams(prof *FastPathProfile, packOpts map[string]string
 // fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
 // standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
+	out, handled, retryFull, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, r.cfg.EnableSplitLink)
+	if handled {
+		return out, true, err
+	}
+	if retryFull {
+		// Split-Link post-link validation or tight-partition check declined -> clean outDir and run A9 Full-Link!
+		_ = os.RemoveAll(outDir)
+		if mkErr := os.MkdirAll(outDir, 0o755); mkErr == nil {
+			out2, handled2, _, err2 := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, false)
+			if handled2 {
+				return out2, true, err2
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink bool) (*CompileOutput, bool, bool, error) {
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
 	compileOpts, packOpts := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
@@ -532,44 +575,45 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	if len(compileOpts) > 0 {
 		compileOnlyInput, cerr := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files)
 		if cerr != nil {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		dynProf, dynBind, ok := r.loadDynamicFastPathProfile(baseProf, compileOnlyInput)
 		if !ok {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		prof = dynProf
 		addROBind(dynBind)
 	} else if len(packOpts) > 0 && baseProf.SchemaVersion < 2 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
 	// Dispatch legacy Schema v1 profiles cleanly
 	if prof.SchemaVersion == 1 {
-		return r.tryCompileFastPathV1(ctx, in, validated, prof, jobDir, sketchDir, outDir)
+		o, h, e := r.tryCompileFastPathV1(ctx, in, validated, prof, jobDir, sketchDir, outDir)
+		return o, h, false, e
 	}
 
-	// --- Schema v2: A7/A9 Universal Precompiled Fast-Path Engine ---
+	// --- Schema v2: A7/A9/A10 Universal Precompiled + Split-Link Fast-Path Engine ---
 	t0 := time.Now()
 
 	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
 	reg, err := DiscoverLibraries(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	resolved, err := ResolveSketchLibraries(validated.Files, prof, validated.Spec, reg)
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if resolved.HasUnconditionalMiss {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	// Safety check: ESP_SR is the only bundled library reading ARDUINO_PARTITION_esp_sr_* macros;
 	// if both PartitionScheme and ESP_SR are used, fall back to arduino-cli for exact macro parity.
 	if packOpts["PartitionScheme"] != "" {
 		for _, lib := range resolved.Libs {
 			if lib.DirName == "ESP_SR" {
-				return nil, false, nil
+				return nil, false, false, nil
 			}
 		}
 	}
@@ -583,12 +627,14 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 
 	var libObjs []string
 	var precompiledLinkArgs []string
+	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		art, err := r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, depContentHash)
 		if err != nil {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
-			return nil, false, nil
+			return nil, false, false, nil
 		}
+		libArts[lib.Key] = art
 		addROBind(art.ExtraROBind)
 		if art.ArchivePath != "" {
 			libObjs = append(libObjs, art.ArchivePath)
@@ -597,14 +643,25 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
 	}
 
+	// Check if A10 Split-Link Base+Overlay is enabled and available for this ESP32 chip (zero compileOpts).
+	var splitMeta *SplitLinkBaseMeta
+	var splitBlob []byte
+	if allowSplitLink && validated.Spec.Chip != "avr" && len(compileOpts) == 0 {
+		tier := selectSplitLinkTier(resolved)
+		if m, b, serr := loadSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, tier); serr == nil {
+			splitMeta = m
+			splitBlob = b
+		}
+	}
+
 	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
 	prep, err := PreprocessSketchFiles(ctx, validated.Files, prof.CTagsBin, jobDir)
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	cppHostPath := filepath.Join(sketchDir, "sketch.ino.cpp")
 	if err := os.WriteFile(cppHostPath, []byte(prep.SketchCPPContent), 0o644); err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
 	// 4. Build single-sandbox fastpath.sh covering sketch.ino.cpp + extra .cpp/.c + link (+ avr objcopy)
@@ -659,7 +716,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	// 4c. Compile extra user .c files
 	for _, cName := range prep.ExtraCFiles {
 		if prof.CCompilerBin == "" || len(prof.CCompileArgs) == 0 {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		objWork := workOutDir + "/" + cName + ".o"
 		sketchObjs = append(sketchObjs, objWork)
@@ -677,8 +734,11 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		script.WriteByte('\n')
 	}
 
-	// 4d. Link sketch objects + precompiled library objects/archives + core.a + SDK libs
+	// 4d. Link: when A10 Split-Link is active, attempt ultra-fast (~20ms) overlay link first
+	// inside the SAME sandbox; if any symbol is missing (e.g. BLE/Matter) or section is
+	// disallowed (e.g. IRAM_ATTR), seamlessly run A9 full-link on the ALREADY-compiled .o files!
 	fmt.Fprintf(&script, "echo link > %s\n", shellSingleQuote(phaseFileWork))
+	modeFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_mode"))
 	libObjLinkSlice := libObjs
 	if len(libObjs) > 32 {
 		rspHost := filepath.Join(jobDir, "lib_objs.rsp")
@@ -688,7 +748,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 			rspBuf.WriteByte('\n')
 		}
 		if err := os.WriteFile(rspHost, []byte(rspBuf.String()), 0o644); err != nil {
-			return nil, false, nil
+			return nil, false, false, nil
 		}
 		libObjLinkSlice = []string{"@" + filepath.ToSlash(filepath.Join(workRoot, "lib_objs.rsp"))}
 	}
@@ -705,8 +765,39 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		"{{PRECOMPILED_LIB_FLAGS}}": precompiledLinkArgs,
 	}
 	linkArgs := expandLinkArgs(prof.LinkArgs, linkScalarRepl, linkSliceRepl)
-	script.WriteString(formatShellCmd(prof.LinkerBin, linkArgs))
-	script.WriteByte('\n')
+	fullLinkCmd := formatShellCmd(prof.LinkerBin, linkArgs)
+
+	if splitMeta != nil && splitMeta.LDBin != "" {
+		extraOverlayLibs := filterOverlayExtraLibs(splitMeta, resolved.Libs, libArts)
+		overlayELFWork := workOutDir + "/overlay.elf"
+		ovArgs := []string{
+			"-T", splitMeta.OverlayLDPath,
+			"--just-symbols=" + splitMeta.SymELFPath,
+			"--gc-sections",
+			"-u", "__acbe_user_hdr",
+			"--start-group",
+			splitMeta.OverlayObj,
+		}
+		ovArgs = append(ovArgs, sketchObjs...)
+		ovArgs = append(ovArgs, extraOverlayLibs...)
+		if splitMeta.CoreAPath != "" {
+			ovArgs = append(ovArgs, splitMeta.CoreAPath)
+		}
+		if splitMeta.LibMPath != "" {
+			ovArgs = append(ovArgs, splitMeta.LibMPath)
+		}
+		if splitMeta.LibGCCPath != "" {
+			ovArgs = append(ovArgs, splitMeta.LibGCCPath)
+		}
+		ovArgs = append(ovArgs, "--end-group", "-o", overlayELFWork)
+		splitCmd := formatShellCmd(splitMeta.LDBin, ovArgs)
+		fmt.Fprintf(&script, "if %s >/dev/null 2>&1; then\n  echo split > %s\nelse\n  echo full > %s\n  %s\nfi\n",
+			splitCmd, shellSingleQuote(modeFileWork), shellSingleQuote(modeFileWork), fullLinkCmd)
+	} else {
+		fmt.Fprintf(&script, "echo full > %s\n", shellSingleQuote(modeFileWork))
+		script.WriteString(fullLinkCmd)
+		script.WriteByte('\n')
+	}
 
 	// 4e. AVR objcopy -> .hex
 	if validated.Spec.Chip == "avr" && prof.ObjcopyBin != "" {
@@ -718,7 +809,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 
 	scriptHostPath := filepath.Join(jobDir, "fastpath.sh")
 	if err := os.WriteFile(scriptHostPath, []byte(script.String()), 0o755); err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
 	// 5. Execute inside single bwrap + cgroup v2 sandbox
@@ -742,7 +833,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 				LogTotalBytes: execRes.LogTotalBytes,
 				LogTruncated:  execRes.LogTruncated,
 				FastPath:      true,
-			}, true, execRes.Err
+			}, true, false, execRes.Err
 		}
 		// Smart fast-path error reporting: return definitive user syntax/type errors immediately (< 1s)
 		// without burning 15s re-running arduino-cli!
@@ -758,13 +849,23 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 				LogTotalBytes: execRes.LogTotalBytes,
 				LogTruncated:  execRes.LogTruncated,
 				FastPath:      true,
-			}, true, execRes.Err
+			}, true, false, execRes.Err
 		}
 		// Ambiguous compile/link failure -> transparent fallback to full arduino-cli
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 
-	return r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes)
+	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
+	if strings.TrimSpace(string(modeRaw)) == "split" && splitMeta != nil {
+		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes)
+		if handled {
+			return out, true, false, serr
+		}
+		// Rare post-link rejection or tight-partition overflow -> retry A9 Full-Link FastPath directly!
+		return nil, false, true, nil
+	}
+	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes)
+	return o, h, false, e
 }
 
 func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
@@ -964,5 +1065,116 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 		LogTotalBytes: execRes.LogTotalBytes,
 		LogTruncated:  execRes.LogTruncated,
 		FastPath:      true,
+	}, true, nil
+}
+
+func (r *Runner) packSplitLinkFirmware(
+	in CompileInput,
+	validated *boards.NormalizedInput,
+	prof *FastPathProfile,
+	splitMeta *SplitLinkBaseMeta,
+	splitBlob []byte,
+	packOpts map[string]string,
+	outDir string,
+	t0 time.Time,
+	execRes sandbox.ExecResult,
+) (*CompileOutput, bool, error) {
+	overlayELFPath := filepath.Join(outDir, "overlay.elf")
+	bootMode, bootFreq, flashMode, flashFreq, flashSize := resolveESPPackagingParams(prof, packOpts)
+	imgOpts := ESPImageOptions{
+		FlashMode: flashMode,
+		FlashFreq: flashFreq,
+		FlashSize: flashSize,
+	}
+
+	flashMax := prof.FlashMaxBytes
+	var partBytes []byte
+	var err error
+	appOffset := prof.AppOffset
+	if scheme := packOpts["PartitionScheme"]; scheme != "" && scheme != "default" {
+		if prof.PartitionsDir == "" {
+			return nil, false, nil
+		}
+		csvPath, csvErr := ResolvePartitionCSVPath(prof.PartitionsDir, scheme)
+		if csvErr != nil {
+			return nil, false, nil
+		}
+		partRes, partErr := CompilePartitionCSVFile(csvPath)
+		if partErr != nil {
+			return nil, false, nil
+		}
+		partBytes = partRes.Data
+		appOffset = partRes.AppOffset
+		if partRes.AppMaxBytes > 0 {
+			flashMax = partRes.AppMaxBytes
+		}
+	} else {
+		partBytes, err = os.ReadFile(prof.PartitionsPath)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+
+	appBin, usage, err := SpliceSplitLinkAppBin(validated.Spec.Chip, splitMeta, splitBlob, overlayELFPath, imgOpts, flashMax, prof.RAMMaxBytes)
+	if err != nil {
+		return nil, false, nil
+	}
+	if flashMax > 0 && int64(len(appBin)) > flashMax {
+		// If split-link base + user overlay exceeds partition max (e.g. tight default 1.25MB partition
+		// with large extra libraries), fall back cleanly to full-link / arduino-cli where GC shrinks the app!
+		return nil, false, nil
+	}
+
+	var blBytes []byte
+	needsCustomBL := packOpts["FlashMode"] != "" || packOpts["FlashFreq"] != "" || packOpts["FlashSize"] != ""
+	if needsCustomBL && prof.SDKDir != "" {
+		blElfPath := filepath.Join(prof.SDKDir, "bin", fmt.Sprintf("bootloader_%s_%s.elf", bootMode, bootFreq))
+		if _, statErr := os.Stat(blElfPath); statErr != nil {
+			return nil, false, nil
+		}
+		blBytes, err = ConvertESP32BootloaderELFToBin(validated.Spec.Chip, blElfPath, imgOpts)
+		if err != nil {
+			return nil, false, nil
+		}
+	} else {
+		blBytes, err = os.ReadFile(prof.BootloaderPath)
+		if err != nil {
+			return nil, false, nil
+		}
+	}
+
+	app0Bytes, err := os.ReadFile(prof.BootApp0Path)
+	if err != nil {
+		return nil, false, nil
+	}
+	merged, err := MergeESP32Bin([]FlashSegment{
+		{Offset: prof.BootloaderOffset, Data: blBytes},
+		{Offset: prof.PartitionsOffset, Data: partBytes},
+		{Offset: prof.BootApp0Offset, Data: app0Bytes},
+		{Offset: appOffset, Data: appBin},
+	})
+	if err != nil {
+		return nil, false, nil
+	}
+
+	sum := sha256.Sum256(merged)
+	if in.OnLogLine != nil {
+		in.OnLogLine(fmt.Sprintf("Split-Link (%s) compile+overlay+pack succeeded (%dms, %d bytes)", splitMeta.Tier, time.Since(t0).Milliseconds(), len(merged)))
+	}
+	return &CompileOutput{
+		JobID:         in.JobID,
+		FQBN:          validated.FullFQBN,
+		FirmwareName:  "firmware.merged.bin",
+		FirmwareExt:   ".merged.bin",
+		FirmwareBytes: merged,
+		FirmwareSize:  int64(len(merged)),
+		SHA256:        hex.EncodeToString(sum[:]),
+		CompileTime:   time.Since(t0),
+		Usage:         usage,
+		Logs:          execRes.Logs,
+		LogTotalBytes: execRes.LogTotalBytes,
+		LogTruncated:  execRes.LogTruncated,
+		FastPath:      true,
+		SplitLink:     true,
 	}, true, nil
 }

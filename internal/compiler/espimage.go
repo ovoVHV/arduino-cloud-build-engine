@@ -179,21 +179,8 @@ func ConvertESP32BootloaderELFToBin(chip, elfPath string, opts ESPImageOptions) 
 }
 
 func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA bool) ([]byte, error) {
-	spec, ok := espChipImageSpecs[chip]
-	if !ok {
+	if _, ok := espChipImageSpecs[chip]; !ok {
 		return nil, fmt.Errorf("espimage: unsupported chip %q", chip)
-	}
-	spiModeByte, err := encodeESPFlashMode(opts.FlashMode)
-	if err != nil {
-		return nil, err
-	}
-	spiFreqByte, err := encodeESPFlashFreqForChip(chip, opts.FlashFreq)
-	if err != nil {
-		return nil, err
-	}
-	spiSizeByte, err := encodeESPFlashSize(opts.FlashSize)
-	if err != nil {
-		return nil, err
 	}
 	rawELF, err := os.ReadFile(elfPath)
 	if err != nil {
@@ -235,11 +222,41 @@ func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA 
 		return nil, fmt.Errorf("espimage: no loadable ELF sections in %s", elfPath)
 	}
 
-	sort.Slice(rawSegs, func(i, j int) bool { return rawSegs[i].addr < rawSegs[j].addr })
+	var elfSumPtr *[32]byte
+	if patchAppELFSHA {
+		sum := sha256.Sum256(rawELF)
+		elfSumPtr = &sum
+	}
+	return packESPSegmentsToAppBin(chip, uint32(ef.Entry), rawSegs, opts, elfSumPtr)
+}
+
+func packESPSegmentsToAppBin(chip string, entry uint32, rawSegs []imageSegment, opts ESPImageOptions, appELFSHA *[32]byte) ([]byte, error) {
+	spec, ok := espChipImageSpecs[chip]
+	if !ok {
+		return nil, fmt.Errorf("espimage: unsupported chip %q", chip)
+	}
+	spiModeByte, err := encodeESPFlashMode(opts.FlashMode)
+	if err != nil {
+		return nil, err
+	}
+	spiFreqByte, err := encodeESPFlashFreqForChip(chip, opts.FlashFreq)
+	if err != nil {
+		return nil, err
+	}
+	spiSizeByte, err := encodeESPFlashSize(opts.FlashSize)
+	if err != nil {
+		return nil, err
+	}
+	if len(rawSegs) == 0 {
+		return nil, fmt.Errorf("espimage: no loadable segments")
+	}
+
+	sortedSegs := append([]imageSegment(nil), rawSegs...)
+	sort.Slice(sortedSegs, func(i, j int) bool { return sortedSegs[i].addr < sortedSegs[j].addr })
 
 	// 2. Merge contiguous sections (matching esptool merge_adjacent_segments).
-	merged := make([]imageSegment, 0, len(rawSegs))
-	for _, seg := range rawSegs {
+	merged := make([]imageSegment, 0, len(sortedSegs))
+	for _, seg := range sortedSegs {
 		if len(merged) > 0 {
 			last := &merged[len(merged)-1]
 			if last.addr+uint32(len(last.data)) == seg.addr &&
@@ -251,7 +268,13 @@ func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA 
 				continue
 			}
 		}
-		merged = append(merged, seg)
+		cp := make([]byte, len(seg.data))
+		copy(cp, seg.data)
+		merged = append(merged, imageSegment{
+			addr:    seg.addr,
+			data:    cp,
+			hasDesc: seg.hasDesc,
+		})
 	}
 
 	var flashSegs []imageSegment
@@ -324,8 +347,8 @@ func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA 
 		emit(rseg)
 	}
 
-	if len(emitted) > 255 {
-		return nil, fmt.Errorf("espimage: too many output segments (%d)", len(emitted))
+	if len(emitted) > 16 {
+		return nil, fmt.Errorf("espimage: too many output segments (%d > ESP_IMAGE_MAX_SEGMENTS=16)", len(emitted))
 	}
 
 	// 4. Serialize header + segments into final image buffer.
@@ -335,7 +358,7 @@ func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA 
 	out[1] = byte(len(emitted))
 	out[2] = spiModeByte
 	out[3] = spiSizeByte | spiFreqByte
-	binary.LittleEndian.PutUint32(out[4:8], uint32(ef.Entry))
+	binary.LittleEndian.PutUint32(out[4:8], entry)
 
 	// Extended 16-byte ESP32 header (bytes 8..23)
 	out[8] = espWPPinDisabled
@@ -361,12 +384,11 @@ func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA 
 	}
 
 	// 5. Patch --elf-sha256-offset 0xb0 with SHA-256 of the raw ELF file (application images only).
-	if patchAppELFSHA {
+	if appELFSHA != nil {
 		if len(out) < espELFSHA256Offset+32 {
 			return nil, fmt.Errorf("espimage: image too short (%dB) for elf sha256 at 0x%x", len(out), espELFSHA256Offset)
 		}
-		elfSum := sha256.Sum256(rawELF)
-		copy(out[espELFSHA256Offset:espELFSHA256Offset+32], elfSum[:])
+		copy(out[espELFSHA256Offset:espELFSHA256Offset+32], appELFSHA[:])
 	}
 
 	// 6. Compute XOR checksum over all segment payload bytes (seeded with 0xEF).
