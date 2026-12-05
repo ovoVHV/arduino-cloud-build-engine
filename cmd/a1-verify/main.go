@@ -57,9 +57,20 @@ func loadGoldenFixture(path string) (*goldenFixture, error) {
 		}
 		covered[c.FQBN] = true
 	}
-	for _, requiredFQBN := range boards.SupportedFQBNs() {
+	phase2FrozenBoards := []string{
+		"arduino:avr:uno",
+		"esp32:esp32:esp32",
+		"esp32:esp32:esp32s3",
+		"esp32:esp32:esp32c3",
+	}
+	for _, requiredFQBN := range phase2FrozenBoards {
 		if !covered[requiredFQBN] {
-			return nil, fmt.Errorf("golden fixture %s is missing required frozen board %s", path, requiredFQBN)
+			return nil, fmt.Errorf("golden fixture %s is missing required Phase-2 frozen board %s", path, requiredFQBN)
+		}
+	}
+	for fqbn := range covered {
+		if _, ok := boards.Lookup(fqbn); !ok {
+			return nil, fmt.Errorf("golden fixture %s references unsupported board %s", path, fqbn)
 		}
 	}
 	return &fx, nil

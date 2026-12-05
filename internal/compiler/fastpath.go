@@ -49,6 +49,10 @@ type FastPathProfile struct {
 	BootApp0Path        string                         `json:"boot_app0_path,omitempty"`
 	BootApp0Offset      int                            `json:"boot_app0_offset,omitempty"`
 	AppOffset           int                            `json:"app_offset,omitempty"`
+	SDKDir              string                         `json:"sdk_dir,omitempty"`
+	PartitionsDir       string                         `json:"partitions_dir,omitempty"`
+	BootMode            string                         `json:"boot_mode,omitempty"`
+	BootFreq            string                         `json:"boot_freq,omitempty"`
 	FlashMode           string                         `json:"flash_mode,omitempty"`
 	FlashFreq           string                         `json:"flash_freq,omitempty"`
 	FlashSize           string                         `json:"flash_size,omitempty"`
@@ -361,7 +365,7 @@ func parseELFMemoryUsage(chip, elfPath string, flashMax, ramMax int64) MemoryUsa
 		if sec.Type != elf.SHT_NOBITS {
 			u.FlashBytes += int64(sec.Size)
 		}
-		if !spec.isFlashMapped(addr) && addr < 0x40000000 {
+		if !spec.isFlashMapped(addr) && (addr < 0x40000000 || ((chip == "esp32c6" || chip == "esp32c5") && addr >= 0x40800000 && addr < 0x40900000)) {
 			u.RAMBytes += int64(sec.Size)
 		}
 	}
@@ -414,6 +418,92 @@ func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *Res
 	return ""
 }
 
+// splitBoardOptions separates packaging-only options (FlashSize, FlashFreq, PartitionScheme,
+// and FlashMode on non-S3 chips) from compile-affecting options (CPUFreq, PSRAM, and S3 FlashMode).
+// Packaging-only options NEVER require recompiling core.a, PCH, or libraries — they are applied
+// directly during pure-Go bootloader/partition/app binary packing in ~30ms!
+func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOpts map[string]string) {
+	if len(opts) == 0 {
+		return nil, nil
+	}
+	compileOpts = make(map[string]string)
+	packOpts = make(map[string]string)
+	for k, v := range opts {
+		switch k {
+		case "FlashSize", "FlashFreq", "PartitionScheme":
+			packOpts[k] = v
+		case "FlashMode":
+			if chip == "esp32s3" {
+				// On ESP32-S3, FlashMode selects SDK memory_type (qio_qspi / dio_qspi / opi_opi).
+				compileOpts[k] = v
+			} else {
+				packOpts[k] = v
+			}
+		default:
+			compileOpts[k] = v
+		}
+	}
+	return compileOpts, packOpts
+}
+
+// resolveESPPackagingParams maps boards.txt FlashMode/FlashFreq/FlashSize overrides onto
+// exact bootloader ELF selection (bootMode/bootFreq) and esptool elf2image header parameters.
+func resolveESPPackagingParams(prof *FastPathProfile, packOpts map[string]string) (bootMode, bootFreq, flashMode, flashFreq, flashSize string) {
+	bootMode = prof.BootMode
+	if bootMode == "" {
+		bootMode = "qio"
+	}
+	flashMode = prof.FlashMode
+	if flashMode == "" {
+		flashMode = "dio"
+	}
+	flashFreq = prof.FlashFreq
+	if flashFreq == "" {
+		flashFreq = "80m"
+	}
+	bootFreq = prof.BootFreq
+	if bootFreq == "" {
+		bootFreq = flashFreq
+	}
+	flashSize = prof.FlashSize
+	if flashSize == "" {
+		flashSize = "4MB"
+	}
+
+	if v, ok := packOpts["FlashMode"]; ok && v != "" {
+		switch strings.ToLower(v) {
+		case "qio":
+			bootMode = "qio"
+			flashMode = "dio"
+		case "dio":
+			bootMode = "dio"
+			flashMode = "dio"
+		case "qout":
+			bootMode = "qio"
+			flashMode = "qout"
+		case "dout":
+			bootMode = "dio"
+			flashMode = "dout"
+		case "opi":
+			bootMode = "opi"
+			flashMode = "dout"
+		}
+	}
+	if v, ok := packOpts["FlashFreq"]; ok && v != "" {
+		ff := strings.ToLower(strings.TrimSuffix(v, "m")) + "m"
+		flashFreq = ff
+		bootFreq = ff
+	}
+	if v, ok := packOpts["FlashSize"]; ok && v != "" {
+		fs := strings.ToUpper(v)
+		if strings.HasSuffix(fs, "M") {
+			fs += "B"
+		}
+		flashSize = fs
+	}
+	return bootMode, bootFreq, flashMode, flashFreq, flashSize
+}
+
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
 // Returns (output, true, err) when handled by fast-path (success, timeout/cancel, or unambiguous
 // fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
@@ -423,6 +513,8 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	if err != nil {
 		return nil, false, nil
 	}
+
+	compileOpts, packOpts := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
 
 	prof := baseProf
 	var extraROBinds []string
@@ -434,15 +526,22 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		}
 	}
 
-	// Custom BoardOptions: use cached dynamic profile if materialized; otherwise fall back to
-	// arduino-cli for Request #1 (Runner will trigger background materialization on success).
-	if len(validated.BoardOptions) > 0 {
-		dynProf, dynBind, ok := r.loadDynamicFastPathProfile(baseProf, validated)
+	// Only compile-affecting BoardOptions (CPUFreq, PSRAM, S3 FlashMode) require a separate
+	// dynamic FastPathProfile; FlashSize/FlashFreq/PartitionScheme/non-S3 FlashMode reuse
+	// the base precompiled core.a + PCH + 39 libraries immediately with ZERO cold start!
+	if len(compileOpts) > 0 {
+		compileOnlyInput, cerr := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files)
+		if cerr != nil {
+			return nil, false, nil
+		}
+		dynProf, dynBind, ok := r.loadDynamicFastPathProfile(baseProf, compileOnlyInput)
 		if !ok {
 			return nil, false, nil
 		}
 		prof = dynProf
 		addROBind(dynBind)
+	} else if len(packOpts) > 0 && baseProf.SchemaVersion < 2 {
+		return nil, false, nil
 	}
 
 	// Dispatch legacy Schema v1 profiles cleanly
@@ -450,7 +549,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		return r.tryCompileFastPathV1(ctx, in, validated, prof, jobDir, sketchDir, outDir)
 	}
 
-	// --- Schema v2: A7 Universal Precompiled Fast-Path Engine ---
+	// --- Schema v2: A7/A9 Universal Precompiled Fast-Path Engine ---
 	t0 := time.Now()
 
 	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
@@ -463,9 +562,16 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		return nil, false, nil
 	}
 	if resolved.HasUnconditionalMiss {
-		// An unconditional #include could not be found in core/SDK/installed libs:
-		// fall back to arduino-cli for canonical resolution or diagnostics.
 		return nil, false, nil
+	}
+	// Safety check: ESP_SR is the only bundled library reading ARDUINO_PARTITION_esp_sr_* macros;
+	// if both PartitionScheme and ESP_SR are used, fall back to arduino-cli for exact macro parity.
+	if packOpts["PartitionScheme"] != "" {
+		for _, lib := range resolved.Libs {
+			if lib.DirName == "ESP_SR" {
+				return nil, false, nil
+			}
+		}
 	}
 
 	// 2. Ensure every resolved library has verified precompiled artifacts (0ms on hit; compiles once on miss)
@@ -658,7 +764,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 		return nil, false, nil
 	}
 
-	return r.packFastPathFirmware(in, validated, prof, outDir, t0, execRes)
+	return r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes)
 }
 
 func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
@@ -734,13 +840,14 @@ func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, vali
 		return nil, false, nil
 	}
 
-	return r.packFastPathFirmware(in, validated, prof, outDir, t0, execRes)
+	return r.packFastPathFirmware(in, validated, prof, nil, outDir, t0, execRes)
 }
 
-func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, outDir string, t0 time.Time, execRes sandbox.ExecResult) (*CompileOutput, bool, error) {
+func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, packOpts map[string]string, outDir string, t0 time.Time, execRes sandbox.ExecResult) (*CompileOutput, bool, error) {
 	elfHostPath := filepath.Join(outDir, "sketch.ino.elf")
 	var fwBytes []byte
 	var fwExt string
+	flashMax := prof.FlashMaxBytes
 	if validated.Spec.Chip == "avr" {
 		hexPath := filepath.Join(outDir, "sketch.ino.hex")
 		b, err := os.ReadFile(hexPath)
@@ -750,22 +857,76 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 		fwBytes = b
 		fwExt = ".hex"
 	} else {
-		appBin, err := ConvertESP32ELFToAppBinWithOptions(validated.Spec.Chip, elfHostPath, ESPImageOptions{
-			FlashMode: prof.FlashMode,
-			FlashFreq: prof.FlashFreq,
-			FlashSize: prof.FlashSize,
-		})
+		bootMode, bootFreq, flashMode, flashFreq, flashSize := resolveESPPackagingParams(prof, packOpts)
+		imgOpts := ESPImageOptions{
+			FlashMode: flashMode,
+			FlashFreq: flashFreq,
+			FlashSize: flashSize,
+		}
+		appBin, err := ConvertESP32ELFToAppBinWithOptions(validated.Spec.Chip, elfHostPath, imgOpts)
 		if err != nil {
 			return nil, false, nil
 		}
-		blBytes, err := os.ReadFile(prof.BootloaderPath)
-		if err != nil {
-			return nil, false, nil
+
+		// Bootloader: reuse prebuilt bootloader.bin when no flash option changed, or generate
+		// bit-exact bootloader.bin from SDK bootloader_{boot}_{freq}.elf in ~2ms purely in Go!
+		var blBytes []byte
+		needsCustomBL := packOpts["FlashMode"] != "" || packOpts["FlashFreq"] != "" || packOpts["FlashSize"] != ""
+		if needsCustomBL && prof.SDKDir != "" {
+			blElfPath := filepath.Join(prof.SDKDir, "bin", fmt.Sprintf("bootloader_%s_%s.elf", bootMode, bootFreq))
+			if _, statErr := os.Stat(blElfPath); statErr != nil {
+				return nil, false, nil // unsupported boot/freq combo -> safe fallback to arduino-cli
+			}
+			blBytes, err = ConvertESP32BootloaderELFToBin(validated.Spec.Chip, blElfPath, imgOpts)
+			if err != nil {
+				return nil, false, nil
+			}
+		} else {
+			blBytes, err = os.ReadFile(prof.BootloaderPath)
+			if err != nil {
+				return nil, false, nil
+			}
 		}
-		partBytes, err := os.ReadFile(prof.PartitionsPath)
-		if err != nil {
-			return nil, false, nil
+
+		// Partitions: reuse prebuilt partitions.bin when default, or compile tools/partitions/<scheme>.csv
+		// into bit-exact 3072B partitions.bin in <1ms purely in Go!
+		var partBytes []byte
+		appOffset := prof.AppOffset
+		if scheme := packOpts["PartitionScheme"]; scheme != "" && scheme != "default" {
+			if prof.PartitionsDir == "" {
+				return nil, false, nil
+			}
+			csvPath, csvErr := ResolvePartitionCSVPath(prof.PartitionsDir, scheme)
+			if csvErr != nil {
+				return nil, false, nil // unknown partition scheme -> safe fallback to arduino-cli
+			}
+			partRes, partErr := CompilePartitionCSVFile(csvPath)
+			if partErr != nil {
+				return nil, false, nil
+			}
+			partBytes = partRes.Data
+			appOffset = partRes.AppOffset
+			if partRes.AppMaxBytes > 0 {
+				flashMax = partRes.AppMaxBytes
+			}
+		} else {
+			partBytes, err = os.ReadFile(prof.PartitionsPath)
+			if err != nil {
+				return nil, false, nil
+			}
 		}
+
+		if flashMax > 0 && int64(len(appBin)) > flashMax {
+			return &CompileOutput{
+				JobID:         in.JobID,
+				FQBN:          validated.FullFQBN,
+				CompileTime:   time.Since(t0),
+				Logs:          fmt.Sprintf("Sketch too big (%d bytes > maximum %d bytes for partition scheme)", len(appBin), flashMax),
+				LogTotalBytes: 96,
+				FastPath:      true,
+			}, true, fmt.Errorf("sketch too big (%d bytes > max %d bytes)", len(appBin), flashMax)
+		}
+
 		app0Bytes, err := os.ReadFile(prof.BootApp0Path)
 		if err != nil {
 			return nil, false, nil
@@ -774,7 +935,7 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 			{Offset: prof.BootloaderOffset, Data: blBytes},
 			{Offset: prof.PartitionsOffset, Data: partBytes},
 			{Offset: prof.BootApp0Offset, Data: app0Bytes},
-			{Offset: prof.AppOffset, Data: appBin},
+			{Offset: appOffset, Data: appBin},
 		})
 		if err != nil {
 			return nil, false, nil
@@ -784,7 +945,7 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 	}
 
 	sum := sha256.Sum256(fwBytes)
-	usage := parseELFMemoryUsage(validated.Spec.Chip, elfHostPath, prof.FlashMaxBytes, prof.RAMMaxBytes)
+	usage := parseELFMemoryUsage(validated.Spec.Chip, elfHostPath, flashMax, prof.RAMMaxBytes)
 	if in.OnLogLine != nil {
 		in.OnLogLine(fmt.Sprintf("Fast-path compile+link+pack succeeded (%dms, %d bytes)", time.Since(t0).Milliseconds(), len(fwBytes)))
 	}

@@ -340,10 +340,16 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	out.FirmwareSize = int64(len(fwBytes))
 	out.SHA256 = hex.EncodeToString(sum[:])
 
-	// Warm up a cached dynamic FastPathProfile asynchronously on first-ever custom BoardOptions
-	// compile so all subsequent requests with these BoardOptions execute on Fast-Path.
+	// Warm up a cached dynamic FastPathProfile asynchronously ONLY when compile-affecting
+	// BoardOptions (CPUFreq, PSRAM, S3 FlashMode) are used; packaging-only options
+	// (FlashSize, FlashFreq, PartitionScheme, non-S3 FlashMode) run zero-cold-start on base profile.
 	if r.cfg.EnableFastPath && len(validated.BoardOptions) > 0 {
-		r.TriggerDynamicProfileWarmup(validated)
+		compileOpts, _ := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
+		if len(compileOpts) > 0 {
+			if compOnly, err := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files); err == nil {
+				r.TriggerDynamicProfileWarmup(compOnly)
+			}
+		}
 	}
 	return out, nil
 }

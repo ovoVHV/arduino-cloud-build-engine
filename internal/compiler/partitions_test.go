@@ -1,0 +1,78 @@
+package compiler
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"testing"
+)
+
+func TestCompilePartitionCSVAndBoardOptionSplit(t *testing.T) {
+	const hugeAppCSV = `# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x300000,
+spiffs,   data, spiffs,  0x310000,0xE0000,
+coredump, data, coredump,0x3F0000,0x10000,
+`
+	res, err := CompilePartitionCSV(hugeAppCSV)
+	if err != nil {
+		t.Fatalf("CompilePartitionCSV: %v", err)
+	}
+	if len(res.Data) != 3072 {
+		t.Fatalf("partition bin len=%d want 3072", len(res.Data))
+	}
+	if res.AppOffset != 0x10000 || res.AppMaxBytes != 0x300000 {
+		t.Fatalf("appOffset=0x%x appMax=0x%x want 0x10000 / 0x300000", res.AppOffset, res.AppMaxBytes)
+	}
+	// Verify 5 entries (160 bytes) + MD5 trailer at byte 160
+	if res.Data[0] != 0xAA || res.Data[1] != 0x50 {
+		t.Fatalf("bad entry magic: %x %x", res.Data[0], res.Data[1])
+	}
+	if res.Data[160] != 0xEB || res.Data[161] != 0xEB {
+		t.Fatalf("bad MD5 magic at 160: %x %x", res.Data[160], res.Data[161])
+	}
+	wantMD5 := md5.Sum(res.Data[:160])
+	for i := 0; i < 16; i++ {
+		if res.Data[176+i] != wantMD5[i] {
+			t.Fatalf("md5 mismatch at byte %d", i)
+		}
+	}
+	if off := binary.LittleEndian.Uint32(res.Data[64+4 : 64+8]); off != 0x10000 {
+		t.Fatalf("app0 offset=0x%x want 0x10000", off)
+	}
+
+	// Verify splitBoardOptions: non-S3 FlashMode/FlashSize/FlashFreq/PartitionScheme are packaging-only!
+	comp, pack := splitBoardOptions("esp32c6", map[string]string{
+		"FlashSize":       "8M",
+		"FlashMode":       "dio",
+		"FlashFreq":       "40",
+		"PartitionScheme": "huge_app",
+	})
+	if len(comp) != 0 || len(pack) != 4 {
+		t.Fatalf("esp32c6 expected 0 compileOpts / 4 packOpts, got comp=%v pack=%v", comp, pack)
+	}
+
+	// On ESP32-S3, FlashMode & PSRAM are compile-affecting while FlashSize & PartitionScheme remain packaging-only!
+	compS3, packS3 := splitBoardOptions("esp32s3", map[string]string{
+		"FlashSize":       "16M",
+		"FlashMode":       "opi",
+		"PSRAM":           "opi",
+		"PartitionScheme": "huge_app",
+	})
+	if len(compS3) != 2 || compS3["FlashMode"] != "opi" || compS3["PSRAM"] != "opi" || len(packS3) != 2 {
+		t.Fatalf("esp32s3 split wrong: comp=%v pack=%v", compS3, packS3)
+	}
+
+	// Verify ESP32-C6 flash_freq encoding (80m=0x00, 20m=0x02) vs ESP32-C5 (80m=0x0f)
+	if b, err := encodeESPFlashFreqForChip("esp32c6", "80m"); err != nil || b != 0x00 {
+		t.Fatalf("esp32c6 80m=%x err=%v want 0x00", b, err)
+	}
+	if b, err := encodeESPFlashFreqForChip("esp32c5", "80m"); err != nil || b != 0x0F {
+		t.Fatalf("esp32c5 80m=%x err=%v want 0x0f", b, err)
+	}
+	for _, chip := range []string{"esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c5", "esp32c6"} {
+		if _, ok := espChipImageSpecs[chip]; !ok {
+			t.Fatalf("missing espChipImageSpecs for %s", chip)
+		}
+	}
+}

@@ -2,11 +2,18 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
@@ -92,8 +99,8 @@ func TestCORSPreflightBoardsQueuePositionAndBackpressure(t *testing.T) {
 	if err := json.Unmarshal(bW.Body.Bytes(), &bResp); err != nil {
 		t.Fatalf("decode boards: %v", err)
 	}
-	if len(bResp.Boards) != 4 {
-		t.Fatalf("boards len=%d want 4", len(bResp.Boards))
+	if len(bResp.Boards) != 7 {
+		t.Fatalf("boards len=%d want 7 (uno + esp32/s2/s3/c3/c5/c6)", len(bResp.Boards))
 	}
 	foundAVR := false
 	for _, b := range bResp.Boards {
@@ -106,5 +113,117 @@ func TestCORSPreflightBoardsQueuePositionAndBackpressure(t *testing.T) {
 	}
 	if !foundAVR {
 		t.Fatal("arduino:avr:uno missing from /v1/boards")
+	}
+}
+
+func TestFirmwareGzipDownload(t *testing.T) {
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	srv, err := NewServer(Config{
+		Repo:       repo,
+		Broker:     broker,
+		Storage:    store,
+		CORSOrigin: "*",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Build a realistic 64 KiB firmware image with repeating 0xFF padding + code payload
+	payload := make([]byte, 64*1024)
+	for i := range payload {
+		if i < 16384 {
+			payload[i] = byte((i * 31) & 0xFF)
+		} else {
+			payload[i] = 0xFF
+		}
+	}
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	ctx := context.Background()
+	blobKey := "blobs/fw-gzip-test.merged.bin"
+	if _, err := store.Put(ctx, blobKey, bytes.NewReader(payload), storage.PutOptions{
+		ExpectedSHA256: hexSum,
+		ExpectedSize:   int64(len(payload)),
+	}); err != nil {
+		t.Fatalf("store.Put: %v", err)
+	}
+	now := time.Now().UTC()
+	if _, _, err := repo.CreateJob(ctx, &jobs.Job{
+		JobID:       "job-gzip-1",
+		FullFQBN:    "esp32:esp32:esp32c6",
+		BaseFQBN:    "esp32:esp32:esp32c6",
+		ArchPool:    boards.PoolESP32RISCV,
+		SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	claim, err := repo.ClaimJob(ctx, "job-gzip-1", "worker-test", 30*time.Second)
+	if err != nil {
+		t.Fatalf("ClaimJob: %v", err)
+	}
+	if _, err := repo.CompleteJob(ctx, "job-gzip-1", "worker-test", claim.LeaseToken, jobs.CompletionResult{
+		ArtifactKey:    blobKey,
+		FirmwareName:   "firmware.merged.bin",
+		FirmwareSize:   int64(len(payload)),
+		FirmwareSHA256: hexSum,
+		CompileMS:      1200,
+	}); err != nil {
+		t.Fatalf("CompleteJob: %v", err)
+	}
+
+	// 1. With Accept-Encoding: gzip -> compressed response that gunzips bit-exact to SHA256
+	gzReq := httptest.NewRequest(http.MethodGet, "/v1/jobs/job-gzip-1/firmware", nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip, deflate")
+	gzW := httptest.NewRecorder()
+	srv.ServeHTTP(gzW, gzReq)
+	if gzW.Code != http.StatusOK {
+		t.Fatalf("gzip GET status=%d", gzW.Code)
+	}
+	if gzW.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", gzW.Header().Get("Content-Encoding"))
+	}
+	if gzW.Header().Get("X-Firmware-SHA256") != hexSum {
+		t.Fatalf("X-Firmware-SHA256=%q want %q", gzW.Header().Get("X-Firmware-SHA256"), hexSum)
+	}
+	if gzW.Header().Get("X-Uncompressed-Length") != "65536" {
+		t.Fatalf("X-Uncompressed-Length=%q want 65536", gzW.Header().Get("X-Uncompressed-Length"))
+	}
+	if gzW.Body.Len() >= len(payload)/2 {
+		t.Fatalf("expected gzip body < 50%% of raw (%d), got %d", len(payload), gzW.Body.Len())
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gzW.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decompressed, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	if !bytes.Equal(decompressed, payload) {
+		t.Fatalf("gunzipped bytes mismatch (len %d vs %d)", len(decompressed), len(payload))
+	}
+
+	// 2. Without Accept-Encoding: gzip -> raw uncompressed response
+	rawReq := httptest.NewRequest(http.MethodGet, "/v1/jobs/job-gzip-1/firmware", nil)
+	rawW := httptest.NewRecorder()
+	srv.ServeHTTP(rawW, rawReq)
+	if rawW.Code != http.StatusOK {
+		t.Fatalf("raw GET status=%d", rawW.Code)
+	}
+	if rawW.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("unexpected Content-Encoding=%q on raw request", rawW.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Equal(rawW.Body.Bytes(), payload) {
+		t.Fatalf("raw payload mismatch")
 	}
 }

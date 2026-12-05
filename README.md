@@ -1,17 +1,20 @@
 ﻿# Arduino Cloud Build Engine
 
-面向 **Arduino C/C++** 生态的云端分布式固件构建引擎，首批核心冻结支持 **AVR + ESP32 / ESP32-S3 / ESP32-C3**。
+面向 **Arduino C/C++** 生态的云端分布式固件构建引擎，全面支持 **AVR (`uno`) + 全 6 款 ESP32 系列（`esp32` / `esp32s2` / `esp32s3` / `esp32c3` / `esp32c5` / `esp32c6`）**。
 
 > **阶段边界说明**：本分支（`feat/phase3a`）完成 **Phase-3A** 生产候选架构、代码实现与单机/本地多机模拟验证，保持 [`phase2-baseline/`](./phase2-baseline/) 冻结零改动。最终多机云环境生产验收属于 **Phase-3B**。
 
-## 冻结兼容矩阵
+## 支持板型兼容矩阵（7 板全预编译）
 
-| 板型（Base FQBN） | 架构池（`ArchPool`） | Core 版本 | 交付产物 | Phase-2 黄金字节一致回归 |
+| 板型（Base FQBN） | 架构池（`ArchPool`） | Core 版本 | 交付产物 | 字节级一致校验 & 在线实测（WiFi+WebServer / Wire） |
 | --- | --- | --- | --- | --- |
-| `arduino:avr:uno` | `avr` | Arduino AVR `1.8.8` | `firmware.hex` | 已实机验证（`5,565 B`） |
-| `esp32:esp32:esp32` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | 已实机验证（`1,120,672 B`） |
-| `esp32:esp32:esp32s3` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | 已实机验证（`1,087,536 B`） |
-| `esp32:esp32:esp32c3` | `esp32_riscv` | ESP32 `4.0.0` | `firmware.merged.bin` | 已实机验证（`1,186,704 B`） |
+| `arduino:avr:uno` | `avr` | Arduino AVR `1.8.8` | `firmware.hex` | `== PHASE2_GOLDEN`（`5,565 B`），在线 Wire 编译 **`0.46 s`** |
+| `esp32:esp32:esp32` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | `== PHASE2_GOLDEN`（`1,120,672 B`），在线 WiFi+WebServer **`9.50 s`** |
+| `esp32:esp32:esp32s2` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | 与 `arduino-cli` 100% 字节一致（`1,012,896 B`），在线 WiFi+WebServer **`8.18 s`** |
+| `esp32:esp32:esp32s3` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | `== PHASE2_GOLDEN`（`1,087,536 B`），在线 WiFi+WebServer **`7.74 s`** |
+| `esp32:esp32:esp32c3` | `esp32_riscv` | ESP32 `4.0.0` | `firmware.merged.bin` | `== PHASE2_GOLDEN`（`1,186,704 B`），在线 WiFi+WebServer **`2.59 s`** |
+| `esp32:esp32:esp32c5` | `esp32_riscv` | ESP32 `4.0.0` | `firmware.merged.bin` | 与 `arduino-cli` 100% 字节一致（`1,210,688 B`），在线 WiFi+WebServer **`2.83 s`** |
+| `esp32:esp32:esp32c6` | `esp32_riscv` | ESP32 `4.0.0` | `firmware.merged.bin` | 与 `arduino-cli` 100% 字节一致（`1,173,872 B`），在线 WiFi+WebServer **`2.81 s`** |
 
 ## 仓库目录与里程碑映射
 
@@ -70,6 +73,11 @@
   - [`internal/api/server.go`](./internal/api/server.go) & [`internal/jobs/`](./internal/jobs/) — 浏览器/WebSerial 上传直连支持（CORS 预检、`X-Flash-Offset: 0x0`、`X-Firmware-Ext`、`GET /v1/boards` 实时队列水位、`queue_position` 排队位次、HTTP `429` 队列背压保护、排队期自适应降频 SSE 轮询与 PostgreSQL `pgxpool MaxConns=32`）。
   - [`cmd/loadtest/main.go`](./cmd/loadtest/main.go) & [`deploy/scripts/install-single-node-4c4g.sh`](./deploy/scripts/install-single-node-4c4g.sh) — 一键 4C4G `systemd` 生产部署脚本与百人并发端到端（`POST -> SSE -> 下载 -> SHA-256 逐字节校验`）压测工具。
 
+- **A9（全 6 款 ESP32 系列扩展 + 零冷启动 Flash/分区表打包分离 + `gzip` 透明固件传输压缩）**：
+  - [`internal/boards/boards.go`](./internal/boards/boards.go) & [`deploy/scripts/prepare-fastpath.sh`](./deploy/scripts/prepare-fastpath.sh) — 新增 `esp32:esp32:esp32s2`、`esp32:esp32:esp32c5`、`esp32:esp32:esp32c6`（总计 **7 板**，含各芯片专属 `core.a`、双层 PCH、`WiFi/Network/HTTPClient/NetworkClientSecure` 预编译静态库与全部 `39/39` 板载库离线预编译）。
+  - [`internal/compiler/partitions.go`](./internal/compiler/partitions.go) & [`internal/compiler/espimage.go`](./internal/compiler/espimage.go) & [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — **编译期与打包期解耦**：修改 `FlashSize`（`2M/4M/8M/16M/32M`）、`FlashFreq`（`40/80`）、`PartitionScheme`（`huge_app`/`min_spiffs`/`no_ota` 等）及非 S3 `FlashMode` 时，**首次请求即 0 冷启动直接复用基础 `core.a` + 双层 PCH + 39 个预编译库**，在纯 Go 内毫秒级生成与 `esptool`/`gen_esp32part.py` 100% 字节一致的 `bootloader.bin`、`partitions.bin` 与 `.merged.bin`（实测全 6 颗 ESP32 首次耗时 **`1.08–5.93 s`** vs `arduino-cli` `53.7–71.9 s`，提速 **11–40×**；支持 C5/C6 统一地址空间 `.flash.appdesc`/`.dram0.bootdesc` 段序与 C6 专属 `80m=0x00` 频率编码）。
+  - [`internal/api/server.go`](./internal/api/server.go) — `GET /v1/jobs/{id}/firmware` 对 `≥16 KiB` 固件支持 `Accept-Encoding: gzip` 实时流式 `gzip.BestSpeed` 压缩（附 `X-Uncompressed-Length` 与原始 `X-Firmware-SHA256`，实测 ESP32 `.merged.bin` 节省 **28%–45%** 出口带宽）。
+
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
 测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。
@@ -90,7 +98,7 @@
 | `POST /v1/jobs` | 异步提交编译任务（支持 `Idempotency-Key` 幂等去重与 `no_cache: true` 零缓存构建），返回 `202 Accepted` |
 | `GET /v1/jobs/{id}` | 查询任务状态、重试次数、固件摘要、Flash/RAM 占用与关联 URL |
 | `GET /v1/jobs/{id}/events` | **SSE** 实时事件流，支持 `Last-Event-ID` / `?after_seq=` 断线重放，终态自动结束 |
-| `GET /v1/jobs/{id}/firmware` | 经 A5 对象存储 **流式 SHA-256 与字节长度复验通过后** 才返回 `200 OK`；发现篡改或截断自动失效缓存并返回 `502` |
+| `GET /v1/jobs/{id}/firmware` | 经 A5 对象存储 **流式 SHA-256 与字节长度复验通过后** 才返回 `200 OK`（支持 `Accept-Encoding: gzip` 透明压缩并附 `X-Uncompressed-Length` / `X-Firmware-SHA256`）；发现篡改或截断自动失效缓存并返回 `502` |
 | `POST /v1/jobs/{id}/cancel` | 取消非终态任务（触发运行中 Worker 失租熔断） |
 | `GET /v1/bom/{digest}` | 查询并现场密码学重算验签 Schema v3 BoM 清单（支持 `build_hash` 与 `environment_digest`） |
 | `GET /metrics` | Prometheus 0.0.4 指标暴露（含队列等待、编译耗时、端到端耗时、下载大小 Histogram） |

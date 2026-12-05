@@ -33,8 +33,11 @@ SEED_C = 'int acbe_seed_c(int x){return x+1;}\n'
 SEED_S_BY_ARCH = {
     "avr": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
     "esp32": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
+    "esp32s2": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32s3": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32c3": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
+    "esp32c5": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
+    "esp32c6": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
 }
 
 BOARD_TARGETS = {
@@ -45,14 +48,22 @@ BOARD_TARGETS = {
     "esp32_xtensa": [
         ("esp32", "esp32:esp32:esp32", "esp32",
          "data/packages/esp32/hardware/esp32", 0x1000, 1310720, 327680),
+        ("esp32s2", "esp32:esp32:esp32s2", "esp32",
+         "data/packages/esp32/hardware/esp32", 0x1000, 1310720, 327680),
         ("esp32s3", "esp32:esp32:esp32s3", "esp32",
          "data/packages/esp32/hardware/esp32", 0x0000, 1310720, 327680),
     ],
     "esp32_riscv": [
         ("esp32c3", "esp32:esp32:esp32c3", "esp32",
          "data/packages/esp32/hardware/esp32", 0x0000, 1310720, 327680),
+        ("esp32c5", "esp32:esp32:esp32c5", "esp32",
+         "data/packages/esp32/hardware/esp32", 0x2000, 1310720, 327680),
+        ("esp32c6", "esp32:esp32:esp32c6", "esp32",
+         "data/packages/esp32/hardware/esp32", 0x0000, 1310720, 327680),
     ],
 }
+
+ALL_BY_CHIP = {t[0]: t for grp in BOARD_TARGETS.values() for t in grp}
 
 targets = []
 if pool == "all":
@@ -61,7 +72,14 @@ if pool == "all":
 elif pool in BOARD_TARGETS:
     targets.extend(BOARD_TARGETS[pool])
 else:
-    sys.exit(f"unsupported pool: {pool}")
+    for item in pool.split(","):
+        item = item.strip()
+        if item in ALL_BY_CHIP:
+            targets.append(ALL_BY_CHIP[item])
+        elif item in BOARD_TARGETS:
+            targets.extend(BOARD_TARGETS[item])
+        else:
+            sys.exit(f"unsupported pool or chip: {item}")
 
 BOM_LIB_EXTS = {
     ".h", ".hpp", ".hh", ".hxx",
@@ -285,6 +303,21 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         f"  compilations_before_purge: 0\n"
     )
 
+    plat_ver_dir = resolve_single_ver_dir(os.path.join(base, plat_subdir))
+    plat_libs_root = os.path.join(plat_ver_dir, "libraries")
+    sdk_dir = ""
+    if chip != "avr":
+        sdk_dir = resolve_single_ver_dir(os.path.join(base, f"data/packages/esp32/tools/{chip}-libs"))
+        # Ensure Phase-2 ld_flags_nocref exists for newly enabled chips (NEVER touch existing files).
+        ld_flags_src = os.path.join(sdk_dir, "flags", "ld_flags")
+        ld_flags_nocref = os.path.join(sdk_dir, "flags", "ld_flags_nocref")
+        if os.path.isfile(ld_flags_src) and not os.path.isfile(ld_flags_nocref):
+            raw_ld = open(ld_flags_src, errors="ignore").read()
+            patched_ld = raw_ld.replace("-Wl,--cref", "")
+            with open(ld_flags_nocref, "w") as f:
+                f.write(patched_ld)
+            print(f"  created {ld_flags_nocref} (stripped -Wl,--cref)")
+
     r = subprocess.run([
         os.path.join(base, "bin", "arduino-cli"), "compile",
         "--config-file", cli_cfg, "--fqbn", fqbn, "--jobs", "1",
@@ -293,9 +326,37 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     if r.returncode != 0:
         sys.exit(f"arduino-cli seed compile failed for {fqbn}:\n{r.stdout}\n{r.stderr}")
 
+    # Persist freshly compiled core.a from cache_dir/cores/<fqbn_hash>/core.a into
+    # $BASE/precompiled-cores/cores/<fqbn_hash>/core.a so both BoM v3 and arduino-cli reuse it.
+    expected_core_prefix = fqbn.replace(":", "_") + "_"
+    perm_core_a = ""
+    for cached_core in sorted(glob.glob(os.path.join(cache_dir, "cores", "*", "core.a"))):
+        core_hash_dir = os.path.basename(os.path.dirname(cached_core))
+        if not core_hash_dir.startswith(expected_core_prefix):
+            continue
+        perm_core_dir = os.path.join(base, "precompiled-cores", "cores", core_hash_dir)
+        os.makedirs(perm_core_dir, exist_ok=True)
+        cand_perm = os.path.join(perm_core_dir, "core.a")
+        if not os.path.isfile(cand_perm):
+            tmp_core_a = cand_perm + f".tmp.{os.getpid()}"
+            shutil.copy2(cached_core, tmp_core_a)
+            os.replace(tmp_core_a, cand_perm)
+            print(f"  persisted precompiled core.a -> {cand_perm} ({os.path.getsize(cand_perm)/1048576:.2f} MB)")
+        perm_core_a = cand_perm
+        break
+    if not perm_core_a:
+        existing_cores = sorted(glob.glob(os.path.join(base, "precompiled-cores", "cores", expected_core_prefix + "*", "core.a")))
+        if existing_cores:
+            perm_core_a = existing_cores[0]
+
     cpp_cmd = c_cmd = s_cmd = link_cmd = objcopy_cmd = elf2img_cmd = merge_cmd = None
+    boot_mode, boot_freq = "qio", "80m"
+    bl_elf_re = re.compile(r"bootloader_([a-z0-9]+)_([0-9]+m)\.elf")
     for line in (r.stdout + "\n" + r.stderr).splitlines():
         s = line.strip()
+        m_bl = bl_elf_re.search(s)
+        if m_bl:
+            boot_mode, boot_freq = m_bl.group(1), m_bl.group(2)
         if not s.startswith("/"):
             continue
         parts = shlex.split(s)
@@ -364,6 +425,11 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         if a.startswith("-L") and (tmp in a):
             norm_link.append("-L{{OUT_DIR}}")
             continue
+        if a.endswith("/core.a") and (tmp in a):
+            if not perm_core_a or not os.path.isfile(perm_core_a):
+                sys.exit(f"FAIL-CLOSED: could not locate permanent precompiled core.a for {fqbn} (saw {a})")
+            norm_link.append(perm_core_a)
+            continue
         if a.startswith("-Wl,-Map=") or a.endswith(".map"):
             continue
         if a == "-Wl,--end-group" and not inserted_prelibs:
@@ -400,9 +466,6 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         "defines": defs,
     }
 
-    plat_ver_dir = resolve_single_ver_dir(os.path.join(base, plat_subdir))
-    plat_libs_root = os.path.join(plat_ver_dir, "libraries")
-
     if chip == "avr":
         assert objcopy_cmd, "missing avr-objcopy command"
         norm_oc = []
@@ -432,6 +495,67 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                     flash_freq = elf2img_cmd[i + 1]
                 elif elf2img_cmd[i] in ("--flash-size", "--flash_size"):
                     flash_size = elf2img_cmd[i + 1]
+
+        # Also populate $BASE/precompiled-cores/bootloaders cache for arduino-cli fallback if absent
+        bl_cache_dir = os.path.join(base, "precompiled-cores", "bootloaders")
+        os.makedirs(bl_cache_dir, exist_ok=True)
+        bl_cache_file = os.path.join(bl_cache_dir, f"{chip}_{flash_mode}_{flash_freq}_{flash_size}_{boot_mode}_{boot_freq}.bin")
+        if not os.path.isfile(bl_cache_file):
+            shutil.copy2(bl_dst, bl_cache_file)
+
+        # Ensure Phase-2 vendor precompiled=full libraries (WiFi, Network, HTTPClient, NetworkClientSecure)
+        # have src/<chip>/lib<Lib>.a built for newly supported chips (NEVER overwrite existing chip archives!).
+        all_plat_inc_flags = []
+        for dn in sorted(os.listdir(plat_libs_root)):
+            ld = os.path.join(plat_libs_root, dn)
+            if dn.startswith(".") or not os.path.isdir(ld):
+                continue
+            sdir = os.path.join(ld, "src")
+            all_plat_inc_flags.append("-I" + (sdir if os.path.isdir(sdir) else ld))
+
+        for pre_lib in ("WiFi", "Network", "HTTPClient", "NetworkClientSecure"):
+            lib_dir = os.path.join(plat_libs_root, pre_lib)
+            backup_dir = os.path.join(lib_dir, "src_cpp_backup")
+            props = parse_props(os.path.join(lib_dir, "library.properties"))
+            if props.get("precompiled", "").strip().lower() != "full" or not os.path.isdir(backup_dir):
+                continue
+            target_chip_dir = os.path.join(lib_dir, "src", chip)
+            target_archive = os.path.join(target_chip_dir, f"lib{pre_lib}.a")
+            if os.path.isfile(target_archive):
+                continue
+            backup_srcs = sorted(
+                os.path.join(cur, fn)
+                for cur, _, files in os.walk(backup_dir)
+                for fn in files
+                if os.path.splitext(fn)[1].lower() in SRC_EXTS
+            )
+            if not backup_srcs:
+                continue
+            os.makedirs(target_chip_dir, exist_ok=True)
+            pre_obj_dir = os.path.join(d, f"prelib_{pre_lib}")
+            os.makedirs(pre_obj_dir, exist_ok=True)
+            pre_objs = []
+            def compile_pre_src(idx_sp):
+                idx, sp = idx_sp
+                obj_p = os.path.join(pre_obj_dir, f"{idx:03d}_{sanitize_token(os.path.basename(sp))}.o")
+                ext = os.path.splitext(sp)[1].lower()
+                bin_exe, tmpl = (c_cmd[0], norm_c) if ext == ".c" else (cpp_cmd[0], norm_cpp)
+                args = [
+                    a.replace("{{SRC_FILE}}", sp).replace("{{OBJ_FILE}}", obj_p)
+                    for a in tmpl if a != "-I{{SKETCH_DIR}}"
+                ]
+                cmd = [bin_exe, f"-I{os.path.join(lib_dir, 'src')}"] + all_plat_inc_flags + args
+                rc = subprocess.run(cmd, capture_output=True, text=True)
+                if rc.returncode != 0:
+                    sys.exit(f"failed precompiling {pre_lib} ({sp}) for {chip}:\n{rc.stderr}")
+                return obj_p
+            pre_workers = max(1, min(os.cpu_count() or 2, 4))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=pre_workers) as ex:
+                pre_objs = list(ex.map(compile_pre_src, enumerate(backup_srcs)))
+            tmp_arc = target_archive + f".tmp.{os.getpid()}"
+            subprocess.run([ar_bin, "rcs", tmp_arc] + pre_objs, check=True)
+            os.replace(tmp_arc, target_archive)
+            print(f"  built precompiled vendor archive {target_archive} ({os.path.getsize(target_archive)/1024:.1f} KiB, {len(pre_objs)} objs)")
 
         part_off, app0_off, app_off = 0x8000, 0xE000, 0x10000
         if merge_cmd:
@@ -501,6 +625,10 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
             "boot_app0_path": app0_dst,
             "boot_app0_offset": app0_off,
             "app_offset": app_off,
+            "sdk_dir": sdk_dir,
+            "partitions_dir": os.path.join(plat_ver_dir, "tools", "partitions"),
+            "boot_mode": boot_mode,
+            "boot_freq": boot_freq,
             "flash_mode": flash_mode,
             "flash_freq": flash_freq,
             "flash_size": flash_size,

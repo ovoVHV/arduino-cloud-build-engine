@@ -32,6 +32,21 @@ func encodeESPFlashMode(mode string) (byte, error) {
 	}
 }
 
+func encodeESPFlashFreqForChip(chip, freq string) (byte, error) {
+	f := strings.ToLower(strings.TrimSpace(freq))
+	if chip == "esp32c6" {
+		switch f {
+		case "", "80m", "80", "40m", "40":
+			return 0x00, nil
+		case "20m", "20":
+			return 0x02, nil
+		default:
+			return 0, fmt.Errorf("espimage: unsupported flash_freq %q for esp32c6", freq)
+		}
+	}
+	return encodeESPFlashFreq(freq)
+}
+
 func encodeESPFlashFreq(freq string) (byte, error) {
 	switch strings.ToLower(strings.TrimSpace(freq)) {
 	case "", "80m", "80":
@@ -94,6 +109,13 @@ var espChipImageSpecs = map[string]espChipImageSpec{
 		dromStart: 0x3F400000,
 		dromEnd:   0x3F800000,
 	},
+	"esp32s2": {
+		chipID:    2,
+		iromStart: 0x40080000,
+		iromEnd:   0x40800000,
+		dromStart: 0x3F000000,
+		dromEnd:   0x3F3F0000,
+	},
 	"esp32s3": {
 		chipID:    9,
 		iromStart: 0x42000000,
@@ -108,6 +130,20 @@ var espChipImageSpecs = map[string]espChipImageSpec{
 		dromStart: 0x3C000000,
 		dromEnd:   0x3C800000,
 	},
+	"esp32c6": {
+		chipID:    13,
+		iromStart: 0x42000000,
+		iromEnd:   0x43000000,
+		dromStart: 0x42000000,
+		dromEnd:   0x43000000,
+	},
+	"esp32c5": {
+		chipID:    23,
+		iromStart: 0x42000000,
+		iromEnd:   0x43000000,
+		dromStart: 0x42000000,
+		dromEnd:   0x43000000,
+	},
 }
 
 func (s espChipImageSpec) isFlashMapped(addr uint32) bool {
@@ -115,8 +151,9 @@ func (s espChipImageSpec) isFlashMapped(addr uint32) bool {
 }
 
 type imageSegment struct {
-	addr uint32
-	data []byte
+	addr    uint32
+	data    []byte
+	hasDesc bool // true if segment contains .flash.appdesc or .dram0.bootdesc (must be emitted first)
 }
 
 // ConvertESP32ELFToAppBin converts an ESP32/ESP32-S3/ESP32-C3 ELF executable into an
@@ -127,9 +164,21 @@ func ConvertESP32ELFToAppBin(chip, elfPath string) ([]byte, error) {
 	return ConvertESP32ELFToAppBinWithOptions(chip, elfPath, ESPImageOptions{})
 }
 
-// ConvertESP32ELFToAppBinWithOptions converts an ESP32/S3/C3 ELF executable into an
-// ESP-IDF application binary with explicit SPI flash mode/frequency/size header encoding.
+// ConvertESP32ELFToAppBinWithOptions converts an ESP32/S2/S3/C3/C5/C6 application ELF
+// into an ESP-IDF application binary with explicit SPI flash mode/frequency/size encoding
+// and --elf-sha256-offset 0xb0 patching.
 func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptions) ([]byte, error) {
+	return convertESP32ELF(chip, elfPath, opts, true)
+}
+
+// ConvertESP32BootloaderELFToBin converts an ESP-IDF bootloader_*.elf into a bootloader.bin
+// with the requested SPI flash mode/frequency/size header bytes (without app 0xb0 SHA patching),
+// matching `esptool --chip <chip> elf2image` bit-for-bit in ~2ms.
+func ConvertESP32BootloaderELFToBin(chip, elfPath string, opts ESPImageOptions) ([]byte, error) {
+	return convertESP32ELF(chip, elfPath, opts, false)
+}
+
+func convertESP32ELF(chip, elfPath string, opts ESPImageOptions, patchAppELFSHA bool) ([]byte, error) {
 	spec, ok := espChipImageSpecs[chip]
 	if !ok {
 		return nil, fmt.Errorf("espimage: unsupported chip %q", chip)
@@ -138,7 +187,7 @@ func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptio
 	if err != nil {
 		return nil, err
 	}
-	spiFreqByte, err := encodeESPFlashFreq(opts.FlashFreq)
+	spiFreqByte, err := encodeESPFlashFreqForChip(chip, opts.FlashFreq)
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +226,9 @@ func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptio
 			data = cp
 		}
 		rawSegs = append(rawSegs, imageSegment{
-			addr: uint32(sec.Addr),
-			data: data,
+			addr:    uint32(sec.Addr),
+			data:    data,
+			hasDesc: sec.Name == ".flash.appdesc" || sec.Name == ".dram0.bootdesc",
 		})
 	}
 	if len(rawSegs) == 0 {
@@ -195,6 +245,9 @@ func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptio
 			if last.addr+uint32(len(last.data)) == seg.addr &&
 				spec.isFlashMapped(last.addr) == spec.isFlashMapped(seg.addr) {
 				last.data = append(last.data, seg.data...)
+				if seg.hasDesc {
+					last.hasDesc = true
+				}
 				continue
 			}
 		}
@@ -210,6 +263,16 @@ func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptio
 			ramSegs = append(ramSegs, seg)
 		}
 	}
+	// Match esptool segment ordering on unified-address-space RISC-V chips (ESP32-C5/C6):
+	// the segment containing .flash.appdesc (for apps) or .dram0.bootdesc (for bootloaders)
+	// MUST be placed at index 0 so esp_app_desc / esp_bootloader_desc resides at fixed offset 0x20.
+	prioritizeDescSegment := func(segs []imageSegment) {
+		sort.SliceStable(segs, func(i, j int) bool {
+			return segs[i].hasDesc && !segs[j].hasDesc
+		})
+	}
+	prioritizeDescSegment(flashSegs)
+	prioritizeDescSegment(ramSegs)
 
 	// 3. Lay out segments with 64 KiB MMU flash page alignment, splitting RAM segments as filler
 	// exactly as esptool ESP32FirmwareImage.save() does.
@@ -297,12 +360,14 @@ func ConvertESP32ELFToAppBinWithOptions(chip, elfPath string, opts ESPImageOptio
 		spans = append(spans, dataSpan{start: start, end: len(out)})
 	}
 
-	// 5. Patch --elf-sha256-offset 0xb0 with SHA-256 of the raw ELF file.
-	if len(out) < espELFSHA256Offset+32 {
-		return nil, fmt.Errorf("espimage: image too short (%dB) for elf sha256 at 0x%x", len(out), espELFSHA256Offset)
+	// 5. Patch --elf-sha256-offset 0xb0 with SHA-256 of the raw ELF file (application images only).
+	if patchAppELFSHA {
+		if len(out) < espELFSHA256Offset+32 {
+			return nil, fmt.Errorf("espimage: image too short (%dB) for elf sha256 at 0x%x", len(out), espELFSHA256Offset)
+		}
+		elfSum := sha256.Sum256(rawELF)
+		copy(out[espELFSHA256Offset:espELFSHA256Offset+32], elfSum[:])
 	}
-	elfSum := sha256.Sum256(rawELF)
-	copy(out[espELFSHA256Offset:espELFSHA256Offset+32], elfSum[:])
 
 	// 6. Compute XOR checksum over all segment payload bytes (seeded with 0xEF).
 	checksum := byte(espChecksumMagic)

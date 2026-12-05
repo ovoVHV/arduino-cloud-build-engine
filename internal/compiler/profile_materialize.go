@@ -245,9 +245,16 @@ func parseVerboseToDynamicProfile(
 	validated *boards.NormalizedInput,
 ) (*FastPathProfile, error) {
 	var cppCmd, cCmd, linkCmd, elf2ImgCmd, mergeBinCmd []string
+	bootMode := baseProf.BootMode
+	bootFreq := baseProf.BootFreq
+	blElfRe := regexp.MustCompile(`bootloader_([a-z0-9]+)_([0-9]+m)\.elf`)
 
 	for _, rawLine := range strings.Split(logs, "\n") {
 		line := strings.TrimSpace(rawLine)
+		if m := blElfRe.FindStringSubmatch(line); len(m) == 3 {
+			bootMode = m[1]
+			bootFreq = m[2]
+		}
 		if !strings.HasPrefix(line, "/") && !strings.HasPrefix(line, `"`) {
 			continue
 		}
@@ -494,6 +501,10 @@ func parseVerboseToDynamicProfile(
 		BootApp0Path:      baseProf.BootApp0Path,
 		BootApp0Offset:    app0Off,
 		AppOffset:         appOff,
+		SDKDir:            baseProf.SDKDir,
+		PartitionsDir:     baseProf.PartitionsDir,
+		BootMode:          bootMode,
+		BootFreq:          bootFreq,
 		FlashMode:         flashMode,
 		FlashFreq:         flashFreq,
 		FlashSize:         flashSize,

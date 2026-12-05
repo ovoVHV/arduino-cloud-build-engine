@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -84,7 +85,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -559,18 +560,39 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "download_firmware", "class": "2xx"}, 1)
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(j.FirmwareSize, 10))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fwName))
 	w.Header().Set("X-Firmware-SHA256", j.FirmwareSHA256)
 	w.Header().Set("X-Build-Hash", j.BuildHash)
 	w.Header().Set("X-Environment-Digest", j.EnvironmentDigest)
 	w.Header().Set("X-Cache-Hit", strconv.FormatBool(j.CacheHit))
+	w.Header().Set("X-Uncompressed-Length", strconv.FormatInt(j.FirmwareSize, 10))
 	if strings.HasSuffix(fwName, ".merged.bin") {
 		w.Header().Set("X-Flash-Offset", "0x0")
 		w.Header().Set("X-Firmware-Ext", ".merged.bin")
 	} else if strings.HasSuffix(fwName, ".hex") {
 		w.Header().Set("X-Firmware-Ext", ".hex")
 	}
+
+	// Stream ESP32 ~1.1 MB binaries gzip-compressed (~50% bandwidth savings) when client supports gzip.
+	// X-Firmware-SHA256 always reflects the uncompressed firmware so clients verify post-gunzip bytes.
+	useGzip := r.Method == http.MethodGet &&
+		j.FirmwareSize >= 16*1024 &&
+		strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip")
+	if useGzip {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.WriteHeader(http.StatusOK)
+		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if err != nil {
+			_, _ = io.Copy(w, spool)
+			return
+		}
+		_, _ = io.Copy(gz, spool)
+		_ = gz.Close()
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatInt(j.FirmwareSize, 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = io.Copy(w, spool)

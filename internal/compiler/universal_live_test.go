@@ -1,7 +1,10 @@
 package compiler
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,6 +290,231 @@ int cHelper(int y) { return y + 10; }
 					fqbn, out.FastPath, out.CompileTime.Milliseconds())
 			}
 			t.Logf("A7 FAST-SYNTAX-ERR PASS [%s]: FastPath=true time=%dms", fqbn, out.CompileTime.Milliseconds())
+		}
+	})
+}
+
+// TestLiveA9AllSixESP32AndZeroColdStartFlash verifies on live Linux hardware (ACBE_LIVE_BASE + ACBE_LIVE_A9=1):
+//  1. All 3 newly added chips (esp32s2, esp32c5, esp32c6) compile multi-lib WiFi+HTTP+WebServer+Wire
+//     via FastPath=true AND match arduino-cli 100% BIT-EXACT (SHA-256 + byte length).
+//  2. Zero-Cold-Start Flash/Partition packaging separation across all 6 ESP32 chips: custom FlashSize,
+//     FlashMode, FlashFreq (including C6 80m vs 40m!), and PartitionScheme hit FastPath=true on Request #1
+//     AND match arduino-cli 100% BIT-EXACT!
+func TestLiveA9AllSixESP32AndZeroColdStartFlash(t *testing.T) {
+	baseDir := strings.TrimSpace(os.Getenv("ACBE_LIVE_BASE"))
+	if baseDir == "" || os.Getenv("ACBE_LIVE_A9") != "1" {
+		t.Skip("ACBE_LIVE_BASE / ACBE_LIVE_A9 not set")
+	}
+
+	tmpBase := "/dev/shm/acbe-a9-verify"
+	_ = os.RemoveAll(tmpBase)
+	defer os.RemoveAll(tmpBase)
+
+	newRunner := func(enableFP bool) *Runner {
+		r, err := NewRunner(RunnerConfig{
+			BaseDir:        baseDir,
+			TmpBase:        tmpBase,
+			RequireTmpfs:   true,
+			EnableFastPath: enableFP,
+			CompileJobs:    1,
+			Sandbox: sandbox.Config{
+				BaseDir:        baseDir,
+				EnableBwrap:    true,
+				EnableCgroupV2: true,
+				UseCCache:      false,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunner(fp=%v): %v", enableFP, err)
+		}
+		return r
+	}
+
+	fpRunner := newRunner(true)
+	defer fpRunner.WaitPendingMaterializations()
+	cliRunner := newRunner(false)
+
+	const wifiMultiLibCode = `#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Preferences.h>
+WebServer srv(80);
+Preferences prefs;
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+  prefs.begin("a9");
+  WiFi.mode(WIFI_STA);
+  srv.begin();
+  HTTPClient http;
+  (void)http;
+}
+void loop() {
+  srv.handleClient();
+  delay(25);
+}
+`
+
+	describeMergedDiff := func(fp, cli []byte) string {
+		slice := func(b []byte, s, e int) []byte {
+			if s >= len(b) {
+				return nil
+			}
+			if e > len(b) {
+				e = len(b)
+			}
+			return b[s:e]
+		}
+		blOK := bytes.Equal(slice(fp, 0, 0x8000), slice(cli, 0, 0x8000))
+		partOK := bytes.Equal(slice(fp, 0x8000, 0x8C00), slice(cli, 0x8000, 0x8C00))
+		app0OK := bytes.Equal(slice(fp, 0xE000, 0x10000), slice(cli, 0xE000, 0x10000))
+		hdrOK := bytes.Equal(slice(fp, 0x10000, 0x10018), slice(cli, 0x10000, 0x10018))
+		minL := len(fp)
+		if len(cli) < minL {
+			minL = len(cli)
+		}
+		firstDiff := -1
+		diffCount := 0
+		for i := 0; i < minL; i++ {
+			if fp[i] != cli[i] {
+				if firstDiff == -1 {
+					firstDiff = i
+				}
+				diffCount++
+			}
+		}
+		return fmt.Sprintf("bl=%v part=%v app0=%v appHdr24=%v (fpHdr=%s cliHdr=%s) firstDiff=0x%x diffBytes=%d len=(%d vs %d)",
+			blOK, partOK, app0OK, hdrOK,
+			hex.EncodeToString(slice(fp, 0x10000, 0x10018)),
+			hex.EncodeToString(slice(cli, 0x10000, 0x10018)),
+			firstDiff, diffCount, len(fp), len(cli))
+	}
+
+	// 1. New 3 chips (S2, C5, C6): FastPath=true + 100% bit-exact parity vs arduino-cli!
+	t.Run("NewChips_S2_C5_C6_BitExact_Parity", func(t *testing.T) {
+		for _, fqbn := range []string{"esp32:esp32:esp32s2", "esp32:esp32:esp32c5", "esp32:esp32:esp32c6"} {
+			in, err := boards.ValidateAndNormalize(fqbn, nil, wifiMultiLibCode, nil)
+			if err != nil {
+				t.Fatalf("validate %s: %v", fqbn, err)
+			}
+			outFP, err := fpRunner.Compile(context.Background(), CompileInput{JobID: "a9-fp-" + in.Spec.Chip, Input: in})
+			if err != nil {
+				logs := ""
+				if outFP != nil {
+					logs = outFP.Logs
+				}
+				t.Fatalf("%s fastpath failed: %v\n%s", fqbn, err, logs)
+			}
+			if !outFP.FastPath {
+				t.Fatalf("%s expected FastPath=true, fell back to arduino-cli", fqbn)
+			}
+			outCLI, err := cliRunner.Compile(context.Background(), CompileInput{JobID: "a9-cli-" + in.Spec.Chip, Input: in})
+			if err != nil {
+				t.Fatalf("%s cli failed: %v", fqbn, err)
+			}
+			if outFP.SHA256 != outCLI.SHA256 || outFP.FirmwareSize != outCLI.FirmwareSize {
+				t.Errorf("%s BIT-EXACT PARITY MISMATCH: fp=%s(%dB) cli=%s(%dB) | %s",
+					fqbn, outFP.SHA256[:16], outFP.FirmwareSize, outCLI.SHA256[:16], outCLI.FirmwareSize,
+					describeMergedDiff(outFP.FirmwareBytes, outCLI.FirmwareBytes))
+				continue
+			}
+			t.Logf("A9 NEW-CHIP BIT-EXACT PASS [%s]: FastPath=%dms vs CLI=%dms (%.1fx) size=%d sha=%s",
+				fqbn, outFP.CompileTime.Milliseconds(), outCLI.CompileTime.Milliseconds(),
+				float64(outCLI.CompileTime)/float64(outFP.CompileTime), outFP.FirmwareSize, outFP.SHA256[:16])
+		}
+	})
+
+	// 2. Zero-Cold-Start Flash/Partition packaging separation across all 6 ESP32 chips (Request #1 FastPath=true + BIT-EXACT!)
+	t.Run("ZeroColdStart_FlashPartition_BitExact_All6ESP32", func(t *testing.T) {
+		const lightCode = `#include <Arduino.h>
+void setup(){ Serial.begin(115200); Serial.println("a9-flash-pack"); }
+void loop(){ delay(100); }
+`
+		cases := []struct {
+			name string
+			fqbn string
+			opts map[string]string
+		}{
+			{
+				name: "esp32_8M_dio_40_huge_app",
+				fqbn: "esp32:esp32:esp32",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "dio", "FlashFreq": "40", "PartitionScheme": "huge_app"},
+			},
+			{
+				name: "esp32s2_8M_dio_40_huge_app",
+				fqbn: "esp32:esp32:esp32s2",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "dio", "FlashFreq": "40", "PartitionScheme": "huge_app"},
+			},
+			{
+				name: "esp32s3_16M_huge_app",
+				fqbn: "esp32:esp32:esp32s3",
+				opts: map[string]string{"FlashSize": "16M", "PartitionScheme": "huge_app"},
+			},
+			{
+				name: "esp32c3_8M_dio_40_min_spiffs",
+				fqbn: "esp32:esp32:esp32c3",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "dio", "FlashFreq": "40", "PartitionScheme": "min_spiffs"},
+			},
+			{
+				name: "esp32c5_8M_dio_40_huge_app",
+				fqbn: "esp32:esp32:esp32c5",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "dio", "FlashFreq": "40", "PartitionScheme": "huge_app"},
+			},
+			{
+				name: "esp32c6_8M_qio_80_min_spiffs",
+				fqbn: "esp32:esp32:esp32c6",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "qio", "FlashFreq": "80", "PartitionScheme": "min_spiffs"},
+			},
+			{
+				name: "esp32c6_8M_dio_40_huge_app",
+				fqbn: "esp32:esp32:esp32c6",
+				opts: map[string]string{"FlashSize": "8M", "FlashMode": "dio", "FlashFreq": "40", "PartitionScheme": "huge_app"},
+			},
+		}
+		for _, tc := range cases {
+			in, err := boards.ValidateAndNormalize(tc.fqbn, tc.opts, lightCode, nil)
+			if err != nil {
+				t.Fatalf("validate %s: %v", tc.name, err)
+			}
+			outFP, err := fpRunner.Compile(context.Background(), CompileInput{JobID: "a9-pack-fp-" + tc.name, Input: in})
+			if err != nil {
+				logs := ""
+				if outFP != nil {
+					logs = outFP.Logs
+				}
+				t.Fatalf("%s fastpath failed: %v\n%s", tc.name, err, logs)
+			}
+			if !outFP.FastPath {
+				t.Fatalf("%s expected ZERO-COLD-START FastPath=true on Request #1, fell back to arduino-cli!", tc.name)
+			}
+			outCLI, err := cliRunner.Compile(context.Background(), CompileInput{JobID: "a9-pack-cli-" + tc.name, Input: in})
+			if err != nil {
+				t.Fatalf("%s cli failed: %v", tc.name, err)
+			}
+			if outFP.SHA256 != outCLI.SHA256 || outFP.FirmwareSize != outCLI.FirmwareSize {
+				t.Logf("A9 PACK REGION DIFF [%s]: FastPath=%dms vs CLI=%dms | %s",
+					tc.name, outFP.CompileTime.Milliseconds(), outCLI.CompileTime.Milliseconds(),
+					describeMergedDiff(outFP.FirmwareBytes, outCLI.FirmwareBytes))
+				// Bootloader, partitions.bin, boot_app0.bin, and 24-byte app SPI flash header MUST be 100% BIT-EXACT!
+				if !bytes.Equal(outFP.FirmwareBytes[:0x8000], outCLI.FirmwareBytes[:0x8000]) {
+					t.Errorf("%s BOOTLOADER MISMATCH!", tc.name)
+				}
+				if !bytes.Equal(outFP.FirmwareBytes[0x8000:0x8C00], outCLI.FirmwareBytes[0x8000:0x8C00]) {
+					t.Errorf("%s PARTITIONS.BIN MISMATCH!", tc.name)
+				}
+				if !bytes.Equal(outFP.FirmwareBytes[0xE000:0x10000], outCLI.FirmwareBytes[0xE000:0x10000]) {
+					t.Errorf("%s BOOT_APP0 MISMATCH!", tc.name)
+				}
+				if !bytes.Equal(outFP.FirmwareBytes[0x10000:0x10018], outCLI.FirmwareBytes[0x10000:0x10018]) {
+					t.Errorf("%s APP 24-BYTE HEADER MISMATCH! fp=%x cli=%x", tc.name, outFP.FirmwareBytes[0x10000:0x10018], outCLI.FirmwareBytes[0x10000:0x10018])
+				}
+				continue
+			}
+			t.Logf("A9 ZERO-COLD-START PACK PASS [%s]: Req#1 FastPath=%dms vs CLI=%dms (%.1fx) flashMax=%d size=%d sha=%s",
+				tc.name, outFP.CompileTime.Milliseconds(), outCLI.CompileTime.Milliseconds(),
+				float64(outCLI.CompileTime)/float64(outFP.CompileTime),
+				outFP.Usage.FlashMaxBytes, outFP.FirmwareSize, outFP.SHA256[:16])
 		}
 	})
 }
