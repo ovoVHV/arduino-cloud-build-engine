@@ -15,11 +15,12 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		wantStatus  int
 		wantContain string
 	}{
-		{"/", http.StatusOK, "Arduino Cloud IDE"},
+		{"/", http.StatusOK, "Arduino Cloud Studio"},
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
+		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
 		{"/static/avr-flasher.js", http.StatusOK, "flashAvrUno"},
 		{"/static/templates.js", http.StatusOK, "TEMPLATES"},
-		{"/static/styles.css", http.StatusOK, "--bg:"},
+		{"/static/styles.css", http.StatusOK, "--tok-kw:"},
 		{"/static/esptool.bundle.js", http.StatusOK, "ESPLoader"},
 		{"/does-not-exist", http.StatusNotFound, ""},
 	} {

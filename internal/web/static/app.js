@@ -1,8 +1,10 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
 import { TEMPLATES } from '/static/templates.js';
+import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
+const THEME_KEY = 'acbe_cloud_ide_theme';
 
 const state = {
   boards: [],
@@ -11,8 +13,10 @@ const state = {
   boardOptions: {},
   files: { 'sketch.ino': TEMPLATES[0].files['sketch.ino'] },
   activeFile: 'sketch.ino',
+  activeLine: 1,
+  errorLinesByFile: {}, // { filename: Set<number> }
   busy: false,
-  lastFirmware: null, // { bytes: Uint8Array, name, sha256, fqbn, flashOffset, ext }
+  lastFirmware: null,
   serial: {
     port: null,
     reader: null,
@@ -25,7 +29,30 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+let toastTimer = null;
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function applyTheme(theme) {
+  const isLight = theme === 'light';
+  document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
+  $('themeIconSun').classList.toggle('hidden', !isLight);
+  $('themeIconMoon').classList.toggle('hidden', isLight);
+  try { localStorage.setItem(THEME_KEY, isLight ? 'light' : 'dark'); } catch (_) {}
+}
+
 function loadPersisted() {
+  try {
+    const savedTheme = localStorage.getItem(THEME_KEY);
+    applyTheme(savedTheme === 'light' ? 'light' : 'dark');
+  } catch (_) {
+    applyTheme('dark');
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return;
@@ -54,17 +81,84 @@ function currentBoard() {
   return state.boards.find((b) => b.base_fqbn === state.fqbn) || state.boards[0] || null;
 }
 
-function appendBuildLog(text, cls = '') {
+function fileDotClass(name) {
+  const low = name.toLowerCase();
+  if (low.endsWith('.h') || low.endsWith('.hpp')) return 'file-dot-h';
+  if (low.endsWith('.cpp') || low.endsWith('.c')) return 'file-dot-cpp';
+  return 'file-dot-ino';
+}
+
+function clearErrors() {
+  state.errorLinesByFile = {};
+  renderHighlightAndGutter();
+}
+
+function recordErrorLine(file, lineNo) {
+  // Match exact filename or fallback to sketch.ino for sketch.ino.cpp diagnostics
+  const target = state.files[file] ? file : (file.startsWith('sketch.ino') ? 'sketch.ino' : null);
+  if (!target || !lineNo) return null;
+  if (!state.errorLinesByFile[target]) state.errorLinesByFile[target] = new Set();
+  state.errorLinesByFile[target].add(lineNo);
+  if (target === state.activeFile) renderHighlightAndGutter();
+  return target;
+}
+
+function jumpToLine(file, lineNo, colNo = 1) {
+  if (file && state.files[file] && file !== state.activeFile) {
+    state.files[state.activeFile] = $('codeEditor').value;
+    state.activeFile = file;
+    syncEditorFromState();
+  }
+  const editor = $('codeEditor');
+  const lines = editor.value.split('\n');
+  const clampedLine = Math.max(1, Math.min(lineNo, lines.length));
+  let offset = 0;
+  for (let i = 0; i < clampedLine - 1; i++) offset += lines[i].length + 1;
+  offset += Math.max(0, Math.min(colNo - 1, lines[clampedLine - 1].length));
+
+  editor.focus();
+  editor.setSelectionRange(offset, offset);
+  const lineHeight = 22;
+  const targetTop = Math.max(0, (clampedLine - 4) * lineHeight);
+  editor.scrollTop = targetTop;
+  syncScroll();
+  updateCursorInfo();
+}
+
+function appendBuildLog(text, cls = '', diag = null) {
   const el = $('buildLog');
-  const span = document.createElement('div');
-  if (cls) span.className = cls;
-  span.textContent = text;
-  el.appendChild(span);
+  const div = document.createElement('div');
+  div.className = 'log-line' + (cls ? ' ' + cls : '');
+  div.textContent = text;
+  if (diag) {
+    const targetFile = recordErrorLine(diag.file, diag.line);
+    if (targetFile) {
+      div.classList.add('clickable');
+      div.title = `点击跳转到 ${targetFile}:${diag.line}`;
+      div.onclick = () => jumpToLine(targetFile, diag.line, diag.col);
+    }
+  }
+  el.appendChild(div);
   el.scrollTop = el.scrollHeight;
 }
 
 function clearBuildLog() {
   $('buildLog').innerHTML = '';
+}
+
+function setPipeline(activeStep, status = 'active') {
+  const order = ['submit', 'queue', 'compile', 'verify', 'flash'];
+  const activeIdx = order.indexOf(activeStep);
+  document.querySelectorAll('#pipeline .pipe-step').forEach((el) => {
+    const idx = order.indexOf(el.dataset.step);
+    el.className = 'pipe-step';
+    if (activeIdx === -1) return;
+    if (idx < activeIdx) {
+      el.classList.add('done');
+    } else if (idx === activeIdx) {
+      el.classList.add(status);
+    }
+  });
 }
 
 function setStage(text, pillClass = '') {
@@ -76,46 +170,81 @@ function setStage(text, pillClass = '') {
 function setProgress(pct, indeterminate = false) {
   const fill = $('progressFill');
   fill.classList.toggle('indeterminate', indeterminate);
-  fill.style.width = indeterminate ? '35%' : `${Math.max(0, Math.min(100, pct))}%`;
+  fill.style.width = indeterminate ? '32%' : `${Math.max(0, Math.min(100, pct))}%`;
 }
 
-function updateGutter() {
-  const code = $('codeEditor').value;
-  const lines = code.split('\n').length;
-  let s = '';
-  for (let i = 1; i <= lines; i++) s += i + (i === lines ? '' : '\n');
-  $('lineGutter').textContent = s;
-}
-
-function syncEditorFromState() {
+function renderHighlightAndGutter() {
   const editor = $('codeEditor');
-  editor.value = state.files[state.activeFile] || '';
-  $('activeFileLabel').textContent = state.activeFile;
-  updateGutter();
-  renderFileList();
-  updateFqbnPreview();
+  const code = editor.value;
+  const errSet = state.errorLinesByFile[state.activeFile] || null;
+
+  $('codeHighlight').innerHTML = highlightCpp(code, {
+    activeLine: state.activeLine,
+    errorLines: errSet,
+  });
+
+  const lineCount = code.split('\n').length;
+  const gutter = $('lineGutter');
+  let html = '';
+  for (let i = 1; i <= lineCount; i++) {
+    let cls = 'gutter-num';
+    if (errSet && errSet.has(i)) cls += ' is-err';
+    else if (i === state.activeLine) cls += ' is-active';
+    html += `<span class="${cls}">${i}</span>`;
+  }
+  gutter.innerHTML = html;
+  syncScroll();
 }
 
-function renderFileList() {
-  const list = $('fileList');
-  list.innerHTML = '';
-  const names = Object.keys(state.files).sort((a, b) => {
+function syncScroll() {
+  const editor = $('codeEditor');
+  const hl = $('codeHighlight');
+  hl.scrollTop = editor.scrollTop;
+  hl.scrollLeft = editor.scrollLeft;
+  $('lineGutter').scrollTop = editor.scrollTop;
+}
+
+function updateCursorInfo() {
+  const editor = $('codeEditor');
+  const pos = editor.selectionStart || 0;
+  const before = editor.value.slice(0, pos);
+  const lines = before.split('\n');
+  const ln = lines.length;
+  const col = lines[lines.length - 1].length + 1;
+  $('cursorPos').textContent = `Ln ${ln}, Col ${col}`;
+  if (ln !== state.activeLine) {
+    state.activeLine = ln;
+    renderHighlightAndGutter();
+  }
+}
+
+function sortedFileNames() {
+  return Object.keys(state.files).sort((a, b) => {
     if (a === 'sketch.ino') return -1;
     if (b === 'sketch.ino') return 1;
     return a.localeCompare(b);
   });
-  for (const name of names) {
+}
+
+function renderFileListAndTabs() {
+  const list = $('fileList');
+  const tabs = $('editorTabs');
+  list.innerHTML = '';
+  tabs.innerHTML = '';
+
+  for (const name of sortedFileNames()) {
+    const dotCls = fileDotClass(name);
+    const isActive = name === state.activeFile;
+
+    // Sidebar item
     const row = document.createElement('div');
-    row.className = 'file-item' + (name === state.activeFile ? ' active' : '');
-    const label = document.createElement('span');
-    label.textContent = name;
-    row.appendChild(label);
-    row.onclick = () => {
-      state.files[state.activeFile] = $('codeEditor').value;
-      state.activeFile = name;
-      syncEditorFromState();
-      savePersisted();
-    };
+    row.className = 'file-item' + (isActive ? ' active' : '');
+    const left = document.createElement('div');
+    left.className = 'file-item-left';
+    left.innerHTML = `<span class="file-dot ${dotCls}"></span><span>${name}</span>`;
+    row.appendChild(left);
+    row.onclick = () => switchActiveFile(name);
+
     if (name !== 'sketch.ino') {
       const del = document.createElement('button');
       del.className = 'file-del';
@@ -125,6 +254,7 @@ function renderFileList() {
         e.stopPropagation();
         if (!confirm(`确定删除 ${name} 吗？`)) return;
         delete state.files[name];
+        delete state.errorLinesByFile[name];
         if (state.activeFile === name) state.activeFile = 'sketch.ino';
         syncEditorFromState();
         savePersisted();
@@ -132,7 +262,32 @@ function renderFileList() {
       row.appendChild(del);
     }
     list.appendChild(row);
+
+    // Top VS Code tab
+    const tab = document.createElement('button');
+    tab.className = 'editor-tab' + (isActive ? ' active' : '');
+    tab.innerHTML = `<span class="file-dot ${dotCls}"></span><span>${name}</span>`;
+    tab.onclick = () => switchActiveFile(name);
+    tabs.appendChild(tab);
   }
+}
+
+function switchActiveFile(name) {
+  if (name === state.activeFile) return;
+  state.files[state.activeFile] = $('codeEditor').value;
+  state.activeFile = name;
+  state.activeLine = 1;
+  syncEditorFromState();
+  savePersisted();
+}
+
+function syncEditorFromState() {
+  const editor = $('codeEditor');
+  editor.value = state.files[state.activeFile] || '';
+  renderFileListAndTabs();
+  renderHighlightAndGutter();
+  updateCursorInfo();
+  updateFqbnPreview();
 }
 
 function updateFqbnPreview() {
@@ -169,9 +324,8 @@ function renderOptionsDrawer() {
 
   if (b.presets && b.presets.length > 0) {
     const lbl = document.createElement('span');
-    lbl.style.color = 'var(--text-dim)';
-    lbl.style.fontSize = '11.5px';
-    lbl.textContent = '快捷预设：';
+    lbl.style.cssText = 'color:var(--text-dim);font-size:11.5px;font-weight:600;';
+    lbl.textContent = '硬件快捷预设：';
     presetRow.appendChild(lbl);
     for (const p of b.presets) {
       const btn = document.createElement('button');
@@ -182,6 +336,7 @@ function renderOptionsDrawer() {
         renderOptionsDrawer();
         updateFqbnPreview();
         savePersisted();
+        showToast(`已应用预设：${p.label}`);
       };
       presetRow.appendChild(btn);
     }
@@ -189,9 +344,9 @@ function renderOptionsDrawer() {
 
   for (const menu of b.options) {
     const wrap = document.createElement('div');
-    wrap.className = 'opt-item';
     const curVal = state.boardOptions[menu.key] ?? menu.default;
     const isMod = curVal !== menu.default;
+    wrap.className = 'opt-item' + (isMod ? ' is-modified' : '');
 
     const label = document.createElement('label');
     const nameSpan = document.createElement('span');
@@ -203,7 +358,6 @@ function renderOptionsDrawer() {
     label.appendChild(tag);
 
     const sel = document.createElement('select');
-    if (isMod) sel.className = 'modified';
     for (const ch of menu.choices) {
       const opt = document.createElement('option');
       opt.value = ch.value;
@@ -214,10 +368,10 @@ function renderOptionsDrawer() {
     sel.onchange = () => {
       if (sel.value === menu.default) {
         delete state.boardOptions[menu.key];
-        sel.classList.remove('modified');
+        wrap.classList.remove('is-modified');
       } else {
         state.boardOptions[menu.key] = sel.value;
-        sel.classList.add('modified');
+        wrap.classList.add('is-modified');
       }
       updateFqbnPreview();
       savePersisted();
@@ -260,7 +414,7 @@ function renderLibraries(filter = '') {
   if (items.length === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'padding:10px;color:var(--text-muted);font-size:12px;';
-    empty.textContent = state.libraries.length === 0 ? '暂无第三方库' : '未匹配到库';
+    empty.textContent = state.libraries.length === 0 ? '暂无预装第三方库' : '未匹配到相关库';
     list.appendChild(empty);
     return;
   }
@@ -282,7 +436,7 @@ function renderLibraries(filter = '') {
       const inc = `#include <${lib.header}>`;
       const cur = state.files['sketch.ino'] || '';
       if (cur.includes(inc)) {
-        appendBuildLog(`[提示] sketch.ino 已包含 ${inc}`, 'log-line-info');
+        showToast(`sketch.ino 已包含 <${lib.header}>`);
         return;
       }
       state.files[state.activeFile] = $('codeEditor').value;
@@ -290,7 +444,7 @@ function renderLibraries(filter = '') {
       state.activeFile = 'sketch.ino';
       syncEditorFromState();
       savePersisted();
-      appendBuildLog(`[已插入] ${inc}`, 'log-line-ok');
+      showToast(`已插入 #include <${lib.header}>`);
     };
     list.appendChild(card);
   }
@@ -313,7 +467,7 @@ async function refreshBoards(initial = false) {
       }
     }
     const qPill = $('queuePill');
-    qPill.textContent = `集群在线 · 排队 ${totalQueued} / 编译中 ${totalRunning}`;
+    $('queueText').textContent = `集群在线 · 排队 ${totalQueued} / 编译中 ${totalRunning}`;
     qPill.className = totalQueued > 20 ? 'pill pill-amber' : 'pill pill-green';
     $('serverDot').style.background = 'var(--green)';
 
@@ -323,7 +477,7 @@ async function refreshBoards(initial = false) {
       for (const b of state.boards) {
         const opt = document.createElement('option');
         opt.value = b.base_fqbn;
-        opt.textContent = `${b.display_name || b.base_fqbn} (${b.firmware_ext})`;
+        opt.textContent = `${b.display_name || b.base_fqbn}`;
         if (b.base_fqbn === state.fqbn) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -334,8 +488,8 @@ async function refreshBoards(initial = false) {
       renderOptionsDrawer();
       updateFqbnPreview();
     }
-  } catch (err) {
-    $('queuePill').textContent = '集群离线';
+  } catch (_) {
+    $('queueText').textContent = '集群离线';
     $('queuePill').className = 'pill pill-red';
     $('serverDot').style.background = 'var(--red)';
   }
@@ -367,10 +521,13 @@ function populateTemplates() {
     state.boardOptions = { ...(tpl.options || {}) };
     state.files = { ...tpl.files };
     state.activeFile = 'sketch.ino';
+    state.activeLine = 1;
+    clearErrors();
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
     syncEditorFromState();
     savePersisted();
+    showToast(`已加载模板：${tpl.name}`);
     sel.value = '';
   };
 }
@@ -387,25 +544,31 @@ function formatBytes(n) {
   return n + ' B';
 }
 
-async function runCompile() {
+function hideBuildBadges() {
+  for (const id of ['timePill', 'sizePill', 'flashGauge', 'ramGauge', 'shaPill', 'cachePill']) {
+    $(id).classList.add('hidden');
+  }
+}
+
+async function runCompile(withFlash = false) {
   state.files[state.activeFile] = $('codeEditor').value;
   savePersisted();
 
   const board = currentBoard();
-  if (!board) throw new Error('尚未加载板卡列表');
+  if (!board) throw new Error('尚未加载开发板列表');
 
   switchConsoleTab('build');
   clearBuildLog();
+  clearErrors();
+  hideBuildBadges();
   $('downloadBtn').disabled = true;
   state.lastFirmware = null;
-  for (const id of ['timePill', 'sizePill', 'memPill', 'shaPill', 'cachePill']) {
-    $(id).classList.add('hidden');
-  }
 
   const t0 = performance.now();
-  setStage('提交任务中...', 'pill-blue');
-  setProgress(10, true);
-  appendBuildLog(`[提交] 板型: ${board.display_name} (${$('fqbnPreview').textContent})`, 'log-line-info');
+  setPipeline('submit', 'active');
+  setStage('提交中...', 'pill-blue');
+  setProgress(12, true);
+  appendBuildLog(`[提交] ${board.display_name} · ${$('fqbnPreview').textContent}`, 'log-line-info');
 
   const payload = {
     fqbn: board.base_fqbn,
@@ -421,19 +584,21 @@ async function runCompile() {
   });
   const submitData = await submitResp.json();
   if (!submitResp.ok) {
+    setPipeline('submit', 'error');
     throw new Error(submitData.error || `提交失败 HTTP ${submitResp.status}`);
   }
 
   const jobId = submitData.job_id;
   if (submitData.queue_position > 1) {
-    setStage(`排队中 (第 ${submitData.queue_position} 位)`, 'pill-amber');
-    appendBuildLog(`[排队] 任务 ${jobId} 已入队，当前排在第 ${submitData.queue_position} 位...`, 'log-line-warn');
+    setPipeline('queue', 'active');
+    setStage(`排队第 ${submitData.queue_position} 位`, 'pill-amber');
+    appendBuildLog(`[排队] 任务 ${jobId} 已入队（当前第 ${submitData.queue_position} 位）`, 'log-line-warn');
   } else {
+    setPipeline('compile', 'active');
     setStage('云端编译中...', 'pill-blue');
-    appendBuildLog(`[编译] 任务 ${jobId} 正在沙箱中构建...`, 'log-line-info');
+    appendBuildLog(`[编译] 任务 ${jobId} 已进入隔离沙箱构建...`, 'log-line-info');
   }
 
-  // Stream SSE logs until terminal event
   await new Promise((resolve, reject) => {
     const es = new EventSource(`/v1/jobs/${jobId}/events`);
     let finished = false;
@@ -448,14 +613,16 @@ async function runCompile() {
       try {
         const obj = JSON.parse(e.data);
         if (obj.line) {
-          const isErr = /error:|fatal error:/i.test(obj.line);
-          const isWarn = /warning:/i.test(obj.line);
-          appendBuildLog(obj.line, isErr ? 'log-line-err' : isWarn ? 'log-line-warn' : '');
+          const diag = parseGccDiagnostic(obj.line);
+          const isErr = diag?.severity === 'error' || /error:|fatal error:/i.test(obj.line);
+          const isWarn = diag?.severity === 'warning' || /warning:/i.test(obj.line);
+          appendBuildLog(obj.line, isErr ? 'log-line-err' : isWarn ? 'log-line-warn' : '', diag);
         }
       } catch (_) {}
     });
 
     es.addEventListener('running', () => {
+      setPipeline('compile', 'active');
       setStage('云端编译中...', 'pill-blue');
     });
 
@@ -464,7 +631,6 @@ async function runCompile() {
     es.addEventListener('cancelled', () => finish(resolve, 'cancelled'));
 
     es.onerror = () => {
-      // Fallback: check job status if SSE closes right at terminal transition
       setTimeout(async () => {
         if (finished) return;
         try {
@@ -480,19 +646,26 @@ async function runCompile() {
     };
   });
 
-  // Fetch final job record
   const jobResp = await fetch(`/v1/jobs/${jobId}`);
   const job = await jobResp.json();
   if (job.status !== 'succeeded') {
-    if (job.log_tail) appendBuildLog(job.log_tail, 'log-line-err');
+    setPipeline('compile', 'error');
+    if (job.log_tail) {
+      for (const line of job.log_tail.split('\n')) {
+        if (!line.trim()) continue;
+        const diag = parseGccDiagnostic(line);
+        appendBuildLog(line, 'log-line-err', diag);
+      }
+    }
     throw new Error(job.error_message || `编译失败 (${job.status})`);
   }
 
-  // Download firmware & verify SHA-256 in browser!
-  setStage('下载并校验 SHA-256...', 'pill-blue');
-  setProgress(80, false);
+  setPipeline('verify', 'active');
+  setStage('SHA-256 验签下载...', 'pill-blue');
+  setProgress(82, false);
   const dlResp = await fetch(`/v1/jobs/${jobId}/firmware`);
   if (!dlResp.ok) {
+    setPipeline('verify', 'error');
     throw new Error(`下载固件失败 HTTP ${dlResp.status}`);
   }
   const buf = await dlResp.arrayBuffer();
@@ -500,7 +673,8 @@ async function runCompile() {
   const expectedSha = dlResp.headers.get('X-Firmware-SHA256') || job.firmware_sha256 || '';
   const gotSha = await sha256Hex(fwBytes);
   if (gotSha && expectedSha && gotSha !== expectedSha) {
-    throw new Error(`固件 SHA-256 校验失败！got=${gotSha} want=${expectedSha}`);
+    setPipeline('verify', 'error');
+    throw new Error(`固件 SHA-256 校验不一致！got=${gotSha} want=${expectedSha}`);
   }
 
   const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
@@ -517,11 +691,14 @@ async function runCompile() {
   };
 
   $('downloadBtn').disabled = false;
-  setStage('编译成功', 'pill-green');
-  setProgress(100, false);
+  if (!withFlash) {
+    setPipeline('verify', 'done');
+    setStage('编译完成', 'pill-green');
+    setProgress(100, false);
+  }
 
   const timePill = $('timePill');
-  timePill.textContent = `编译 ${compileSec}s / 端到端 ${totalSec}s`;
+  timePill.textContent = `编译 ${compileSec}s · 总计 ${totalSec}s`;
   timePill.className = 'pill pill-green';
   timePill.classList.remove('hidden');
 
@@ -531,28 +708,32 @@ async function runCompile() {
   sizePill.classList.remove('hidden');
 
   if (job.flash_bytes > 0) {
-    const mp = $('memPill');
-    const flashPct = job.flash_max_bytes > 0 ? ` (${Math.round((job.flash_bytes / job.flash_max_bytes) * 100)}%)` : '';
-    const ramStr = job.ram_bytes > 0 ? ` · RAM ${formatBytes(job.ram_bytes)}` : '';
-    mp.textContent = `Flash ${formatBytes(job.flash_bytes)}${flashPct}${ramStr}`;
-    mp.className = 'pill';
-    mp.classList.remove('hidden');
+    const pct = job.flash_max_bytes > 0 ? Math.min(100, Math.round((job.flash_bytes / job.flash_max_bytes) * 100)) : 0;
+    $('flashGaugeText').textContent = `Flash ${formatBytes(job.flash_bytes)}${pct ? ` (${pct}%)` : ''}`;
+    $('flashGaugeFill').style.width = `${pct || 20}%`;
+    $('flashGauge').classList.remove('hidden');
+  }
+  if (job.ram_bytes > 0) {
+    const pct = job.ram_max_bytes > 0 ? Math.min(100, Math.round((job.ram_bytes / job.ram_max_bytes) * 100)) : 0;
+    $('ramGaugeText').textContent = `RAM ${formatBytes(job.ram_bytes)}${pct ? ` (${pct}%)` : ''}`;
+    $('ramGaugeFill').style.width = `${pct || 15}%`;
+    $('ramGauge').classList.remove('hidden');
   }
 
   const shaPill = $('shaPill');
-  shaPill.textContent = `SHA-256 ✓ ${(expectedSha || gotSha).slice(0, 12)}`;
+  shaPill.textContent = `SHA-256 ✓ ${(expectedSha || gotSha).slice(0, 10)}`;
   shaPill.className = 'pill pill-green';
   shaPill.classList.remove('hidden');
 
   if (job.cache_hit) {
     const cp = $('cachePill');
-    cp.textContent = '缓存命中';
+    cp.textContent = '缓存秒出';
     cp.className = 'pill pill-amber';
     cp.classList.remove('hidden');
   }
 
   appendBuildLog(
-    `[完成] ${state.lastFirmware.name} (${fwBytes.length} B) SHA-256 端到端核验通过！编译 ${compileSec}s，总耗时 ${totalSec}s`,
+    `[完成] ${state.lastFirmware.name} (${fwBytes.length} B) 端到端 SHA-256 校验通过！编译 ${compileSec}s / 总计 ${totalSec}s`,
     'log-line-ok',
   );
   refreshBoards(false);
@@ -561,19 +742,20 @@ async function runCompile() {
 
 async function flashFirmwareToHardware(fw) {
   if (!('serial' in navigator)) {
-    throw new Error('当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（且通过 HTTPS 访问）');
+    setPipeline('flash', 'error');
+    throw new Error('当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS 环境）');
   }
 
-  // Remember if Serial Monitor was connected so we can cleanly hand off and reconnect
   let port = state.serial.port;
   const wasConnected = state.serial.connected;
   if (wasConnected) {
-    appendBuildLog('[串口] 正在临时暂停串口监视器以释放烧录通道...', 'log-line-info');
+    appendBuildLog('[串口] 正在暂停串口监视器以切换烧录通道...', 'log-line-info');
     await disconnectSerial(false);
   }
 
+  setPipeline('flash', 'active');
   if (!port) {
-    setStage('请在浏览器弹窗中选择串口...', 'pill-amber');
+    setStage('请在弹窗中选择串口...', 'pill-amber');
     port = await navigator.serial.requestPort();
     state.serial.port = port;
   }
@@ -581,66 +763,64 @@ async function flashFirmwareToHardware(fw) {
   setStage('WebSerial 烧录中...', 'pill-amber');
   setProgress(0, false);
 
-  if (fw.archPool === 'avr') {
-    await flashAvrUno({
-      port,
-      hexBytes: fw.bytes,
-      onLog: (msg) => appendBuildLog(msg, 'log-line-info'),
-      onProgress: (written, total) => {
-        const pct = Math.round((written / total) * 100);
-        setProgress(pct, false);
-        setStage(`AVR 烧录中 ${pct}%`, 'pill-amber');
-      },
-    });
-  } else {
-    const baudrate = parseInt($('flashBaudSelect').value, 10) || 460800;
-    const eraseAll = $('eraseAllChk').checked;
-    const transport = new Transport(port, false);
-    const terminal = {
-      clean() {},
-      writeLine(data) { appendBuildLog(`[esptool] ${data}`); },
-      write(data) {
-        const clean = String(data).replace(/\r/g, '').trim();
-        if (clean) appendBuildLog(`[esptool] ${clean}`);
-      },
-    };
-    const loader = new ESPLoader({
-      transport,
-      baudrate,
-      romBaudrate: 115200,
-      terminal,
-    });
-
-    try {
-      appendBuildLog(`[ESP] 正在连接芯片并加载 Stub (目标波特率 ${baudrate})...`, 'log-line-info');
-      const chipName = await loader.main('default_reset');
-      appendBuildLog(`[ESP] 已识别芯片: ${chipName}`, 'log-line-ok');
-
-      const offset = parseInt(fw.flashOffset || '0x0', 16) || 0;
-      await loader.writeFlash({
-        fileArray: [{ data: fw.bytes, address: offset }],
-        flashSize: 'keep',
-        flashMode: 'keep',
-        flashFreq: 'keep',
-        eraseAll,
-        compress: true,
-        reportProgress: (_idx, written, total) => {
+  try {
+    if (fw.archPool === 'avr') {
+      await flashAvrUno({
+        port,
+        hexBytes: fw.bytes,
+        onLog: (msg) => appendBuildLog(msg, 'log-line-info'),
+        onProgress: (written, total) => {
           const pct = Math.round((written / total) * 100);
           setProgress(pct, false);
-          setStage(`ESP 烧录中 ${pct}% (${formatBytes(written)}/${formatBytes(total)})`, 'pill-amber');
+          setStage(`AVR 烧录 ${pct}%`, 'pill-amber');
         },
       });
-      await loader.after('hard_reset');
-      appendBuildLog('[ESP] 烧录并硬复位完成！新固件已启动运行。', 'log-line-ok');
-    } finally {
+    } else {
+      const baudrate = parseInt($('flashBaudSelect').value, 10) || 460800;
+      const eraseAll = $('eraseAllChk').checked;
+      const transport = new Transport(port, false);
+      const terminal = {
+        clean() {},
+        writeLine(data) { appendBuildLog(`[esptool] ${data}`); },
+        write(data) {
+          const clean = String(data).replace(/\r/g, '').trim();
+          if (clean) appendBuildLog(`[esptool] ${clean}`);
+        },
+      };
+      const loader = new ESPLoader({ transport, baudrate, romBaudrate: 115200, terminal });
       try {
-        await transport.disconnect();
-      } catch (_) {}
+        appendBuildLog(`[ESP] 正在握手并加载烧录 Stub（目标波特率 ${baudrate}）...`, 'log-line-info');
+        const chipName = await loader.main('default_reset');
+        appendBuildLog(`[ESP] 已识别芯片: ${chipName}`, 'log-line-ok');
+        const offset = parseInt(fw.flashOffset || '0x0', 16) || 0;
+        await loader.writeFlash({
+          fileArray: [{ data: fw.bytes, address: offset }],
+          flashSize: 'keep',
+          flashMode: 'keep',
+          flashFreq: 'keep',
+          eraseAll,
+          compress: true,
+          reportProgress: (_idx, written, total) => {
+            const pct = Math.round((written / total) * 100);
+            setProgress(pct, false);
+            setStage(`ESP 烧录 ${pct}% (${formatBytes(written)}/${formatBytes(total)})`, 'pill-amber');
+          },
+        });
+        await loader.after('hard_reset');
+        appendBuildLog('[ESP] 烧录并硬复位完成！新固件已运行。', 'log-line-ok');
+      } finally {
+        try { await transport.disconnect(); } catch (_) {}
+      }
     }
+  } catch (err) {
+    setPipeline('flash', 'error');
+    throw err;
   }
 
-  setStage('编译并烧录完成', 'pill-green');
+  setPipeline('flash', 'done');
+  setStage('烧录完成', 'pill-green');
   setProgress(100, false);
+  showToast('固件烧录成功！');
 
   if (wasConnected) {
     setTimeout(() => connectSerial(port), 500);
@@ -653,7 +833,7 @@ async function handleAction(withFlash) {
   $('compileBtn').disabled = true;
   $('flashBtn').disabled = true;
   try {
-    const fw = await runCompile();
+    const fw = await runCompile(withFlash);
     if (withFlash) {
       await flashFirmwareToHardware(fw);
     }
@@ -680,6 +860,7 @@ function downloadLastFirmware() {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`已下载 ${fw.name}`);
 }
 
 // Serial Monitor
@@ -705,7 +886,7 @@ function updateSerialUI() {
 
 async function connectSerial(existingPort = null) {
   if (!('serial' in navigator)) {
-    appendSerialText('[错误] 浏览器不支持 WebSerial API，请使用 Chrome / Edge 桌面版（HTTPS）。\n');
+    appendSerialText('[错误] 浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）。\n');
     return;
   }
   try {
@@ -778,31 +959,122 @@ function switchConsoleTab(tab) {
   $('serialPane').classList.toggle('hidden', isBuild);
 }
 
+function setupConsoleResizer() {
+  const resizer = $('consoleResizer');
+  const pane = $('consolePane');
+  let startY = 0;
+  let startH = 0;
+  let dragging = false;
+
+  resizer.addEventListener('mousedown', (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = pane.getBoundingClientRect().height;
+    resizer.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const delta = startY - e.clientY;
+    const nextH = Math.max(150, Math.min(window.innerHeight * 0.72, startH + delta));
+    pane.style.height = `${nextH}px`;
+  });
+  window.addEventListener('mouseup', () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove('dragging');
+    document.body.style.userSelect = '';
+  });
+}
+
 function wireEvents() {
   const editor = $('codeEditor');
-  editor.addEventListener('input', () => {
+  const commitEdit = () => {
     state.files[state.activeFile] = editor.value;
-    updateGutter();
+    renderHighlightAndGutter();
+    updateCursorInfo();
     savePersisted();
-  });
-  editor.addEventListener('scroll', () => {
-    $('lineGutter').scrollTop = editor.scrollTop;
-  });
+  };
+
+  editor.addEventListener('input', commitEdit);
+  editor.addEventListener('scroll', syncScroll);
+  editor.addEventListener('click', updateCursorInfo);
+  editor.addEventListener('keyup', updateCursorInfo);
+
   editor.addEventListener('keydown', (e) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const s = editor.selectionStart;
-      const end = editor.selectionEnd;
-      editor.value = editor.value.substring(0, s) + '  ' + editor.value.substring(end);
-      editor.selectionStart = editor.selectionEnd = s + 2;
-      state.files[state.activeFile] = editor.value;
-      updateGutter();
-      savePersisted();
-    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    const val = editor.value;
+    const start = editor.selectionStart;
+    const end = editor.selectionEnd;
+
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       handleAction(e.shiftKey);
+      return;
+    }
+
+    // Ctrl+/ toggle line comment
+    if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+      e.preventDefault();
+      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+      const lineEndIdx = val.indexOf('\n', end);
+      const lineEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
+      const block = val.slice(lineStart, lineEnd);
+      const lines = block.split('\n');
+      const allCommented = lines.every((l) => /^\s*\/\//.test(l));
+      const updated = lines
+        .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, '$1') : '// ' + l))
+        .join('\n');
+      editor.value = val.slice(0, lineStart) + updated + val.slice(lineEnd);
+      editor.setSelectionRange(lineStart, lineStart + updated.length);
+      commitEdit();
+      return;
+    }
+
+    // Tab / Shift+Tab indent
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        if (val.slice(lineStart, lineStart + 2) === '  ') {
+          editor.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
+          editor.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
+          commitEdit();
+        }
+      } else {
+        editor.value = val.slice(0, start) + '  ' + val.slice(end);
+        editor.setSelectionRange(start + 2, start + 2);
+        commitEdit();
+      }
+      return;
+    }
+
+    // Enter smart auto-indent
+    if (e.key === 'Enter' && start === end) {
+      e.preventDefault();
+      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+      const curLine = val.slice(lineStart, start);
+      const indentMatch = curLine.match(/^(\s*)/);
+      let indent = indentMatch ? indentMatch[1] : '';
+      if (curLine.trimEnd().endsWith('{')) indent += '  ';
+      const insert = '\n' + indent;
+      editor.value = val.slice(0, start) + insert + val.slice(end);
+      editor.setSelectionRange(start + insert.length, start + insert.length);
+      commitEdit();
     }
   });
+
+  $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
+  $('themeBtn').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme');
+    applyTheme(cur === 'light' ? 'dark' : 'light');
+  };
+
+  $('fqbnPreview').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('fqbnPreview').textContent);
+      showToast('已复制完整 FQBN');
+    } catch (_) {}
+  };
 
   $('boardSelect').onchange = () => {
     state.fqbn = $('boardSelect').value;
@@ -812,15 +1084,15 @@ function wireEvents() {
     savePersisted();
   };
 
-  $('toggleOptsBtn').onclick = () => {
-    $('optionsDrawer').classList.toggle('open');
-  };
+  $('toggleOptsBtn').onclick = () => $('optionsDrawer').classList.toggle('open');
+  $('closeOptsBtn').onclick = () => $('optionsDrawer').classList.remove('open');
 
   $('resetOptsBtn').onclick = () => {
     state.boardOptions = {};
     renderOptionsDrawer();
     updateFqbnPreview();
     savePersisted();
+    showToast('已恢复默认板卡配置');
   };
 
   $('addFileBtn').onclick = () => {
@@ -838,6 +1110,7 @@ function wireEvents() {
     state.files[state.activeFile] = editor.value;
     state.files[clean] = clean.endsWith('.h') || clean.endsWith('.hpp') ? '#pragma once\n' : '';
     state.activeFile = clean;
+    state.activeLine = 1;
     syncEditorFromState();
     savePersisted();
   };
@@ -846,7 +1119,7 @@ function wireEvents() {
   $('compileBtn').onclick = () => handleAction(false);
   $('flashBtn').onclick = () => handleAction(true);
   $('downloadBtn').onclick = downloadLastFirmware;
-  $('clearLogBtn').onclick = clearBuildLog;
+  $('clearLogBtn').onclick = () => { clearBuildLog(); clearErrors(); };
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
   $('tabSerialBtn').onclick = () => switchConsoleTab('serial');
 
@@ -870,6 +1143,8 @@ function wireEvents() {
   $('serialInput').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') sendSerialLine();
   });
+
+  setupConsoleResizer();
 }
 
 async function init() {
