@@ -36,14 +36,17 @@ type Config struct {
 	SpoolDir        string
 	SSEPollInterval time.Duration
 	SSEKeepalive    time.Duration
-	CORSOrigin      string // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
-	MaxQueueDepth   int    // backpressure limit on total queued jobs (defaults to 500; <0 disables)
+	CORSOrigin      string       // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
+	MaxQueueDepth   int          // backpressure limit on total queued jobs (defaults to 500; <0 disables)
+	LibrariesDir    string       // optional read-only user/libraries directory for GET /v1/libraries
+	WebHandler      http.Handler // optional embedded Web IDE handler served at /
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
 type Server struct {
-	cfg Config
-	mux *http.ServeMux
+	cfg  Config
+	mux  *http.ServeMux
+	libs *libraryCatalog
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -69,14 +72,25 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.MaxQueueDepth = 500
 	}
 
-	s := &Server{cfg: cfg, mux: http.NewServeMux()}
+	s := &Server{
+		cfg:  cfg,
+		mux:  http.NewServeMux(),
+		libs: newLibraryCatalog(cfg.LibrariesDir),
+	}
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
 	s.mux.Handle("/metrics", cfg.Metrics.Handler())
 	s.mux.HandleFunc("/v1/boards", s.handleListBoards)
+	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)
+	s.mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONError(w, http.StatusNotFound, "unknown api route")
+	})
+	if cfg.WebHandler != nil {
+		s.mux.Handle("/", cfg.WebHandler)
+	}
 	return s, nil
 }
 
@@ -104,12 +118,15 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		poolStats, _ = obs.QueueStats(r.Context())
 	}
 	type boardEntry struct {
-		BaseFQBN     string              `json:"base_fqbn"`
-		ArchPool     boards.ArchPool     `json:"arch_pool"`
-		Chip         string              `json:"chip"`
-		FirmwareExt  string              `json:"firmware_ext"`
-		FlashOffset  string              `json:"flash_offset,omitempty"`
-		Queue        jobs.PoolQueueStats `json:"queue"`
+		BaseFQBN    string                  `json:"base_fqbn"`
+		DisplayName string                  `json:"display_name"`
+		ArchPool    boards.ArchPool         `json:"arch_pool"`
+		Chip        string                  `json:"chip"`
+		FirmwareExt string                  `json:"firmware_ext"`
+		FlashOffset string                  `json:"flash_offset,omitempty"`
+		Queue       jobs.PoolQueueStats     `json:"queue"`
+		Options     []boards.OptionMenuSpec `json:"options,omitempty"`
+		Presets     []boards.OptionPreset   `json:"presets,omitempty"`
 	}
 	fqbns := boards.SupportedFQBNs()
 	out := make([]boardEntry, 0, len(fqbns))
@@ -119,18 +136,34 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		if spec.Ext == ".merged.bin" {
 			offset = "0x0"
 		}
+		menus, presets := boards.OptionsSchema(spec.BaseFQBN)
 		out = append(out, boardEntry{
 			BaseFQBN:    spec.BaseFQBN,
+			DisplayName: boards.DisplayName(spec.BaseFQBN),
 			ArchPool:    spec.ArchPool,
 			Chip:        spec.Chip,
 			FirmwareExt: spec.Ext,
 			FlashOffset: offset,
 			Queue:       poolStats[spec.ArchPool],
+			Options:     menus,
+			Presets:     presets,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"boards":          out,
 		"max_queue_depth": s.cfg.MaxQueueDepth,
+	})
+}
+
+func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	libs := s.libs.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"libraries": libs,
+		"count":     len(libs),
 	})
 }
 

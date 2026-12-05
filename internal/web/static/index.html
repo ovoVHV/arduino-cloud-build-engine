@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arduino Cloud IDE · 极速云编译与 WebSerial 一键烧录</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="serverDot"></span>
+        <span>Arduino Cloud IDE</span>
+        <span class="brand-badge">Split-Link · 7 板全支持</span>
+        <span class="pill" id="queuePill" title="当前云端实时队列状态">检测集群中...</span>
+      </div>
+
+      <div class="controls">
+        <select id="boardSelect" title="选择目标开发板"></select>
+        <button class="btn" id="toggleOptsBtn" title="配置 ESP32 Flash、分区表、PSRAM、USB-CDC 等菜单">
+          板卡配置 <span class="pill pill-blue hidden" id="optsCountBadge">0</span>
+        </button>
+        <select id="templateSelect" title="加载教学示例模板">
+          <option value="">示例模板...</option>
+        </select>
+        <label class="check-label" title="勾选后跳过结果缓存，强制云端全新编译">
+          <input type="checkbox" id="noCacheChk" /> 强制重编
+        </label>
+        <button class="btn btn-primary" id="compileBtn" title="快捷键 Ctrl+Enter">云端编译</button>
+        <button class="btn btn-flash" id="flashBtn" title="编译完成后通过浏览器 WebSerial 一键烧录 (Ctrl+Shift+Enter)">
+          编译并烧录
+        </button>
+        <button class="btn" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">下载固件</button>
+      </div>
+    </header>
+
+    <section class="options-drawer" id="optionsDrawer">
+      <div class="options-header">
+        <div class="preset-row" id="presetRow"></div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="pill pill-green">绿标 = 0冷启动秒出</span>
+          <span class="pill pill-amber">黄标 = 首次动态物化后复用</span>
+          <button class="btn btn-sm" id="resetOptsBtn">恢复默认</button>
+        </div>
+      </div>
+      <div class="options-grid" id="optionsGrid"></div>
+    </section>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="sidebar-section">
+          <div class="sidebar-title">
+            <span>工程文件</span>
+            <button class="btn btn-sm" id="addFileBtn" title="新增 .h / .cpp / .ino 文件">+ 新建</button>
+          </div>
+          <div class="file-list" id="fileList"></div>
+        </div>
+
+        <div class="sidebar-section grow">
+          <div class="sidebar-title">
+            <span>已装教学库</span>
+            <span class="lib-ver" id="libCount">0</span>
+          </div>
+          <input type="text" id="libSearch" class="lib-search" placeholder="搜索库名 / 头文件..." />
+          <div class="lib-list" id="libList"></div>
+        </div>
+      </aside>
+
+      <main class="main-col">
+        <div class="editor-bar">
+          <span id="activeFileLabel" style="font-family:var(--mono);color:var(--text);">sketch.ino</span>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span id="fqbnPreview" style="font-family:var(--mono);font-size:11.5px;color:#7dd3fc;"></span>
+            <span>Ctrl+Enter 编译 · Ctrl+Shift+Enter 编译并烧录</span>
+          </div>
+        </div>
+
+        <div class="editor-wrap">
+          <div class="gutter" id="lineGutter">1</div>
+          <textarea id="codeEditor" class="code-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        </div>
+
+        <section class="console-pane">
+          <div class="console-header">
+            <div class="tab-group">
+              <button class="tab-btn active" id="tabBuildBtn">编译与烧录输出</button>
+              <button class="tab-btn" id="tabSerialBtn">WebSerial 串口监视器</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label class="check-label" id="espFlashOptsWrap">
+                烧录波特率
+                <select id="flashBaudSelect" style="padding:2px 6px;">
+                  <option value="921600">921600</option>
+                  <option value="460800" selected>460800</option>
+                  <option value="115200">115200</option>
+                </select>
+              </label>
+              <label class="check-label" id="eraseAllWrap" title="烧录前清空整颗 ESP32 Flash">
+                <input type="checkbox" id="eraseAllChk" /> 全片擦除
+              </label>
+              <button class="btn btn-sm" id="clearLogBtn">清空日志</button>
+            </div>
+          </div>
+
+          <div class="progress-strip">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+
+          <!-- Build Tab -->
+          <div id="buildPane" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+            <div class="status-bar" id="buildStatusBar">
+              <span class="pill" id="stagePill">就绪</span>
+              <span class="pill hidden" id="timePill"></span>
+              <span class="pill hidden" id="sizePill"></span>
+              <span class="pill hidden" id="memPill"></span>
+              <span class="pill hidden" id="shaPill"></span>
+              <span class="pill hidden" id="cachePill"></span>
+            </div>
+            <div class="log-output" id="buildLog">欢迎使用 Arduino Cloud IDE！选择开发板后点击「云端编译」或「编译并烧录」。\n提示：WebSerial 硬件烧录与串口监视请使用 Chrome / Edge 桌面浏览器（HTTPS 环境）。</div>
+          </div>
+
+          <!-- Serial Monitor Tab -->
+          <div id="serialPane" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+            <div class="serial-bar">
+              <select id="serialBaudSelect">
+                <option value="115200" selected>115200 baud</option>
+                <option value="9600">9600 baud</option>
+                <option value="74880">74880 baud</option>
+                <option value="921600">921600 baud</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="serialConnectBtn">连接串口</button>
+              <button class="btn btn-sm" id="serialResetBtn" disabled title="拉低 RTS 硬件重启开发板">硬件复位</button>
+              <button class="btn btn-sm" id="serialClearBtn">清屏</button>
+              <span class="pill" id="serialStatePill">未连接</span>
+            </div>
+            <div class="log-output" id="serialLog"></div>
+            <div class="serial-send-row">
+              <input type="text" id="serialInput" placeholder="输入要发送到串口的内容，回车发送 (\r\n)..." disabled />
+              <button class="btn btn-sm btn-primary" id="serialSendBtn" disabled>发送</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

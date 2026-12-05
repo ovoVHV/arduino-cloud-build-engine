@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/web"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -41,6 +43,14 @@ func main() {
 	s3AK := flag.String("s3-ak", envOrDefault("ACBE_S3_ACCESS_KEY", ""), "S3/MinIO/OSS access key")
 	s3SK := flag.String("s3-sk", envOrDefault("ACBE_S3_SECRET_KEY", ""), "S3/MinIO/OSS secret key")
 	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
+	defaultLibsDir := envOrDefault("ACBE_LIBRARIES_DIR", "")
+	if defaultLibsDir == "" {
+		if baseDir := envOrDefault("ACBE_BASE_DIR", ""); baseDir != "" {
+			defaultLibsDir = filepath.Join(baseDir, "user", "libraries")
+		}
+	}
+	librariesDir := flag.String("libraries-dir", defaultLibsDir, "optional read-only user/libraries directory for GET /v1/libraries")
+	serveWeb := flag.Bool("web", envOrDefault("ACBE_SERVE_WEB", "true") != "false", "serve embedded Classroom Web IDE & WebSerial flasher on /")
 	corsOrigin := flag.String("cors-origin", envOrDefault("ACBE_CORS_ORIGIN", "*"), "CORS Access-Control-Allow-Origin header (empty to disable)")
 	maxQueueDepth := flag.Int("max-queue", 500, "maximum queued jobs before returning HTTP 429 backpressure")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
@@ -111,6 +121,11 @@ func main() {
 	sweeper := jobs.NewRecoverySweeper(repo, broker, reg, *sweepInterval)
 	go sweeper.Run(ctx)
 
+	var webHandler http.Handler
+	if *serveWeb {
+		webHandler = web.Handler()
+	}
+
 	srv, err := api.NewServer(api.Config{
 		Repo:          repo,
 		Broker:        broker,
@@ -119,6 +134,8 @@ func main() {
 		Metrics:       reg,
 		CORSOrigin:    *corsOrigin,
 		MaxQueueDepth: *maxQueueDepth,
+		LibrariesDir:  *librariesDir,
+		WebHandler:    webHandler,
 	})
 	if err != nil {
 		log.Fatalf("init API server: %v", err)

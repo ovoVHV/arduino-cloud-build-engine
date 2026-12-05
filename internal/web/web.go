@@ -1,0 +1,62 @@
+package web
+
+import (
+	"embed"
+	"io/fs"
+	"net/http"
+	"path"
+	"strings"
+)
+
+//go:embed static/*
+var staticFS embed.FS
+
+// Handler serves the embedded zero-CDN Arduino Cloud Web IDE and WebSerial Flasher.
+func Handler() http.Handler {
+	sub, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		panic("web: embed sub fs: " + err.Error())
+	}
+	fileServer := http.FileServer(http.FS(sub))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		clean := path.Clean("/" + r.URL.Path)
+		if clean == "/" || clean == "/index.html" {
+			data, err := fs.ReadFile(sub, "index.html")
+			if err != nil {
+				http.Error(w, "index not found", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(data)
+			}
+			return
+		}
+
+		if strings.HasPrefix(clean, "/static/") {
+			rel := strings.TrimPrefix(clean, "/static/")
+			if _, err := fs.Stat(sub, rel); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			if strings.HasSuffix(rel, ".bundle.js") {
+				w.Header().Set("Cache-Control", "public, max-age=86400")
+			} else {
+				w.Header().Set("Cache-Control", "no-cache")
+			}
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/" + rel
+			fileServer.ServeHTTP(w, r2)
+			return
+		}
+
+		http.NotFound(w, r)
+	})
+}

@@ -1,0 +1,63 @@
+# Example Caddy v2 HTTPS reverse proxy config for Arduino Cloud Build Engine
+# Supports:
+# - Zero-buffering SSE (/v1/jobs/{id}/events) via flush_interval -1
+# - Transparent gzip firmware downloads without double-compression
+# - WebSerial browser permission header (Permissions-Policy: serial=(self))
+# - Seamless compatibility with direct DNS-Only HTTPS (auto Let's Encrypt)
+#   AND Cloudflare Proxied (Flexible / Full / Full Strict) without redirect loops.
+#
+# Replace example.com with your domain and import into your Caddyfile.
+
+(acbe_proxy) {
+	request_body {
+		max_size 3MB
+	}
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy strict-origin-when-cross-origin
+	header Permissions-Policy "serial=(self)"
+
+	handle /v1/* {
+		reverse_proxy 127.0.0.1:8088 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 180s
+			}
+		}
+	}
+
+	handle /healthz {
+		reverse_proxy 127.0.0.1:8088
+	}
+
+	handle /readyz {
+		reverse_proxy 127.0.0.1:8088
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8088 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+example.com {
+	import acbe_proxy
+}
+
+www.example.com {
+	redir https://example.com{uri} permanent
+}
+
+http://example.com, http://www.example.com {
+	@cf_https header CF-Visitor *https*
+	handle @cf_https {
+		import acbe_proxy
+	}
+	handle {
+		redir https://example.com{uri} permanent
+	}
+}

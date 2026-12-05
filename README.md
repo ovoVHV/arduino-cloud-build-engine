@@ -88,6 +88,11 @@
   - [`internal/boards/boards.go`](./internal/boards/boards.go) & [`internal/compiler/partitions.go`](./internal/compiler/partitions.go) — 完整覆盖 ESP32 Core `4.0.0` `boards.txt` 全 **19 项**官方配置菜单（`PartitionScheme`、`FlashMode`、`FlashFreq`、`FlashSize`、`CPUFreq`、`PSRAM`、`CDCOnBoot`、`USBMode`、`MSCOnBoot`、`DFUOnBoot`、`DebugLevel`、`LoopCore`、`EventsCore`、`ZigbeeMode`、`MatterNetwork` 及 4 项纯烧录参数 `UploadSpeed`/`UploadMode`/`EraseFlash`/`JTAGAdapter`），带按芯片合法性 Fail-Closed 校验与全部 7 个特例分区表文件名映射（`defaultffat`、`fatflash`、`rainmaker_4MB`、`storage_4MB`、`app5M_fat24M_32MB`、`app5M_little24M_32MB`、`app13M_data7M_32MB`）。
   - [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) & [`internal/compiler/profile_materialize.go`](./internal/compiler/profile_materialize.go) — 自动剥离纯烧录项与各芯片默认值（Arduino IDE 传满 17 项默认配置直走 A10 1s Split-Link，0 冷启动）；高并发命中同一冷门编译级参数（如 `CDCOnBoot=cdc`、`PSRAM=opi`、`CPUFreq=80`）时通过 `singleflight` 合并为单次 2 核物化防止冷启动风暴；动态 Profile 自动安全继承离线预编译的 37–39 个底座板载库（精准剔除受 `CDC`/`PSRAM`/`EventsCore` 宏影响的极少数库），将 `esp32c3:CDCOnBoot=cdc` 与 `esp32s3:CDCOnBoot=cdc,PSRAM=opi`（N16R8）`WebServer` 首次构建耗时从 **`46–52 s` 压缩至 `6.3–12.6 s`**（4.2–7.3× 加速）。
 
+- **A12（内嵌零 CDN 教学云 IDE + WebSerial 一键烧录器 + 13 大预装教学库 + Caddy HTTPS 反向代理）**：
+  - [`internal/web/`](./internal/web/) & [`cmd/api-server/main.go`](./cmd/api-server/main.go) — 通过 Go `embed.FS` 将完整的暗色中文 Arduino 云 IDE 与 WebSerial 硬件烧录器直接内嵌进 `acbe-api-server` 单一二进制（**零外部 CDN 依赖**，国内课堂秒开）：内置官方 `esptool-js@0.7.1`（全 6 颗 ESP32 `0x0` `.merged.bin` 一键压缩烧录与硬复位）、纯 JS **AVR STK500v1** 烧录器（`arduino:avr:uno` `.hex` 一键烧录）、内置 **WebSerial 串口监视器**（烧录时自动释放/恢复串口）、多文件标签页、浏览器端 `crypto.subtle` SHA-256 烧录前验签、以及 6 套覆盖全 7 板与常用传感器的开箱示例模板。
+  - [`internal/boards/options_schema.go`](./internal/boards/options_schema.go)、[`internal/api/libraries.go`](./internal/api/libraries.go) & [`internal/compiler/libcache.go`](./internal/compiler/libcache.go) — `GET /v1/boards` 扩展输出各芯片专属配置菜单 Schema 与一键硬件预设（如 S3 `N16R8`、C3 `SuperMini CDC`、`8MB Huge App`）；新增 `GET /v1/libraries` 暴露已装教学库目录（一键插入 `#include`）；修复 `libcache.go` 对传统 `architectures=avr` 跨平台库（如 `LiquidCrystal_I2C`）的低优先级兼容回退逻辑，与 `arduino-cli` 保持一致。
+  - [`deploy/caddy/acbe.caddy.example`](./deploy/caddy/acbe.caddy.example) — 生产级 Caddy v2 HTTPS 反向代理模板（零缓冲 SSE `flush_interval -1`、`Permissions-Policy: serial=(self)` WebSerial 授权头、同时无缝兼容 DNS 直连自动 Let's Encrypt 与 Cloudflare 橙云 Flexible/Full 无重定向环路）。
+
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
 测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。
@@ -107,7 +112,9 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /v1/boards` | 查询支持板型、固件后缀、ESP32 WebSerial 烧录偏移（`0x0`）与实时队列水位 |
+| `GET /` | 内嵌零 CDN Arduino 云 IDE、WebSerial 一键烧录器（ESP32 全系 + AVR Uno）与串口监视器 |
+| `GET /v1/boards` | 查询支持板型、固件后缀、ESP32 WebSerial 烧录偏移（`0x0`）、各芯片配置菜单 Schema/预设与实时队列水位 |
+| `GET /v1/libraries` | 查询已预装的第三方教学库目录（名称、版本、简介与主 `#include` 头文件） |
 | `POST /v1/jobs` | 异步提交编译任务（支持 `Idempotency-Key` 幂等去重与 `no_cache: true` 零缓存构建），返回 `202 Accepted` |
 | `GET /v1/jobs/{id}` | 查询任务状态、重试次数、固件摘要、Flash/RAM 占用与关联 URL |
 | `GET /v1/jobs/{id}/events` | **SSE** 实时事件流，支持 `Last-Event-ID` / `?after_seq=` 断线重放，终态自动结束 |

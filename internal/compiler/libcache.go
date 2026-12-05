@@ -508,7 +508,10 @@ func scanLibraryRoot(rootDir, scope, targetArch, chip string, reg *LibraryRegist
 func inspectSingleLibrary(libDir, dirName, scope, targetArch, chip string) (*LibraryInfo, bool) {
 	props := parseLibProperties(filepath.Join(libDir, "library.properties"))
 	archScore := matchLibArch(props["architectures"], targetArch)
-	if archScore == 0 {
+	// Match Arduino CLI behavior: keep user libraries with non-matching architectures
+	// at lowest priority (ArchScore=0) so widely used legacy libraries like LiquidCrystal_I2C
+	// still resolve on ESP32 when no architecture-compatible alternative provides the header.
+	if archScore == 0 && scope != "user" {
 		return nil, false
 	}
 
@@ -778,6 +781,15 @@ func (reg *LibraryRegistry) pickBestLibrary(hdr string) *LibraryInfo {
 }
 
 func compareLibCandidate(a, b *LibraryInfo, headerStem string) int {
+	// 0. Architecture-compatible libraries (ArchScore > 0) always beat incompatible fallbacks (ArchScore == 0).
+	aCompat := a.ArchScore > 0
+	bCompat := b.ArchScore > 0
+	if aCompat != bCompat {
+		if aCompat {
+			return 1
+		}
+		return -1
+	}
 	aExact := strings.EqualFold(a.DirName, headerStem) || strings.EqualFold(a.Name, headerStem)
 	bExact := strings.EqualFold(b.DirName, headerStem) || strings.EqualFold(b.Name, headerStem)
 	if aExact != bExact {
