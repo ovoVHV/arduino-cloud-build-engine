@@ -84,6 +84,10 @@
     - 每次用户构建命中第 3 层超级 PCH（`iot_full.h.gch`：`Arduino+WiFi+HTTPClient+WebServer+Wire+SPI+Preferences`）并用 `ld --just-symbols=base.sym.elf` 仅链接用户 `.o` 与额外库（链接耗时从 **`10.49 s` 降至 `18–45 ms`**），在纯 Go 内无缝追加至底座唯一的 DROM/IROM 段尾部（严格保持原厂 Bootloader 要求的 `1-DROM + 1-IROM`，18/18 项通过 `esptool image-info` 校验和与哈希验签）；
     - 与 A9 自定义 Flash/分区表零冷启动完全叠加；遇到未内置的重型 IDF 驱动（如 BLE/Matter）或 `IRAM_ATTR` 中断函数时，在**同一沙箱内直接复用已编好的 `.o` 自动回退 A9 全量链接**（零重复编译），同时保留 4 块 Phase-2 冻结板卡 `== PHASE2_GOLDEN` 回归模式。
 
+- **A11（ESP32 全 19 项菜单配置支持 + 防冷启动风暴 `singleflight` + 安全库继承 + 百人全随机配置实测）**：
+  - [`internal/boards/boards.go`](./internal/boards/boards.go) & [`internal/compiler/partitions.go`](./internal/compiler/partitions.go) — 完整覆盖 ESP32 Core `4.0.0` `boards.txt` 全 **19 项**官方配置菜单（`PartitionScheme`、`FlashMode`、`FlashFreq`、`FlashSize`、`CPUFreq`、`PSRAM`、`CDCOnBoot`、`USBMode`、`MSCOnBoot`、`DFUOnBoot`、`DebugLevel`、`LoopCore`、`EventsCore`、`ZigbeeMode`、`MatterNetwork` 及 4 项纯烧录参数 `UploadSpeed`/`UploadMode`/`EraseFlash`/`JTAGAdapter`），带按芯片合法性 Fail-Closed 校验与全部 7 个特例分区表文件名映射（`defaultffat`、`fatflash`、`rainmaker_4MB`、`storage_4MB`、`app5M_fat24M_32MB`、`app5M_little24M_32MB`、`app13M_data7M_32MB`）。
+  - [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) & [`internal/compiler/profile_materialize.go`](./internal/compiler/profile_materialize.go) — 自动剥离纯烧录项与各芯片默认值（Arduino IDE 传满 17 项默认配置直走 A10 1s Split-Link，0 冷启动）；高并发命中同一冷门编译级参数（如 `CDCOnBoot=cdc`、`PSRAM=opi`、`CPUFreq=80`）时通过 `singleflight` 合并为单次 2 核物化防止冷启动风暴；动态 Profile 自动安全继承离线预编译的 37–39 个底座板载库（精准剔除受 `CDC`/`PSRAM`/`EventsCore` 宏影响的极少数库），将 `esp32c3:CDCOnBoot=cdc` 与 `esp32s3:CDCOnBoot=cdc,PSRAM=opi`（N16R8）`WebServer` 首次构建耗时从 **`46–52 s` 压缩至 `6.3–12.6 s`**（4.2–7.3× 加速）。
+
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
 测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。
@@ -95,8 +99,9 @@
 | **100 人全 ESP32-C3（A8 全量链接基线）**（50% 传感器 + 50% WebServer） | **100/100**（100 唯一） | **`112.33 s`**（`0.89/s`, `53/min`） | **`4.14 s` / `5.68 s`** | **`54.73 s` / `108.29 s` / `112.32 s`** | `75.91 MB` / `1.20 GB` |
 | **100 人全 ESP32 Classic WiFi+HTTP+WebServer（A10 Split-Link + gzip）** | **100/100**（100 唯一） | **`45.14 s`**（**`2.22/s`, `133/min`**） | **`1.56 s` / `2.26 s`** | **`26.26 s` / `43.60 s` / `45.05 s`** | `117.8 MB -> 81.5 MB` / **`0.82 GB`** |
 | **100 人全 7 板混合课堂 + 1/3 自定义 `8M/huge_app`（A10 Split-Link + gzip）** | **100/100**（100 唯一） | **`40.83 s`**（**`2.45/s`, `147/min`**） | **`1.66 s` / `2.42 s`** | **`17.75 s` / `38.71 s` / `40.68 s`** | `82.6 MB -> 56.0 MB` / **`0.81 GB`** |
+| **100 人全 7 板 + 81 种随机多配置（含并发冷启动 `CPUFreq=80` + N16R8/CDC/PSRAM + 全随机 Flash/分区表，A11）** | **100/100**（100 唯一） | **`96.71 s`**（`1.03/s`, `62/min`） | **`1.33 s` / `11.26 s`** | **整体 P50 `54.06 s`**（AVR P50 **`4.57 s`**） | `78.1 MB -> 52.1 MB` / **`1.27 GB`** |
 
-- A10 开启 Split-Link 后，全程 **0 失败、0 SSE 断流、0 OOM、0 `tmpfs` 残留**；因为彻底绕开了 `xtensa-ld` 单次 400 MB 的链接内存峰值，4C4G 百人满载峰值内存反而从 `1.25 GB` **降至 `0.81–0.82 GB / 3.89 GB（21%）**！
+- A10/A11 开启 Split-Link 后，全程 **0 失败、0 SSE 断流、0 OOM、0 `tmpfs` 残留**；因为彻底绕开了 `xtensa-ld` 单次 400 MB 的链接内存峰值，4C4G 百人满载峰值内存大幅受控（纯 Split-Link 仅 **`0.81–0.82 GB`**，即使混入 81 种随机配置及并发冷启动物化也仅 **`1.27 GB / 3.89 GB（32.6%）`**）！
 
 ## 官方控制面 API 路由
 

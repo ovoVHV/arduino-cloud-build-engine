@@ -444,9 +444,10 @@ func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *Res
 }
 
 // splitBoardOptions separates packaging-only options (FlashSize, FlashFreq, PartitionScheme,
-// and FlashMode on non-S3 chips) from compile-affecting options (CPUFreq, PSRAM, and S3 FlashMode).
-// Packaging-only options NEVER require recompiling core.a, PCH, or libraries — they are applied
-// directly during pure-Go bootloader/partition/app binary packing in ~30ms!
+// and FlashMode on non-S3 chips) from compile-affecting options (CPUFreq, PSRAM, CDCOnBoot,
+// DebugLevel, LoopCore, EventsCore, USBMode, S3 FlashMode, etc.), while stripping upload-only
+// options (UploadSpeed, UploadMode, EraseFlash, JTAGAdapter) and default-value no-ops so
+// full Arduino IDE option strings hit A10 Split-Link with ZERO cold start!
 func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOpts map[string]string) {
 	if len(opts) == 0 {
 		return nil, nil
@@ -454,12 +455,18 @@ func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOp
 	compileOpts = make(map[string]string)
 	packOpts = make(map[string]string)
 	for k, v := range opts {
+		if boards.IsUploadOnlyOption(k) {
+			continue
+		}
+		if defVal := boards.DefaultBoardOptionValue(chip, k); defVal != "" && v == defVal {
+			continue
+		}
 		switch k {
 		case "FlashSize", "FlashFreq", "PartitionScheme":
 			packOpts[k] = v
 		case "FlashMode":
 			if chip == "esp32s3" {
-				// On ESP32-S3, FlashMode selects SDK memory_type (qio_qspi / dio_qspi / opi_opi).
+				// On ESP32-S3, non-default FlashMode selects SDK memory_type (dio_qspi / qio120 / opi_opi).
 				compileOpts[k] = v
 			} else {
 				packOpts[k] = v
@@ -569,15 +576,15 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 
-	// Only compile-affecting BoardOptions (CPUFreq, PSRAM, S3 FlashMode) require a separate
-	// dynamic FastPathProfile; FlashSize/FlashFreq/PartitionScheme/non-S3 FlashMode reuse
-	// the base precompiled core.a + PCH + 39 libraries immediately with ZERO cold start!
+	// Only genuine non-default compile-affecting BoardOptions (CPUFreq, PSRAM, CDCOnBoot, DebugLevel,
+	// S3 non-qio FlashMode, etc.) require a separate dynamic FastPathProfile; singleflight ensures
+	// concurrent requests for the same custom config materialize core.a ONCE instead of stampeding!
 	if len(compileOpts) > 0 {
 		compileOnlyInput, cerr := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files)
 		if cerr != nil {
 			return nil, false, false, nil
 		}
-		dynProf, dynBind, ok := r.loadDynamicFastPathProfile(baseProf, compileOnlyInput)
+		dynProf, dynBind, ok := r.EnsureDynamicFastPathProfile(ctx, baseProf, compileOnlyInput)
 		if !ok {
 			return nil, false, false, nil
 		}

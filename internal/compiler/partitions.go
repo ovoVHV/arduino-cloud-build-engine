@@ -62,8 +62,13 @@ var dataSubTypeMap = map[string]byte{
 // partitionSchemeCSVOverrides maps boards.txt PartitionScheme menu keys whose CSV filename
 // differs from the menu key name (from ESP32 Core 4.0.0 boards.txt).
 var partitionSchemeCSVOverrides = map[string]string{
-	"defaultffat": "default_ffat",
-	"fatflash":    "ffat",
+	"defaultffat":          "default_ffat",
+	"fatflash":             "ffat",
+	"rainmaker_4MB":        "rainmaker_4MB_no_ota",
+	"storage_4MB":          "storage_4MB_noota",
+	"app5M_fat24M_32MB":    "large_fat_32MB",
+	"app5M_little24M_32MB": "large_littlefs_32MB",
+	"app13M_data7M_32MB":   "default_32MB",
 }
 
 // ResolvePartitionCSVPath resolves a PartitionScheme menu option (e.g. "huge_app", "defaultffat")

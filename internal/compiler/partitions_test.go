@@ -63,6 +63,31 @@ coredump, data, coredump,0x3F0000,0x10000,
 		t.Fatalf("esp32s3 split wrong: comp=%v pack=%v", compS3, packS3)
 	}
 
+	// Full 17-option Arduino IDE default menu + upload-only options + custom FlashSize/PartitionScheme
+	// MUST produce empty compileOpts (ZERO cold start -> hits A10 Split-Link directly!)
+	compIDE, packIDE := splitBoardOptions("esp32s3", map[string]string{
+		"UploadSpeed":     "115200",
+		"UploadMode":      "cdc",
+		"EraseFlash":      "all",
+		"JTAGAdapter":     "builtin",
+		"USBMode":         "hwcdc",
+		"CDCOnBoot":       "default",
+		"MSCOnBoot":       "default",
+		"DFUOnBoot":       "default",
+		"PSRAM":           "disabled",
+		"CPUFreq":         "240",
+		"FlashMode":       "qio",
+		"LoopCore":        "1",
+		"EventsCore":      "1",
+		"DebugLevel":      "none",
+		"ZigbeeMode":      "default",
+		"FlashSize":       "16M",
+		"PartitionScheme": "app3M_fat9M_16MB",
+	})
+	if len(compIDE) != 0 || len(packIDE) != 2 || packIDE["FlashSize"] != "16M" || packIDE["PartitionScheme"] != "app3M_fat9M_16MB" {
+		t.Fatalf("expected zero compileOpts for full IDE default menu + packaging opts, got comp=%v pack=%v", compIDE, packIDE)
+	}
+
 	// Verify ESP32-C6 flash_freq encoding (80m=0x00, 20m=0x02) vs ESP32-C5 (80m=0x0f)
 	if b, err := encodeESPFlashFreqForChip("esp32c6", "80m"); err != nil || b != 0x00 {
 		t.Fatalf("esp32c6 80m=%x err=%v want 0x00", b, err)

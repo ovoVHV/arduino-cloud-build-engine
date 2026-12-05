@@ -167,14 +167,97 @@ var matrix = map[string]Spec{
 	},
 }
 
-// Strict allowlist for optional FQBN board menu options.
+// Strict allowlist for optional FQBN board menu options (full ESP32 Core 4.0.0 menu coverage).
 var allowedOptionKeys = map[string]*regexp.Regexp{
 	"PartitionScheme": regexp.MustCompile(`^[a-zA-Z0-9_]+$`),
 	"FlashMode":       regexp.MustCompile(`^(qio|qio120|dio|qout|dout|opi)$`),
 	"FlashFreq":       regexp.MustCompile(`^(40|80)$`),
 	"FlashSize":       regexp.MustCompile(`^(2M|4M|8M|16M|32M)$`),
-	"CPUFreq":         regexp.MustCompile(`^(80|160|240)$`),
+	"CPUFreq":         regexp.MustCompile(`^(10|13|20|26|40|80|120|160|240)$`),
 	"PSRAM":           regexp.MustCompile(`^(disabled|enabled|opi|qspi)$`),
+	"CDCOnBoot":       regexp.MustCompile(`^(default|cdc)$`),
+	"USBMode":         regexp.MustCompile(`^(hwcdc|default)$`),
+	"MSCOnBoot":       regexp.MustCompile(`^(default|msc)$`),
+	"DFUOnBoot":       regexp.MustCompile(`^(default|dfu)$`),
+	"DebugLevel":      regexp.MustCompile(`^(none|error|warn|info|debug|verbose)$`),
+	"LoopCore":        regexp.MustCompile(`^(0|1)$`),
+	"EventsCore":      regexp.MustCompile(`^(0|1)$`),
+	"ZigbeeMode":      regexp.MustCompile(`^(default|ed|zczr|ed_debug|zczr_debug)$`),
+	"MatterNetwork":   regexp.MustCompile(`^(default|wifi|thread)$`),
+	"UploadSpeed":     regexp.MustCompile(`^(115200|230400|256000|460800|512000|921600)$`),
+	"UploadMode":      regexp.MustCompile(`^(default|cdc)$`),
+	"EraseFlash":      regexp.MustCompile(`^(none|all)$`),
+	"JTAGAdapter":     regexp.MustCompile(`^(default|builtin|external|bridge)$`),
+}
+
+// Per-chip default menu values directly matching ESP32 Core 4.0.0 boards.txt.
+// Any option matching its chip's default value is a no-op for compilation.
+var chipDefaultMenuValues = map[string]map[string]string{
+	"esp32": {
+		"JTAGAdapter": "default", "PSRAM": "disabled", "PartitionScheme": "default",
+		"CPUFreq": "240", "FlashMode": "qio", "FlashFreq": "80", "FlashSize": "4M",
+		"UploadSpeed": "921600", "LoopCore": "1", "EventsCore": "1",
+		"DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default",
+	},
+	"esp32s2": {
+		"JTAGAdapter": "default", "CDCOnBoot": "default", "MSCOnBoot": "default",
+		"DFUOnBoot": "default", "UploadMode": "default", "PSRAM": "disabled",
+		"PartitionScheme": "default", "CPUFreq": "240", "FlashMode": "qio",
+		"FlashFreq": "80", "FlashSize": "4M", "UploadSpeed": "921600",
+		"DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default",
+	},
+	"esp32s3": {
+		"JTAGAdapter": "default", "PSRAM": "disabled", "FlashMode": "qio", "FlashSize": "4M",
+		"LoopCore": "1", "EventsCore": "1", "USBMode": "hwcdc", "CDCOnBoot": "default",
+		"MSCOnBoot": "default", "DFUOnBoot": "default", "UploadMode": "default",
+		"PartitionScheme": "default", "CPUFreq": "240", "UploadSpeed": "921600",
+		"DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default",
+	},
+	"esp32c3": {
+		"JTAGAdapter": "default", "CDCOnBoot": "default", "PartitionScheme": "default",
+		"CPUFreq": "160", "FlashMode": "qio", "FlashFreq": "80", "FlashSize": "4M",
+		"UploadSpeed": "921600", "DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default",
+	},
+	"esp32c5": {
+		"JTAGAdapter": "default", "PSRAM": "disabled", "CDCOnBoot": "default",
+		"PartitionScheme": "default", "CPUFreq": "240", "FlashMode": "qio",
+		"FlashFreq": "80", "FlashSize": "4M", "UploadSpeed": "921600",
+		"DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default", "MatterNetwork": "default",
+	},
+	"esp32c6": {
+		"JTAGAdapter": "default", "CDCOnBoot": "default", "PartitionScheme": "default",
+		"CPUFreq": "160", "FlashMode": "qio", "FlashFreq": "80", "FlashSize": "4M",
+		"UploadSpeed": "921600", "DebugLevel": "none", "EraseFlash": "none", "ZigbeeMode": "default",
+	},
+}
+
+// IsUploadOnlyOption reports whether a board_option affects only host serial/JTAG flashing
+// and never modifies the compiled ELF or merged flash firmware bytes.
+func IsUploadOnlyOption(key string) bool {
+	switch key {
+	case "UploadSpeed", "UploadMode", "EraseFlash", "JTAGAdapter":
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultBoardOptionValue returns the default menu value for (chip, key) from boards.txt,
+// or "" if that menu key is not defined on chip.
+func DefaultBoardOptionValue(chip, key string) string {
+	if m, ok := chipDefaultMenuValues[chip]; ok {
+		return m[key]
+	}
+	return ""
+}
+
+// IsMenuSupportedOnChip reports whether menu key exists on chip in ESP32 Core 4.0.0 boards.txt.
+func IsMenuSupportedOnChip(chip, key string) bool {
+	if m, ok := chipDefaultMenuValues[chip]; ok {
+		_, exists := m[key]
+		return exists
+	}
+	return false
 }
 
 var allowedFileExt = map[string]bool{
@@ -240,6 +323,12 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 			re, allowed := allowedOptionKeys[k]
 			if !allowed || !re.MatchString(val) {
 				return nil, fmt.Errorf("disallowed board_option %q=%q", k, val)
+			}
+			if !IsMenuSupportedOnChip(spec.Chip, k) {
+				return nil, fmt.Errorf("board_option %q is not supported on %s", k, spec.BaseFQBN)
+			}
+			if k == "PartitionScheme" && val == "custom" {
+				return nil, errors.New("PartitionScheme=custom requires a custom partitions.csv file and is not supported")
 			}
 			normOpts[k] = val
 			parts = append(parts, k+"="+val)

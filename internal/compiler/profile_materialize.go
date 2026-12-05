@@ -55,11 +55,53 @@ func (r *Runner) loadDynamicFastPathProfile(baseProf *FastPathProfile, validated
 	if prof.FullFQBN != validated.FullFQBN {
 		return nil, "", false
 	}
+	if len(prof.PrecompiledLibs) == 0 && len(baseProf.PrecompiledLibs) > 0 {
+		prof.PrecompiledLibs = inheritSafeBasePrecompiledLibs(baseProf, validated)
+	}
 	extraBind := ""
 	if needsExtraBind {
 		extraBind = cacheRoot
 	}
 	return prof, extraBind, true
+}
+
+// inheritSafeBasePrecompiledLibs safely reuses offline-precompiled bundled libraries from baseProf
+// for dynamic BoardOptions profiles when compiler ABI and library-visible macros are unchanged.
+func inheritSafeBasePrecompiledLibs(baseProf *FastPathProfile, validated *boards.NormalizedInput) map[string]PrecompiledLibEntry {
+	if baseProf == nil || validated == nil || len(baseProf.PrecompiledLibs) == 0 {
+		return nil
+	}
+	exclude := make(map[string]bool)
+	for k, v := range validated.BoardOptions {
+		switch k {
+		case "DebugLevel", "ZigbeeMode", "MatterNetwork":
+			// DebugLevel changes CORE_DEBUG_LEVEL across all libraries; Zigbee/Matter change SDK macros.
+			return nil
+		case "PSRAM":
+			if validated.Spec.Chip == "esp32" && v == "enabled" {
+				// Classic ESP32 PSRAM adds -mfix-esp32-psram-cache-issue codegen flags -> must recompile libs.
+				return nil
+			}
+			exclude["core:Matter"] = true
+		case "CDCOnBoot", "USBMode", "MSCOnBoot", "DFUOnBoot":
+			exclude["core:ESP32"] = true
+			exclude["core:USB"] = true
+		case "EventsCore":
+			exclude["core:Network"] = true
+		case "CPUFreq", "LoopCore", "FlashMode":
+			// Verified against ESP32 Core 4.0.0 libraries/: zero bundled libs reference F_CPU/ARDUINO_RUNNING_CORE.
+		default:
+			return nil
+		}
+	}
+	out := make(map[string]PrecompiledLibEntry, len(baseProf.PrecompiledLibs))
+	for k, entry := range baseProf.PrecompiledLibs {
+		if exclude[k] {
+			continue
+		}
+		out[k] = entry
+	}
+	return out
 }
 
 type profFlightCall struct {
@@ -71,6 +113,54 @@ var (
 	profFlightMu    sync.Mutex
 	profFlightCalls = make(map[string]*profFlightCall)
 )
+
+// EnsureDynamicFastPathProfile synchronously loads or singleflight-materializes a dynamic
+// FastPathProfile for compile-affecting BoardOptions. Concurrent requests for the same custom
+// config coalesce onto ONE single seed build (~20s) instead of stampeding arduino-cli!
+func (r *Runner) EnsureDynamicFastPathProfile(ctx context.Context, baseProf *FastPathProfile, validated *boards.NormalizedInput) (*FastPathProfile, string, bool) {
+	if baseProf == nil || validated == nil || len(validated.BoardOptions) == 0 {
+		return nil, "", false
+	}
+	if prof, bind, ok := r.loadDynamicFastPathProfile(baseProf, validated); ok {
+		return prof, bind, true
+	}
+
+	key := dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
+	profFlightMu.Lock()
+	if existing, exists := profFlightCalls[key]; exists {
+		profFlightMu.Unlock()
+		doneCh := make(chan struct{})
+		go func() {
+			existing.wg.Wait()
+			close(doneCh)
+		}()
+		select {
+		case <-doneCh:
+			return r.loadDynamicFastPathProfile(baseProf, validated)
+		case <-ctx.Done():
+			return nil, "", false
+		}
+	}
+	call := &profFlightCall{}
+	call.wg.Add(1)
+	profFlightCalls[key] = call
+	profFlightMu.Unlock()
+
+	defer func() {
+		call.wg.Done()
+		profFlightMu.Lock()
+		delete(profFlightCalls, key)
+		profFlightMu.Unlock()
+	}()
+
+	matCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	call.err = r.MaterializeDynamicProfile(matCtx, validated)
+	if call.err != nil {
+		return nil, "", false
+	}
+	return r.loadDynamicFastPathProfile(baseProf, validated)
+}
 
 // TriggerDynamicProfileWarmup asynchronously materializes a FastPathProfile for a custom
 // BoardOptions FQBN so all subsequent compiles for that FQBN execute on Fast-Path.
@@ -179,18 +269,26 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 		return err
 	}
 
+	matJobs := 2
+	if r.cfg.CompileJobs > matJobs {
+		matJobs = r.cfg.CompileJobs
+	}
 	cliBin := filepath.Join(r.cfg.BaseDir, "bin", "arduino-cli")
 	cliArgs := []string{
 		"compile",
 		"--config-file", filepath.Join(workRoot, "arduino-cli.yaml"),
 		"--fqbn", validated.FullFQBN,
-		"--jobs", strconv.Itoa(r.cfg.CompileJobs),
+		"--jobs", strconv.Itoa(matJobs),
 		"--build-path", filepath.Join(workRoot, "build"),
 		"--output-dir", filepath.Join(workRoot, "out"),
 		"--no-color", "-v",
 		filepath.Join(workRoot, "sketch"),
 	}
-	limits := resolveLimits(validated.Spec, sandbox.Limits{MaxLogBytes: 2 * 1024 * 1024}, 2*1024*1024)
+	limits := resolveLimits(validated.Spec, sandbox.Limits{
+		CPUQuotaPct: 200,
+		Timeout:     180 * time.Second,
+		MaxLogBytes: 2 * 1024 * 1024,
+	}, 2*1024*1024)
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:  workJobID,
 		JobDir: workJobDir,
