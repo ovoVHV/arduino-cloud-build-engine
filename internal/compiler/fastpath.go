@@ -625,18 +625,30 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 
-	// 2. Ensure every resolved library has verified precompiled artifacts (0ms on hit; compiles once on miss)
-	depHasher := sha256.New()
+	// 2. Ensure every resolved library has verified precompiled artifacts (0ms on hit; compiles once on miss).
+	// Key each library strictly by its OWN transitive dependency closure so arbitrary combinations
+	// of libraries across students (e.g. SSD1306+DHT+WiFi vs SSD1306+NeoPixel) always hit cache at 0ms.
+	sketchDepHasher := sha256.New()
 	for _, lib := range resolved.Libs {
-		fmt.Fprintf(depHasher, "%s=%s\n", lib.Key, lib.ContentHash)
+		fmt.Fprintf(sketchDepHasher, "%s=%s\n", lib.Key, lib.ContentHash)
 	}
-	depContentHash := hex.EncodeToString(depHasher.Sum(nil))[:16]
+	sketchDepHash := hex.EncodeToString(sketchDepHasher.Sum(nil))[:16]
 
 	var libObjs []string
 	var precompiledLinkArgs []string
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
-		art, err := r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, depContentHash)
+		var art *CompiledLibraryArtifact
+		var err error
+		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
+			art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+		} else {
+			err = depErr
+		}
+		if err != nil {
+			// Fallback for exotic libraries that implicitly rely on headers from another sketch-level library
+			art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, sketchDepHash)
+		}
 		if err != nil {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
 			return nil, false, false, nil
