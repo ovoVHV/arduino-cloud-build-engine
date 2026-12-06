@@ -105,6 +105,10 @@
   - [`internal/compiler/libcache.go`](./internal/compiler/libcache.go) — 消除 `38 MB u8g2_fonts.c` 每次构建被正则全量扫描 3 次的 **~16 s 纯 Go 开销**（零分配 `#` 前缀快跳 + 按 `size+mtime` 校验且 2 秒内文件强制重读的扫描/SHA-256 缓存）；先扫库头文件并将活跃能力宏（如 `U8x8lib.h` 的 `U8X8_HAVE_HW_SPI`/`U8X8_HAVE_HW_I2C`）传播到库 `.c`/`.cpp` 扫描，修复未显式写 `#include <Wire.h>` 时 `U8g2` 漏解析 `SPI`/`Wire` 的问题。
   - **单次实测（`no_cache=true`）**：`U8g2 + BME280`（C3）从 `66.33 s` → `32.62 s` → **`3.42 s`（较 A13 再提速 9.5×、总计 19.4×）**；`U8g2 + DHT`（C3，不写 `<Wire.h>`，复用同一 `core_U8g2` 超集 `.gch`） **`4.05 s`**；`WiFi + WebServer + U8g2 + ArduinoJson`（S3） **`7.80 s`**；`WiFi + MQTT + ArduinoJson`（S3） **`4.54 s`**；10/10 全部直走 `Split-Link`。
 
+- **A13.2（产物/历史自动 GC + 小时级 `systemd` 定时器 + 全 7 板 368 库与 44 重型 PCH 离线预热）**：
+  - [`cmd/acbe-gc/`](./cmd/acbe-gc/) & [`deploy/systemd/acbe-gc.{service,timer}`](./deploy/systemd/) — 纯 Go 垃圾回收工具（支持 `-dry-run`、默认 7 天作业/缓存 TTL + **`4 GiB` 固件存储上限** + `15 min` 活跃保护窗）：先清理过期终态 `build_jobs`（级联 `build_job_events`）与超限 `artifact_cache_index`（永不触碰 `queued`/`running`），再按 DB 实时引用集 Mark-and-Sweep 回收 `LocalStore` 孤儿固件、`.meta.json`、`.tmp`、空分片目录及过期单次构建 BoM，**fail-closed 永久保留全部环境级 BoM v3 清单**；通过 `acbe-gc.timer` 每小时低优先级（`Nice=15`、`IOSchedulingClass=idle`、`MemoryMax=256M`）自动运行。
+  - [`deploy/scripts/prewarm-libraries.py`](./deploy/scripts/prewarm-libraries.py) — 可重复执行的一键预热工具（Phase A 预编译全 7 板第三方库 `.o`/`.a`，Phase B 2 路并行预热高频屏幕/WiFi/JSON/IR 动态超集 `.h.gch`）。线上已完成 **`368` 份第三方库缓存（仅占 `133 MiB`，全 7 板含 `U8g2` 134 文件、5 款 BLE ESP32 含 `NimBLE-Arduino` 189 文件）** 与 **`44 / 44` 份高频动态 PCH（占 `4.9 GiB`，配合 `ACBE_MAX_PCH_CACHE_MB=6144` 上限）**；跨板全新草图实测：`esp32s2` `U8g2+DHT` **`3.28 s`**、`esp32` `U8g2+BME280` **`4.32 s`**、`esp32s3` `WiFi+SSD1306+ArduinoJson` **`5.63 s`**、`esp32c6` `WiFi+U8g2+ArduinoJson` **`5.79 s`**、`avr` `U8g2+DHT+FastLED` **`10.37 s`**。
+
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
 测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。

@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Pre-warm precompiled third-party library caches and heavy screen/WiFi dynamic PCHs.
+
+Submits minimal `no_cache=true` jobs through the local ACBE API so all cached `.o`, `.a`,
+and `.h.gch` artifacts under `$ACBE_BASE_DIR/precompiled-cores/fastpath-runtime/` use the
+exact production content-addressed cache keys. Safe to re-run (skips already cached libs
+unless `--force` is passed).
+"""
+import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+
+SOURCE_EXTS = {".c", ".cpp", ".cc", ".cxx", ".s"}
+
+# Libraries known to require legacy AVR headers or incompatible with ESP-IDF v6.1 (ESP32 4.0.0).
+SKIP_ON_ESP32 = {
+    "fastled",       # FastLED@3.7.8 targets AVR; IDF v6.1 RMT API changed
+    "ledcontrol",    # Legacy AVR library (incompatible with ESP32 4.0.0)
+    "esp32encoder",  # Older PCNT API incompatible with ESP-IDF v6.1
+}
+
+# Libraries with non-Arduino subdirs (e.g. RF24 utility/wiringPi) or special macro deps
+# that fall back to slow arduino-cli builds; skipped during batch prewarm unless --include-slow.
+SKIP_SLOW_DEFAULT = {
+    "rf24",
+    "md_max72xx",
+    "md_parola",
+    "blynk",  # requires user-defined BLYNK_TEMPLATE_ID before sketch compile
+}
+
+# Libraries targeting ESP32 explicitly that shouldn't be attempted on AVR Uno.
+SKIP_ON_AVR = {
+    "esp32servo",
+    "nimble-arduino",
+    "asynctcp",
+    "espasyncwebserver",
+    "esp_async_webserver",
+    "websockets",
+    "blynk",
+    "blynkncpdriver",
+    "arduinohttpclient",
+    "thinger.io",
+    "wifimanager",
+    "pubsubclient",
+    "esp32time",
+    "esp32analogwrite",
+    "esp32encoder",
+    "arduinomqttclient",
+    "mqtt",
+    "ntpclient",
+    "telegrambot",
+    "universaltgrambot",
+}
+
+# Legacy `architectures=avr` libraries widely used cross-platform on ESP32.
+ALLOW_AVR_LEGACY_ON_ESP32 = {
+    "liquidcrystal_i2c",
+    "liquidcrystal i2c",
+}
+
+# Preferred minimal #include header overrides when a library has multiple top-level headers.
+HEADER_OVERRIDES = {
+    "u8g2": "U8g2lib.h",
+    "adafruit_gfx_library": "Adafruit_GFX.h",
+    "adafruit_ssd1306": "Adafruit_SSD1306.h",
+    "adafruit_st7735_and_st7789_library": "Adafruit_ST7735.h",
+    "adafruit_ili9341": "Adafruit_ILI9341.h",
+    "adafruit_sh110x": "Adafruit_SH110X.h",
+    "adafruit_bme280_library": "Adafruit_BME280.h",
+    "adafruit_bmp280_library": "Adafruit_BMP280.h",
+    "adafruit_mpu6050": "Adafruit_MPU6050.h",
+    "adafruit_unified_sensor": "Adafruit_Sensor.h",
+    "adafruit_busio": "Adafruit_I2CDevice.h",
+    "adafruit_neopixel": "Adafruit_NeoPixel.h",
+    "dht_sensor_library": "DHT.h",
+    "dallastemperature": "DallasTemperature.h",
+    "onewire": "OneWire.h",
+    "arduinojson": "ArduinoJson.h",
+    "irremote": "IRremote.hpp",
+    "nimble-arduino": "NimBLEDevice.h",
+    "rf24": "RF24.h",
+    "rtclib": "RTClib.h",
+    "blynk": "BlynkSimpleEsp32.h",
+    "pubsubclient": "PubSubClient.h",
+    "md_parola": "MD_Parola.h",
+    "md_max72xx": "MD_MAX72xx.h",
+    "websockets": "WebSocketsClient.h",
+    "liquidcrystal_i2c": "LiquidCrystal_I2C.h",
+    "esp32servo": "ESP32Servo.h",
+    "servo": "Servo.h",
+    "fastled": "FastLED.h",
+    "taskscheduler": "TaskScheduler.h",
+}
+
+DEFAULT_BOARDS = [
+    ("esp32s3", "esp32:esp32:esp32s3"),
+    ("esp32", "esp32:esp32:esp32"),
+    ("esp32c3", "esp32:esp32:esp32c3"),
+    ("esp32c6", "esp32:esp32:esp32c6"),
+    ("esp32s2", "esp32:esp32:esp32s2"),
+    ("esp32c5", "esp32:esp32:esp32c5"),
+    ("avr", "arduino:avr:uno"),
+]
+
+# Dynamic superset PCH warmup matrix (fits comfortably inside ACBE_MAX_PCH_CACHE_MB=6144).
+PCH_ALL_ESP32_RECIPES = [
+    ("core_gfx", "#include <Adafruit_GFX.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("wifi_gfx", "#include <WiFi.h>\n#include <WebServer.h>\n#include <Adafruit_GFX.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("wifi_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("core_u8g2", "#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+]
+
+PCH_MAIN_ESP32_CHIPS = {"esp32", "esp32s3", "esp32c3", "esp32c6"}
+PCH_MAIN_ESP32_RECIPES = [
+    ("core_json", "#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("wifi_u8g2", "#include <WiFi.h>\n#include <WebServer.h>\n#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("wifi_u8g2_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <U8g2lib.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("wifi_gfx_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <Adafruit_GFX.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("core_irremote", "#include <IRremote.hpp>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+]
+
+
+def sanitize_token(s: str) -> str:
+    c = re.sub(r"[^a-zA-Z0-9._-]+", "_", s).strip("._-")
+    if not c:
+        return "lib"
+    return c[:32]
+
+
+def parse_props(path: str) -> dict:
+    out = {}
+    if not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def discover_user_libs(libs_root: str) -> list:
+    items = []
+    for d in sorted(os.listdir(libs_root)):
+        full = os.path.join(libs_root, d)
+        if not os.path.isdir(full) or d.startswith("."):
+            continue
+        props = parse_props(os.path.join(full, "library.properties"))
+        src_dir = os.path.join(full, "src")
+        is_v15 = os.path.isdir(src_dir)
+        inc_dir = src_dir if is_v15 else full
+
+        src_count = 0
+        top_headers = []
+        for root, dirs, files in os.walk(inc_dir):
+            dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("examples", "extras", "src_cpp_backup")]
+            if not is_v15 and root != inc_dir:
+                rel = os.path.relpath(root, inc_dir).replace("\\", "/")
+                if rel != "utility" and not rel.startswith("utility/"):
+                    dirs[:] = []
+                    continue
+            for fn in sorted(files):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in SOURCE_EXTS:
+                    src_count += 1
+                if root == inc_dir and ext in (".h", ".hpp"):
+                    top_headers.append(fn)
+
+        low_dir = d.lower()
+        hdr = ""
+        if low_dir in HEADER_OVERRIDES and os.path.isfile(os.path.join(inc_dir, HEADER_OVERRIDES[low_dir])):
+            hdr = HEADER_OVERRIDES[low_dir]
+        elif props.get("includes"):
+            first_inc = props["includes"].split(",")[0].strip()
+            if os.path.isfile(os.path.join(inc_dir, first_inc)):
+                hdr = first_inc
+        if not hdr and top_headers:
+            # Prefer header whose stem matches directory name or library name
+            stems = {low_dir, props.get("name", "").lower().replace(" ", "_"), props.get("name", "").lower().replace(" ", "")}
+            for th in top_headers:
+                if os.path.splitext(th)[0].lower() in stems:
+                    hdr = th
+                    break
+            if not hdr:
+                hdr = top_headers[0]
+
+        archs = [a.strip().lower() for a in props.get("architectures", "*").split(",") if a.strip()]
+        items.append({
+            "dir": d,
+            "name": props.get("name", d),
+            "token": sanitize_token(d),
+            "header": hdr,
+            "src_count": src_count,
+            "archs": archs or ["*"],
+        })
+    return items
+
+
+def is_compatible(lib: dict, chip: str) -> bool:
+    low = lib["dir"].lower()
+    low_name = lib["name"].lower()
+    archs = lib["archs"]
+    if chip == "avr":
+        if low in SKIP_ON_AVR:
+            return False
+        return "*" in archs or "avr" in archs
+    # Add nimble-arduino only on ESP32 boards that actually have Bluetooth (esp32s2 has NO BLE!)
+    if chip == "esp32s2" and low == "nimble-arduino":
+        return False
+    # ESP32 family
+    if low in SKIP_ON_ESP32:
+        return False
+    if "*" in archs or "esp32" in archs:
+        return True
+    if low in ALLOW_AVR_LEGACY_ON_ESP32 or low_name in ALLOW_AVR_LEGACY_ON_ESP32:
+        return True
+    return False
+
+
+def submit_and_wait(api: str, fqbn: str, code: str, timeout_s: int = 210) -> tuple:
+    payload = json.dumps({
+        "fqbn": fqbn,
+        "files": {"sketch.ino": code},
+        "no_cache": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api}/v1/jobs",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        jid = json.loads(resp.read().decode("utf-8"))["job_id"]
+    deadline = t0 + timeout_s
+    while time.monotonic() < deadline:
+        time.sleep(0.35)
+        with urllib.request.urlopen(f"{api}/v1/jobs/{jid}", timeout=30) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        status = st["status"]
+        if status in ("succeeded", "failed", "cancelled"):
+            return status == "succeeded", (st.get("compile_ms") or 0), (st.get("error_message") or "")
+    return False, int((time.monotonic() - t0) * 1000), "client poll timeout"
+
+
+def lib_already_cached(runtime_libs_dir: str, chip: str, token: str) -> bool:
+    pat = os.path.join(runtime_libs_dir, f"{chip}_{token}_*", "meta.json")
+    return bool(glob.glob(pat))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pre-warm ACBE third-party libraries and heavy dynamic PCHs.")
+    ap.add_argument("--api", default="http://127.0.0.1:8088", help="ACBE API base URL")
+    ap.add_argument("--base-dir", default="/opt/arduino-cloud-bench", help="ACBE base dir")
+    ap.add_argument("--concurrency", type=int, default=3, help="Concurrency for lightweight libs")
+    ap.add_argument("--pch-concurrency", type=int, default=2, help="Concurrency for dynamic PCH generation (keep <=2 on 4G RAM)")
+    ap.add_argument("--skip-libs", action="store_true", help="Skip library .o/.a pre-warming")
+    ap.add_argument("--skip-pch", action="store_true", help="Skip heavy dynamic PCH pre-warming")
+    ap.add_argument("--force", action="store_true", help="Re-submit even if library cache dir exists")
+    ap.add_argument("--include-slow", action="store_true", help="Also attempt slow fallback libs (RF24, MD_MAX72XX, MD_Parola, Blynk)")
+    ap.add_argument("--boards", default="", help="Comma-separated chip filter (e.g. esp32,esp32s3,esp32c3)")
+    args = ap.parse_args()
+
+    libs_root = os.path.join(args.base_dir, "user", "libraries")
+    rt_libs = os.path.join(args.base_dir, "precompiled-cores", "fastpath-runtime", "libs")
+    rt_pch = os.path.join(args.base_dir, "precompiled-cores", "fastpath-runtime", "pch")
+
+    selected_boards = DEFAULT_BOARDS
+    if args.boards.strip():
+        want = {x.strip().lower() for x in args.boards.split(",") if x.strip()}
+        selected_boards = [(c, f) for c, f in DEFAULT_BOARDS if c in want]
+
+    libs = discover_user_libs(libs_root)
+    compiled_libs = [l for l in libs if l["src_count"] > 0 and l["header"]]
+    header_only = [l for l in libs if l["src_count"] == 0]
+    print(f"Discovered {len(libs)} user libraries ({len(compiled_libs)} compiled, {len(header_only)} header-only)", flush=True)
+
+    t_start = time.monotonic()
+    if not args.skip_libs:
+        print("\n=== PHASE A: Pre-warming compiled libraries across boards ===", flush=True)
+        for chip, fqbn in selected_boards:
+            light_tasks = []
+            heavy_tasks = []
+            already = 0
+            skipped_arch = 0
+            for lib in compiled_libs:
+                if not is_compatible(lib, chip):
+                    skipped_arch += 1
+                    continue
+                if not args.include_slow and lib["dir"].lower() in SKIP_SLOW_DEFAULT:
+                    skipped_arch += 1
+                    continue
+                if not args.force and lib_already_cached(rt_libs, chip, lib["token"]):
+                    already += 1
+                    continue
+                if lib["src_count"] > 4:
+                    heavy_tasks.append(lib)
+                else:
+                    light_tasks.append(lib)
+
+            def warm_one(lib):
+                # Prefix a harmless #define before #include during Phase A so we strictly
+                # precompile tiny .o/.a library caches without generating niche .gch files;
+                # Phase B cleanly builds the curated high-value Screen/WiFi/JSON PCHs.
+                extra_pre = ""
+                low = lib["dir"].lower()
+                if low == "blynk":
+                    extra_pre = '#define BLYNK_TEMPLATE_ID "TMP_WARM"\n#define BLYNK_TEMPLATE_NAME "Warm"\n'
+                elif low == "md_parola":
+                    extra_pre = "#include <MD_MAX72xx.h>\n"
+                elif low == "adafruit_ili9341":
+                    extra_pre = "#include <SPI.h>\n#include <Adafruit_GFX.h>\n"
+                code = f"#define _ACBE_WARM_LIB_ONLY 1\n{extra_pre}#include <{lib['header']}>\nvoid setup() {{ Serial.begin(115200); }}\nvoid loop() {{}}\n"
+                ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240)
+                cached_now = lib_already_cached(rt_libs, chip, lib["token"])
+                return lib["dir"], ok, cached_now, ms, err
+
+            ok_cnt = 0
+            fail_list = []
+            if light_tasks:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
+                    for name, ok, cached_now, ms, err in ex.map(warm_one, light_tasks):
+                        if ok or cached_now:
+                            ok_cnt += 1
+                        else:
+                            fail_list.append((name, err[:70]))
+            # Warm heavy multi-file libs sequentially so each gets full 3-way parallel CPUQuota cleanly.
+            for lib in heavy_tasks:
+                name, ok, cached_now, ms, err = warm_one(lib)
+                tag = "OK" if (ok or cached_now) else "FAIL"
+                print(f"  [{chip}] heavy {name} ({lib['src_count']} files): {tag} ({ms/1000:.1f}s){' ' + err[:60] if tag == 'FAIL' else ''}", flush=True)
+                if ok or cached_now:
+                    ok_cnt += 1
+                else:
+                    fail_list.append((name, err[:70]))
+
+            print(
+                f"[{chip:7s}] already={already:2d} warmed_now={ok_cnt:2d} skipped_arch={skipped_arch:2d} failed={len(fail_list):2d}"
+                + (f" ({[x[0] for x in fail_list]})" if fail_list else ""),
+                flush=True,
+            )
+
+    if not args.skip_pch:
+        print("\n=== PHASE B: Pre-warming heavy Screen / WiFi / JSON / IR dynamic PCHs ===", flush=True)
+        pch_jobs = []
+        for chip, fqbn in selected_boards:
+            if chip == "avr":
+                continue
+            recipes = list(PCH_ALL_ESP32_RECIPES)
+            if chip in PCH_MAIN_ESP32_CHIPS:
+                recipes.extend(PCH_MAIN_ESP32_RECIPES)
+            for label, code in recipes:
+                pch_jobs.append((chip, fqbn, label, code))
+
+        def warm_pch(item):
+            chip, fqbn, label, code = item
+            ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240)
+            return chip, label, ok, ms, err
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.pch_concurrency)) as ex:
+            for chip, label, ok, ms, err in ex.map(warm_pch, pch_jobs):
+                print(f"  [{chip:7s}] pch:{label:15s} ok={ok} ({ms/1000:.1f}s){' err='+err[:60] if not ok else ''}", flush=True)
+
+    # Wait briefly if any detached async PCH builder is finishing its .stage_* rename.
+    for _ in range(30):
+        stages = glob.glob(os.path.join(rt_pch, ".stage_*"))
+        if not stages:
+            break
+        time.sleep(2)
+
+    lib_dirs = len(glob.glob(os.path.join(rt_libs, "*", "meta.json")))
+    pch_dirs = len(glob.glob(os.path.join(rt_pch, "*", "combo.h.gch")))
+    print(f"\nPREWARM_DONE in {time.monotonic()-t_start:.1f}s | cached_libs={lib_dirs} | cached_pchs={pch_dirs}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

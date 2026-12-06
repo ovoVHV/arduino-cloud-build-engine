@@ -1,0 +1,12 @@
+[Unit]
+Description=Arduino Cloud Build Engine Artifact & Job History Garbage Collector
+After=postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/acbe/env
+ExecStart=/usr/local/bin/acbe-gc
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=256M

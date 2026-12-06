@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Arduino Cloud Build Engine Artifact GC Hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=120
+Persistent=true
+Unit=acbe-gc.service
+
+[Install]
+WantedBy=timers.target
