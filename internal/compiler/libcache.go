@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
@@ -1370,6 +1371,7 @@ func (r *Runner) compileLibraryToCache(
 	script.WriteString("#!/bin/sh\nset -e\n")
 	var relObjNames []string
 	var workObjPaths []string
+	var compileCmds []string
 
 	for idx, srcPath := range lib.SourceFiles {
 		ext := strings.ToLower(filepath.Ext(srcPath))
@@ -1413,12 +1415,46 @@ func (r *Runner) compileLibraryToCache(
 			cleanedArgs = append(cleanedArgs, a)
 		}
 		cleanedArgs = append(incFlags, cleanedArgs...)
-		script.WriteString(formatShellCmd(bin, cleanedArgs))
-		script.WriteByte('\n')
+		compileCmds = append(compileCmds, formatShellCmd(bin, cleanedArgs))
 	}
 
+	// Parallelize large third-party libraries (e.g. FastLED, U8g2, NimBLE) in 3-way POSIX batches
+	// so one-time singleflight compilation finishes ~3x faster without hitting per-job timeouts.
+	const batchWidth = 3
+	if len(compileCmds) <= 2 {
+		for _, cmd := range compileCmds {
+			script.WriteString(cmd)
+			script.WriteByte('\n')
+		}
+	} else {
+		for i := 0; i < len(compileCmds); i += batchWidth {
+			end := i + batchWidth
+			if end > len(compileCmds) {
+				end = len(compileCmds)
+			}
+			if end-i == 1 {
+				script.WriteString(compileCmds[i])
+				script.WriteByte('\n')
+				continue
+			}
+			var pids []string
+			for j := i; j < end; j++ {
+				pvar := fmt.Sprintf("p%d", j-i)
+				fmt.Fprintf(&script, "%s & %s=$!\n", compileCmds[j], pvar)
+				pids = append(pids, "$"+pvar)
+			}
+			for _, pv := range pids {
+				fmt.Fprintf(&script, "wait %s\n", pv)
+			}
+		}
+	}
+
+	// Automatically pack large multi-object third-party libraries (e.g. U8g2 with 134 drivers/fonts,
+	// NimBLE, IRremote, Adafruit_GFX) into a static archive (.a) even if library.properties omits
+	// dot_a_linkage=true, so GNU ld only pulls in referenced .o members (~40x faster link + smaller overlay).
+	useArchive := (lib.DotALinkage || len(relObjNames) > 4) && prof.ARBin != ""
 	archiveName := ""
-	if lib.DotALinkage && prof.ARBin != "" {
+	if useArchive {
 		archiveName = "lib" + sanitizeCacheToken(lib.DirName) + ".a"
 		arArgs := append([]string{"rcs", workOutDir + "/" + archiveName}, workObjPaths...)
 		script.WriteString(formatShellCmd(prof.ARBin, arArgs))
@@ -1431,6 +1467,17 @@ func (r *Runner) compileLibraryToCache(
 	}
 
 	limits := resolveLimits(spec, sandbox.Limits{}, r.cfg.MaxLogBytes)
+	if len(compileCmds) > 2 {
+		if limits.CPUQuotaPct < 300 {
+			limits.CPUQuotaPct = 300
+		}
+		if limits.MemoryMaxMB < 2048 {
+			limits.MemoryMaxMB = 2048
+		}
+		if limits.Timeout < 3*time.Minute {
+			limits.Timeout = 3 * time.Minute
+		}
+	}
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:  workJobID,
 		JobDir: workJobDir,
@@ -1451,7 +1498,7 @@ func (r *Runner) compileLibraryToCache(
 
 	meta := runtimeLibMeta{
 		ContentHash: lib.ContentHash,
-		DotALinkage: lib.DotALinkage && archiveName != "",
+		DotALinkage: useArchive && archiveName != "",
 	}
 	if meta.DotALinkage {
 		if err := copyFileExact(filepath.Join(outDir, archiveName), filepath.Join(stageDir, archiveName)); err != nil {

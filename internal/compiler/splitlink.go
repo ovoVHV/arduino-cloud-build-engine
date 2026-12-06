@@ -49,6 +49,8 @@ type SplitLinkBaseMeta struct {
 	UserDROMMax   uint32                 `json:"user_drom_max"`
 	UserIROMVMA   uint32                 `json:"user_irom_vma"`
 	UserIROMMax   uint32                 `json:"user_irom_max"`
+	UserIRAMAddr  uint32                 `json:"user_iram_addr,omitempty"`
+	UserIRAMMax   uint32                 `json:"user_iram_max,omitempty"`
 	UserRAMAddr   uint32                 `json:"user_ram_addr"`
 	UserRAMMax    uint32                 `json:"user_ram_max"`
 	HdrPtrVMA     uint32                 `json:"hdr_ptr_vma"`
@@ -164,24 +166,29 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 	}
 	defer ef.Close()
 
-	// 1. Fail-closed section audit: reject unexpected IRAM_ATTR / RTC / out-of-bounds sections!
+	// 1. Fail-closed section audit: allow reserved DROM, IROM, DRAM, and (when base has UserIRAM) IRAM;
+	//    reject RTC sleep memory or any section outside reserved overlay windows -> A9 Full-Link fallback!
 	var userRAMBytes int64
 	for _, sec := range ef.Sections {
 		if (sec.Flags&elf.SHF_ALLOC) == 0 || sec.Size == 0 {
 			continue
 		}
-		if strings.HasPrefix(sec.Name, ".iram") || strings.HasPrefix(sec.Name, ".rtc") {
+		if strings.HasPrefix(sec.Name, ".rtc") {
 			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s requires full-link fallback", sec.Name)
+		}
+		if strings.HasPrefix(sec.Name, ".iram") && meta.UserIRAMMax == 0 {
+			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s requires full-link fallback (base has no user_iram)", sec.Name)
 		}
 		start := uint32(sec.Addr)
 		end := start + uint32(sec.Size)
 		inDROM := start >= meta.UserDROMVMA && end <= meta.UserDROMVMA+meta.UserDROMMax
 		inIROM := start >= meta.UserIROMVMA && end <= meta.UserIROMVMA+meta.UserIROMMax
+		inIRAM := meta.UserIRAMMax > 0 && start >= meta.UserIRAMAddr && end <= meta.UserIRAMAddr+meta.UserIRAMMax
 		inRAM := start >= meta.UserRAMAddr && end <= meta.UserRAMAddr+meta.UserRAMMax
-		if !inDROM && !inIROM && !inRAM {
+		if !inDROM && !inIROM && !inIRAM && !inRAM {
 			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s [0x%x..0x%x) outside reserved overlay regions", sec.Name, start, end)
 		}
-		if inRAM {
+		if inRAM || inIRAM {
 			userRAMBytes += int64(sec.Size)
 		}
 	}
@@ -202,9 +209,15 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 		return 0, false
 	}
 
-	var dromEndOff, iromEndOff uint32
+	var dromEndOff, iromEndOff, iramEndOff uint32
+	type chunkRegion int
+	const (
+		regionDROM chunkRegion = iota
+		regionIROM
+		regionIRAM
+	)
 	type loadChunk struct {
-		isDROM bool
+		region chunkRegion
 		off    uint32
 		data   []byte
 	}
@@ -230,37 +243,51 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 			if off+uint32(len(chunkData)) > dromEndOff {
 				dromEndOff = off + uint32(len(chunkData))
 			}
-			chunks = append(chunks, loadChunk{isDROM: true, off: off, data: chunkData})
+			chunks = append(chunks, loadChunk{region: regionDROM, off: off, data: chunkData})
 		case pStart >= meta.UserIROMVMA && pEnd <= meta.UserIROMVMA+meta.UserIROMMax:
 			off := pStart - meta.UserIROMVMA
 			if off+uint32(len(chunkData)) > iromEndOff {
 				iromEndOff = off + uint32(len(chunkData))
 			}
-			chunks = append(chunks, loadChunk{isDROM: false, off: off, data: chunkData})
+			chunks = append(chunks, loadChunk{region: regionIROM, off: off, data: chunkData})
+		case meta.UserIRAMMax > 0 && pStart >= meta.UserIRAMAddr && pEnd <= meta.UserIRAMAddr+meta.UserIRAMMax:
+			off := pStart - meta.UserIRAMAddr
+			if off+uint32(len(chunkData)) > iramEndOff {
+				iramEndOff = off + uint32(len(chunkData))
+			}
+			chunks = append(chunks, loadChunk{region: regionIRAM, off: off, data: chunkData})
 		default:
-			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s LMA [0x%x..0x%x) outside user flash windows", sec.Name, pStart, pEnd)
+			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s LMA [0x%x..0x%x) outside user flash/iram windows", sec.Name, pStart, pEnd)
 		}
 	}
 
-	if dromEndOff < acbeUserHeaderSize || iromEndOff == 0 {
-		return nil, MemoryUsage{}, fmt.Errorf("splitlink: empty overlay DROM(%d) or IROM(%d)", dromEndOff, iromEndOff)
+	if dromEndOff < acbeUserHeaderSize || (iromEndOff == 0 && iramEndOff == 0) {
+		return nil, MemoryUsage{}, fmt.Errorf("splitlink: empty overlay DROM(%d) or code(irom=%d iram=%d)", dromEndOff, iromEndOff, iramEndOff)
 	}
 
-	// Pad user DROM and user IROM buffers to 4-byte alignment
+	// Pad user DROM, IROM, and optional IRAM buffers to 4-byte alignment
 	dromLenAligned := (dromEndOff + 3) &^ 3
 	iromLenAligned := (iromEndOff + 3) &^ 3
-	if dromLenAligned > meta.UserDROMMax || iromLenAligned > meta.UserIROMMax {
-		return nil, MemoryUsage{}, fmt.Errorf("splitlink: overlay exceeds reserved flash budget (drom=%d/%d irom=%d/%d)",
-			dromLenAligned, meta.UserDROMMax, iromLenAligned, meta.UserIROMMax)
+	iramLenAligned := (iramEndOff + 3) &^ 3
+	if dromLenAligned > meta.UserDROMMax || iromLenAligned > meta.UserIROMMax || (meta.UserIRAMMax > 0 && iramLenAligned > meta.UserIRAMMax) {
+		return nil, MemoryUsage{}, fmt.Errorf("splitlink: overlay exceeds reserved budget (drom=%d/%d irom=%d/%d iram=%d/%d)",
+			dromLenAligned, meta.UserDROMMax, iromLenAligned, meta.UserIROMMax, iramLenAligned, meta.UserIRAMMax)
 	}
 
 	userDROM := make([]byte, dromLenAligned)
 	userIROM := make([]byte, iromLenAligned)
+	var userIRAM []byte
+	if iramLenAligned > 0 {
+		userIRAM = make([]byte, iramLenAligned)
+	}
 	for _, ch := range chunks {
-		if ch.isDROM {
+		switch ch.region {
+		case regionDROM:
 			copy(userDROM[ch.off:], ch.data)
-		} else {
+		case regionIROM:
 			copy(userIROM[ch.off:], ch.data)
+		case regionIRAM:
+			copy(userIRAM[ch.off:], ch.data)
 		}
 	}
 
@@ -277,15 +304,20 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 	if magic != acbeUserHeaderMagic {
 		return nil, MemoryUsage{}, fmt.Errorf("splitlink: invalid AcbeUserHeader magic 0x%08x (want 0x%08x)", magic, acbeUserHeaderMagic)
 	}
-	inUserIROM := func(a uint32) bool {
-		return a >= meta.UserIROMVMA && a < meta.UserIROMVMA+uint32(len(userIROM))
+	inUserCode := func(a uint32) bool {
+		if len(userIROM) > 0 && a >= meta.UserIROMVMA && a < meta.UserIROMVMA+uint32(len(userIROM)) {
+			return true
+		}
+		if len(userIRAM) > 0 && a >= meta.UserIRAMAddr && a < meta.UserIRAMAddr+uint32(len(userIRAM)) {
+			return true
+		}
+		return false
 	}
 	inUserDROMRange := func(s, e uint32) bool {
 		return s <= e && s >= meta.UserDROMVMA && e <= meta.UserDROMVMA+uint32(len(userDROM))
 	}
-	if !inUserIROM(setupFn) || !inUserIROM(loopFn) {
-		return nil, MemoryUsage{}, fmt.Errorf("splitlink: setup(0x%x)/loop(0x%x) outside user IROM [0x%x..0x%x)",
-			setupFn, loopFn, meta.UserIROMVMA, meta.UserIROMVMA+uint32(len(userIROM)))
+	if !inUserCode(setupFn) || !inUserCode(loopFn) {
+		return nil, MemoryUsage{}, fmt.Errorf("splitlink: setup(0x%x)/loop(0x%x) outside user code regions", setupFn, loopFn)
 	}
 	if dataStart > dataEnd || dataStart < meta.UserRAMAddr || dataEnd > meta.UserRAMAddr+meta.UserRAMMax {
 		return nil, MemoryUsage{}, fmt.Errorf("splitlink: .data RAM bounds [0x%x..0x%x) invalid", dataStart, dataEnd)
@@ -332,7 +364,7 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 			copy(combined, buf)
 			copy(combined[len(buf)+gap:], userDROM)
 			buf = combined
-		} else if i == meta.IROMSegIdx {
+		} else if i == meta.IROMSegIdx && len(userIROM) > 0 {
 			baseEnd := sd.Addr + uint32(len(buf))
 			if meta.UserIROMVMA < baseEnd {
 				return nil, MemoryUsage{}, fmt.Errorf("splitlink: user_irom_vma 0x%x < base IROM end 0x%x", meta.UserIROMVMA, baseEnd)
@@ -352,6 +384,13 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 	}
 	if !patchedHdrPtr {
 		return nil, MemoryUsage{}, fmt.Errorf("splitlink: failed to locate __acbe_user_hdr_addr 0x%x in base segments", meta.HdrPtrVMA)
+	}
+	if len(userIRAM) > 0 {
+		// Append standard loadable internal IRAM segment (loaded into executable IRAM by stock ESP-IDF bootloader).
+		segs = append(segs, imageSegment{
+			addr: meta.UserIRAMAddr,
+			data: userIRAM,
+		})
 	}
 
 	// 5. Compute unique per-build app ELF SHA-256 (for --elf-sha256-offset 0xb0) and pack standard ESP-IDF app.bin!

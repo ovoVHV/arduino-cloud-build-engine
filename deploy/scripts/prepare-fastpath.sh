@@ -923,6 +923,31 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                 "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
                 1,
             )
+        # A13: Reserve 8 KiB NOLOAD executable USER_IRAM window strictly inside [_iram_start .. _iram_text_end)
+        # so hardware PMP/PMS grants execute permission AND _iram_end / .dram0_reserved_for_iram / heap
+        # automatically stay 100% disjoint from user IRAM_ATTR functions (0 wasted bytes in base image!).
+        iram_reserve_snippet = (
+            "\n    . = ALIGN(16);\n"
+            "    __acbe_user_iram_start = ABSOLUTE(.);\n"
+            "    . += 0x2000;\n"
+            "    __acbe_user_iram_end = ABSOLUTE(.);\n"
+        )
+        if chip == "esp32s2":
+            s2_anchor = "    /* Padding for possible CPU prefetch + alignment for PMS split lines */"
+            assert s2_anchor in patched_sec_ld, "esp32s2 sections.ld missing PMS padding anchor"
+            patched_sec_ld = patched_sec_ld.replace(
+                s2_anchor,
+                "  } > iram0_0_seg\n  .acbe.user_iram (NOLOAD) :\n  {" + iram_reserve_snippet + s2_anchor,
+                1,
+            )
+        else:
+            m_iram_end = re.search(r"\.iram0\.text_end\s*\(NOLOAD\)\s*:\s*\{", patched_sec_ld)
+            assert m_iram_end, f"{chip} sections.ld missing .iram0.text_end (NOLOAD)"
+            patched_sec_ld = (
+                patched_sec_ld[:m_iram_end.end()]
+                + iram_reserve_snippet
+                + patched_sec_ld[m_iram_end.end():]
+            )
         split_ld_tmp_dir = os.path.join(d, "split_ld_override")
         os.makedirs(split_ld_tmp_dir, exist_ok=True)
         open(os.path.join(split_ld_tmp_dir, "sections.ld"), "w").write(patched_sec_ld)
@@ -961,6 +986,8 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <Preferences.h>
 #include <EEPROM.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 struct AcbeUserHeader {
   uint32_t magic;
@@ -979,13 +1006,15 @@ static volatile int __acbe_never_true = 0;
 extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
   if (__acbe_never_true == 1234567) {
     __acbe_user_ram[0] = 1;
-    Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.println(1.5); Serial.printf("%d %s %f\\n", 1, "a", 1.5); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
+    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si); sscanf(sp, "%d", &si); strtol(sp, nullptr, 10); strtod(sp, nullptr);
+    Serial.begin(115200); Serial.print("a"); Serial.print(si); Serial.print((long)si, 10); Serial.print((unsigned long)si, 10); Serial.print(1.5, 2); Serial.println("a"); Serial.println(si); Serial.println((long)si, 10); Serial.println((unsigned long)si, 16); Serial.println(1.5); Serial.println(); Serial.printf("%d %s %f\\n", si, sb, 1.5); Serial.available(); Serial.read(); Serial.write((uint8_t)1); Serial.write((const uint8_t*)sb, 1);
     String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
-    Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
-    SPI.begin(); SPI.transfer(0); SPI.transfer16(0);
+    uint8_t tb[2] = {0, 0};
+    Wire.begin(); Wire.setClock(400000); Wire.getClock(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.write((const uint8_t*)tb, 1); Wire.endTransmission(); Wire.endTransmission(false); Wire.requestFrom(0x40, 1); Wire.requestFrom((uint8_t)0x40, (uint8_t)1, (uint8_t)1); Wire.available(); Wire.read(); Wire.flush();
+    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.transfer16(0); SPI.transfer32(0); SPI.write(0); SPI.write16(0); SPI.write32(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.transferBytes((const uint8_t*)"a", tb, 1); SPI.endTransaction(); SPI.end();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); delay(1); delayMicroseconds(1); millis(); micros();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
     void *m = operator new(16); operator delete(m);
   }
 }
@@ -1131,10 +1160,19 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
             syms = {}
             for l in nm_out.splitlines():
                 p = l.split()
-                if len(p) >= 3 and p[2] in ("__acbe_user_ram", "__acbe_user_hdr_addr"):
+                if len(p) >= 3 and p[2] in (
+                    "__acbe_user_ram", "__acbe_user_hdr_addr",
+                    "__acbe_user_iram_start", "__acbe_user_iram_end", "_iram_text_end",
+                ):
                     syms[p[2]] = int(p[0], 16)
             user_ram_addr = syms["__acbe_user_ram"]
             hdr_ptr_vma = syms["__acbe_user_hdr_addr"]
+            user_iram_addr = syms["__acbe_user_iram_start"]
+            user_iram_max = syms["__acbe_user_iram_end"] - user_iram_addr
+            assert user_iram_max == 0x2000, f"{chip}/{tier}: unexpected user_iram_max=0x{user_iram_max:x}"
+            assert syms["__acbe_user_iram_end"] <= syms["_iram_text_end"], (
+                f"{chip}/{tier}: user_iram_end 0x{syms['__acbe_user_iram_end']:x} > _iram_text_end 0x{syms['_iram_text_end']:x}"
+            )
 
             # Pack logical segments into base_segments.bin and verify 0xDEADBEEF placeholder exists at hdr_ptr_vma!
             seg_descs = []
@@ -1170,6 +1208,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
             open(overlay_ld_path, "w").write(f"""MEMORY {{
   user_drom (R)  : ORIGIN = 0x{user_drom_vma:08x}, LENGTH = 0x{user_drom_max:x}
   user_irom (RX) : ORIGIN = 0x{user_irom_vma:08x}, LENGTH = 0x{user_irom_max:x}
+  user_iram (RX) : ORIGIN = 0x{user_iram_addr:08x}, LENGTH = 0x{user_iram_max:x}
   user_ram  (RW) : ORIGIN = 0x{user_ram_addr:08x}, LENGTH = 0x{user_ram_max:x}
 }}
 SECTIONS {{
@@ -1187,9 +1226,12 @@ SECTIONS {{
   __acbe_data_load = ALIGN(16);
   .data : AT(__acbe_data_load) {{
     __acbe_data_start = .;
-    *(.data .data.* .sdata .sdata.* .gnu.linkonce.d.* .data1)
+    *(.data .data.* .sdata .sdata.* .dram1 .dram1.* .dram0.data .dram0.data.* .gnu.linkonce.d.* .data1)
     __acbe_data_end = .;
   }} > user_ram
+  .iram1 : ALIGN(16) {{
+    *(.iram1.literal .iram1.*.literal .iram1 .iram1.* .iram0.text .iram0.text.*)
+  }} > user_iram
   .text : ALIGN(16) {{
     *(.literal .literal.* .text .text.* .stub .gnu.warning .gnu.linkonce.literal.* .gnu.linkonce.t.*)
   }} > user_irom
@@ -1222,6 +1264,8 @@ SECTIONS {{
                 "user_drom_max": user_drom_max,
                 "user_irom_vma": user_irom_vma,
                 "user_irom_max": user_irom_max,
+                "user_iram_addr": user_iram_addr,
+                "user_iram_max": user_iram_max,
                 "user_ram_addr": user_ram_addr,
                 "user_ram_max": user_ram_max,
                 "hdr_ptr_vma": hdr_ptr_vma,
@@ -1229,7 +1273,7 @@ SECTIONS {{
                 "segments": seg_descs,
             }
             open(os.path.join(tier_dir, "meta.json"), "w").write(json.dumps(meta, indent=2))
-            print(f"  built split/{tier}: base={len(base_segs_blob)/1024:.0f}KiB user_irom=0x{user_irom_vma:08x} user_drom=0x{user_drom_vma:08x} user_ram=0x{user_ram_addr:08x} ({time.monotonic()-t_sp:.1f}s)")
+            print(f"  built split/{tier}: base={len(base_segs_blob)/1024:.0f}KiB user_irom=0x{user_irom_vma:08x} user_drom=0x{user_drom_vma:08x} user_iram=0x{user_iram_addr:08x} user_ram=0x{user_ram_addr:08x} ({time.monotonic()-t_sp:.1f}s)")
 
     # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
     for field in ("compile_args", "c_compile_args", "s_compile_args", "link_args", "objcopy_args"):

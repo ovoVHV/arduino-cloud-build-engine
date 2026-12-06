@@ -204,6 +204,81 @@ void loop() {
     },
   },
   {
+    id: 'esp32_iram_neopixel_isr',
+    name: 'ESP32-S3 IRAM_ATTR 硬件中断 + NeoPixel 彩灯（Split-Link 秒编）',
+    fqbn: 'esp32:esp32:esp32s3',
+    options: {},
+    files: {
+      'sketch.ino': `#include <Adafruit_NeoPixel.h>
+
+#define LED_PIN 48
+#define BTN_PIN 0
+Adafruit_NeoPixel rgb(1, LED_PIN, NEO_GRB + NEO_KHZ800);
+DRAM_ATTR static const uint16_t hueTable[4] = {0, 16384, 32768, 49152};
+volatile uint32_t btnCount = 0;
+
+void IRAM_ATTR onButtonPress() {
+  btnCount++;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BTN_PIN, INPUT_PULLUP);
+  attachInterrupt(BTN_PIN, onButtonPress, FALLING);
+  rgb.begin();
+  rgb.setBrightness(48);
+  Serial.println("[A13] IRAM_ATTR + DRAM_ATTR + NeoPixel Ready!");
+}
+
+void loop() {
+  uint16_t baseHue = hueTable[btnCount & 3];
+  uint32_t color = rgb.gamma32(rgb.ColorHSV(baseHue + (millis() * 12)));
+  rgb.setPixelColor(0, color);
+  rgb.show();
+  delay(20);
+}
+`,
+    },
+  },
+  {
+    id: 'esp32_u8g2_bme280',
+    name: 'ESP32-C3 气象站（U8g2 OLED + BME280 温湿度气压）',
+    fqbn: 'esp32:esp32:esp32c3',
+    options: {},
+    files: {
+      'sketch.ino': `#include <Wire.h>
+#include <U8g2lib.h>
+#include <Adafruit_BME280.h>
+
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+Adafruit_BME280 bme;
+
+void setup() {
+  Serial.begin(115200);
+  u8g2.begin();
+  bme.begin(0x76);
+}
+
+void loop() {
+  float t = bme.readTemperature();
+  float h = bme.readHumidity();
+  float p = bme.readPressure() / 100.0f;
+
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_ncenB10_tr);
+  u8g2.setCursor(0, 18);
+  u8g2.printf("T: %.1f C", t);
+  u8g2.setCursor(0, 38);
+  u8g2.printf("H: %.1f %%", h);
+  u8g2.setCursor(0, 58);
+  u8g2.printf("P: %.0f hPa", p);
+  u8g2.sendBuffer();
+  delay(1000);
+}
+`,
+    },
+  },
+  {
     id: 'multifile_demo',
     name: '多文件工程示例（.ino + .h + .cpp）',
     fqbn: 'esp32:esp32:esp32c6',

@@ -518,11 +518,54 @@ select:focus, input[type="text"]:focus {
 .file-del:hover { color: var(--red); background: var(--red-dim); }
 
 .lib-search {
-  margin: 0 10px 8px;
+  margin: 0 10px 6px;
   width: calc(100% - 20px);
   padding: 6px 10px;
   font-size: 12px;
 }
+
+.lib-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 10px 8px;
+}
+
+.lib-cat-btn {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: all 0.12s;
+}
+
+.lib-cat-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.lib-cat-btn.active {
+  background: var(--accent-dim);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--accent);
+}
+
+.lib-arch-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.lib-arch-esp32 { background: var(--accent-dim); color: var(--accent); }
+.lib-arch-avr   { background: var(--amber-dim); color: var(--amber); }
 
 .lib-list {
   flex: 1;

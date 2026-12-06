@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
-import { TEMPLATES } from '/static/templates.js';
+import { TEMPLATES } from '/static/templates.js?v=4';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
@@ -9,6 +9,7 @@ const THEME_KEY = 'acbe_cloud_ide_theme';
 const state = {
   boards: [],
   libraries: [],
+  libCategory: 'all',
   fqbn: 'esp32:esp32:esp32s3',
   boardOptions: {},
   files: { 'sketch.ino': TEMPLATES[0].files['sketch.ino'] },
@@ -398,16 +399,47 @@ function sanitizeOptionsForBoard(b) {
   state.boardOptions = valid;
 }
 
+const LIB_CAT_GROUPS = [
+  { id: 'all', label: '全部', match: () => true },
+  { id: 'sensors', label: '传感器', match: (c) => c === 'sensors' },
+  { id: 'display', label: '显示/灯效', match: (c) => c === 'display' },
+  { id: 'comm', label: '通信/网络', match: (c) => c === 'communication' },
+  { id: 'control', label: '电机/IO', match: (c) => c === 'device control' || c === 'signal input/output' },
+  { id: 'other', label: '数据/工具', match: (c) => !['sensors', 'display', 'communication', 'device control', 'signal input/output'].includes(c) },
+];
+
+function renderLibraryCategories() {
+  const wrap = $('libCats');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  for (const g of LIB_CAT_GROUPS) {
+    const cnt = state.libraries.filter((l) => g.match((l.category || '').toLowerCase())).length;
+    if (g.id !== 'all' && cnt === 0) continue;
+    const btn = document.createElement('button');
+    btn.className = 'lib-cat-btn' + (state.libCategory === g.id ? ' active' : '');
+    btn.textContent = `${g.label} ${cnt}`;
+    btn.onclick = () => {
+      state.libCategory = g.id;
+      renderLibraryCategories();
+      renderLibraries($('libSearch').value);
+    };
+    wrap.appendChild(btn);
+  }
+}
+
 function renderLibraries(filter = '') {
   const q = filter.trim().toLowerCase();
+  const catGroup = LIB_CAT_GROUPS.find((g) => g.id === state.libCategory) || LIB_CAT_GROUPS[0];
   const list = $('libList');
   list.innerHTML = '';
   const items = state.libraries.filter((lib) => {
+    if (!catGroup.match((lib.category || '').toLowerCase())) return false;
     if (!q) return true;
     return (
       lib.name.toLowerCase().includes(q) ||
       lib.header.toLowerCase().includes(q) ||
-      (lib.sentence || '').toLowerCase().includes(q)
+      (lib.sentence || '').toLowerCase().includes(q) ||
+      (lib.category || '').toLowerCase().includes(q)
     );
   });
   $('libCount').textContent = String(state.libraries.length);
@@ -419,12 +451,24 @@ function renderLibraries(filter = '') {
     return;
   }
   for (const lib of items) {
+    const archs = (lib.architectures || []).map((a) => a.toLowerCase());
+    let archBadge = '';
+    if (archs.length > 0 && !archs.includes('*')) {
+      if (archs.includes('esp32') && !archs.includes('avr')) {
+        archBadge = '<span class="lib-arch-badge lib-arch-esp32">ESP32</span>';
+      } else if (archs.includes('avr') && !archs.includes('esp32')) {
+        archBadge = '<span class="lib-arch-badge lib-arch-avr">AVR</span>';
+      }
+    }
     const card = document.createElement('div');
     card.className = 'lib-card';
     card.innerHTML = `
       <div class="lib-card-top">
         <span class="lib-name" title="${lib.name}">${lib.name}</span>
-        <span class="lib-ver">${lib.version ? 'v' + lib.version : ''}</span>
+        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+          ${archBadge}
+          <span class="lib-ver">${lib.version ? 'v' + lib.version : ''}</span>
+        </div>
       </div>
       <div class="lib-desc">${lib.sentence || ''}</div>
       <div class="lib-card-foot">
@@ -501,6 +545,7 @@ async function fetchLibraries() {
     if (!resp.ok) return;
     const data = await resp.json();
     state.libraries = data.libraries || [];
+    renderLibraryCategories();
     renderLibraries($('libSearch').value);
   } catch (_) {}
 }

@@ -197,23 +197,45 @@ void loop() { srv.handleClient(); delay(20); }
 		}
 	})
 
-	t.Run("IRAM_ATTR_Automatic_FullLink_Fallback", func(t *testing.T) {
+	t.Run("IRAM_ATTR_And_DRAM_ATTR_Native_SplitLink_All6Chips", func(t *testing.T) {
 		const iramCode = `#include <Arduino.h>
-volatile int isrHits = 0;
-void IRAM_ATTR myISR() { isrHits++; }
+DRAM_ATTR static uint32_t lut[4] = {1, 2, 3, 4};
+volatile uint32_t isrHits = 0;
+void IRAM_ATTR myISR() { isrHits += lut[isrHits & 3]; }
 void setup() { Serial.begin(115200); pinMode(4, INPUT_PULLUP); attachInterrupt(4, myISR, FALLING); }
 void loop() { Serial.println(isrHits); delay(100); }
 `
-		in, _ := boards.ValidateAndNormalize("esp32:esp32:esp32c3", nil, iramCode, nil)
-		out, err := runner.Compile(context.Background(), CompileInput{JobID: "a10-iram-fallback", Input: in})
+		for _, fqbn := range allChips {
+			in, _ := boards.ValidateAndNormalize(fqbn, nil, iramCode, nil)
+			out, err := runner.Compile(context.Background(), CompileInput{JobID: "a13-iram-" + in.Spec.Chip, Input: in})
+			if err != nil {
+				t.Fatalf("IRAM_ATTR Split-Link compile failed on %s: %v", fqbn, err)
+			}
+			if !out.FastPath || !out.SplitLink {
+				t.Fatalf("IRAM_ATTR on %s expected FastPath=true & SplitLink=true, got fp=%v split=%v", fqbn, out.FastPath, out.SplitLink)
+			}
+			verifyWithEsptool(t, in.Spec.Chip, out.FirmwareBytes)
+			t.Logf("A13 IRAM_ATTR SPLIT-LINK PASS [%-20s]: time=%4dms size=%7dB esptool=VALID(1-DROM+1-IROM+IRAM)",
+				fqbn, out.CompileTime.Milliseconds(), out.FirmwareSize)
+		}
+	})
+
+	t.Run("RTC_DATA_ATTR_Automatic_FullLink_Fallback", func(t *testing.T) {
+		const rtcCode = `#include <Arduino.h>
+RTC_DATA_ATTR int bootCount = 0;
+void setup() { Serial.begin(115200); bootCount++; Serial.println(bootCount); }
+void loop() { delay(100); }
+`
+		in, _ := boards.ValidateAndNormalize("esp32:esp32:esp32c3", nil, rtcCode, nil)
+		out, err := runner.Compile(context.Background(), CompileInput{JobID: "a13-rtc-fallback", Input: in})
 		if err != nil {
-			t.Fatalf("IRAM_ATTR fallback compile failed: %v", err)
+			t.Fatalf("RTC_DATA_ATTR fallback compile failed: %v", err)
 		}
 		if !out.FastPath || out.SplitLink {
-			t.Fatalf("IRAM_ATTR expected FastPath=true & SplitLink=false (safe full-link fallback), got fp=%v split=%v", out.FastPath, out.SplitLink)
+			t.Fatalf("RTC_DATA_ATTR expected FastPath=true & SplitLink=false (safe full-link fallback), got fp=%v split=%v", out.FastPath, out.SplitLink)
 		}
 		verifyWithEsptool(t, "esp32c3", out.FirmwareBytes)
-		t.Logf("A10 IRAM_ATTR SAFE FALLBACK PASS: FastPath=true SplitLink=false time=%dms size=%dB esptool=VALID",
+		t.Logf("A13 RTC_DATA_ATTR SAFE FALLBACK PASS: FastPath=true SplitLink=false time=%dms size=%dB esptool=VALID",
 			out.CompileTime.Milliseconds(), out.FirmwareSize)
 	})
 }
