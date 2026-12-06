@@ -536,32 +536,53 @@ func resolveESPPackagingParams(prof *FastPathProfile, packOpts map[string]string
 	return bootMode, bootFreq, flashMode, flashFreq, flashSize
 }
 
+type fpRetryReason uint8
+
+const (
+	fpRetryNone fpRetryReason = iota
+	fpRetryFullLink
+	fpRetryNoDynPCH
+)
+
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
 // Returns (output, true, err) when handled by fast-path (success, timeout/cancel, or unambiguous
 // fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
 // standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
-	out, handled, retryFull, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, r.cfg.EnableSplitLink)
-	if handled {
-		return out, true, err
-	}
-	if retryFull {
-		// Split-Link post-link validation or tight-partition check declined -> clean outDir and run A9 Full-Link!
-		_ = os.RemoveAll(outDir)
-		if mkErr := os.MkdirAll(outDir, 0o755); mkErr == nil {
-			out2, handled2, _, err2 := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, false)
-			if handled2 {
-				return out2, true, err2
+	allowSplit := r.cfg.EnableSplitLink
+	allowDynPCH := true
+	for attempt := 0; attempt < 3; attempt++ {
+		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, allowSplit, allowDynPCH)
+		if handled {
+			return out, true, err
+		}
+		if retry == fpRetryNone {
+			return nil, false, nil
+		}
+		switch retry {
+		case fpRetryFullLink:
+			if !allowSplit {
+				return nil, false, nil
 			}
+			allowSplit = false
+		case fpRetryNoDynPCH:
+			if !allowDynPCH {
+				return nil, false, nil
+			}
+			allowDynPCH = false
+		}
+		_ = os.RemoveAll(outDir)
+		if mkErr := os.MkdirAll(outDir, 0o755); mkErr != nil {
+			return nil, false, nil
 		}
 	}
 	return nil, false, nil
 }
 
-func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink bool) (*CompileOutput, bool, bool, error) {
+func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink, allowDynPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 
 	compileOpts, packOpts := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
@@ -582,22 +603,22 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if len(compileOpts) > 0 {
 		compileOnlyInput, cerr := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files)
 		if cerr != nil {
-			return nil, false, false, nil
+			return nil, false, fpRetryNone, nil
 		}
 		dynProf, dynBind, ok := r.EnsureDynamicFastPathProfile(ctx, baseProf, compileOnlyInput)
 		if !ok {
-			return nil, false, false, nil
+			return nil, false, fpRetryNone, nil
 		}
 		prof = dynProf
 		addROBind(dynBind)
 	} else if len(packOpts) > 0 && baseProf.SchemaVersion < 2 {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 
 	// Dispatch legacy Schema v1 profiles cleanly
 	if prof.SchemaVersion == 1 {
 		o, h, e := r.tryCompileFastPathV1(ctx, in, validated, prof, jobDir, sketchDir, outDir)
-		return o, h, false, e
+		return o, h, fpRetryNone, e
 	}
 
 	// --- Schema v2: A7/A9/A10 Universal Precompiled + Split-Link Fast-Path Engine ---
@@ -606,21 +627,21 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
 	reg, err := DiscoverLibraries(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 	resolved, err := ResolveSketchLibraries(validated.Files, prof, validated.Spec, reg)
 	if err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 	if resolved.HasUnconditionalMiss {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 	// Safety check: ESP_SR is the only bundled library reading ARDUINO_PARTITION_esp_sr_* macros;
 	// if both PartitionScheme and ESP_SR are used, fall back to arduino-cli for exact macro parity.
 	if packOpts["PartitionScheme"] != "" {
 		for _, lib := range resolved.Libs {
 			if lib.DirName == "ESP_SR" {
-				return nil, false, false, nil
+				return nil, false, fpRetryNone, nil
 			}
 		}
 	}
@@ -636,6 +657,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 	var libObjs []string
 	var precompiledLinkArgs []string
+	builtColdHeavyLib := false
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		var art *CompiledLibraryArtifact
@@ -651,7 +673,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 		if err != nil {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
-			return nil, false, false, nil
+			return nil, false, fpRetryNone, nil
+		}
+		if !art.FromCache && len(lib.SourceFiles) > 4 {
+			builtColdHeavyLib = true
 		}
 		libArts[lib.Key] = art
 		addROBind(art.ExtraROBind)
@@ -676,11 +701,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
 	prep, err := PreprocessSketchFiles(ctx, validated.Files, prof.CTagsBin, jobDir)
 	if err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 	cppHostPath := filepath.Join(sketchDir, "sketch.ino.cpp")
 	if err := os.WriteFile(cppHostPath, []byte(prep.SketchCPPContent), 0o644); err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 
 	// 4. Build single-sandbox fastpath.sh covering sketch.ino.cpp + extra .cpp/.c + link (+ avr objcopy)
@@ -708,7 +733,19 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
 	compArgs = append(compArgs, resolved.IncludeFlags...)
-	if pchHdr := selectBestPCH(prof, validated.Files, resolved, prep.HasPreIncludeDefine); pchHdr != "" {
+	pchHdr := ""
+	usedDynPCH := false
+	if allowDynPCH && validated.Spec.Chip != "avr" {
+		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, prep.HasPreIncludeDefine, builtColdHeavyLib); dynHdr != "" {
+			pchHdr = dynHdr
+			usedDynPCH = true
+			addROBind(dynBind)
+		}
+	}
+	if pchHdr == "" {
+		pchHdr = selectBestPCH(prof, validated.Files, resolved, prep.HasPreIncludeDefine)
+	}
+	if pchHdr != "" {
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
 	}
 	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
@@ -735,7 +772,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// 4c. Compile extra user .c files
 	for _, cName := range prep.ExtraCFiles {
 		if prof.CCompilerBin == "" || len(prof.CCompileArgs) == 0 {
-			return nil, false, false, nil
+			return nil, false, fpRetryNone, nil
 		}
 		objWork := workOutDir + "/" + cName + ".o"
 		sketchObjs = append(sketchObjs, objWork)
@@ -767,7 +804,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			rspBuf.WriteByte('\n')
 		}
 		if err := os.WriteFile(rspHost, []byte(rspBuf.String()), 0o644); err != nil {
-			return nil, false, false, nil
+			return nil, false, fpRetryNone, nil
 		}
 		libObjLinkSlice = []string{"@" + filepath.ToSlash(filepath.Join(workRoot, "lib_objs.rsp"))}
 	}
@@ -828,7 +865,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 	scriptHostPath := filepath.Join(jobDir, "fastpath.sh")
 	if err := os.WriteFile(scriptHostPath, []byte(script.String()), 0o755); err != nil {
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 
 	// 5. Execute inside single bwrap + cgroup v2 sandbox
@@ -852,7 +889,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				LogTotalBytes: execRes.LogTotalBytes,
 				LogTruncated:  execRes.LogTruncated,
 				FastPath:      true,
-			}, true, false, execRes.Err
+			}, true, fpRetryNone, execRes.Err
 		}
 		// Smart fast-path error reporting: return definitive user syntax/type errors immediately (< 1s)
 		// without burning 15s re-running arduino-cli!
@@ -868,23 +905,27 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				LogTotalBytes: execRes.LogTotalBytes,
 				LogTruncated:  execRes.LogTruncated,
 				FastPath:      true,
-			}, true, false, execRes.Err
+			}, true, fpRetryNone, execRes.Err
+		}
+		if usedDynPCH && phase == "compile" {
+			// Ambiguous failure under dynamic PCH -> retry cleanly with offline static PCH!
+			return nil, false, fpRetryNoDynPCH, nil
 		}
 		// Ambiguous compile/link failure -> transparent fallback to full arduino-cli
-		return nil, false, false, nil
+		return nil, false, fpRetryNone, nil
 	}
 
 	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
 	if strings.TrimSpace(string(modeRaw)) == "split" && splitMeta != nil {
 		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes)
 		if handled {
-			return out, true, false, serr
+			return out, true, fpRetryNone, serr
 		}
 		// Rare post-link rejection or tight-partition overflow -> retry A9 Full-Link FastPath directly!
-		return nil, false, true, nil
+		return nil, false, fpRetryFullLink, nil
 	}
 	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes)
-	return o, h, false, e
+	return o, h, fpRetryNone, e
 }
 
 func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {

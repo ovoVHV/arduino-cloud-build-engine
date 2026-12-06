@@ -89,12 +89,24 @@ var (
 // comments and basic preprocessor conditionals (#ifdef/#ifndef/#if defined/#if 0/#else/#endif)
 // evaluated against initialDefines (board/profile -D macros).
 func extractActiveIncludes(src string, initialDefines map[string]bool) []includeRef {
+	refs, _ := extractActiveIncludesWithDefs(src, initialDefines, false)
+	return refs
+}
+
+func extractActiveIncludesWithDefs(src string, initialDefines map[string]bool, collectDefs bool) ([]includeRef, []string) {
+	if strings.IndexByte(src, '#') < 0 {
+		return nil, nil
+	}
 	cleaned := stripCComments(src)
 	defines := make(map[string]bool, len(initialDefines)+16)
 	for k, v := range initialDefines {
 		if v {
 			defines[k] = true
 		}
+	}
+	var addedDefsMap map[string]bool
+	if collectDefs {
+		addedDefsMap = make(map[string]bool)
 	}
 
 	type condFrame struct {
@@ -119,9 +131,26 @@ func extractActiveIncludes(src string, initialDefines map[string]bool) []include
 	}
 
 	var refs []includeRef
-	lines := strings.Split(cleaned, "\n")
-	for _, line := range lines {
-		m := ppDirectiveRe.FindStringSubmatch(line)
+	pos := 0
+	for pos < len(cleaned) {
+		nl := strings.IndexByte(cleaned[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = cleaned[pos:]
+			pos = len(cleaned)
+		} else {
+			line = cleaned[pos : pos+nl]
+			pos += nl + 1
+		}
+		// Zero-regex fast skip for the ~99.9% of non-preprocessor lines (e.g. 38 MB u8g2_fonts.c).
+		i := 0
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+			i++
+		}
+		if i >= len(line) || line[i] != '#' {
+			continue
+		}
+		m := ppDirectiveRe.FindStringSubmatch(line[i:])
 		if len(m) != 3 {
 			continue
 		}
@@ -135,11 +164,16 @@ func extractActiveIncludes(src string, initialDefines map[string]bool) []include
 				fields := strings.Fields(rest)
 				if len(fields) > 0 {
 					name := fields[0]
+					isFuncMacro := false
 					if idx := strings.IndexByte(name, '('); idx > 0 {
 						name = name[:idx]
+						isFuncMacro = true
 					}
 					if identRe.MatchString(name) {
 						defines[name] = true
+						if collectDefs && !isFuncMacro && !initialDefines[name] && !looksLikeIncludeGuardMacro(name) {
+							addedDefsMap[name] = true
+						}
 					}
 				}
 			}
@@ -148,6 +182,9 @@ func extractActiveIncludes(src string, initialDefines map[string]bool) []include
 				fields := strings.Fields(rest)
 				if len(fields) > 0 && identRe.MatchString(fields[0]) {
 					delete(defines, fields[0])
+					if collectDefs {
+						delete(addedDefsMap, fields[0])
+					}
 				}
 			}
 		case "ifdef":
@@ -232,7 +269,164 @@ func extractActiveIncludes(src string, initialDefines map[string]bool) []include
 			}
 		}
 	}
-	return refs
+	var addedDefs []string
+	if len(addedDefsMap) > 0 {
+		addedDefs = make([]string, 0, len(addedDefsMap))
+		for k := range addedDefsMap {
+			addedDefs = append(addedDefs, k)
+		}
+		sort.Strings(addedDefs)
+	}
+	return refs, addedDefs
+}
+
+func looksLikeIncludeGuardMacro(name string) bool {
+	up := strings.ToUpper(name)
+	for _, sfx := range []string{"_H", "_H_", "_HH", "_HH_", "_HPP", "_HPP_", "_INCLUDED", "_INCLUDED_"} {
+		if strings.HasSuffix(up, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+type cachedFileScanEntry struct {
+	size      int64
+	modTimeNS int64
+	refs      []includeRef
+	addedDefs []string
+}
+
+type cachedFileSHAEntry struct {
+	size      int64
+	modTimeNS int64
+	shaHex    string
+}
+
+type scannedFileRefs struct {
+	path string
+	refs []includeRef
+}
+
+var (
+	fileScanCacheMu sync.RWMutex
+	fileScanCache   = make(map[string]cachedFileScanEntry)
+
+	fileSHACacheMu sync.RWMutex
+	fileSHACache   = make(map[string]cachedFileSHAEntry)
+)
+
+const fileStatCacheMinAge = 2 * time.Second
+
+func hashDefinesMap(defines map[string]bool) string {
+	keys := make([]string, 0, len(defines))
+	for k, v := range defines {
+		if v {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+func cachedScanFile(path, defsSig string, defines map[string]bool, collectDefs bool) ([]includeRef, []string) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, nil
+	}
+	cacheable := time.Since(fi.ModTime()) > fileStatCacheMinAge
+	ck := path + "|" + defsSig
+	if collectDefs {
+		ck += "|d"
+	}
+	if cacheable {
+		fileScanCacheMu.RLock()
+		if ent, ok := fileScanCache[ck]; ok && ent.size == fi.Size() && ent.modTimeNS == fi.ModTime().UnixNano() {
+			fileScanCacheMu.RUnlock()
+			return ent.refs, ent.addedDefs
+		}
+		fileScanCacheMu.RUnlock()
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil
+	}
+	refs, added := extractActiveIncludesWithDefs(string(raw), defines, collectDefs)
+	if cacheable {
+		fileScanCacheMu.Lock()
+		fileScanCache[ck] = cachedFileScanEntry{
+			size:      fi.Size(),
+			modTimeNS: fi.ModTime().UnixNano(),
+			refs:      refs,
+			addedDefs: added,
+		}
+		fileScanCacheMu.Unlock()
+	}
+	return refs, added
+}
+
+// scanLibraryAllFiles scans a library's headers first so active capability macros defined in
+// library headers (e.g. U8x8lib.h's U8X8_HAVE_HW_SPI / U8X8_HAVE_HW_I2C) propagate when
+// scanning the library's own .c/.cpp translation units (e.g. U8x8lib.cpp's #ifdef U8X8_HAVE_HW_SPI
+// -> #include <SPI.h>). Results are cached per (file, size, mtime, definesSig) for <1ms hits.
+func scanLibraryAllFiles(lib *LibraryInfo, baseDefsSig string, baseDefines map[string]bool) []scannedFileRefs {
+	if lib == nil || len(lib.AllScanFiles) == 0 {
+		return nil
+	}
+	var hdrFiles, srcFiles []string
+	for _, p := range lib.AllScanFiles {
+		if libHeaderExts[strings.ToLower(filepath.Ext(p))] {
+			hdrFiles = append(hdrFiles, p)
+		} else {
+			srcFiles = append(srcFiles, p)
+		}
+	}
+	out := make([]scannedFileRefs, 0, len(lib.AllScanFiles))
+	var libAdded []string
+	seenAdded := make(map[string]bool)
+	for _, p := range hdrFiles {
+		refs, added := cachedScanFile(p, baseDefsSig, baseDefines, true)
+		if len(refs) > 0 {
+			out = append(out, scannedFileRefs{path: p, refs: refs})
+		}
+		for _, d := range added {
+			if !seenAdded[d] {
+				seenAdded[d] = true
+				libAdded = append(libAdded, d)
+			}
+		}
+	}
+	srcDefs := baseDefines
+	srcDefsSig := baseDefsSig
+	if len(libAdded) > 0 && len(srcFiles) > 0 {
+		sort.Strings(libAdded)
+		srcDefs = make(map[string]bool, len(baseDefines)+len(libAdded))
+		for k, v := range baseDefines {
+			if v {
+				srcDefs[k] = true
+			}
+		}
+		h := sha256.New()
+		h.Write([]byte(baseDefsSig))
+		for _, d := range libAdded {
+			srcDefs[d] = true
+			h.Write([]byte{'|'})
+			h.Write([]byte(d))
+		}
+		srcDefsSig = hex.EncodeToString(h.Sum(nil))[:16]
+	}
+	for _, p := range srcFiles {
+		refs, _ := cachedScanFile(p, srcDefsSig, srcDefs, false)
+		if len(refs) > 0 {
+			out = append(out, scannedFileRefs{path: p, refs: refs})
+		}
+	}
+	return out
 }
 
 func firstToken(s string) string {
@@ -354,10 +548,16 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 		switch spec.Chip {
 		case "esp32":
 			defs["CONFIG_IDF_TARGET_ESP32"] = true
+		case "esp32s2":
+			defs["CONFIG_IDF_TARGET_ESP32S2"] = true
 		case "esp32s3":
 			defs["CONFIG_IDF_TARGET_ESP32S3"] = true
 		case "esp32c3":
 			defs["CONFIG_IDF_TARGET_ESP32C3"] = true
+		case "esp32c5":
+			defs["CONFIG_IDF_TARGET_ESP32C5"] = true
+		case "esp32c6":
+			defs["CONFIG_IDF_TARGET_ESP32C6"] = true
 		}
 	}
 	for _, d := range prof.Defines {
@@ -742,6 +942,20 @@ func ComputeLibraryContentHash(lib *LibraryInfo) (string, error) {
 
 	h := sha256.New()
 	for _, r := range recs {
+		fi, err := os.Stat(r.path)
+		if err != nil {
+			return "", fmt.Errorf("stat library file %s: %w", r.path, err)
+		}
+		cacheable := time.Since(fi.ModTime()) > fileStatCacheMinAge
+		if cacheable {
+			fileSHACacheMu.RLock()
+			if ent, ok := fileSHACache[r.path]; ok && ent.size == fi.Size() && ent.modTimeNS == fi.ModTime().UnixNano() {
+				fileSHACacheMu.RUnlock()
+				fmt.Fprintf(h, "%s:%d:%s\n", r.rel, ent.size, ent.shaHex)
+				continue
+			}
+			fileSHACacheMu.RUnlock()
+		}
 		f, err := os.Open(r.path)
 		if err != nil {
 			return "", fmt.Errorf("open library file %s: %w", r.path, err)
@@ -752,7 +966,17 @@ func ComputeLibraryContentHash(lib *LibraryInfo) (string, error) {
 		if copyErr != nil {
 			return "", fmt.Errorf("hash library file %s: %w", r.path, copyErr)
 		}
-		fmt.Fprintf(h, "%s:%d:%s\n", r.rel, n, hex.EncodeToString(fh.Sum(nil)))
+		sumHex := hex.EncodeToString(fh.Sum(nil))
+		if cacheable && n == fi.Size() {
+			fileSHACacheMu.Lock()
+			fileSHACache[r.path] = cachedFileSHAEntry{
+				size:      fi.Size(),
+				modTimeNS: fi.ModTime().UnixNano(),
+				shaHex:    sumHex,
+			}
+			fileSHACacheMu.Unlock()
+		}
+		fmt.Fprintf(h, "%s:%d:%s\n", r.rel, n, sumHex)
 	}
 	lib.ContentHash = hex.EncodeToString(h.Sum(nil))
 	return lib.ContentHash, nil
@@ -843,6 +1067,7 @@ func ResolveSketchLibraries(
 	reg *LibraryRegistry,
 ) (*ResolvedLibraries, error) {
 	defines := buildProfileDefines(prof, spec)
+	baseDefsSig := hashDefinesMap(defines)
 	sysDirs := prof.SystemIncludeDirs
 
 	// Deterministic file iteration order
@@ -880,14 +1105,9 @@ func ResolveSketchLibraries(
 			}
 		}
 
-		for _, p := range lib.AllScanFiles {
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				continue
-			}
-			fileDir := filepath.Dir(p)
-			refs := extractActiveIncludes(string(raw), defines)
-			for _, ref := range refs {
+		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
+			fileDir := filepath.Dir(sf.path)
+			for _, ref := range sf.refs {
 				if ref.Delim == `"` {
 					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(ref.Header))); err == nil {
 						continue
@@ -1003,6 +1223,7 @@ func ResolveLibraryOwnDeps(
 		return nil, "", fmt.Errorf("nil library")
 	}
 	defines := buildProfileDefines(prof, spec)
+	baseDefsSig := hashDefinesMap(defines)
 	sysDirs := prof.SystemIncludeDirs
 
 	var closure []*LibraryInfo
@@ -1029,13 +1250,9 @@ func ResolveLibraryOwnDeps(
 			}
 		}
 
-		for _, p := range lib.AllScanFiles {
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				continue
-			}
-			fileDir := filepath.Dir(p)
-			for _, ref := range extractActiveIncludes(string(raw), defines) {
+		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
+			fileDir := filepath.Dir(sf.path)
+			for _, ref := range sf.refs {
 				hdr := filepath.ToSlash(strings.TrimSpace(ref.Header))
 				if hdr == "" {
 					continue

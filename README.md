@@ -99,6 +99,12 @@
   - [`internal/web/static/`](./internal/web/static/) — 预装第三方教学库从 `13` 扩充至 **`63` 个**（连同 ESP32 `39` / AVR `4` 核心库合计 **100+ 库**，全部纳入 BoM v3 审计），新增侧边栏 **6 大分类筛选胶囊 + 实时计数 + `ESP32`/`AVR` 架构徽标**，新增 `IRAM_ATTR + NeoPixel` 与 `U8g2 + BME280` 示例模板。
   - **4C4G 线上实测（`no_cache=true`，零结果缓存全重编）**：`OLED + DS18B20`（ESP32 `huge_app`）从 `11.07 s` 降至 **`2.01 s`（5.5× 提速，`Split-Link (core)`）**；`MPU6050 + RTClib`（S3）从 `15.20 s` 降至 **`2.98 s`（5.1× 提速，`Split-Link (core)`）**；`IRAM_ATTR + DRAM_ATTR + NeoPixel`（S3）仅 **`0.66 s`（`Split-Link (core)`）**；`U8g2 + BME280`（C3，2.03 MB 头文件）从 `66.33 s` 降至 **`32.62 s`（2.0× 提速，`Split-Link (core)`，链接仅 `0.08 s`）**；`WiFi + WebServer + SSD1306 + DHT`（S3） **`3.26 s`（较早期 28.52 s 提速 8.7×）**；AVR Uno（`LCD_I2C + Servo + FastLED@3.7.8`） **`1.66 s`**。
 
+- **A13.1（重型屏幕/WiFi/JSON 动态按需超集 PCH + 零分配头文件扫描缓存 + 库头文件宏传播）**：
+  - [`internal/compiler/pchcache.go`](./internal/compiler/pchcache.go) & [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — 对非字库头文件 `≥ 64 KiB` 的重型第三方库（如 `U8g2`、`NimBLE-Arduino`、`IRremote`、`ArduinoJson`、`Adafruit_GFX`、`MD_Parola`）自动按 `tier (core/wifi) + 排序重型头文件 + 依赖内容 SHA-256` 构建 `singleflight` 共享 `.h.gch`（轻量传感器库 `DHT`/`BME280`/`OneWire` 不参与键分裂，跨草图直接复用；支持穿透 `#ifndef` 守卫的 1 跳提升，如 `SSD1306`/`ST7735`/`ILI9341` 共用同一份 `Adafruit_GFX` `.gch`；默认 **`3 GiB` LRU** 上限 + 5 分钟活跃保护；冷编大库时改为后台异步预热防 2m 超时；编译歧义错误自动无感回退静态 PCH）。
+  - [`internal/compiler/preprocess.go`](./internal/compiler/preprocess.go) — 修复 `hasDefineBeforeInclude`：仅当 `#define`/`#undef` 或本地 `#include "..."` 出现在后续 `#include` **之前**才禁用 PCH，常见写在 `#include` 之后的 `#define PIN 4` 引脚宏全面解锁 PCH 加速。
+  - [`internal/compiler/libcache.go`](./internal/compiler/libcache.go) — 消除 `38 MB u8g2_fonts.c` 每次构建被正则全量扫描 3 次的 **~16 s 纯 Go 开销**（零分配 `#` 前缀快跳 + 按 `size+mtime` 校验且 2 秒内文件强制重读的扫描/SHA-256 缓存）；先扫库头文件并将活跃能力宏（如 `U8x8lib.h` 的 `U8X8_HAVE_HW_SPI`/`U8X8_HAVE_HW_I2C`）传播到库 `.c`/`.cpp` 扫描，修复未显式写 `#include <Wire.h>` 时 `U8g2` 漏解析 `SPI`/`Wire` 的问题。
+  - **单次实测（`no_cache=true`）**：`U8g2 + BME280`（C3）从 `66.33 s` → `32.62 s` → **`3.42 s`（较 A13 再提速 9.5×、总计 19.4×）**；`U8g2 + DHT`（C3，不写 `<Wire.h>`，复用同一 `core_U8g2` 超集 `.gch`） **`4.05 s`**；`WiFi + WebServer + U8g2 + ArduinoJson`（S3） **`7.80 s`**；`WiFi + MQTT + ArduinoJson`（S3） **`4.54 s`**；10/10 全部直走 `Split-Link`。
+
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
 测试链路：`100` 个并发客户端同毫秒释放 -> `POST /v1/jobs` (`no_cache=true`) -> `GET /v1/jobs/{id}/events` (SSE) -> `GET /v1/jobs/{id}/firmware` -> 本地重算 SHA-256 核验与 100 份唯一性校验（全开 `bwrap + cgroup v2 + tmpfs + PostgreSQL + NATS JetStream + A5 本地不可变存储`）。
@@ -111,6 +117,7 @@
 | **100 人全 ESP32 Classic WiFi+HTTP+WebServer（A10 Split-Link + gzip）** | **100/100**（100 唯一） | **`45.14 s`**（**`2.22/s`, `133/min`**） | **`1.56 s` / `2.26 s`** | **`26.26 s` / `43.60 s` / `45.05 s`** | `117.8 MB -> 81.5 MB` / **`0.82 GB`** |
 | **100 人全 7 板混合课堂 + 1/3 自定义 `8M/huge_app`（A10 Split-Link + gzip）** | **100/100**（100 唯一） | **`40.83 s`**（**`2.45/s`, `147/min`**） | **`1.66 s` / `2.42 s`** | **`17.75 s` / `38.71 s` / `40.68 s`** | `82.6 MB -> 56.0 MB` / **`0.81 GB`** |
 | **100 人全 7 板 + 81 种随机多配置（含并发冷启动 `CPUFreq=80` + N16R8/CDC/PSRAM + 全随机 Flash/分区表，A11）** | **100/100**（100 唯一） | **`96.71 s`**（`1.03/s`, `62/min`） | **`1.33 s` / `11.26 s`** | **整体 P50 `54.06 s`**（AVR P50 **`4.57 s`**） | `78.1 MB -> 52.1 MB` / **`1.27 GB`** |
+| **100 人重型屏幕+WiFi+JSON+传感器混合（25× `U8g2+BME280` C3 + 25× `WiFi+WebServer+SSD1306+DHT` S3 + 25× `OLED+DS18B20` ESP32 `huge_app` + 25× `WiFi+MQTT+ArduinoJson` S3，A13.1）** | **100/100**（100 唯一） | **`105.38 s`**（**`0.95/s`, `57/min`**） | **`4.04 s` / `6.97 s`** | **`64.51 s` / `100.75 s` / `105.27 s`** | PCH 占 `614 MB` / **`1.37 GB`** |
 
 - A10/A11 开启 Split-Link 后，全程 **0 失败、0 SSE 断流、0 OOM、0 `tmpfs` 残留**；因为彻底绕开了 `xtensa-ld` 单次 400 MB 的链接内存峰值，4C4G 百人满载峰值内存大幅受控（纯 Split-Link 仅 **`0.81–0.82 GB`**，即使混入 81 种随机配置及并发冷启动物化也仅 **`1.27 GB / 3.89 GB（32.6%）`**）！
 
