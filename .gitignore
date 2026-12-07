@@ -19,3 +19,6 @@ known_hosts*
 Thumbs.db
 .vscode/
 .idea/
+
+__pycache__/
+*.pyc
