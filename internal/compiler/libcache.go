@@ -805,10 +805,11 @@ func inspectSingleLibrary(libDir, dirName, scope, targetArch, chip string) (*Lib
 				return filepath.SkipDir
 			}
 			if !isV15 {
-				// Arduino 1.0 layout only compiles root and utility/
+				// Arduino Library Spec 1.0 compiles root/ and direct files inside utility/ ONLY
+				// (non-recursive — skipping platform subdirs like RF24/utility/wiringPi, RPi, MRAA).
 				rel, _ := filepath.Rel(incDir, path)
 				slashRel := filepath.ToSlash(rel)
-				if slashRel != "utility" && !strings.HasPrefix(slashRel, "utility/") {
+				if slashRel != "utility" {
 					return filepath.SkipDir
 				}
 			}

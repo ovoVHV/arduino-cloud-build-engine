@@ -542,6 +542,7 @@ const (
 	fpRetryNone fpRetryReason = iota
 	fpRetryFullLink
 	fpRetryNoDynPCH
+	fpRetryNoPCH
 )
 
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
@@ -551,8 +552,9 @@ const (
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	allowSplit := r.cfg.EnableSplitLink
 	allowDynPCH := true
-	for attempt := 0; attempt < 3; attempt++ {
-		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, allowSplit, allowDynPCH)
+	allowStaticPCH := true
+	for attempt := 0; attempt < 4; attempt++ {
+		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, allowSplit, allowDynPCH, allowStaticPCH)
 		if handled {
 			return out, true, err
 		}
@@ -570,6 +572,12 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 				return nil, false, nil
 			}
 			allowDynPCH = false
+		case fpRetryNoPCH:
+			if !allowDynPCH && !allowStaticPCH {
+				return nil, false, nil
+			}
+			allowDynPCH = false
+			allowStaticPCH = false
 		}
 		_ = os.RemoveAll(outDir)
 		if mkErr := os.MkdirAll(outDir, 0o755); mkErr != nil {
@@ -579,7 +587,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	return nil, false, nil
 }
 
-func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink, allowDynPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
+func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink, allowDynPCH, allowStaticPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
@@ -658,22 +666,48 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	var libObjs []string
 	var precompiledLinkArgs []string
 	builtColdHeavyLib := false
+	libsCached := 0
+	libsInherited := 0
+	libsCold := 0
+	isDynProfile := len(compileOpts) > 0 && prof != baseProf
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		var art *CompiledLibraryArtifact
 		var err error
+		inherited := false
 		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
-			art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+			targetProf := prof
+			if isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
+				targetProf = baseProf
+				inherited = true
+			}
+			art, err = r.EnsureLibraryCompiled(ctx, targetProf, validated.Spec, lib, ownInc, ownDepHash)
+			if err != nil && inherited {
+				// Fail-closed retry with the exact dynamic profile flags if base inheritance failed.
+				inherited = false
+				art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+			}
 		} else {
 			err = depErr
 		}
 		if err != nil {
 			// Fallback for exotic libraries that implicitly rely on headers from another sketch-level library
+			inherited = false
 			art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, sketchDepHash)
 		}
 		if err != nil {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
+			if in.OnLogLine != nil {
+				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (lib=%s)", lib.DirName))
+			}
 			return nil, false, fpRetryNone, nil
+		}
+		if inherited {
+			libsInherited++
+		} else if art.FromCache {
+			libsCached++
+		} else {
+			libsCold++
 		}
 		if !art.FromCache && len(lib.SourceFiles) > 4 {
 			builtColdHeavyLib = true
@@ -733,21 +767,30 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
 	compArgs = append(compArgs, resolved.IncludeFlags...)
+	skipPCH, pchSkipReason := checkPreIncludePCHConflict(prep, reg, resolved)
+	if !allowStaticPCH {
+		skipPCH = true
+		if pchSkipReason == "" {
+			pchSkipReason = "retry_no_pch"
+		}
+	}
 	pchHdr := ""
 	usedDynPCH := false
-	if allowDynPCH && validated.Spec.Chip != "avr" {
-		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, prep.HasPreIncludeDefine, builtColdHeavyLib); dynHdr != "" {
+	if !skipPCH && allowDynPCH && validated.Spec.Chip != "avr" {
+		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, builtColdHeavyLib); dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
 			addROBind(dynBind)
 		}
 	}
-	if pchHdr == "" {
-		pchHdr = selectBestPCH(prof, validated.Files, resolved, prep.HasPreIncludeDefine)
+	if !skipPCH && pchHdr == "" && allowStaticPCH {
+		pchHdr = selectBestPCH(prof, validated.Files, resolved, false)
 	}
 	if pchHdr != "" {
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
 	}
+	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
+	libsDiag := fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold)
 	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
 	script.WriteByte('\n')
 
@@ -847,8 +890,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 		ovArgs = append(ovArgs, "--end-group", "-o", overlayELFWork)
 		splitCmd := formatShellCmd(splitMeta.LDBin, ovArgs)
-		fmt.Fprintf(&script, "if %s >/dev/null 2>&1; then\n  echo split > %s\nelse\n  echo full > %s\n  %s\nfi\n",
-			splitCmd, shellSingleQuote(modeFileWork), shellSingleQuote(modeFileWork), fullLinkCmd)
+		splitErrWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_split_err"))
+		fmt.Fprintf(&script, "if %s >/dev/null 2>%s; then\n  echo split > %s\nelse\n  echo full > %s\n  %s\nfi\n",
+			splitCmd, shellSingleQuote(splitErrWork), shellSingleQuote(modeFileWork), shellSingleQuote(modeFileWork), fullLinkCmd)
 	} else {
 		fmt.Fprintf(&script, "echo full > %s\n", shellSingleQuote(modeFileWork))
 		script.WriteString(fullLinkCmd)
@@ -911,20 +955,42 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			// Ambiguous failure under dynamic PCH -> retry cleanly with offline static PCH!
 			return nil, false, fpRetryNoDynPCH, nil
 		}
+		if pchHdr != "" && len(prep.PreIncludeMacros) > 0 && phase == "compile" {
+			// Ambiguous failure when benign pre-include macros kept PCH active -> retry cleanly without PCH!
+			return nil, false, fpRetryNoPCH, nil
+		}
 		// Ambiguous compile/link failure -> transparent fallback to full arduino-cli
+		if in.OnLogLine != nil {
+			in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (phase=%s)", phase))
+		}
 		return nil, false, fpRetryNone, nil
 	}
 
 	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
 	if strings.TrimSpace(string(modeRaw)) == "split" && splitMeta != nil {
-		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes)
+		diagTag := fmt.Sprintf("[pch=%s libs=%s]", pchDiag, libsDiag)
+		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes, diagTag)
 		if handled {
 			return out, true, fpRetryNone, serr
 		}
 		// Rare post-link rejection or tight-partition overflow -> retry A9 Full-Link FastPath directly!
 		return nil, false, fpRetryFullLink, nil
 	}
-	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes)
+	splitDiag := "na"
+	if validated.Spec.Chip != "avr" {
+		switch {
+		case len(compileOpts) > 0:
+			splitDiag = "skip:compile_opts"
+		case !allowSplitLink:
+			splitDiag = "fallback:post_link_check"
+		case splitMeta == nil:
+			splitDiag = "skip:no_base"
+		default:
+			splitDiag = summarizeSplitFallbackReason(filepath.Join(jobDir, ".fp_split_err"))
+		}
+	}
+	diagTag := fmt.Sprintf("[pch=%s libs=%s split=%s]", pchDiag, libsDiag, splitDiag)
+	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes, diagTag)
 	return o, h, fpRetryNone, e
 }
 
@@ -1001,10 +1067,10 @@ func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, vali
 		return nil, false, nil
 	}
 
-	return r.packFastPathFirmware(in, validated, prof, nil, outDir, t0, execRes)
+	return r.packFastPathFirmware(in, validated, prof, nil, outDir, t0, execRes, "[v1]")
 }
 
-func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, packOpts map[string]string, outDir string, t0 time.Time, execRes sandbox.ExecResult) (*CompileOutput, bool, error) {
+func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, packOpts map[string]string, outDir string, t0 time.Time, execRes sandbox.ExecResult, diagTag string) (*CompileOutput, bool, error) {
 	elfHostPath := filepath.Join(outDir, "sketch.ino.elf")
 	var fwBytes []byte
 	var fwExt string
@@ -1108,7 +1174,11 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 	sum := sha256.Sum256(fwBytes)
 	usage := parseELFMemoryUsage(validated.Spec.Chip, elfHostPath, flashMax, prof.RAMMaxBytes)
 	if in.OnLogLine != nil {
-		in.OnLogLine(fmt.Sprintf("Fast-path compile+link+pack succeeded (%dms, %d bytes)", time.Since(t0).Milliseconds(), len(fwBytes)))
+		suffix := ""
+		if diagTag != "" {
+			suffix = " " + diagTag
+		}
+		in.OnLogLine(fmt.Sprintf("Fast-path compile+link+pack succeeded (%dms, %d bytes)%s", time.Since(t0).Milliseconds(), len(fwBytes), suffix))
 	}
 
 	return &CompileOutput{
@@ -1138,6 +1208,7 @@ func (r *Runner) packSplitLinkFirmware(
 	outDir string,
 	t0 time.Time,
 	execRes sandbox.ExecResult,
+	diagTag string,
 ) (*CompileOutput, bool, error) {
 	overlayELFPath := filepath.Join(outDir, "overlay.elf")
 	bootMode, bootFreq, flashMode, flashFreq, flashSize := resolveESPPackagingParams(prof, packOpts)
@@ -1219,7 +1290,11 @@ func (r *Runner) packSplitLinkFirmware(
 
 	sum := sha256.Sum256(merged)
 	if in.OnLogLine != nil {
-		in.OnLogLine(fmt.Sprintf("Split-Link (%s) compile+overlay+pack succeeded (%dms, %d bytes)", splitMeta.Tier, time.Since(t0).Milliseconds(), len(merged)))
+		suffix := ""
+		if diagTag != "" {
+			suffix = " " + diagTag
+		}
+		in.OnLogLine(fmt.Sprintf("Split-Link (%s) compile+overlay+pack succeeded (%dms, %d bytes)%s", splitMeta.Tier, time.Since(t0).Milliseconds(), len(merged), suffix))
 	}
 	return &CompileOutput{
 		JobID:         in.JobID,

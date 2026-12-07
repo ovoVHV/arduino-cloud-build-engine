@@ -16,12 +16,14 @@ import (
 // PreprocessedSketch holds the Arduino-preprocessed sketch.ino.cpp plus any extra
 // user .cpp/.c translation units to compile inside the fast-path sandbox.
 type PreprocessedSketch struct {
-	SketchCPPContent    string
-	ExtraCPPFiles       []string
-	ExtraCFiles         []string
-	PrototypesGenerated int
-	CTagsUsed           bool
-	HasPreIncludeDefine bool
+	SketchCPPContent            string
+	ExtraCPPFiles               []string
+	ExtraCFiles                 []string
+	PrototypesGenerated         int
+	CTagsUsed                   bool
+	HasPreIncludeDefine         bool
+	PreIncludeMacros            []string
+	HasLocalHeaderBeforeInclude bool
 }
 
 type ctagsFunc struct {
@@ -35,7 +37,6 @@ type ctagsFunc struct {
 
 var (
 	lineDirRe      = regexp.MustCompile(`^\s*#\s*line\s+(\d+)\s+"([^"]+)"`)
-	firstDefineRe  = regexp.MustCompile(`^\s*#\s*(?:define|undef)\s+`)
 	firstIncludeRe = regexp.MustCompile(`^\s*#\s*include\s+([<"])([^>"]+)[>"]`)
 	funcFallbackRe = regexp.MustCompile(`^\s*(?:(static|inline)\s+)?([A-Za-z_][A-Za-z0-9_:<>\s*&]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^;{}]*\))\s*(?:const\s*)?\{`)
 )
@@ -80,7 +81,8 @@ func PreprocessSketchFiles(ctx context.Context, files map[string]string, ctagsBi
 		}
 	}
 	combinedSrc := combined.String()
-	hasPreDef := hasDefineBeforeInclude(combinedSrc, files)
+	preMacros, hasLocalPre := extractPreIncludeMacros(combinedSrc, files)
+	hasPreDef := len(preMacros) > 0 || hasLocalPre
 
 	// Determine whether Arduino.h is already included.
 	cleaned := stripCComments(combinedSrc)
@@ -109,46 +111,23 @@ func PreprocessSketchFiles(ctx context.Context, files map[string]string, ctagsBi
 
 	finalSrc, protoCount := injectPrototypes(combinedSrc, funcs, hasArduinoH)
 	return &PreprocessedSketch{
-		SketchCPPContent:    finalSrc,
-		ExtraCPPFiles:       extraCPP,
-		ExtraCFiles:         extraC,
-		PrototypesGenerated: protoCount,
-		CTagsUsed:           ctagsUsed,
-		HasPreIncludeDefine: hasPreDef,
+		SketchCPPContent:            finalSrc,
+		ExtraCPPFiles:               extraCPP,
+		ExtraCFiles:                 extraC,
+		PrototypesGenerated:         protoCount,
+		CTagsUsed:                   ctagsUsed,
+		HasPreIncludeDefine:         hasPreDef,
+		PreIncludeMacros:            preMacros,
+		HasLocalHeaderBeforeInclude: hasLocalPre,
 	}, nil
 }
 
 // hasDefineBeforeInclude reports whether any #define, #undef, or local user header
 // #include "..." appears BEFORE a subsequent #include directive across the concatenated
-// .ino tabs. Standard Arduino pin/constant macros placed AFTER all #include lines
-// (e.g. `#include <Wire.h>\n#define ONE_WIRE_BUS 4`) cannot affect included headers and
-// therefore safely unlock precompiled header (-include *.h.gch) acceleration.
+// .ino tabs.
 func hasDefineBeforeInclude(src string, userFiles map[string]string) bool {
-	cleaned := stripCComments(src)
-	seenDef := false
-	for _, line := range strings.Split(cleaned, "\n") {
-		trim := strings.TrimSpace(line)
-		if trim == "" || !strings.HasPrefix(trim, "#") {
-			continue
-		}
-		if firstDefineRe.MatchString(trim) {
-			seenDef = true
-			continue
-		}
-		if m := firstIncludeRe.FindStringSubmatch(trim); len(m) == 3 {
-			if seenDef {
-				return true
-			}
-			// A local user header (e.g. #include "config.h") may itself contain #define
-			// macros that modify subsequent system/library headers.
-			if m[1] == `"` {
-				if _, isLocal := userFiles[strings.TrimSpace(m[2])]; isLocal {
-					seenDef = true
-				}
-			}
-		}
-	}
-	return false
+	macros, hasLocal := extractPreIncludeMacros(src, userFiles)
+	return len(macros) > 0 || hasLocal
 }
 
 func extractFunctionsWithCTags(ctx context.Context, ctagsBin, combinedSrc, tmpDir string) ([]ctagsFunc, error) {
