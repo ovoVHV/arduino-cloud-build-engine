@@ -57,6 +57,38 @@ var matrix = map[string]Spec{
 		DefaultTasksMax:   64,
 		DefaultTimeoutSec: 45,
 	},
+	"arduino:avr:nano": {
+		BaseFQBN:          "arduino:avr:nano",
+		ArchPool:          PoolAVR,
+		Chip:              "avr_nano",
+		VariantName:       "eightanaloginputs",
+		Ext:               ".hex",
+		PlatSubdir:        "data/packages/arduino/hardware/avr",
+		CompilerSubdir:    "data/packages/arduino/tools/avr-gcc",
+		CompilerBinName:   "avr-g++",
+		LinkerBinName:     "avr-ld",
+		ObjcopyBinName:    "avr-objcopy",
+		DefaultMemMaxMB:   512,
+		DefaultCPUQuota:   100,
+		DefaultTasksMax:   64,
+		DefaultTimeoutSec: 45,
+	},
+	"arduino:avr:mega": {
+		BaseFQBN:          "arduino:avr:mega",
+		ArchPool:          PoolAVR,
+		Chip:              "avr_mega",
+		VariantName:       "mega",
+		Ext:               ".hex",
+		PlatSubdir:        "data/packages/arduino/hardware/avr",
+		CompilerSubdir:    "data/packages/arduino/tools/avr-gcc",
+		CompilerBinName:   "avr-g++",
+		LinkerBinName:     "avr-ld",
+		ObjcopyBinName:    "avr-objcopy",
+		DefaultMemMaxMB:   512,
+		DefaultCPUQuota:   100,
+		DefaultTasksMax:   64,
+		DefaultTimeoutSec: 45,
+	},
 	"esp32:esp32:esp32": {
 		BaseFQBN:          "esp32:esp32:esp32",
 		ArchPool:          PoolESP32Xtensa,
@@ -188,11 +220,33 @@ var allowedOptionKeys = map[string]*regexp.Regexp{
 	"UploadMode":      regexp.MustCompile(`^(default|cdc)$`),
 	"EraseFlash":      regexp.MustCompile(`^(none|all)$`),
 	"JTAGAdapter":     regexp.MustCompile(`^(default|builtin|external|bridge)$`),
+	"cpu":             regexp.MustCompile(`^(atmega328|atmega328old|atmega168|atmega2560|atmega1280)$`),
 }
 
-// Per-chip default menu values directly matching ESP32 Core 4.0.0 boards.txt.
+// Per-chip allowed values for menus whose valid choices differ strictly by board (e.g. AVR cpu).
+var chipAllowedOptionValues = map[string]map[string]map[string]bool{
+	"avr_nano": {
+		"cpu": {"atmega328": true, "atmega328old": true, "atmega168": true},
+	},
+	"avr_mega": {
+		"cpu": {"atmega2560": true, "atmega1280": true},
+	},
+}
+
+// IsAVRChip reports whether chip belongs to the Arduino AVR family (uno, nano, mega).
+func IsAVRChip(chip string) bool {
+	return chip == "avr" || strings.HasPrefix(chip, "avr_")
+}
+
+// Per-chip default menu values directly matching arduino:avr 1.8.8 & ESP32 Core 4.0.0 boards.txt.
 // Any option matching its chip's default value is a no-op for compilation.
 var chipDefaultMenuValues = map[string]map[string]string{
+	"avr_nano": {
+		"cpu": "atmega328",
+	},
+	"avr_mega": {
+		"cpu": "atmega2560",
+	},
 	"esp32": {
 		"JTAGAdapter": "default", "PSRAM": "disabled", "PartitionScheme": "default",
 		"CPUFreq": "240", "FlashMode": "qio", "FlashFreq": "80", "FlashSize": "4M",
@@ -309,8 +363,8 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 	normOpts := make(map[string]string, len(opts))
 	fullFQBN := spec.BaseFQBN
 	if len(opts) > 0 {
-		if spec.ArchPool == PoolAVR {
-			return nil, errors.New("board_options are not supported for arduino:avr:uno")
+		if _, hasMenus := chipDefaultMenuValues[spec.Chip]; !hasMenus {
+			return nil, fmt.Errorf("board_options are not supported for %s", spec.BaseFQBN)
 		}
 		keys := make([]string, 0, len(opts))
 		for k := range opts {
@@ -326,6 +380,11 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 			}
 			if !IsMenuSupportedOnChip(spec.Chip, k) {
 				return nil, fmt.Errorf("board_option %q is not supported on %s", k, spec.BaseFQBN)
+			}
+			if byKey, ok := chipAllowedOptionValues[spec.Chip]; ok {
+				if vals, ok := byKey[k]; ok && !vals[val] {
+					return nil, fmt.Errorf("disallowed board_option value %q=%q for %s", k, val, spec.BaseFQBN)
+				}
 			}
 			if k == "PartitionScheme" && val == "custom" {
 				return nil, errors.New("PartitionScheme=custom requires a custom partitions.csv file and is not supported")

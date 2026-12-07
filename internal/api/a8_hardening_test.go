@@ -99,8 +99,8 @@ func TestCORSPreflightBoardsQueuePositionAndBackpressure(t *testing.T) {
 	if err := json.Unmarshal(bW.Body.Bytes(), &bResp); err != nil {
 		t.Fatalf("decode boards: %v", err)
 	}
-	if len(bResp.Boards) != 7 {
-		t.Fatalf("boards len=%d want 7 (uno + esp32/s2/s3/c3/c5/c6)", len(bResp.Boards))
+	if len(bResp.Boards) != 9 {
+		t.Fatalf("boards len=%d want 9 (uno/nano/mega + esp32/s2/s3/c3/c5/c6)", len(bResp.Boards))
 	}
 	foundAVR := false
 	for _, b := range bResp.Boards {

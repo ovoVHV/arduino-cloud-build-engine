@@ -513,14 +513,40 @@ func parseVerboseToDynamicProfile(
 		normLink = append(normLink, "{{PRECOMPILED_LIB_FLAGS}}")
 	}
 
-	// Copy bootloader.bin & partitions.bin from hostOutDir
-	blDst := filepath.Join(finalDir, "bootloader.bin")
-	partDst := filepath.Join(finalDir, "partitions.bin")
-	if err := copyFileExact(filepath.Join(hostOutDir, "sketch.ino.bootloader.bin"), filepath.Join(stageDir, "bootloader.bin")); err != nil {
-		return nil, fmt.Errorf("copy dynamic bootloader.bin: %w", err)
-	}
-	if err := copyFileExact(filepath.Join(hostOutDir, "sketch.ino.partitions.bin"), filepath.Join(stageDir, "partitions.bin")); err != nil {
-		return nil, fmt.Errorf("copy dynamic partitions.bin: %w", err)
+	// Copy bootloader.bin & partitions.bin from hostOutDir (ESP32 only)
+	isAVR := boards.IsAVRChip(validated.Spec.Chip)
+	blDst := ""
+	partDst := ""
+	var objcopyBin string
+	var objcopyArgs []string
+	sCompileArgs := append([]string(nil), baseProf.SCompileArgs...)
+	if isAVR {
+		objcopyBin = baseProf.ObjcopyBin
+		objcopyArgs = append([]string(nil), baseProf.ObjcopyArgs...)
+		// Keep assembly compiler -mmcu= synchronized with dynamic AVR cpu selection (e.g. atmega168/atmega1280).
+		dynMCU := ""
+		for _, a := range normC {
+			if strings.HasPrefix(a, "-mmcu=") {
+				dynMCU = a
+				break
+			}
+		}
+		if dynMCU != "" {
+			for i, a := range sCompileArgs {
+				if strings.HasPrefix(a, "-mmcu=") {
+					sCompileArgs[i] = dynMCU
+				}
+			}
+		}
+	} else {
+		blDst = filepath.Join(finalDir, "bootloader.bin")
+		partDst = filepath.Join(finalDir, "partitions.bin")
+		if err := copyFileExact(filepath.Join(hostOutDir, "sketch.ino.bootloader.bin"), filepath.Join(stageDir, "bootloader.bin")); err != nil {
+			return nil, fmt.Errorf("copy dynamic bootloader.bin: %w", err)
+		}
+		if err := copyFileExact(filepath.Join(hostOutDir, "sketch.ino.partitions.bin"), filepath.Join(stageDir, "partitions.bin")); err != nil {
+			return nil, fmt.Errorf("copy dynamic partitions.bin: %w", err)
+		}
 	}
 
 	// Parse flash_mode / flash_freq / flash_size from esptool elf2image
@@ -575,7 +601,11 @@ func parseVerboseToDynamicProfile(
 
 	// Collect system include dirs & defines from normCPP + baseProf
 	sysInc := collectIncludeDirsFromArgs(normCPP, baseProf.SystemIncludeDirs)
-	defs := collectDefinesFromArgs(normCPP, baseProf.Defines)
+	var baseDefs []string
+	if !isAVR {
+		baseDefs = baseProf.Defines
+	}
+	defs := collectDefinesFromArgs(normCPP, baseDefs)
 
 	return &FastPathProfile{
 		SchemaVersion:     2,
@@ -587,11 +617,13 @@ func parseVerboseToDynamicProfile(
 		CCompilerBin:      cBin,
 		CCompileArgs:      normC,
 		SCompilerBin:      baseProf.SCompilerBin,
-		SCompileArgs:      baseProf.SCompileArgs,
+		SCompileArgs:      sCompileArgs,
 		ARBin:             baseProf.ARBin,
 		CTagsBin:          baseProf.CTagsBin,
 		LinkerBin:         linkCmd[0],
 		LinkArgs:          normLink,
+		ObjcopyBin:        objcopyBin,
+		ObjcopyArgs:       objcopyArgs,
 		BootloaderPath:    blDst,
 		BootloaderOffset:  blOff,
 		PartitionsPath:    partDst,

@@ -1,14 +1,16 @@
 ﻿# Arduino Cloud Build Engine
 
-面向 **Arduino C/C++** 生态的云端分布式固件构建引擎，全面支持 **AVR (`uno`) + 全 6 款 ESP32 系列（`esp32` / `esp32s2` / `esp32s3` / `esp32c3` / `esp32c5` / `esp32c6`）**。
+面向 **Arduino C/C++** 生态的云端分布式固件构建引擎，全面支持 **AVR（`uno` / `nano` / `mega`）+ 全 6 款 ESP32 系列（`esp32` / `esp32s2` / `esp32s3` / `esp32c3` / `esp32c5` / `esp32c6`）共 9 块开发板**。
 
 > **阶段边界说明**：本分支（`feat/phase3a`）完成 **Phase-3A** 生产候选架构、代码实现与单机/本地多机模拟验证，保持 [`phase2-baseline/`](./phase2-baseline/) 冻结零改动。最终多机云环境生产验收属于 **Phase-3B**。
 
-## 支持板型兼容矩阵（7 板全预编译）
+## 支持板型兼容矩阵（9 板全预编译）
 
-| 板型（Base FQBN） | 架构池（`ArchPool`） | Core 版本 | 交付产物 | 字节级一致校验 & 在线实测（WiFi+WebServer / Wire） |
+| 板型（Base FQBN） | 架构池（`ArchPool`） | Core 版本 | 交付产物 | 字节级一致校验 & 在线实测（WiFi+WebServer / Wire / SPI） |
 | --- | --- | --- | --- | --- |
 | `arduino:avr:uno` | `avr` | Arduino AVR `1.8.8` | `firmware.hex` | `== PHASE2_GOLDEN`（`5,565 B`），在线 Wire 编译 **`0.46 s`** |
+| `arduino:avr:nano` | `avr` | Arduino AVR `1.8.8` | `firmware.hex` | 与 `arduino-cli` 100% 字节一致（`atmega328` **`0.66 s`**、`atmega328old` 0 冷启动 **`0.71 s`**、`atmega168` 热编 **`0.58 s`**） |
+| `arduino:avr:mega` | `avr` | Arduino AVR `1.8.8` | `firmware.hex` | 与 `arduino-cli` 100% 字节一致（`atmega2560` **`0.64 s`**、`atmega1280` 热编 **`0.63 s`**） |
 | `esp32:esp32:esp32` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | `== PHASE2_GOLDEN`（`1,120,672 B`），在线 WiFi+WebServer **`9.50 s`** |
 | `esp32:esp32:esp32s2` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | 与 `arduino-cli` 100% 字节一致（`1,012,896 B`），在线 WiFi+WebServer **`8.18 s`** |
 | `esp32:esp32:esp32s3` | `esp32_xtensa` | ESP32 `4.0.0` | `firmware.merged.bin` | `== PHASE2_GOLDEN`（`1,087,536 B`），在线 WiFi+WebServer **`7.74 s`** |
@@ -113,7 +115,7 @@
   - [`internal/compiler/compat_accel.go`](./internal/compiler/compat_accel.go)、[`internal/compiler/compat_accel_test.go`](./internal/compiler/compat_accel_test.go) & [`internal/compiler/preprocess.go`](./internal/compiler/preprocess.go) — 精准识别前置 `#define`/`#undef` 与本地 `#include "..."`：学生常见写在 `#include` 顶部的 `int pin_led = 5;` 与普通引脚/常量宏（如 `#define led_pin 5`、`#define sensor_pin 4`）**继续 100% 命中 `Split-Link` + 动态 PCH**（实测 C3 `U8g2` **`4.93 s`**、ESP32 `8M/huge_app` `OLED+DS18B20` **`3.82 s`**）；真正出现在库头文件中的配置宏（如 `#define ARDUINOJSON_ENABLE_COMMENTS 1`）、下划线/系统前缀宏及前置本地头文件（`#include "mycfg.h"`）严格 fail-closed 跳过 PCH，遇编译歧义错误自动回退无 PCH 重试。
   - **任意 `BoardOptions` 第三方库安全继承**：当用户任意切换 `PSRAM=opi/qspi`、`CDCOnBoot=cdc`、`USBMode`、`CPUFreq`、`LoopCore`、`EventsCore`、`FlashMode`、`DebugLevel` 时，自动对比代码生成参数与敏感宏/符号（如 `CDCOnBoot` 查 `Serial`、`PSRAM` 查 `BOARD_HAS_PSRAM`/`ps_malloc`/`CONFIG_SPIRAM`、`CPUFreq` 查 `F_CPU`、`DebugLevel` 查 `ESP_LOG`/`log_`/`CORE_DEBUG_LEVEL`，Classic ESP32 `PSRAM=enabled` 因 `-mfix-esp32-psram-cache-issue` 强制拒绝），未受影响的第三方库 **0 ms 直接复用基础预热 `.o`/`.a`**（实测 S3 `N16R8 OPI+CDC+dio+16M` 直接继承 134 文件的 `libU8g2.a`，热编 **`9.92 s`**；C3 `CPUFreq=80` 因 `U8x8lib.cpp` 引用 `F_CPU` 精准触发安全重编；`DebugLevel=info` 直接继承 5 个库）。
   - [`internal/compiler/libcache.go`](./internal/compiler/libcache.go) & [`internal/compiler/fastpath.go`](./internal/compiler/fastpath.go) — 遵循 Arduino 1.0 规范取消 `utility/` 递归子目录扫描（排除 `RF24/utility/wiringPi` 等非 Arduino 平台源码），`RF24` 从 `104.4 s` `arduino-cli` 降至 **`0.90 s` `Split-Link`（116× 提速）**；修复 `library.properties` `includes=` 未校验文件存在导致外部头文件被错误劫持的 bug（如 `MD_MAX72XX` 声明 `includes=MD_MAX72xx.h,SPI.h`、`MD_Parola` 声明 `includes=MD_Parola.h,MD_MAX72xx.h,SPI.h`），现在不写 `#include <SPI.h>` 也能自动解析 `core:SPI`（`MD_MAX72xx` 直走 `Split-Link (core)`、AVR **`0.65 s`**；`MD_Parola` 仅 **`5.04 s`**）；每次构建日志透明输出 **`[pch=... libs=N(cache:X,inherit:Y,cold:Z) split=...]`**（降级全量链接时直接标出首个缺失符号如 `undef(...)`，彻底告别黑盒）。
-  - **基础/工业通讯库全板扩充与预热（`63 → 77` 个第三方库，含内置核心库总计 `115+`）**：在内置 `Wire`（I2C）、`SPI`、`HardwareSerial`（UART）、AVR `SoftwareSerial` 与已有 `ModbusMaster` 基础上，新增并全 7 板预热 `modbus-esp8266`（RTU/TCP，移除同名冲突的 `ModbusRTU@2.1.1`）、`ModbusRTUSlave`（含 `ModbusADU`/`ModbusRTUComm`/`ModbusSlaveLogic`）、`EspSoftwareSerial`、`mcp_can`、`autowp-mcp2515`、`ESP32-TWAI-CAN`（ESP32 原生 CAN）、`CRC`、`PacketSerial`、`SerialTransfer` 以及 `ArduinoRS485`/`ArduinoModbus`（AVR 兼容）；全 7 板累计 **`480` 份预编译库缓存（仅占 `155 MiB`）**，实测热编：`ModbusMaster`（S3 `2.23 s` / AVR `0.82 s`）、`modbus-esp8266` RTU（S3 `2.21 s` / AVR `1.68 s`）、`ModbusRTUSlave`（C3 `0.95 s` / AVR `1.04 s`）、`EspSoftwareSerial`（S3 `4.16 s` / C3 `2.80 s`）、`mcp_can` 省略 `<SPI.h>`（S3 `2.96 s` / AVR `2.46 s`）、`autowp-mcp2515`（S3 `1.32 s` / AVR `0.72 s`）、`ESP32-TWAI-CAN`（S3 `7.18 s` / C3 `4.30 s`）、`CRC16+PacketSerial+SerialTransfer`（S3 `1.20 s` / AVR `0.73 s`）。
+  - **基础/工业通讯库与 AVR Nano / Mega2560 扩充（`63 → 77` 个第三方库，`7 → 9` 块板，全 9 板 `604` 份预编译库缓存）**：新增 `arduino:avr:nano`（`atmega328` / `atmega328old` 0 冷启动 / `atmega168`）与 `arduino:avr:mega`（`atmega2560` / `atmega1280`），全 5 种变体与原生 `arduino-cli` 100% 字节一致且各预热 `62/62` 库零失败；在内置 `Wire`（I2C）、`SPI`、`HardwareSerial`（UART）、AVR `SoftwareSerial` 与已有 `ModbusMaster` 基础上，新增并全板预热 `modbus-esp8266`（RTU/TCP，移除同名冲突的 `ModbusRTU@2.1.1`）、`ModbusRTUSlave`（含 `ModbusADU`/`ModbusRTUComm`/`ModbusSlaveLogic`）、`EspSoftwareSerial`、`mcp_can`、`autowp-mcp2515`、`ESP32-TWAI-CAN`（ESP32 原生 CAN）、`CRC`、`PacketSerial`、`SerialTransfer` 以及 `ArduinoRS485`/`ArduinoModbus`（AVR 兼容）；实测热编：`ModbusMaster`（S3 `2.23 s` / AVR `0.82 s`）、`modbus-esp8266` RTU（S3 `2.21 s` / AVR `1.68 s`）、`ModbusRTUSlave`（C3 `0.95 s` / AVR `1.04 s`）、`EspSoftwareSerial`（S3 `4.16 s` / C3 `2.80 s`）、`mcp_can` 省略 `<SPI.h>`（S3 `2.96 s` / AVR `2.46 s`）、`autowp-mcp2515`（S3 `1.32 s` / AVR `0.72 s`）、`ESP32-TWAI-CAN`（S3 `7.18 s` / C3 `4.30 s`）、`CRC16+PacketSerial+SerialTransfer`（S3 `1.20 s` / AVR `0.73 s`）。
 
 ## 4C4G 实机百人同时不同代码编译 + 上传下载压测结果（`systemd` 常驻栈、0% 缓存、全链路 SHA-256 校验）
 
@@ -128,6 +130,7 @@
 | **100 人全 7 板混合课堂 + 1/3 自定义 `8M/huge_app`（A10 Split-Link + gzip）** | **100/100**（100 唯一） | **`40.83 s`**（**`2.45/s`, `147/min`**） | **`1.66 s` / `2.42 s`** | **`17.75 s` / `38.71 s` / `40.68 s`** | `82.6 MB -> 56.0 MB` / **`0.81 GB`** |
 | **100 人全 7 板 + 81 种随机多配置（含并发冷启动 `CPUFreq=80` + N16R8/CDC/PSRAM + 全随机 Flash/分区表，A11）** | **100/100**（100 唯一） | **`96.71 s`**（`1.03/s`, `62/min`） | **`1.33 s` / `11.26 s`** | **整体 P50 `54.06 s`**（AVR P50 **`4.57 s`**） | `78.1 MB -> 52.1 MB` / **`1.27 GB`** |
 | **100 人重型屏幕+WiFi+JSON+传感器混合（25× `U8g2+BME280` C3 + 25× `WiFi+WebServer+SSD1306+DHT` S3 + 25× `OLED+DS18B20` ESP32 `huge_app` + 25× `WiFi+MQTT+ArduinoJson` S3，A13.1）** | **100/100**（100 唯一） | **`105.38 s`**（**`0.95/s`, `57/min`**） | **`4.04 s` / `6.97 s`** | **`64.51 s` / `100.75 s` / `105.27 s`** | PCH 占 `614 MB` / **`1.37 GB`** |
+| **100 人全 9 板全混合（`uno×12 / nano×12 / mega×12` + 全 6 款 ESP32 `×64` + 多板参/N16R8/CDC/通讯/U8g2/多文件，0 回退、366/366 库复用，含 `27.9%` 宿主机 CPU steal）** | **100/100**（100 唯一） | **`171.10 s`**（`0.58/s`, `35/min`） | **`3.85 s` / `19.76 s`** | **`76.07 s` / `162.85 s` / `170.81 s`**（AVR 全部 **`≤79.39 s`**，80% **`≤120 s`**） | `39.4 -> 24.8 MB` / **`2.23 GB`** |
 
 - A10/A11 开启 Split-Link 后，全程 **0 失败、0 SSE 断流、0 OOM、0 `tmpfs` 残留**；因为彻底绕开了 `xtensa-ld` 单次 400 MB 的链接内存峰值，4C4G 百人满载峰值内存大幅受控（纯 Split-Link 仅 **`0.81–0.82 GB`**，即使混入 81 种随机配置及并发冷启动物化也仅 **`1.27 GB / 3.89 GB（32.6%）`**）！
 

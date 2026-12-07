@@ -337,7 +337,7 @@ func parseELFMemoryUsage(chip, elfPath string, flashMax, ramMax int64) MemoryUsa
 	}
 	defer ef.Close()
 
-	if chip == "avr" {
+	if boards.IsAVRChip(chip) {
 		for _, sec := range ef.Sections {
 			if (sec.Flags & elf.SHF_ALLOC) == 0 {
 				continue
@@ -459,6 +459,11 @@ func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOp
 			continue
 		}
 		if defVal := boards.DefaultBoardOptionValue(chip, k); defVal != "" && v == defVal {
+			continue
+		}
+		if chip == "avr_nano" && k == "cpu" && v == "atmega328old" {
+			// Arduino Nano Old Bootloader shares identical -mmcu=atmega328p, AVR_NANO define,
+			// 30720B flash & 2048B RAM with atmega328; only upload.speed (57600 vs 115200) differs.
 			continue
 		}
 		switch k {
@@ -724,7 +729,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// Check if A10 Split-Link Base+Overlay is enabled and available for this ESP32 chip (zero compileOpts).
 	var splitMeta *SplitLinkBaseMeta
 	var splitBlob []byte
-	if allowSplitLink && validated.Spec.Chip != "avr" && len(compileOpts) == 0 {
+	if allowSplitLink && !boards.IsAVRChip(validated.Spec.Chip) && len(compileOpts) == 0 {
 		tier := selectSplitLinkTier(resolved)
 		if m, b, serr := loadSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, tier); serr == nil {
 			splitMeta = m
@@ -776,7 +781,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	pchHdr := ""
 	usedDynPCH := false
-	if !skipPCH && allowDynPCH && validated.Spec.Chip != "avr" {
+	if !skipPCH && allowDynPCH && !boards.IsAVRChip(validated.Spec.Chip) {
 		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, builtColdHeavyLib); dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
@@ -900,7 +905,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 
 	// 4e. AVR objcopy -> .hex
-	if validated.Spec.Chip == "avr" && prof.ObjcopyBin != "" {
+	if boards.IsAVRChip(validated.Spec.Chip) && prof.ObjcopyBin != "" {
 		fmt.Fprintf(&script, "echo objcopy > %s\n", shellSingleQuote(phaseFileWork))
 		ocArgs := expandProfileArgs(prof.ObjcopyArgs, linkScalarRepl)
 		script.WriteString(formatShellCmd(prof.ObjcopyBin, ocArgs))
@@ -977,7 +982,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		return nil, false, fpRetryFullLink, nil
 	}
 	splitDiag := "na"
-	if validated.Spec.Chip != "avr" {
+	if !boards.IsAVRChip(validated.Spec.Chip) {
 		switch {
 		case len(compileOpts) > 0:
 			splitDiag = "skip:compile_opts"
@@ -1031,7 +1036,7 @@ func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, vali
 	script.WriteByte('\n')
 	script.WriteString(formatShellCmd(prof.LinkerBin, linkArgs))
 	script.WriteByte('\n')
-	if validated.Spec.Chip == "avr" && prof.ObjcopyBin != "" {
+	if boards.IsAVRChip(validated.Spec.Chip) && prof.ObjcopyBin != "" {
 		ocArgs := expandProfileArgs(prof.ObjcopyArgs, repl)
 		script.WriteString(formatShellCmd(prof.ObjcopyBin, ocArgs))
 		script.WriteByte('\n')
@@ -1075,7 +1080,7 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 	var fwBytes []byte
 	var fwExt string
 	flashMax := prof.FlashMaxBytes
-	if validated.Spec.Chip == "avr" {
+	if boards.IsAVRChip(validated.Spec.Chip) {
 		hexPath := filepath.Join(outDir, "sketch.ino.hex")
 		b, err := os.ReadFile(hexPath)
 		if err != nil || len(b) == 0 {

@@ -30,6 +30,10 @@ func DisplayName(baseFQBN string) string {
 	switch baseFQBN {
 	case "arduino:avr:uno":
 		return "Arduino Uno (AVR)"
+	case "arduino:avr:nano":
+		return "Arduino Nano (AVR)"
+	case "arduino:avr:mega":
+		return "Arduino Mega 2560 (AVR)"
 	case "esp32:esp32:esp32":
 		return "ESP32 Dev Module"
 	case "esp32:esp32:esp32s2":
@@ -56,6 +60,26 @@ type menuMeta struct {
 }
 
 var orderedMenuMetas = []menuMeta{
+	{
+		key: "cpu", label: "处理器 (Processor)", category: "hardware", fastPath: "dynamic_profile",
+		choices: func(chip string) []OptionChoice {
+			switch chip {
+			case "avr_nano":
+				return []OptionChoice{
+					{Value: "atmega328", Label: "ATmega328P (新 Bootloader 115200)"},
+					{Value: "atmega328old", Label: "ATmega328P (Old Bootloader 57600)"},
+					{Value: "atmega168", Label: "ATmega168 (14KB Flash)"},
+				}
+			case "avr_mega":
+				return []OptionChoice{
+					{Value: "atmega2560", Label: "ATmega2560 (Mega 2560)"},
+					{Value: "atmega1280", Label: "ATmega1280 (Mega 1280)"},
+				}
+			default:
+				return nil
+			}
+		},
+	},
 	{
 		key: "FlashSize", label: "Flash 容量 (Flash Size)", category: "flash", fastPath: "zero_cold_start",
 		choices: func(chip string) []OptionChoice {
@@ -261,7 +285,7 @@ var orderedMenuMetas = []menuMeta{
 // AVR Uno returns nil slices because it takes no FQBN board_options.
 func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 	spec, ok := Lookup(baseFQBN)
-	if !ok || spec.ArchPool == PoolAVR {
+	if !ok || spec.Chip == "avr" {
 		return nil, nil
 	}
 
@@ -289,6 +313,17 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 
 func presetsForChip(chip string) []OptionPreset {
 	switch chip {
+	case "avr_nano":
+		return []OptionPreset{
+			{ID: "nano_new", Label: "ATmega328P 新版 (115200)", Options: map[string]string{}},
+			{ID: "nano_old", Label: "ATmega328P 旧版 (57600, 0冷启动)", Options: map[string]string{"cpu": "atmega328old"}},
+			{ID: "nano_168", Label: "ATmega168 (旧款 14KB)", Options: map[string]string{"cpu": "atmega168"}},
+		}
+	case "avr_mega":
+		return []OptionPreset{
+			{ID: "mega_2560", Label: "ATmega2560 (256KB Flash)", Options: map[string]string{}},
+			{ID: "mega_1280", Label: "ATmega1280 (128KB Flash)", Options: map[string]string{"cpu": "atmega1280"}},
+		}
 	case "esp32s3":
 		return []OptionPreset{
 			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},

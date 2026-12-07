@@ -309,8 +309,9 @@ function updateFqbnPreview() {
   }
 
   const isAvr = b.arch_pool === 'avr';
-  $('toggleOptsBtn').disabled = isAvr;
-  if (isAvr) $('optionsDrawer').classList.remove('open');
+  const hasOpts = Array.isArray(b.options) && b.options.length > 0;
+  $('toggleOptsBtn').disabled = !hasOpts;
+  if (!hasOpts) $('optionsDrawer').classList.remove('open');
   $('espFlashOptsWrap').classList.toggle('hidden', isAvr);
   $('eraseAllWrap').classList.toggle('hidden', isAvr);
 }
@@ -733,6 +734,9 @@ async function runCompile(withFlash = false) {
     archPool: board.arch_pool,
     flashOffset: dlResp.headers.get('X-Flash-Offset') || board.flash_offset || '0x0',
     ext: board.firmware_ext,
+    baseFqbn: board.base_fqbn,
+    displayName: board.display_name || board.base_fqbn,
+    boardOptions: { ...state.boardOptions },
   };
 
   $('downloadBtn').disabled = false;
@@ -810,9 +814,18 @@ async function flashFirmwareToHardware(fw) {
 
   try {
     if (fw.archPool === 'avr') {
+      const cpu = (fw.boardOptions && fw.boardOptions.cpu) || '';
+      if (fw.baseFqbn === 'arduino:avr:mega' && cpu !== 'atmega1280') {
+        throw new Error('Arduino Mega 2560 使用 STK500v2 (wiring) 烧录协议，内置浏览器烧录器当前支持 Uno / Nano / Mega1280 (STK500v1)；请点击“下载固件”获取 .hex 后使用 Arduino IDE / avrdude 烧录');
+      }
+      let baudRate = 115200;
+      if (cpu === 'atmega328old' || cpu === 'atmega1280') baudRate = 57600;
+      else if (cpu === 'atmega168') baudRate = 19200;
       await flashAvrUno({
         port,
         hexBytes: fw.bytes,
+        baudRate,
+        boardName: fw.displayName || 'Arduino AVR',
         onLog: (msg) => appendBuildLog(msg, 'log-line-info'),
         onProgress: (written, total) => {
           const pct = Math.round((written / total) * 100);

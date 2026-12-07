@@ -540,7 +540,27 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 	if spec.ArchPool == boards.PoolAVR {
 		defs["__AVR__"] = true
 		defs["ARDUINO_ARCH_AVR"] = true
-		defs["__AVR_ATmega328P__"] = true
+		mcu := ""
+		for _, a := range prof.CompileArgs {
+			if strings.HasPrefix(a, "-mmcu=") {
+				mcu = strings.ToLower(strings.TrimPrefix(a, "-mmcu="))
+				break
+			}
+		}
+		switch mcu {
+		case "atmega2560":
+			defs["__AVR_ATmega2560__"] = true
+		case "atmega1280":
+			defs["__AVR_ATmega1280__"] = true
+		case "atmega168":
+			defs["__AVR_ATmega168__"] = true
+		default:
+			if spec.Chip == "avr_mega" {
+				defs["__AVR_ATmega2560__"] = true
+			} else {
+				defs["__AVR_ATmega328P__"] = true
+			}
+		}
 	} else {
 		defs["ESP32"] = true
 		defs["ARDUINO_ARCH_ESP32"] = true

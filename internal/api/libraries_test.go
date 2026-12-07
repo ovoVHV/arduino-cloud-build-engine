@@ -65,8 +65,8 @@ func TestBoardsSchemaAndLibrariesEndpoint(t *testing.T) {
 	if err := json.NewDecoder(respB.Body).Decode(&boardsPayload); err != nil {
 		t.Fatal(err)
 	}
-	if len(boardsPayload.Boards) != 7 {
-		t.Fatalf("expected 7 boards, got %d", len(boardsPayload.Boards))
+	if len(boardsPayload.Boards) != 9 {
+		t.Fatalf("expected 9 boards, got %d", len(boardsPayload.Boards))
 	}
 	for _, b := range boardsPayload.Boards {
 		if b.DisplayName == "" {

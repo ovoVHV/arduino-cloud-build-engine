@@ -297,7 +297,7 @@ func planDynamicHeavyPCH(
 	resolved *ResolvedLibraries,
 	skipPCH bool,
 ) *dynamicPCHPlan {
-	if skipPCH || prof == nil || reg == nil || resolved == nil || spec.Chip == "avr" {
+	if skipPCH || prof == nil || reg == nil || resolved == nil || boards.IsAVRChip(spec.Chip) {
 		return nil
 	}
 	if resolved.HasUnconditionalMiss || resolved.HasConditionalUnknown {

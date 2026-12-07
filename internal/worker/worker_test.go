@@ -76,12 +76,16 @@ func buildMockAVRBase(t *testing.T) string {
 	write(plat+"/platform.txt", "name=AVR\n")
 	write(plat+"/cores/arduino/Arduino.h", "#pragma once\n")
 	write(plat+"/variants/standard/pins_arduino.h", "#define LED_BUILTIN 13\n")
+	write(plat+"/variants/eightanaloginputs/pins_arduino.h", "#define LED_BUILTIN 13\n")
+	write(plat+"/variants/mega/pins_arduino.h", "#define LED_BUILTIN 13\n")
 	write(plat+"/libraries/Wire/library.properties", "name=Wire\nversion=1.0\n")
 	write(plat+"/libraries/Wire/src/Wire.h", "#pragma once\n")
 	write("data/packages/arduino/tools/avr-gcc/7.3.0/bin/avr-g++", "g++")
 	write("data/packages/arduino/tools/avr-gcc/7.3.0/bin/avr-ld", "ld")
 	write("data/packages/arduino/tools/avr-gcc/7.3.0/bin/avr-objcopy", "objcopy")
 	write("precompiled-cores/cores/arduino_avr_uno_abc/core.a", "core-a")
+	write("precompiled-cores/cores/arduino_avr_nano_abc/core.a", "core-a-nano")
+	write("precompiled-cores/cores/arduino_avr_mega_abc/core.a", "core-a-mega")
 	return base
 }
 

@@ -48,6 +48,36 @@ func TestValidateAndNormalize(t *testing.T) {
 		}
 	})
 
+	t.Run("avr uno/nano/mega options validation", func(t *testing.T) {
+		if _, err := ValidateAndNormalize("arduino:avr:uno", map[string]string{"cpu": "atmega328"}, "void setup(){} void loop(){}", nil); err == nil {
+			t.Fatal("expected uno to reject board_options")
+		}
+		for _, cpu := range []string{"atmega328", "atmega328old", "atmega168"} {
+			in, err := ValidateAndNormalize("arduino:avr:nano", map[string]string{"cpu": cpu}, "void setup(){} void loop(){}", nil)
+			if err != nil {
+				t.Fatalf("nano cpu=%s failed: %v", cpu, err)
+			}
+			if in.Spec.ArchPool != PoolAVR || in.Spec.Chip != "avr_nano" || in.FullFQBN != "arduino:avr:nano:cpu="+cpu {
+				t.Fatalf("unexpected nano normalized: %+v", in)
+			}
+		}
+		if _, err := ValidateAndNormalize("arduino:avr:nano", map[string]string{"cpu": "atmega2560"}, "void setup(){} void loop(){}", nil); err == nil {
+			t.Fatal("expected nano to reject atmega2560")
+		}
+		for _, cpu := range []string{"atmega2560", "atmega1280"} {
+			in, err := ValidateAndNormalize("arduino:avr:mega", map[string]string{"cpu": cpu}, "void setup(){} void loop(){}", nil)
+			if err != nil {
+				t.Fatalf("mega cpu=%s failed: %v", cpu, err)
+			}
+			if in.Spec.ArchPool != PoolAVR || in.Spec.Chip != "avr_mega" || in.FullFQBN != "arduino:avr:mega:cpu="+cpu {
+				t.Fatalf("unexpected mega normalized: %+v", in)
+			}
+		}
+		if _, err := ValidateAndNormalize("arduino:avr:mega", map[string]string{"cpu": "atmega328"}, "void setup(){} void loop(){}", nil); err == nil {
+			t.Fatal("expected mega to reject atmega328")
+		}
+	})
+
 	t.Run("rejects oversized source", func(t *testing.T) {
 		big := strings.Repeat("A", MaxTotalSourceSize+1)
 		if _, err := ValidateAndNormalize("esp32:esp32:esp32c3", nil, big, nil); err == nil {

@@ -322,7 +322,7 @@ func sensitiveTokensForCompileOpts(
 	spec boards.Spec,
 	compileOpts map[string]string,
 ) (exact []string, prefixes []string, ok bool) {
-	if baseProf == nil || dynProf == nil || len(compileOpts) == 0 || spec.Chip == "avr" {
+	if baseProf == nil || dynProf == nil || len(compileOpts) == 0 || boards.IsAVRChip(spec.Chip) {
 		return nil, nil, false
 	}
 	if baseProf.CompilerBin != dynProf.CompilerBin || baseProf.CCompilerBin != dynProf.CCompilerBin {

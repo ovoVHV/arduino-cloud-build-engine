@@ -121,6 +121,8 @@ DEFAULT_BOARDS = [
     ("esp32s2", "esp32:esp32:esp32s2"),
     ("esp32c5", "esp32:esp32:esp32c5"),
     ("avr", "arduino:avr:uno"),
+    ("avr_nano", "arduino:avr:nano"),
+    ("avr_mega", "arduino:avr:mega"),
 ]
 
 # Dynamic superset PCH warmup matrix (fits comfortably inside ACBE_MAX_PCH_CACHE_MB=6144).
@@ -219,11 +221,15 @@ def discover_user_libs(libs_root: str) -> list:
     return items
 
 
+def is_avr_chip(chip: str) -> bool:
+    return chip == "avr" or chip.startswith("avr_")
+
+
 def is_compatible(lib: dict, chip: str) -> bool:
     low = lib["dir"].lower()
     low_name = lib["name"].lower()
     archs = lib["archs"]
-    if chip == "avr":
+    if is_avr_chip(chip):
         if low in SKIP_ON_AVR:
             return False
         if low in ALLOW_OFFICIAL_ON_AVR:
@@ -369,7 +375,7 @@ def main():
         print("\n=== PHASE B: Pre-warming heavy Screen / WiFi / JSON / IR dynamic PCHs ===", flush=True)
         pch_jobs = []
         for chip, fqbn in selected_boards:
-            if chip == "avr":
+            if is_avr_chip(chip):
                 continue
             recipes = list(PCH_ALL_ESP32_RECIPES)
             if chip in PCH_MAIN_ESP32_CHIPS:

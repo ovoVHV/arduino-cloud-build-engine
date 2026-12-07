@@ -113,12 +113,12 @@ class BufferedReader {
   }
 }
 
-export async function flashAvrUno({ port, hexBytes, onLog = () => {}, onProgress = () => {} }) {
+export async function flashAvrUno({ port, hexBytes, baudRate = 115200, boardName = 'Arduino AVR', onLog = () => {}, onProgress = () => {} }) {
   const hexText = new TextDecoder('utf-8').decode(hexBytes);
   const { image, actualBytes, pageSize } = parseIntelHex(hexText);
   onLog(`[AVR] 解析 Intel HEX 成功：有效代码 ${actualBytes} 字节，对齐 ${image.length / pageSize} 页 (${image.length} B)`);
 
-  await port.open({ baudRate: 115200 });
+  await port.open({ baudRate });
   let writer = null;
   let br = null;
 
@@ -130,8 +130,8 @@ export async function flashAvrUno({ port, hexBytes, onLog = () => {}, onProgress
     writer = port.writable.getWriter();
     br = new BufferedReader(port);
 
-    // Pulse DTR/RTS to reset Uno into Optiboot
-    onLog('[AVR] 正在通过 DTR/RTS 复位 Arduino Uno 进入 Optiboot...');
+    // Pulse DTR/RTS to reset board into STK500v1 bootloader
+    onLog(`[AVR] 正在通过 DTR/RTS 复位 ${boardName} 进入 Bootloader (${baudRate} baud)...`);
     await port.setSignals({ dataTerminalReady: false, requestToSend: false });
     await sleep(120);
     await port.setSignals({ dataTerminalReady: true, requestToSend: true });
@@ -154,7 +154,7 @@ export async function flashAvrUno({ port, hexBytes, onLog = () => {}, onProgress
       }
     }
     if (!synced) {
-      throw new Error('无法与 Arduino Uno Optiboot 同步（请确认选择正确串口且芯片为 ATmega328P / 115200）');
+      throw new Error(`无法与 ${boardName} Bootloader 同步（请确认选择正确串口且波特率为 ${baudRate}）`);
     }
     onLog('[AVR] Optiboot 同步成功！');
 

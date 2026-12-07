@@ -32,6 +32,8 @@ SEED_C = 'int acbe_seed_c(int x){return x+1;}\n'
 # Minimal valid assembly per architecture (returns first arg unchanged / valid empty fn)
 SEED_S_BY_ARCH = {
     "avr": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
+    "avr_nano": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
+    "avr_mega": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
     "esp32": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32s2": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32s3": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
@@ -40,10 +42,17 @@ SEED_S_BY_ARCH = {
     "esp32c6": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
 }
 
+def is_avr_chip(c: str) -> bool:
+    return c == "avr" or c.startswith("avr_")
+
 BOARD_TARGETS = {
     "avr": [
         ("avr", "arduino:avr:uno", "avr",
          "data/packages/arduino/hardware/avr", 0, 32256, 2048),
+        ("avr_nano", "arduino:avr:nano", "avr",
+         "data/packages/arduino/hardware/avr", 0, 30720, 2048),
+        ("avr_mega", "arduino:avr:mega", "avr",
+         "data/packages/arduino/hardware/avr", 0, 253952, 8192),
     ],
     "esp32_xtensa": [
         ("esp32", "esp32:esp32:esp32", "esp32",
@@ -306,7 +315,7 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     plat_ver_dir = resolve_single_ver_dir(os.path.join(base, plat_subdir))
     plat_libs_root = os.path.join(plat_ver_dir, "libraries")
     sdk_dir = ""
-    if chip != "avr":
+    if not is_avr_chip(chip):
         sdk_dir = resolve_single_ver_dir(os.path.join(base, f"data/packages/esp32/tools/{chip}-libs"))
         # Ensure Phase-2 ld_flags_nocref exists for newly enabled chips (NEVER touch existing files).
         ld_flags_src = os.path.join(sdk_dir, "flags", "ld_flags")
@@ -466,7 +475,7 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         "defines": defs,
     }
 
-    if chip == "avr":
+    if is_avr_chip(chip):
         assert objcopy_cmd, "missing avr-objcopy command"
         norm_oc = []
         for a in objcopy_cmd[1:]:
@@ -823,7 +832,7 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     # --- A10: Offline Split-Link Base+Overlay Runtimes (core + wifi tiers) for all 6 ESP32 chips ---
     # Builds private sections.ld with +192 KiB IROM / +128 KiB DROM virtual reservations (0 bytes
     # wasted in flash, 0 SDK mutations, strictly 1 IROM + 1 DROM for stock ESP-IDF bootloader).
-    if chip != "avr":
+    if not is_avr_chip(chip):
         ESP_FLASH_RANGES = {
             "esp32":   ((0x400D0000, 0x40400000), (0x3F400000, 0x3F800000)),
             "esp32s2": ((0x40080000, 0x40800000), (0x3F000000, 0x3F3F0000)),

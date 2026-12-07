@@ -7,9 +7,9 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 	for _, fqbn := range SupportedFQBNs() {
 		menus, presets := OptionsSchema(fqbn)
 		spec, _ := Lookup(fqbn)
-		if spec.ArchPool == PoolAVR {
+		if spec.Chip == "avr" {
 			if len(menus) != 0 || len(presets) != 0 {
-				t.Fatalf("expected no options schema for AVR %s", fqbn)
+				t.Fatalf("expected no options schema for AVR Uno %s", fqbn)
 			}
 			continue
 		}
