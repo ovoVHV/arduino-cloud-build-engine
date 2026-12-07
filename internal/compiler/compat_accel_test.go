@@ -230,3 +230,63 @@ func TestArduino10UtilityNonRecursive(t *testing.T) {
 		t.Fatalf("expected nested utility/wiringPi/spi.cpp to be excluded per Arduino 1.0 spec, got %v", lib.SourceFiles)
 	}
 }
+
+func TestLibraryPropertiesIncludesDoesNotHijackExternalHeader(t *testing.T) {
+	base := t.TempDir()
+	spec, _ := boards.Lookup("esp32:esp32:esp32s3")
+	wf := func(rel, body string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coreRoot := filepath.Join(spec.PlatSubdir, "4.0.0", "libraries")
+	wf(filepath.Join(coreRoot, "SPI", "src", "SPI.h"), "#pragma once\n")
+
+	// Exact MD_MAX72XX pattern: library.properties declares `includes=MD_MAX72xx.h,SPI.h`
+	// even though SPI.h belongs to core:SPI (not MD_MAX72XX/src/).
+	wf("user/libraries/MD_MAX72XX/library.properties", "name=MD_MAX72XX\narchitectures=*\nincludes=MD_MAX72xx.h,SPI.h\n")
+	wf("user/libraries/MD_MAX72XX/src/MD_MAX72xx.h", "#pragma once\n#include <SPI.h>\n")
+	wf("user/libraries/MD_MAX72XX/src/MD_MAX72xx.cpp", "#include \"MD_MAX72xx.h\"\n")
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := reg.ByKey["user:MD_MAX72XX"]
+	if md == nil {
+		t.Fatal("missing MD_MAX72XX")
+	}
+	if md.Headers["SPI.h"] {
+		t.Fatalf("MD_MAX72XX must NOT claim ownership of non-existent external header SPI.h")
+	}
+	if best := reg.pickBestLibrary("SPI.h"); best == nil || best.Key != "core:SPI" {
+		t.Fatalf("expected SPI.h to resolve to core:SPI, got %v", best)
+	}
+
+	prof := &FastPathProfile{Chip: "esp32s3", CompilerBin: "/usr/bin/g++", CompileArgs: []string{"-Os"}}
+	files := map[string]string{"sketch.ino": "#include <MD_MAX72xx.h>\nvoid setup(){}\n"}
+	res, err := ResolveSketchLibraries(files, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasSPI := false
+	for _, l := range res.Libs {
+		if l.Key == "core:SPI" {
+			hasSPI = true
+		}
+	}
+	if !hasSPI {
+		t.Fatalf("expected ResolveSketchLibraries to include core:SPI when sketch only includes <MD_MAX72xx.h>")
+	}
+	ownInc, _, err := ResolveLibraryOwnDeps(md, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(ownInc, " "), "SPI") {
+		t.Fatalf("expected ResolveLibraryOwnDeps(MD_MAX72XX) to include SPI, got %v", ownInc)
+	}
+}

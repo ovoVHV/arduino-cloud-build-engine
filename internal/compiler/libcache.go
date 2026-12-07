@@ -840,11 +840,17 @@ func inspectSingleLibrary(libDir, dirName, scope, targetArch, chip string) (*Lib
 		return nil
 	})
 
-	// Also honor explicit includes= from library.properties
+	// Only register includes= entries from library.properties that ACTUALLY exist inside incDir!
+	// Libraries like MD_MAX72XX declare `includes=MD_MAX72xx.h,SPI.h` (for Arduino IDE's menu);
+	// registering non-existent external headers like SPI.h into info.Headers falsely marks them
+	// as self-owned and hijacks reg.ByHeader["SPI.h"] away from core:SPI!
 	if incProp := strings.TrimSpace(props["includes"]); incProp != "" {
 		for _, h := range strings.Split(incProp, ",") {
-			h = strings.TrimSpace(h)
-			if h != "" {
+			h = filepath.ToSlash(strings.TrimSpace(h))
+			if h == "" || strings.Contains(h, "..") {
+				continue
+			}
+			if st, err := os.Stat(filepath.Join(incDir, filepath.FromSlash(h))); err == nil && !st.IsDir() {
 				info.Headers[h] = true
 			}
 		}

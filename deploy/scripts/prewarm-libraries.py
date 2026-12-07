@@ -25,12 +25,9 @@ SKIP_ON_ESP32 = {
     "esp32encoder",  # Older PCNT API incompatible with ESP-IDF v6.1
 }
 
-# Libraries with non-Arduino subdirs (e.g. RF24 utility/wiringPi) or special macro deps
-# that fall back to slow arduino-cli builds; skipped during batch prewarm unless --include-slow.
+# Libraries requiring user-defined compile-time macros before sketch compile;
+# skipped during batch prewarm unless --include-slow.
 SKIP_SLOW_DEFAULT = {
-    "rf24",
-    "md_max72xx",
-    "md_parola",
     "blynk",  # requires user-defined BLYNK_TEMPLATE_ID before sketch compile
 }
 
