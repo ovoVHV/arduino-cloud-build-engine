@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,5 +226,62 @@ func TestFirmwareGzipDownload(t *testing.T) {
 	}
 	if !bytes.Equal(rawW.Body.Bytes(), payload) {
 		t.Fatalf("raw payload mismatch")
+	}
+}
+
+func TestSSEEmitsLiveQueueProgressAndETA(t *testing.T) {
+	stats := map[boards.ArchPool]jobs.PoolQueueStats{
+		boards.PoolAVR:         {Queued: 12, Running: 1},
+		boards.PoolESP32RISCV:  {Queued: 10, Running: 2},
+		boards.PoolESP32Xtensa: {Queued: 8, Running: 1},
+	}
+	etaAVR := estimateQueueWaitSec(boards.PoolAVR, 4, stats)
+	etaRV := estimateQueueWaitSec(boards.PoolESP32RISCV, 4, stats)
+	etaXT := estimateQueueWaitSec(boards.PoolESP32Xtensa, 4, stats)
+	if !(etaAVR >= 1 && etaAVR < etaRV && etaRV < etaXT) {
+		t.Fatalf("expected priority-ordered ETAs avr(%d) < riscv(%d) < xtensa(%d)", etaAVR, etaRV, etaXT)
+	}
+
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(16)
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		Repo:            repo,
+		Broker:          broker,
+		Storage:         store,
+		SSEPollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit := func(code string) string {
+		b, _ := json.Marshal(map[string]any{"fqbn": "esp32:esp32:esp32s3", "code": code})
+		req := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("submit status=%d body=%s", w.Code, w.Body.String())
+		}
+		var out struct {
+			JobID string `json:"job_id"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return out.JobID
+	}
+	_ = submit("void setup(){Serial.begin(115200);} void loop(){delay(1);}")
+	j2 := submit("void setup(){Serial.begin(115200);} void loop(){delay(2);}")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/jobs/"+j2+"/events?queue_progress=1", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	body := w.Body.String()
+	if !strings.Contains(body, "event: queue\n") || !strings.Contains(body, `"position":2`) || !strings.Contains(body, `"ahead":1`) {
+		t.Fatalf("expected SSE queue progress snapshot for job 2, got:\n%s", body)
 	}
 }

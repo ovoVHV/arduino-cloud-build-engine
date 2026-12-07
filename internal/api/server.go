@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -47,6 +49,87 @@ type Server struct {
 	cfg  Config
 	mux  *http.ServeMux
 	libs *libraryCatalog
+
+	qStatsMu sync.Mutex
+	qStatsAt time.Time
+	qStats   map[boards.ArchPool]jobs.PoolQueueStats
+}
+
+func (s *Server) cachedQueueStats(ctx context.Context) map[boards.ArchPool]jobs.PoolQueueStats {
+	obs, ok := s.cfg.Repo.(jobs.QueueObserver)
+	if !ok {
+		return nil
+	}
+	s.qStatsMu.Lock()
+	if s.qStats != nil && time.Since(s.qStatsAt) < time.Second {
+		cp := make(map[boards.ArchPool]jobs.PoolQueueStats, len(s.qStats))
+		for k, v := range s.qStats {
+			cp[k] = v
+		}
+		s.qStatsMu.Unlock()
+		return cp
+	}
+	s.qStatsMu.Unlock()
+
+	fresh, err := obs.QueueStats(ctx)
+	if err != nil {
+		return nil
+	}
+	s.qStatsMu.Lock()
+	s.qStats = fresh
+	s.qStatsAt = time.Now()
+	cp := make(map[boards.ArchPool]jobs.PoolQueueStats, len(fresh))
+	for k, v := range fresh {
+		cp[k] = v
+	}
+	s.qStatsMu.Unlock()
+	return cp
+}
+
+type sseQueueSnapshot struct {
+	Position     int    `json:"position"`
+	Ahead        int    `json:"ahead"`
+	Pool         string `json:"pool"`
+	PoolQueued   int    `json:"pool_queued"`
+	PoolRunning  int    `json:"pool_running"`
+	AVRQueued    int    `json:"avr_queued"`
+	RISCVQueued  int    `json:"riscv_queued"`
+	XtensaQueued int    `json:"xtensa_queued"`
+	TotalQueued  int    `json:"total_queued"`
+	TotalRunning int    `json:"total_running"`
+	ETASec       int    `json:"eta_sec"`
+}
+
+func estimateQueueWaitSec(pool boards.ArchPool, ahead int, stats map[boards.ArchPool]jobs.PoolQueueStats) int {
+	if ahead < 0 {
+		ahead = 0
+	}
+	avrQ := stats[boards.PoolAVR].Queued
+	rvQ := stats[boards.PoolESP32RISCV].Queued
+	totalRun := stats[boards.PoolAVR].Running + stats[boards.PoolESP32RISCV].Running + stats[boards.PoolESP32Xtensa].Running
+	slots := float64(totalRun)
+	if slots < 4 {
+		slots = 4
+	}
+	const (
+		wAVR    = 1.6
+		wRISCV  = 5.5
+		wXtensa = 6.5
+	)
+	var work float64
+	switch pool {
+	case boards.PoolAVR:
+		work = float64(ahead)*wAVR + 1.5
+	case boards.PoolESP32RISCV:
+		work = float64(avrQ)*wAVR + float64(ahead)*wRISCV + 3.0
+	default:
+		work = float64(avrQ)*wAVR + float64(rvQ)*wRISCV + float64(ahead)*wXtensa + 4.0
+	}
+	sec := int(work/slots + 0.5)
+	if sec < 1 {
+		sec = 1
+	}
+	return sec
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -447,6 +530,57 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 	keepaliveTicker := time.NewTicker(s.cfg.SSEKeepalive)
 	defer keepaliveTicker.Stop()
 
+	includeQueueProgress := r.URL.Query().Get("queue_progress") == "1"
+	var lastQueuePayload string
+	var lastQueueEmit time.Time
+
+	emitQueueProgress := func(j *jobs.Job) {
+		if !includeQueueProgress || j == nil || j.Status != jobs.StatusQueued {
+			return
+		}
+		if !lastQueueEmit.IsZero() && time.Since(lastQueueEmit) < time.Second {
+			return
+		}
+		obs, ok := s.cfg.Repo.(jobs.QueueObserver)
+		if !ok {
+			return
+		}
+		pos, err := obs.QueuePosition(r.Context(), j.JobID)
+		if err != nil || pos <= 0 {
+			return
+		}
+		stats := s.cachedQueueStats(r.Context())
+		ahead := pos - 1
+		ps := stats[j.ArchPool]
+		totQ := stats[boards.PoolAVR].Queued + stats[boards.PoolESP32RISCV].Queued + stats[boards.PoolESP32Xtensa].Queued
+		totR := stats[boards.PoolAVR].Running + stats[boards.PoolESP32RISCV].Running + stats[boards.PoolESP32Xtensa].Running
+		snap := sseQueueSnapshot{
+			Position:     pos,
+			Ahead:        ahead,
+			Pool:         string(j.ArchPool),
+			PoolQueued:   ps.Queued,
+			PoolRunning:  ps.Running,
+			AVRQueued:    stats[boards.PoolAVR].Queued,
+			RISCVQueued:  stats[boards.PoolESP32RISCV].Queued,
+			XtensaQueued: stats[boards.PoolESP32Xtensa].Queued,
+			TotalQueued:  totQ,
+			TotalRunning: totR,
+			ETASec:       estimateQueueWaitSec(j.ArchPool, ahead, stats),
+		}
+		b, merr := json.Marshal(snap)
+		if merr != nil {
+			return
+		}
+		lastQueueEmit = time.Now()
+		sPayload := string(b)
+		if sPayload == lastQueuePayload {
+			return
+		}
+		lastQueuePayload = sPayload
+		_, _ = fmt.Fprintf(w, "event: queue\ndata: %s\n\n", sPayload)
+		flusher.Flush()
+	}
+
 	flushEvents := func() (done bool, status jobs.Status, err error) {
 		evs, err := s.cfg.Repo.ListEvents(r.Context(), jobID, lastSeq)
 		if err != nil {
@@ -468,6 +602,9 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 		j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
 		if err != nil {
 			return true, "", err
+		}
+		if j.Status == jobs.StatusQueued {
+			emitQueueProgress(j)
 		}
 		if j.Status.IsTerminal() {
 			// Drain any final event appended concurrently right before terminal transition

@@ -495,6 +495,134 @@ function renderLibraries(filter = '') {
   }
 }
 
+function formatEtaText(sec) {
+  const s = Math.max(1, Math.round(sec));
+  if (s < 60) return `预计约 ${s} 秒`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return r > 0 ? `预计约 ${m} 分 ${r} 秒` : `预计约 ${m} 分钟`;
+}
+
+function estimatePoolEta(pool, queued, statsByPool) {
+  if (queued <= 0) return '无需排队';
+  const avrQ = statsByPool.avr?.queued || 0;
+  const rvQ = statsByPool.esp32_riscv?.queued || 0;
+  const totRun =
+    (statsByPool.avr?.running || 0) +
+    (statsByPool.esp32_riscv?.running || 0) +
+    (statsByPool.esp32_xtensa?.running || 0);
+  const slots = Math.max(4, totRun);
+  let work = 0;
+  if (pool === 'avr') work = queued * 1.6;
+  else if (pool === 'esp32_riscv') work = avrQ * 1.6 + queued * 5.5;
+  else work = avrQ * 1.6 + rvQ * 5.5 + queued * 6.5;
+  return formatEtaText(work / slots);
+}
+
+function renderQueuePopover(statsByPool, maxDepth = 500) {
+  const rows = $('qpRows');
+  const cap = $('qpCapText');
+  if (!rows || !cap) return;
+  const totalQueued =
+    (statsByPool.avr?.queued || 0) +
+    (statsByPool.esp32_riscv?.queued || 0) +
+    (statsByPool.esp32_xtensa?.queued || 0);
+  const totalRunning =
+    (statsByPool.avr?.running || 0) +
+    (statsByPool.esp32_riscv?.running || 0) +
+    (statsByPool.esp32_xtensa?.running || 0);
+  cap.textContent = `总排队 ${totalQueued} / ${maxDepth} · 编译中 ${totalRunning}`;
+
+  const defs = [
+    { key: 'avr', label: 'AVR (Uno / Nano / Mega)', prio: '高优先', cls: 'is-avr' },
+    { key: 'esp32_riscv', label: 'ESP32 RISC-V (C3 / C5 / C6)', prio: '中优先', cls: 'is-rv' },
+    { key: 'esp32_xtensa', label: 'ESP32 Xtensa (ESP32 / S2 / S3)', prio: '标准', cls: 'is-xt' },
+  ];
+  const scaleMax = Math.max(10, totalQueued, ...defs.map((d) => (statsByPool[d.key]?.queued || 0) + (statsByPool[d.key]?.running || 0)));
+  rows.innerHTML = '';
+  for (const d of defs) {
+    const q = statsByPool[d.key]?.queued || 0;
+    const r = statsByPool[d.key]?.running || 0;
+    const pct = q + r === 0 ? 0 : Math.max(4, Math.min(100, Math.round(((q + r) / scaleMax) * 100)));
+
+    const row = document.createElement('div');
+    row.className = 'qp-row';
+    const top = document.createElement('div');
+    top.className = 'qp-row-top';
+    const left = document.createElement('span');
+    left.className = 'qp-pool-name';
+    left.textContent = d.label + ' ';
+    const pr = document.createElement('span');
+    pr.className = 'qp-prio';
+    pr.textContent = d.prio;
+    left.appendChild(pr);
+    const right = document.createElement('span');
+    right.className = 'qp-nums';
+    right.textContent = `排 ${q} · 编 ${r} · ${estimatePoolEta(d.key, q, statsByPool)}`;
+    top.appendChild(left);
+    top.appendChild(right);
+
+    const bar = document.createElement('div');
+    bar.className = 'qp-bar';
+    const fill = document.createElement('div');
+    fill.className = `qp-bar-fill ${d.cls}`;
+    fill.style.width = `${pct}%`;
+    bar.appendChild(fill);
+
+    row.appendChild(top);
+    row.appendChild(bar);
+    rows.appendChild(row);
+  }
+}
+
+let activeJobTracker = null;
+
+function stopActiveJobTimer() {
+  if (activeJobTracker?.timer) {
+    clearInterval(activeJobTracker.timer);
+    activeJobTracker.timer = null;
+  }
+}
+
+function updateQueueCard({ mode = 'queue', title = '', sub = '', eta = '', pct = 0, meta = '', showCancel = false, elapsedText = null }) {
+  const card = $('queueCard');
+  if (!card) return;
+  card.classList.remove('hidden', 'mode-compile', 'mode-done', 'mode-err');
+  if (mode === 'compile') card.classList.add('mode-compile');
+  else if (mode === 'done') card.classList.add('mode-done');
+  else if (mode === 'err') card.classList.add('mode-err');
+  $('qcTitle').textContent = title;
+  $('qcSub').textContent = sub;
+  $('qcEta').textContent = eta;
+  $('qcFill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  $('qcMeta').textContent = meta;
+  $('cancelJobBtn').classList.toggle('hidden', !showCancel);
+  if (elapsedText !== null) $('qcElapsed').textContent = elapsedText;
+}
+
+async function cancelActiveJob() {
+  const jid = activeJobTracker?.jobId;
+  if (!jid) return;
+  const btn = $('cancelJobBtn');
+  btn.disabled = true;
+  btn.textContent = '取消中...';
+  try {
+    const resp = await fetch(`/v1/jobs/${jid}/cancel`, { method: 'POST' });
+    if (resp.ok) {
+      appendBuildLog(`[取消] 已取消任务 ${jid}`, 'log-line-warn');
+      showToast('已取消当前排队任务');
+    } else {
+      const d = await resp.json().catch(() => ({}));
+      showToast(d.error || '任务已开始或结束，无法取消');
+    }
+  } catch (err) {
+    showToast(`取消失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '取消排队';
+  }
+}
+
 async function refreshBoards(initial = false) {
   try {
     const resp = await fetch('/v1/boards');
@@ -503,18 +631,19 @@ async function refreshBoards(initial = false) {
     state.boards = data.boards || [];
     let totalQueued = 0;
     let totalRunning = 0;
-    const seenPools = new Set();
+    const statsByPool = {};
     for (const b of state.boards) {
-      if (!seenPools.has(b.arch_pool)) {
-        seenPools.add(b.arch_pool);
+      if (!statsByPool[b.arch_pool]) {
+        statsByPool[b.arch_pool] = { queued: b.queue?.queued || 0, running: b.queue?.running || 0 };
         totalQueued += b.queue?.queued || 0;
         totalRunning += b.queue?.running || 0;
       }
     }
     const qPill = $('queuePill');
     $('queueText').textContent = `集群在线 · 排队 ${totalQueued} / 编译中 ${totalRunning}`;
-    qPill.className = totalQueued > 20 ? 'pill pill-amber' : 'pill pill-green';
+    qPill.className = (totalQueued > 20 ? 'pill pill-amber' : 'pill pill-green') + ' queue-pill-btn';
     $('serverDot').style.background = 'var(--green)';
+    renderQueuePopover(statsByPool, data.max_queue_depth || 500);
 
     if (initial) {
       const sel = $('boardSelect');
@@ -535,7 +664,7 @@ async function refreshBoards(initial = false) {
     }
   } catch (_) {
     $('queueText').textContent = '集群离线';
-    $('queuePill').className = 'pill pill-red';
+    $('queuePill').className = 'pill pill-red queue-pill-btn';
     $('serverDot').style.background = 'var(--red)';
   }
 }
@@ -635,67 +764,185 @@ async function runCompile(withFlash = false) {
   }
 
   const jobId = submitData.job_id;
+  stopActiveJobTimer();
+  const initPos = Math.max(1, submitData.queue_position || 1);
+  const tracker = {
+    jobId,
+    phase: submitData.queue_position > 1 ? 'queued' : 'gate',
+    initialPos: initPos,
+    currentPos: initPos,
+    submitAt: t0,
+    compileStartAt: null,
+    lastSnap: null,
+    timer: null,
+  };
+  activeJobTracker = tracker;
+
+  const renderLivePhase = () => {
+    const now = performance.now();
+    const totalS = ((now - tracker.submitAt) / 1000).toFixed(1);
+    if (tracker.phase === 'queued') {
+      const pos = tracker.currentPos;
+      const ahead = Math.max(0, pos - 1);
+      const passed = Math.max(0, tracker.initialPos - pos);
+      const ratio = tracker.initialPos > 1 ? passed / tracker.initialPos : 0.15;
+      const cardPct = Math.max(8, Math.min(92, Math.round(ratio * 100)));
+      const stripPct = Math.max(8, Math.min(58, Math.round(8 + ratio * 50)));
+      const s = tracker.lastSnap;
+      const etaTxt = s?.eta_sec ? formatEtaText(s.eta_sec) : '估算中...';
+      const metaTxt = s
+        ? `进度：已前进 ${passed}/${tracker.initialPos} 位  ·  全站排队 ${s.total_queued}（AVR ${s.avr_queued} / RISC-V ${s.riscv_queued} / Xtensa ${s.xtensa_queued}） ·  编译中 ${s.total_running}`
+        : `当前池：${board.arch_pool}  ·  正在同步实时排队进度...`;
+      setProgress(stripPct, false);
+      setStage(`排队第 ${pos} 位`, 'pill-amber');
+      updateQueueCard({
+        mode: 'queue',
+        title: ahead > 0 ? `排队第 ${pos} 位（前方还有 ${ahead} 人）` : '排队第 1 位（下一位轮到你）',
+        sub: board.display_name,
+        eta: etaTxt,
+        pct: cardPct,
+        meta: metaTxt,
+        showCancel: true,
+        elapsedText: `已等 ${totalS}s`,
+      });
+    } else if (tracker.phase === 'gate') {
+      setProgress(62, true);
+      updateQueueCard({
+        mode: 'queue',
+        title: '即将开始 · 等待空闲编译核',
+        sub: board.display_name,
+        eta: '马上轮到',
+        pct: 94,
+        meta: '已出队完成缓存校验，正在按优先级申请 CPU 编译槽位（等待超 15 秒自动防饥饿提权）',
+        showCancel: true,
+        elapsedText: `已等 ${totalS}s`,
+      });
+    } else if (tracker.phase === 'compiling') {
+      const compS = tracker.compileStartAt ? ((now - tracker.compileStartAt) / 1000).toFixed(1) : '0.0';
+      const fakePct = Math.min(92, Math.round(22 + 70 * (1 - Math.exp(-parseFloat(compS) / 6))));
+      setProgress(Math.min(82, Math.round(64 + (fakePct - 22) * 0.25)), false);
+      updateQueueCard({
+        mode: 'compile',
+        title: '隔离沙箱编译中...',
+        sub: board.display_name,
+        eta: `编译 ${compS}s`,
+        pct: fakePct,
+        meta: `任务 ${jobId} 正在编译链接固件（总耗时 ${totalS}s）`,
+        showCancel: true,
+        elapsedText: `总 ${totalS}s`,
+      });
+    }
+  };
+
   if (submitData.queue_position > 1) {
     setPipeline('queue', 'active');
-    setStage(`排队第 ${submitData.queue_position} 位`, 'pill-amber');
-    appendBuildLog(`[排队] 任务 ${jobId} 已入队（当前第 ${submitData.queue_position} 位）`, 'log-line-warn');
+    appendBuildLog(`[排队] 任务 ${jobId} 已入队（当前第 ${submitData.queue_position} 位，前方 ${submitData.queue_position - 1} 人）`, 'log-line-warn');
   } else {
+    setPipeline('queue', 'active');
+    setStage('准备编译...', 'pill-blue');
+    appendBuildLog(`[提交] 任务 ${jobId} 已入队，正在分配隔离编译槽位...`, 'log-line-info');
+  }
+  renderLivePhase();
+  tracker.timer = setInterval(renderLivePhase, 250);
+
+  const enterCompiling = () => {
+    if (tracker.phase === 'compiling') return;
+    tracker.phase = 'compiling';
+    tracker.compileStartAt = performance.now();
     setPipeline('compile', 'active');
     setStage('云端编译中...', 'pill-blue');
-    appendBuildLog(`[编译] 任务 ${jobId} 已进入隔离沙箱构建...`, 'log-line-info');
-  }
+    renderLivePhase();
+  };
 
-  await new Promise((resolve, reject) => {
-    const es = new EventSource(`/v1/jobs/${jobId}/events`);
-    let finished = false;
-    const finish = (fn, arg) => {
-      if (finished) return;
-      finished = true;
-      es.close();
-      fn(arg);
-    };
-
-    es.addEventListener('log', (e) => {
-      try {
-        const obj = JSON.parse(e.data);
-        if (obj.line) {
-          const diag = parseGccDiagnostic(obj.line);
-          const isErr = diag?.severity === 'error' || /error:|fatal error:/i.test(obj.line);
-          const isWarn = diag?.severity === 'warning' || /warning:/i.test(obj.line);
-          appendBuildLog(obj.line, isErr ? 'log-line-err' : isWarn ? 'log-line-warn' : '', diag);
-        }
-      } catch (_) {}
-    });
-
-    es.addEventListener('running', () => {
-      setPipeline('compile', 'active');
-      setStage('云端编译中...', 'pill-blue');
-    });
-
-    es.addEventListener('succeeded', () => finish(resolve, 'succeeded'));
-    es.addEventListener('failed', () => finish(resolve, 'failed'));
-    es.addEventListener('cancelled', () => finish(resolve, 'cancelled'));
-
-    es.onerror = () => {
-      setTimeout(async () => {
+  try {
+    await new Promise((resolve, reject) => {
+      const es = new EventSource(`/v1/jobs/${jobId}/events?queue_progress=1`);
+      let finished = false;
+      const finish = (fn, arg) => {
         if (finished) return;
+        finished = true;
+        es.close();
+        fn(arg);
+      };
+
+      es.addEventListener('queue', (e) => {
         try {
-          const r = await fetch(`/v1/jobs/${jobId}`);
-          const j = await r.json();
-          if (['succeeded', 'failed', 'cancelled'].includes(j.status)) {
-            finish(resolve, j.status);
+          const snap = JSON.parse(e.data);
+          if (tracker.phase === 'compiling') return;
+          tracker.phase = 'queued';
+          tracker.lastSnap = snap;
+          if (snap.position > tracker.initialPos) tracker.initialPos = snap.position;
+          tracker.currentPos = Math.max(1, snap.position || 1);
+          setPipeline('queue', 'active');
+          renderLivePhase();
+          $('queueText').textContent = `集群在线 · 排队 ${snap.total_queued} / 编译中 ${snap.total_running}`;
+        } catch (_) {}
+      });
+
+      es.addEventListener('log', (e) => {
+        try {
+          enterCompiling();
+          const obj = JSON.parse(e.data);
+          if (obj.line) {
+            const diag = parseGccDiagnostic(obj.line);
+            const isErr = diag?.severity === 'error' || /error:|fatal error:/i.test(obj.line);
+            const isWarn = diag?.severity === 'warning' || /warning:/i.test(obj.line);
+            appendBuildLog(obj.line, isErr ? 'log-line-err' : isWarn ? 'log-line-warn' : '', diag);
           }
-        } catch (err) {
-          finish(reject, err);
+        } catch (_) {}
+      });
+
+      es.addEventListener('running', () => {
+        if (tracker.phase === 'queued') {
+          tracker.phase = 'gate';
+          setPipeline('queue', 'active');
+          setStage('等待空闲核...', 'pill-amber');
+          renderLivePhase();
         }
-      }, 300);
-    };
-  });
+      });
+
+      es.addEventListener('compiling', () => {
+        enterCompiling();
+      });
+
+      es.addEventListener('succeeded', () => finish(resolve, 'succeeded'));
+      es.addEventListener('failed', () => finish(resolve, 'failed'));
+      es.addEventListener('cancelled', () => finish(resolve, 'cancelled'));
+
+      es.onerror = () => {
+        setTimeout(async () => {
+          if (finished) return;
+          try {
+            const r = await fetch(`/v1/jobs/${jobId}`);
+            const j = await r.json();
+            if (['succeeded', 'failed', 'cancelled'].includes(j.status)) {
+              finish(resolve, j.status);
+            }
+          } catch (err) {
+            finish(reject, err);
+          }
+        }, 300);
+      };
+    });
+  } finally {
+    stopActiveJobTimer();
+  }
 
   const jobResp = await fetch(`/v1/jobs/${jobId}`);
   const job = await jobResp.json();
   if (job.status !== 'succeeded') {
-    setPipeline('compile', 'error');
+    const endS = ((performance.now() - t0) / 1000).toFixed(1);
+    setPipeline(job.status === 'cancelled' ? 'queue' : 'compile', 'error');
+    updateQueueCard({
+      mode: 'err',
+      title: job.status === 'cancelled' ? '已取消排队' : '编译失败',
+      sub: board.display_name,
+      eta: job.status === 'cancelled' ? '已中止' : '请查看报错',
+      pct: 100,
+      meta: job.error_message || `任务状态：${job.status}`,
+      showCancel: false,
+      elapsedText: `${endS}s`,
+    });
     if (job.log_tail) {
       for (const line of job.log_tail.split('\n')) {
         if (!line.trim()) continue;
@@ -708,7 +955,17 @@ async function runCompile(withFlash = false) {
 
   setPipeline('verify', 'active');
   setStage('SHA-256 验签下载...', 'pill-blue');
-  setProgress(82, false);
+  setProgress(90, false);
+  updateQueueCard({
+    mode: 'compile',
+    title: '编译完成 · 正在验签并下载固件...',
+    sub: board.display_name,
+    eta: '90%',
+    pct: 95,
+    meta: `正在校验 SHA-256 完整性...`,
+    showCancel: false,
+    elapsedText: `${((performance.now() - t0) / 1000).toFixed(1)}s`,
+  });
   const dlResp = await fetch(`/v1/jobs/${jobId}/firmware`);
   if (!dlResp.ok) {
     setPipeline('verify', 'error');
@@ -785,6 +1042,18 @@ async function runCompile(withFlash = false) {
     `[完成] ${state.lastFirmware.name} (${fwBytes.length} B) 端到端 SHA-256 校验通过！编译 ${compileSec}s / 总计 ${totalSec}s`,
     'log-line-ok',
   );
+  const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(1);
+  updateQueueCard({
+    mode: 'done',
+    title: job.cache_hit ? '缓存秒出 · 固件已就绪' : '固件已就绪（SHA-256 校验通过）',
+    sub: `${state.lastFirmware.name} (${formatBytes(fwBytes.length)})`,
+    eta: job.cache_hit ? '命中缓存' : `纯编译 ${compileSec}s`,
+    pct: 100,
+    meta: `排队/传输 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  端到端总计 ${totalSec}s`,
+    showCancel: false,
+    elapsedText: `${totalSec}s`,
+  });
+  activeJobTracker = null;
   refreshBoards(false);
   return state.lastFirmware;
 }
@@ -1174,6 +1443,21 @@ function wireEvents() {
   };
 
   $('libSearch').oninput = (e) => renderLibraries(e.target.value);
+  $('cancelJobBtn').onclick = cancelActiveJob;
+  $('queuePill').onclick = (e) => {
+    e.stopPropagation();
+    const pop = $('queuePopover');
+    const opening = pop.classList.contains('hidden');
+    pop.classList.toggle('hidden');
+    if (opening) refreshBoards(false);
+  };
+  document.addEventListener('click', (e) => {
+    const wrap = $('queuePillWrap');
+    const pop = $('queuePopover');
+    if (wrap && pop && !pop.classList.contains('hidden') && !wrap.contains(e.target)) {
+      pop.classList.add('hidden');
+    }
+  });
   $('compileBtn').onclick = () => handleAction(false);
   $('flashBtn').onclick = () => handleAction(true);
   $('downloadBtn').onclick = downloadLastFirmware;
@@ -1211,7 +1495,10 @@ async function init() {
   wireEvents();
   syncEditorFromState();
   await Promise.all([refreshBoards(true), fetchLibraries()]);
-  setInterval(() => refreshBoards(false), 8000);
+  setInterval(() => {
+    const popOpen = !$('queuePopover')?.classList.contains('hidden');
+    if (popOpen || !activeJobTracker) refreshBoards(false);
+  }, 4000);
 }
 
 init();

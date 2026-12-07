@@ -444,6 +444,11 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		}
 	}
 
+	_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "compiling", map[string]any{
+		"worker_id": a.cfg.WorkerID,
+		"slot":      slotID,
+	})
+
 	var logEventsSent atomic.Int32
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
 	out, compileErr := a.cfg.Compiler.Compile(jobCtx, compiler.CompileInput{
