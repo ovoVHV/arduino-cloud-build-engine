@@ -166,7 +166,7 @@ var orderedMenuMetas = []menuMeta{
 				return []OptionChoice{
 					{Value: "disabled", Label: "Disabled"},
 					{Value: "opi", Label: "OPI PSRAM (N16R8 / N8R8)"},
-					{Value: "qspi", Label: "QSPI PSRAM (N4R2 / N8R2)"},
+					{Value: "enabled", Label: "QSPI PSRAM (N4R2 / N8R2)"},
 				}
 			}
 			return []OptionChoice{

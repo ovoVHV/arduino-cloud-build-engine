@@ -998,6 +998,9 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <ctype.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 struct AcbeUserHeader {
   uint32_t magic;
   void (*setup_fn)(void);
@@ -1023,8 +1026,14 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.transfer16(0); SPI.transfer32(0); SPI.write(0); SPI.write16(0); SPI.write32(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.transferBytes((const uint8_t*)"a", tb, 1); SPI.endTransaction(); SPI.end();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+    (void)tolower(si); (void)random((long)(si + 10));
+    rmtInit(2, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000); rmtWrite(2, nullptr, 0, 0); rmtDeinit(2);
+    BaseType_t __acbe_hpw = 0; xEventGroupSetBitsFromISR((EventGroupHandle_t)nullptr, (EventBits_t)1, &__acbe_hpw);
+    static volatile uint8_t __acbe_ab = 0; (void)__atomic_exchange_n(&__acbe_ab, (uint8_t)si, __ATOMIC_SEQ_CST);
     void *m = operator new(16); operator delete(m);
+    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
+    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
   }
 }
 static const AcbeUserHeader *g_acbe_hdr = nullptr;
@@ -1072,6 +1081,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
+    WiFiClient wc; (void)wc.remoteIP();
     HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
     WebServer srv(80); srv.on("/", [](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); srv.begin(); srv.handleClient();
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); delay(1); delayMicroseconds(1); millis(); micros();

@@ -142,6 +142,35 @@ PCH_MAIN_ESP32_RECIPES = [
     ("core_irremote", "#include <IRremote.hpp>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
 ]
 
+# High-frequency compile-affecting dynamic BoardOptions profiles (~0.3-1.1 MiB each).
+# Pre-materializing eliminates the 60-100s first-use cold spike in classrooms.
+CURATED_DYNAMIC_PROFILES = [
+    ("avr_nano", "arduino:avr:nano", {"cpu": "atmega168"}),
+    ("avr_mega", "arduino:avr:mega", {"cpu": "atmega1280"}),
+    ("esp32", "esp32:esp32:esp32", {"PSRAM": "enabled"}),
+    ("esp32", "esp32:esp32:esp32", {"CPUFreq": "80"}),
+    ("esp32", "esp32:esp32:esp32", {"LoopCore": "0"}),
+    ("esp32s2", "esp32:esp32:esp32s2", {"CDCOnBoot": "cdc"}),
+    ("esp32s2", "esp32:esp32:esp32s2", {"PSRAM": "enabled"}),
+    ("esp32s2", "esp32:esp32:esp32s2", {"CDCOnBoot": "cdc", "PSRAM": "enabled"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CDCOnBoot": "cdc"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"PSRAM": "opi"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CDCOnBoot": "cdc", "PSRAM": "opi"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CDCOnBoot": "cdc", "FlashMode": "dio", "PSRAM": "opi"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"PSRAM": "enabled"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CDCOnBoot": "cdc", "PSRAM": "enabled"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CDCOnBoot": "cdc", "USBMode": "default"}),
+    ("esp32s3", "esp32:esp32:esp32s3", {"CPUFreq": "80"}),
+    ("esp32c3", "esp32:esp32:esp32c3", {"CDCOnBoot": "cdc"}),
+    ("esp32c3", "esp32:esp32:esp32c3", {"CPUFreq": "80"}),
+    ("esp32c3", "esp32:esp32:esp32c3", {"CDCOnBoot": "cdc", "CPUFreq": "80"}),
+    ("esp32c5", "esp32:esp32:esp32c5", {"CDCOnBoot": "cdc"}),
+    ("esp32c5", "esp32:esp32:esp32c5", {"PSRAM": "enabled"}),
+    ("esp32c5", "esp32:esp32:esp32c5", {"CDCOnBoot": "cdc", "PSRAM": "enabled"}),
+    ("esp32c6", "esp32:esp32:esp32c6", {"CDCOnBoot": "cdc"}),
+    ("esp32c6", "esp32:esp32:esp32c6", {"CPUFreq": "80"}),
+]
+
 
 def sanitize_token(s: str) -> str:
     c = re.sub(r"[^a-zA-Z0-9._-]+", "_", s).strip("._-")
@@ -248,12 +277,15 @@ def is_compatible(lib: dict, chip: str) -> bool:
     return False
 
 
-def submit_and_wait(api: str, fqbn: str, code: str, timeout_s: int = 210) -> tuple:
-    payload = json.dumps({
+def submit_and_wait(api: str, fqbn: str, code: str, timeout_s: int = 210, board_options: dict = None) -> tuple:
+    body = {
         "fqbn": fqbn,
         "files": {"sketch.ino": code},
         "no_cache": True,
-    }).encode("utf-8")
+    }
+    if board_options:
+        body["board_options"] = board_options
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"{api}/v1/jobs",
         data=payload,
@@ -279,6 +311,26 @@ def lib_already_cached(runtime_libs_dir: str, chip: str, token: str) -> bool:
     return bool(glob.glob(pat))
 
 
+def load_cached_profile_fqbns(runtime_profiles_dir: str) -> set:
+    out = set()
+    for p in glob.glob(os.path.join(runtime_profiles_dir, "*", "profile.json")):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                fqbn = json.load(f).get("full_fqbn", "").strip()
+            if fqbn:
+                out.add(fqbn)
+        except Exception:
+            pass
+    return out
+
+
+def canonical_full_fqbn(base_fqbn: str, opts: dict) -> str:
+    if not opts:
+        return base_fqbn
+    parts = [f"{k}={opts[k]}" for k in sorted(opts.keys())]
+    return base_fqbn + ":" + ",".join(parts)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pre-warm ACBE third-party libraries and heavy dynamic PCHs.")
     ap.add_argument("--api", default="http://127.0.0.1:8088", help="ACBE API base URL")
@@ -287,6 +339,8 @@ def main():
     ap.add_argument("--pch-concurrency", type=int, default=2, help="Concurrency for dynamic PCH generation (keep <=2 on 4G RAM)")
     ap.add_argument("--skip-libs", action="store_true", help="Skip library .o/.a pre-warming")
     ap.add_argument("--skip-pch", action="store_true", help="Skip heavy dynamic PCH pre-warming")
+    ap.add_argument("--skip-profiles", action="store_true", help="Skip curated dynamic BoardOptions profile pre-warming")
+    ap.add_argument("--profile-concurrency", type=int, default=2, help="Concurrency for dynamic profile materialization (keep <=2 on 4G RAM)")
     ap.add_argument("--force", action="store_true", help="Re-submit even if library cache dir exists")
     ap.add_argument("--include-slow", action="store_true", help="Also attempt slow fallback libs (RF24, MD_MAX72XX, MD_Parola, Blynk)")
     ap.add_argument("--boards", default="", help="Comma-separated chip filter (e.g. esp32,esp32s3,esp32c3)")
@@ -295,6 +349,7 @@ def main():
     libs_root = os.path.join(args.base_dir, "user", "libraries")
     rt_libs = os.path.join(args.base_dir, "precompiled-cores", "fastpath-runtime", "libs")
     rt_pch = os.path.join(args.base_dir, "precompiled-cores", "fastpath-runtime", "pch")
+    rt_profiles = os.path.join(args.base_dir, "precompiled-cores", "fastpath-runtime", "profiles")
 
     selected_boards = DEFAULT_BOARDS
     if args.boards.strip():
@@ -392,6 +447,33 @@ def main():
             for chip, label, ok, ms, err in ex.map(warm_pch, pch_jobs):
                 print(f"  [{chip:7s}] pch:{label:15s} ok={ok} ({ms/1000:.1f}s){' err='+err[:60] if not ok else ''}", flush=True)
 
+    if not args.skip_profiles:
+        print("\n=== PHASE C: Pre-materializing curated dynamic BoardOptions profiles ===", flush=True)
+        selected_chips = {c for c, _ in selected_boards}
+        existing_fqbns = set() if args.force else load_cached_profile_fqbns(rt_profiles)
+        prof_tasks = []
+        skipped_prof = 0
+        for chip, fqbn, opts in CURATED_DYNAMIC_PROFILES:
+            if chip not in selected_chips:
+                continue
+            full = canonical_full_fqbn(fqbn, opts)
+            if full in existing_fqbns:
+                skipped_prof += 1
+                continue
+            prof_tasks.append((chip, fqbn, opts, full))
+        print(f"  profiles: already={skipped_prof} to_warm={len(prof_tasks)}", flush=True)
+
+        minimal_code = "void setup(){Serial.begin(115200);}\nvoid loop(){delay(100);}\n"
+
+        def warm_prof(item):
+            chip, fqbn, opts, full = item
+            ok, ms, err = submit_and_wait(args.api, fqbn, minimal_code, timeout_s=240, board_options=opts)
+            return chip, full, ok, ms, err
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.profile_concurrency)) as ex:
+            for chip, full, ok, ms, err in ex.map(warm_prof, prof_tasks):
+                print(f"  [{chip:8s}] profile {full}: {'OK' if ok else 'FAIL'} ({ms/1000:.1f}s){' err='+err[:70] if not ok else ''}", flush=True)
+
     # Wait briefly if any detached async PCH builder is finishing its .stage_* rename.
     for _ in range(30):
         stages = glob.glob(os.path.join(rt_pch, ".stage_*"))
@@ -401,7 +483,8 @@ def main():
 
     lib_dirs = len(glob.glob(os.path.join(rt_libs, "*", "meta.json")))
     pch_dirs = len(glob.glob(os.path.join(rt_pch, "*", "combo.h.gch")))
-    print(f"\nPREWARM_DONE in {time.monotonic()-t_start:.1f}s | cached_libs={lib_dirs} | cached_pchs={pch_dirs}", flush=True)
+    prof_dirs = len(glob.glob(os.path.join(rt_profiles, "*", "profile.json")))
+    print(f"\nPREWARM_DONE in {time.monotonic()-t_start:.1f}s | cached_libs={lib_dirs} | cached_pchs={pch_dirs} | dyn_profiles={prof_dirs}", flush=True)
 
 
 if __name__ == "__main__":

@@ -555,11 +555,12 @@ const (
 // fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
 // standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
+	overallT0 := time.Now()
 	allowSplit := r.cfg.EnableSplitLink
 	allowDynPCH := true
 	allowStaticPCH := true
 	for attempt := 0; attempt < 4; attempt++ {
-		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, allowSplit, allowDynPCH, allowStaticPCH)
+		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, overallT0, allowSplit, allowDynPCH, allowStaticPCH)
 		if handled {
 			return out, true, err
 		}
@@ -592,7 +593,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	return nil, false, nil
 }
 
-func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, allowSplitLink, allowDynPCH, allowStaticPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
+func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, t0 time.Time, allowSplitLink, allowDynPCH, allowStaticPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
@@ -618,9 +619,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		if cerr != nil {
 			return nil, false, fpRetryNone, nil
 		}
+		dpT0 := time.Now()
 		dynProf, dynBind, ok := r.EnsureDynamicFastPathProfile(ctx, baseProf, compileOnlyInput)
 		if !ok {
 			return nil, false, fpRetryNone, nil
+		}
+		if dpElapsed := time.Since(dpT0); dpElapsed >= 500*time.Millisecond && in.OnLogLine != nil {
+			in.OnLogLine(fmt.Sprintf("Fast-path: dynamic profile ready for %s (%dms)", compileOnlyInput.FullFQBN, dpElapsed.Milliseconds()))
 		}
 		prof = dynProf
 		addROBind(dynBind)
@@ -635,7 +640,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 
 	// --- Schema v2: A7/A9/A10 Universal Precompiled + Split-Link Fast-Path Engine ---
-	t0 := time.Now()
+	// Note: t0 starts at tryCompileFastPath entry so compile_ms accurately includes cold dynamic
+	// profile materialization and any internal Split-Link / PCH fallback retries.
 
 	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
 	reg, err := DiscoverLibraries(r.cfg.BaseDir, validated.Spec)

@@ -206,7 +206,7 @@ var allowedOptionKeys = map[string]*regexp.Regexp{
 	"FlashFreq":       regexp.MustCompile(`^(40|80)$`),
 	"FlashSize":       regexp.MustCompile(`^(2M|4M|8M|16M|32M)$`),
 	"CPUFreq":         regexp.MustCompile(`^(10|13|20|26|40|80|120|160|240)$`),
-	"PSRAM":           regexp.MustCompile(`^(disabled|enabled|opi|qspi)$`),
+	"PSRAM":           regexp.MustCompile(`^(disabled|enabled|opi)$`),
 	"CDCOnBoot":       regexp.MustCompile(`^(default|cdc)$`),
 	"USBMode":         regexp.MustCompile(`^(hwcdc|default)$`),
 	"MSCOnBoot":       regexp.MustCompile(`^(default|msc)$`),

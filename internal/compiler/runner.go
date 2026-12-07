@@ -266,6 +266,7 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 
 	// Optional direct sandboxed fast-path (transparently falls back to full arduino-cli
 	// on any ineligible sketch, missing auto-prototype, or compile error).
+	compileStart := time.Now()
 	if r.cfg.EnableFastPath {
 		if fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir); handled {
 			return fpOut, fpErr
@@ -312,7 +313,7 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	out := &CompileOutput{
 		JobID:         in.JobID,
 		FQBN:          validated.FullFQBN,
-		CompileTime:   execRes.Duration,
+		CompileTime:   time.Since(compileStart),
 		Logs:          execRes.Logs,
 		LogTotalBytes: execRes.LogTotalBytes,
 		LogTruncated:  execRes.LogTruncated,
