@@ -53,6 +53,14 @@ SKIP_ON_AVR = {
     "ntpclient",
     "telegrambot",
     "universaltgrambot",
+    "esp32-twai-can",
+}
+
+# Official Arduino libraries whose `architectures=` omits `avr` (lists megaavr/samd/mbed)
+# yet compile and link cleanly on AVR Uno (ESP32 fails on missing SERIAL_PORT_HARDWARE).
+ALLOW_OFFICIAL_ON_AVR = {
+    "arduinors485",
+    "arduinomodbus",
 }
 
 # Legacy `architectures=avr` libraries widely used cross-platform on ESP32.
@@ -93,6 +101,16 @@ HEADER_OVERRIDES = {
     "servo": "Servo.h",
     "fastled": "FastLED.h",
     "taskscheduler": "TaskScheduler.h",
+    "modbus-esp8266": "ModbusRTU.h",
+    "modbusrtuslave": "ModbusRTUSlave.h",
+    "espsoftwareserial": "SoftwareSerial.h",
+    "mcp_can": "mcp_can.h",
+    "esp32-twai-can": "ESP32-TWAI-CAN.hpp",
+    "autowp-mcp2515": "mcp2515.h",
+    "crc": "CRC16.h",
+    "serialtransfer": "SerialTransfer.h",
+    "arduinors485": "ArduinoRS485.h",
+    "arduinomodbus": "ArduinoModbus.h",
 }
 
 DEFAULT_BOARDS = [
@@ -208,6 +226,8 @@ def is_compatible(lib: dict, chip: str) -> bool:
     if chip == "avr":
         if low in SKIP_ON_AVR:
             return False
+        if low in ALLOW_OFFICIAL_ON_AVR:
+            return True
         return "*" in archs or "avr" in archs
     # Add nimble-arduino only on ESP32 boards that actually have Bluetooth (esp32s2 has NO BLE!)
     if chip == "esp32s2" and low == "nimble-arduino":
