@@ -204,12 +204,19 @@ func (s *Store) VerifyFileSHA(digest, expectedSHA string, expectedSize int64) bo
 	if !hexDigestRe.MatchString(digest) || expectedSHA == "" || expectedSize <= 0 {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(s.dir, digest+".json"))
-	if err != nil || int64(len(raw)) != expectedSize {
+	f, err := os.Open(filepath.Join(s.dir, digest+".json"))
+	if err != nil {
 		return false
 	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]) == expectedSHA
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, expectedSize))
+	if err != nil || n != expectedSize {
+		return false
+	}
+	var extra [1]byte
+	nExtra, eof := f.Read(extra[:])
+	return nExtra == 0 && eof == io.EOF && hex.EncodeToString(h.Sum(nil)) == expectedSHA
 }
 
 // putImmutable writes raw to <dir>/<digest>.json using create-only atomic linking (os.Link).

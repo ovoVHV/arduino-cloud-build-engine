@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -89,6 +90,63 @@ func buildMockAVRBase(t *testing.T) string {
 	write("precompiled-cores/cores/arduino_avr_nano_abc/core.a", "core-a-nano")
 	write("precompiled-cores/cores/arduino_avr_mega_abc/core.a", "core-a-mega")
 	return base
+}
+
+func TestPersistBuildBoMRejectsCorruptObjectOnHotPath(t *testing.T) {
+	ctx := context.Background()
+	base := buildMockAVRBase(t)
+	envs, err := CollectPoolEnvironments(bom.CollectorOptions{
+		BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true,
+	}, boards.PoolAVR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const board = "arduino:avr:uno"
+	in, err := boards.ValidateAndNormalize(board, nil, "void setup(){} void loop(){}", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := bom.ComputeBuildManifest(envs[board], in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, localMirror := range []bool{false, true} {
+		t.Run(fmt.Sprintf("localMirror=%t", localMirror), func(t *testing.T) {
+			root := t.TempDir()
+			store, err := storage.NewLocalStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := &Agent{cfg: Config{Storage: store}}
+			if localMirror {
+				a.cfg.BoMStore, err = bom.NewStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if err := a.persistBuildBoM(ctx, bm); err != nil {
+					t.Fatalf("persisting intact BoM: %v", err)
+				}
+			}
+			key, err := storage.BoMObjectKey(bm.BuildHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "objects", filepath.FromSlash(key))
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[len(raw)/2] ^= 1
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.persistBuildBoM(ctx, bm); !errors.Is(err, storage.ErrConflict) {
+				t.Fatalf("BoM object with corrupted body and intact metadata: %v", err)
+			}
+		})
+	}
 }
 
 func waitJobTerminal(t *testing.T, baseURL, jobID string) map[string]any {

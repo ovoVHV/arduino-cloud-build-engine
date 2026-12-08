@@ -201,11 +201,12 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 		return err
 	}
 
-	// Fast path on repeated cache hits: when this worker already cryptographically verified
-	// and persisted bm.BuildHash, confirm both object storage metadata (Head) and local BoM
-	// file SHA-256 (~1.5ms total instead of ~230ms multi-MB JSON marshal + re-parse).
+	// A remembered digest avoids JSON work, not verification of either persisted copy.
 	if ref, ok := a.lookupVerifiedBuildBoM(bm.BuildHash); ok {
-		if meta, herr := a.cfg.Storage.Head(ctx, objKey); herr == nil && meta.SHA256 == ref.rawSHA && meta.Size == ref.rawSize {
+		if _, err := storage.DownloadAndVerify(ctx, a.cfg.Storage, objKey, io.Discard, storage.GetOptions{
+			ExpectedSHA256: ref.rawSHA,
+			ExpectedSize:   ref.rawSize,
+		}); err == nil {
 			if a.cfg.BoMStore == nil || a.cfg.BoMStore.VerifyFileSHA(bm.BuildHash, ref.rawSHA, ref.rawSize) {
 				return nil
 			}
