@@ -308,10 +308,90 @@ func prepareSketchCPP(sketchCode string) string {
 	return "#include <Arduino.h>\n#line 1 \"sketch.ino\"\n" + sketchCode
 }
 
+var undeclaredScopeRe = regexp.MustCompile(`error:\s+['` + "`" + `\x{2018}]([A-Za-z_][A-Za-z0-9_]*)['` + "`" + `\x{2019}]\s+was not declared in this scope`)
+
+// allCompileErrorsInUserFiles reports whether logs contains at least one GCC `error:`
+// diagnostic and EVERY `error:` line originates inside one of userFiles (never inside
+// core or third-party library headers).
+func allCompileErrorsInUserFiles(logs string, userFiles map[string]string) bool {
+	errLines := 0
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, ": error:") && !strings.Contains(line, ": fatal error:") {
+			continue
+		}
+		errLines++
+		inUser := false
+		for fn := range userFiles {
+			if strings.Contains(line, fn+":") {
+				inUser = true
+				break
+			}
+		}
+		if !inUser {
+			return false
+		}
+	}
+	return errLines > 0
+}
+
+// isSymbolDefinedInUserFiles conservatively reports whether ident appears as a function
+// definition, #define macro, or type declaration anywhere in userFiles. Used fail-closed
+// so any potential missed forward prototype still falls back to full arduino-cli.
+func isSymbolDefinedInUserFiles(ident string, userFiles map[string]string) bool {
+	q := regexp.QuoteMeta(ident)
+	funcDefRe := regexp.MustCompile(`(?m)\b` + q + `\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{`)
+	macroDefRe := regexp.MustCompile(`(?m)^\s*#\s*define\s+` + q + `\b`)
+	typeDefRe := regexp.MustCompile(`(?m)\b(?:struct|class|enum(?:\s+class)?|union|using)\s+` + q + `\b|\btypedef\b[^;]*\b` + q + `\s*;`)
+	for _, content := range userFiles {
+		cleaned := stripCComments(content)
+		if funcDefRe.MatchString(cleaned) || macroDefRe.MatchString(cleaned) || typeDefRe.MatchString(cleaned) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSafeUndeclaredIdentifierError returns true when EVERY "was not declared in this scope"
+// diagnostic in logs refers to a simple identifier inside userFiles that is NOT defined as a
+// function, macro, or type anywhere in userFiles (e.g. LED_BUILTIN on ESP32 Dev Module or a
+// misspelled variable name), proving arduino-cli would emit the identical error.
+func hasSafeUndeclaredIdentifierError(logs string, userFiles map[string]string) bool {
+	if !allCompileErrorsInUserFiles(logs, userFiles) {
+		return false
+	}
+	undeclaredLines := 0
+	var syms []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, "was not declared in this scope") {
+			continue
+		}
+		undeclaredLines++
+		m := undeclaredScopeRe.FindStringSubmatch(line)
+		if len(m) != 2 {
+			return false
+		}
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			syms = append(syms, m[1])
+		}
+	}
+	if undeclaredLines == 0 || len(syms) == 0 {
+		return false
+	}
+	for _, sym := range syms {
+		if isSymbolDefinedInUserFiles(sym, userFiles) {
+			return false
+		}
+	}
+	return true
+}
+
 // isDefinitiveUserCompileError returns true ONLY when compiler diagnostics from a clean
-// v2 fast-path compile phase unambiguously indicate a genuine user C/C++ syntax or type error
-// (never a missing header, missing prototype, PCH issue, or linker error).
-func isDefinitiveUserCompileError(logs string, userFiles map[string]string) bool {
+// v2 fast-path compile phase unambiguously indicate a genuine user C/C++ syntax, type,
+// or undeclared-identifier error (never a missing header, missing prototype, PCH issue,
+// library-header error, or linker error).
+func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allowUndeclared bool) bool {
 	if !strings.Contains(logs, "error:") {
 		return false
 	}
@@ -329,7 +409,6 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string) bool
 	// Any ambiguous diagnostic that full arduino-cli might resolve -> ALWAYS fall back!
 	fallbackSignals := []string{
 		"No such file or directory",
-		"was not declared in this scope",
 		"default argument given for parameter",
 		"redefinition of default argument",
 		"redefinition of ",
@@ -344,6 +423,16 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string) bool
 		if strings.Contains(logs, sig) {
 			return false
 		}
+	}
+
+	// Handle `'X' was not declared in this scope` fail-closed: return immediately (<1s) ONLY when
+	// all compile errors are inside user files and none of the undeclared identifiers could be a
+	// missed forward function prototype, macro, or type defined elsewhere in the sketch.
+	if strings.Contains(logs, "was not declared in this scope") {
+		if !allowUndeclared {
+			return false
+		}
+		return hasSafeUndeclaredIdentifierError(logs, userFiles)
 	}
 
 	// Require at least one unambiguous C/C++ syntax/type error signature.
@@ -1076,12 +1165,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				FastPath:      true,
 			}, true, fpRetryNone, execRes.Err
 		}
-		// Smart fast-path error reporting: return definitive user syntax/type errors immediately (< 1s)
-		// without burning 15s re-running arduino-cli!
+		// Smart fast-path error reporting: return definitive user syntax/type/undeclared-identifier
+		// errors immediately (< 1s) without burning 20s+ re-running arduino-cli!
 		phaseRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_phase"))
 		phase := strings.TrimSpace(string(phaseRaw))
+		allowUndeclaredFastFail := !usedDynPCH && len(prep.PreIncludeMacros) == 0 && !prep.HasLocalHeaderBeforeInclude
 		if phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown &&
-			isDefinitiveUserCompileError(execRes.Logs, validated.Files) {
+			isDefinitiveUserCompileError(execRes.Logs, validated.Files, allowUndeclaredFastFail) {
 			return &CompileOutput{
 				JobID:         in.JobID,
 				FQBN:          validated.FullFQBN,

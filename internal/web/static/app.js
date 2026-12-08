@@ -854,6 +854,7 @@ async function runCompile(withFlash = false) {
     renderLivePhase();
   };
 
+  const streamedLogLines = new Set();
   try {
     await new Promise((resolve, reject) => {
       const es = new EventSource(`/v1/jobs/${jobId}/events?queue_progress=1`);
@@ -884,6 +885,7 @@ async function runCompile(withFlash = false) {
           enterCompiling();
           const obj = JSON.parse(e.data);
           if (obj.line) {
+            streamedLogLines.add(obj.line.trim());
             const diag = parseGccDiagnostic(obj.line);
             const isErr = diag?.severity === 'error' || /error:|fatal error:/i.test(obj.line);
             const isWarn = diag?.severity === 'warning' || /warning:/i.test(obj.line);
@@ -964,10 +966,14 @@ async function runCompile(withFlash = false) {
       elapsedText: `${endS}s`,
     });
     if (job.log_tail) {
-      for (const line of job.log_tail.split('\n')) {
-        if (!line.trim()) continue;
-        const diag = parseGccDiagnostic(line);
-        appendBuildLog(line, 'log-line-err', diag);
+      const tailLines = job.log_tail.split('\n').filter((l) => l.trim());
+      const alreadyStreamed =
+        streamedLogLines.size > 0 && tailLines.every((l) => streamedLogLines.has(l.trim()));
+      if (!alreadyStreamed) {
+        for (const line of tailLines) {
+          const diag = parseGccDiagnostic(line);
+          appendBuildLog(line, 'log-line-err', diag);
+        }
       }
     }
     throw new Error(job.error_message || `编译失败 (${job.status})`);

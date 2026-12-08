@@ -235,20 +235,61 @@ void sayHi(const char* msg, int count = 1) {
 
 func TestIsDefinitiveUserCompileError(t *testing.T) {
 	files := map[string]string{"sketch.ino": "void setup(){ int x = 1 }\nvoid loop(){}\n"}
-	if !isDefinitiveUserCompileError("sketch.ino:1:25: error: expected ';' before '}' token\n", files) {
+	if !isDefinitiveUserCompileError("sketch.ino:1:25: error: expected ';' before '}' token\n", files, true) {
 		t.Fatal("expected syntax error to be classified as definitive")
 	}
-	if isDefinitiveUserCompileError("sketch.ino:1:10: fatal error: Foo.h: No such file or directory\n", files) {
+	if isDefinitiveUserCompileError("sketch.ino:1:10: fatal error: Foo.h: No such file or directory\n", files, true) {
 		t.Fatal("missing header must fall back to arduino-cli, not return fast error")
 	}
-	if isDefinitiveUserCompileError("sketch.ino:2:3: error: 'helperBelow' was not declared in this scope\n", files) {
-		t.Fatal("undeclared identifier must fall back to arduino-cli")
-	}
-	if isDefinitiveUserCompileError("sketch.ino:2:3: error: 'MyType' does not name a type\n", files) {
+	if isDefinitiveUserCompileError("sketch.ino:2:3: error: 'MyType' does not name a type\n", files, true) {
 		t.Fatal("unknown type must fall back to arduino-cli")
 	}
-	if isDefinitiveUserCompileError("sketch.ino.cpp.o: undefined reference to `foo'\ncollect2: error: ld returned 1 exit status\n", files) {
+	if isDefinitiveUserCompileError("sketch.ino.cpp.o: undefined reference to `foo'\ncollect2: error: ld returned 1 exit status\n", files, true) {
 		t.Fatal("linker error must fall back to arduino-cli")
+	}
+
+	// 1. Genuine undeclared board constant / typo (e.g. LED_BUILTIN on ESP32 Dev Module) -> fast-fail (<1s)!
+	esp32Files := map[string]string{
+		"sketch.ino": "#include <Adafruit_ADXL345_U.h>\nconst int LED_PIN = LED_BUILTIN;\nvoid setup(){ pinMode(LED_PIN, OUTPUT); }\nvoid loop(){}\n",
+	}
+	if !isDefinitiveUserCompileError("sketch.ino:2:21: error: 'LED_BUILTIN' was not declared in this scope\n", esp32Files, true) {
+		t.Fatal("undeclared LED_BUILTIN not defined anywhere in sketch should fast-fail without 25s arduino-cli fallback")
+	}
+	if !isDefinitiveUserCompileError("sketch.ino:3:15: error: 'led_pn' was not declared in this scope; did you mean 'LED_PIN'?\n", esp32Files, true) {
+		t.Fatal("misspelled identifier should fast-fail")
+	}
+
+	// 2. When allowUndeclared=false (e.g. under dynamic PCH or pre-include macros), retry PCH first!
+	if isDefinitiveUserCompileError("sketch.ino:2:21: error: 'LED_BUILTIN' was not declared in this scope\n", esp32Files, false) {
+		t.Fatal("allowUndeclared=false must NOT fast-fail undeclared identifier before PCH retry")
+	}
+
+	// 3. Potential missed forward function prototype defined later in .ino -> MUST fall back to arduino-cli!
+	fwdFiles := map[string]string{
+		"sketch.ino": "void setup(){ helperBelow(); }\nvoid loop(){}\nvoid helperBelow(\n  int x\n)\n{\n}\n",
+	}
+	if isDefinitiveUserCompileError("sketch.ino:1:15: error: 'helperBelow' was not declared in this scope\n", fwdFiles, true) {
+		t.Fatal("identifier matching function definition later in sketch MUST fall back to arduino-cli")
+	}
+
+	// 4. Macro/type defined in sketch files -> MUST fall back!
+	macroFiles := map[string]string{
+		"sketch.ino": "int x = MY_FLAG;\nvoid setup(){}\nvoid loop(){}\n",
+		"defs.h":     "#define MY_FLAG 1\n",
+	}
+	if isDefinitiveUserCompileError("sketch.ino:1:9: error: 'MY_FLAG' was not declared in this scope\n", macroFiles, true) {
+		t.Fatal("identifier defined as #define in user file MUST fall back")
+	}
+
+	// 5. Error originating inside a third-party/core library header -> MUST fall back!
+	libErrLog := "In file included from sketch.ino:1:\n/opt/arduino-cloud-bench/user/libraries/Foo/Foo.h:10:5: error: 'BAR' was not declared in this scope\n"
+	if isDefinitiveUserCompileError(libErrLog, esp32Files, true) {
+		t.Fatal("undeclared error inside library header MUST fall back")
+	}
+
+	// 6. Qualified C++ name not matching simple identifier -> fail-closed fallback!
+	if isDefinitiveUserCompileError("sketch.ino:2:5: error: 'ns::foo' was not declared in this scope\n", esp32Files, true) {
+		t.Fatal("qualified undeclared expression MUST fall back fail-closed")
 	}
 }
 
