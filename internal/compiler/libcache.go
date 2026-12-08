@@ -370,23 +370,66 @@ func cachedScanFile(path, defsSig string, defines map[string]bool, collectDefs b
 	return refs, added
 }
 
+// resolveLocalLibInclude resolves an #include directive inside a library file to an existing
+// header/source file beneath lib.IncludeDir (excluding Fonts/ bitmap data tables).
+func resolveLocalLibInclude(lib *LibraryInfo, fromPath string, ref includeRef) (string, bool) {
+	if lib == nil || lib.IncludeDir == "" {
+		return "", false
+	}
+	hdr := filepath.ToSlash(strings.TrimSpace(ref.Header))
+	if hdr == "" || strings.Contains(hdr, "..") {
+		return "", false
+	}
+	lowHdr := strings.ToLower(hdr)
+	if strings.HasPrefix(lowHdr, "fonts/") {
+		return "", false
+	}
+	ext := strings.ToLower(filepath.Ext(hdr))
+	if !libHeaderExts[ext] && !libSourceExts[ext] {
+		return "", false
+	}
+	relPath := filepath.FromSlash(hdr)
+	cands := make([]string, 0, 3)
+	if ref.Delim == `"` && fromPath != "" {
+		cands = append(cands, filepath.Join(filepath.Dir(fromPath), relPath))
+	}
+	cands = append(cands, filepath.Join(lib.IncludeDir, relPath))
+	if lib.HasUtilityDir {
+		cands = append(cands, filepath.Join(lib.IncludeDir, "utility", relPath))
+	}
+	for _, cand := range cands {
+		clean := filepath.Clean(cand)
+		rel, err := filepath.Rel(lib.IncludeDir, clean)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if st, err := os.Stat(clean); err == nil && !st.IsDir() {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
 // scanLibraryAllFiles scans a library's headers first so active capability macros defined in
-// library headers (e.g. U8x8lib.h's U8X8_HAVE_HW_SPI / U8X8_HAVE_HW_I2C) propagate when
-// scanning the library's own .c/.cpp translation units (e.g. U8x8lib.cpp's #ifdef U8X8_HAVE_HW_SPI
-// -> #include <SPI.h>). Results are cached per (file, size, mtime, definesSig) for <1ms hits.
+// library headers (e.g. U8x8lib.h's U8X8_HAVE_HW_SPI / U8X8_HAVE_HW_I2C or TFT_eSPI's
+// User_Setup.h SMOOTH_FONT) propagate when scanning nested local headers (e.g.
+// Processors/TFT_eSPI_ESP32_S3.h -> FS.h + SPIFFS.h) and .c/.cpp translation units.
+// Results are cached per (file, size, mtime, definesSig) for <1ms hits.
 func scanLibraryAllFiles(lib *LibraryInfo, baseDefsSig string, baseDefines map[string]bool) []scannedFileRefs {
 	if lib == nil || len(lib.AllScanFiles) == 0 {
 		return nil
 	}
 	var hdrFiles, srcFiles []string
+	scanned := make(map[string]bool, len(lib.AllScanFiles)+8)
 	for _, p := range lib.AllScanFiles {
+		scanned[filepath.Clean(p)] = true
 		if libHeaderExts[strings.ToLower(filepath.Ext(p))] {
 			hdrFiles = append(hdrFiles, p)
 		} else {
 			srcFiles = append(srcFiles, p)
 		}
 	}
-	out := make([]scannedFileRefs, 0, len(lib.AllScanFiles))
+	out := make([]scannedFileRefs, 0, len(lib.AllScanFiles)+8)
 	var libAdded []string
 	seenAdded := make(map[string]bool)
 	for _, p := range hdrFiles {
@@ -401,31 +444,85 @@ func scanLibraryAllFiles(lib *LibraryInfo, baseDefsSig string, baseDefines map[s
 			}
 		}
 	}
-	srcDefs := baseDefines
-	srcDefsSig := baseDefsSig
-	if len(libAdded) > 0 && len(srcFiles) > 0 {
+
+	buildMergedDefs := func() (map[string]bool, string) {
+		if len(libAdded) == 0 {
+			return baseDefines, baseDefsSig
+		}
 		sort.Strings(libAdded)
-		srcDefs = make(map[string]bool, len(baseDefines)+len(libAdded))
+		merged := make(map[string]bool, len(baseDefines)+len(libAdded))
 		for k, v := range baseDefines {
 			if v {
-				srcDefs[k] = true
+				merged[k] = true
 			}
 		}
 		h := sha256.New()
 		h.Write([]byte(baseDefsSig))
 		for _, d := range libAdded {
-			srcDefs[d] = true
+			merged[d] = true
 			h.Write([]byte{'|'})
 			h.Write([]byte(d))
 		}
-		srcDefsSig = hex.EncodeToString(h.Sum(nil))[:16]
+		return merged, hex.EncodeToString(h.Sum(nil))[:16]
 	}
-	for _, p := range srcFiles {
-		refs, _ := cachedScanFile(p, srcDefsSig, srcDefs, false)
-		if len(refs) > 0 {
-			out = append(out, scannedFileRefs{path: p, refs: refs})
+
+	curDefs, curDefsSig := buildMergedDefs()
+
+	const maxNestedLocalFiles = 64
+	nestedCount := 0
+	var localQueue []string
+	enqueueNested := func(fromPath string, refs []includeRef) {
+		for _, ref := range refs {
+			if nestedCount+len(localQueue) >= maxNestedLocalFiles {
+				return
+			}
+			if lp, ok := resolveLocalLibInclude(lib, fromPath, ref); ok && !scanned[lp] {
+				scanned[lp] = true
+				localQueue = append(localQueue, lp)
+			}
 		}
 	}
+	for _, sf := range out {
+		enqueueNested(sf.path, sf.refs)
+	}
+	drainNested := func(collectDefs bool) {
+		for len(localQueue) > 0 && nestedCount < maxNestedLocalFiles {
+			lp := localQueue[0]
+			localQueue = localQueue[1:]
+			nestedCount++
+			refs, added := cachedScanFile(lp, curDefsSig, curDefs, collectDefs)
+			if len(refs) > 0 {
+				out = append(out, scannedFileRefs{path: lp, refs: refs})
+				enqueueNested(lp, refs)
+			}
+			if collectDefs && len(added) > 0 {
+				changed := false
+				for _, d := range added {
+					if !seenAdded[d] {
+						seenAdded[d] = true
+						libAdded = append(libAdded, d)
+						changed = true
+					}
+				}
+				if changed {
+					curDefs, curDefsSig = buildMergedDefs()
+				}
+			}
+		}
+	}
+
+	// Follow nested local headers (e.g. Processors/TFT_eSPI_ESP32*.h, Extensions/*.h) with header defs active.
+	drainNested(true)
+
+	for _, p := range srcFiles {
+		refs, _ := cachedScanFile(p, curDefsSig, curDefs, false)
+		if len(refs) > 0 {
+			out = append(out, scannedFileRefs{path: p, refs: refs})
+			enqueueNested(p, refs)
+		}
+	}
+	// Follow any nested local implementation files #include'd by .c/.cpp sources (e.g. Processors/*.c).
+	drainNested(false)
 	return out
 }
 
@@ -1106,7 +1203,9 @@ func ResolveSketchLibraries(
 
 	res := &ResolvedLibraries{}
 	seenLib := make(map[string]bool)
-	seenUnresolved := make(map[string]bool)
+	// Track unresolved sketch includes as hdr -> isUnconditional (true if any non-conditional ref).
+	unresolvedOrder := make([]string, 0)
+	unresolvedUncond := make(map[string]bool)
 
 	var visitLib func(lib *LibraryInfo)
 	var resolveRef func(ref includeRef, localFiles map[string]bool, ownerLib *LibraryInfo)
@@ -1190,14 +1289,11 @@ func ResolveSketchLibraries(
 		}
 		// Only record unresolved headers from user sketch files (libraries often have optional #ifdef includes)
 		if ownerLib == nil {
-			if !seenUnresolved[hdr] {
-				seenUnresolved[hdr] = true
-				res.UnresolvedIncludes = append(res.UnresolvedIncludes, hdr)
-			}
-			if ref.Conditional {
-				res.HasConditionalUnknown = true
-			} else {
-				res.HasUnconditionalMiss = true
+			if _, exists := unresolvedUncond[hdr]; !exists {
+				unresolvedOrder = append(unresolvedOrder, hdr)
+				unresolvedUncond[hdr] = !ref.Conditional
+			} else if !ref.Conditional {
+				unresolvedUncond[hdr] = true
 			}
 		}
 	}
@@ -1222,6 +1318,42 @@ func ResolveSketchLibraries(
 		}
 	}
 
+	// Second pass: headers included from sketch files (e.g. <User_Setups/Setup25_TTGO_T_Display.h>
+	// inside a user's User_Setup_Select.h or User_Setup.h) may live in a subdirectory of an already
+	// resolved v1.0 library such as TFT_eSPI. Resolve and scan them cleanly instead of flagging a miss!
+	for _, hdr := range unresolvedOrder {
+		matchedLib := (*LibraryInfo)(nil)
+		matchedPath := ""
+		if !strings.Contains(hdr, "..") {
+			relPath := filepath.FromSlash(hdr)
+			for _, lib := range res.Libs {
+				cand := filepath.Clean(filepath.Join(lib.IncludeDir, relPath))
+				rel, err := filepath.Rel(lib.IncludeDir, cand)
+				if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					continue
+				}
+				if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+					matchedLib = lib
+					matchedPath = cand
+					break
+				}
+			}
+		}
+		if matchedLib != nil {
+			refs, _ := cachedScanFile(matchedPath, baseDefsSig, defines, false)
+			for _, ref := range refs {
+				resolveRef(ref, nil, matchedLib)
+			}
+			continue
+		}
+		res.UnresolvedIncludes = append(res.UnresolvedIncludes, hdr)
+		if unresolvedUncond[hdr] {
+			res.HasUnconditionalMiss = true
+		} else {
+			res.HasConditionalUnknown = true
+		}
+	}
+
 	// Compute fail-closed content SHA-256 for every resolved library & deduplicate -I flags
 	seenInc := make(map[string]bool, len(res.Libs))
 	for _, lib := range res.Libs {
@@ -1234,6 +1366,30 @@ func ResolveSketchLibraries(
 		}
 	}
 	return res, nil
+}
+
+// sketchLibraryOverrideFiles returns the sorted sketch-local config header filenames present
+// in files that customize a resolved third-party library's own compilation (not just sketch.ino).
+// When non-empty, fast-path compiles the library per-job with -I<sketchDir> preceding
+// -I<lib.IncludeDir> and skips shared library/dynamic-PCH caches for that library.
+func sketchLibraryOverrideFiles(files map[string]string, lib *LibraryInfo) []string {
+	if lib == nil || len(files) == 0 || lib.Scope != "user" {
+		return nil
+	}
+	var candidates []string
+	switch lib.DirName {
+	case "TFT_eSPI":
+		candidates = []string{"User_Setup.h", "User_Setup_Select.h", "tft_setup.h"}
+	default:
+		return nil
+	}
+	var matched []string
+	for _, name := range candidates {
+		if _, ok := files[name]; ok {
+			matched = append(matched, name)
+		}
+	}
+	return matched
 }
 
 // ResolveLibraryOwnDeps computes the isolated transitive dependency closure for a single library.

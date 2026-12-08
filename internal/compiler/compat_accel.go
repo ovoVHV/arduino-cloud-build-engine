@@ -493,8 +493,8 @@ func canInheritBaseThirdPartyLib(
 	safe := true
 outer:
 	for _, cl := range checkLibs {
-		for _, p := range cl.AllScanFiles {
-			// Also scan .s/.S assembly via SourceFiles below if needed; check readable raw content.
+		scanPaths := collectLibraryCodeFiles(cl)
+		for _, p := range scanPaths {
 			raw, err := os.ReadFile(p)
 			if err != nil {
 				safe = false
@@ -519,6 +519,50 @@ outer:
 	libInheritCache[cacheKey] = safe
 	libInheritCacheMu.Unlock()
 	return safe
+}
+
+// collectLibraryCodeFiles returns all BoM-relevant header/source files under lib.IncludeDir
+// (excluding examples, extras, docs, tests, Fonts, and hidden dirs) so v1.0 libraries that
+// #include implementation files from subdirectories (such as TFT_eSPI/Extensions/Sprite.cpp
+// checking BOARD_HAS_PSRAM / ps_calloc) are scanned fail-closed before inheriting base objects.
+func collectLibraryCodeFiles(lib *LibraryInfo) []string {
+	if lib == nil {
+		return nil
+	}
+	if lib.IncludeDir == "" {
+		return lib.AllScanFiles
+	}
+	var paths []string
+	err := filepath.WalkDir(lib.IncludeDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path == lib.IncludeDir {
+				return nil
+			}
+			low := strings.ToLower(d.Name())
+			if strings.HasPrefix(low, ".") || low == "examples" || low == "extras" ||
+				low == "docs" || low == "test" || low == "tests" || low == "fonts" || low == "src_cpp_backup" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasSuffix(name, ".orig") || strings.Contains(name, ".bak") {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if libHeaderExts[ext] || libSourceExts[ext] || ext == ".inc" || ext == ".tpp" || ext == ".inl" {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil || len(paths) == 0 {
+		return lib.AllScanFiles
+	}
+	sort.Strings(paths)
+	return paths
 }
 
 // summarizeSplitFallbackReason reads a captured overlay ld stderr file and returns a

@@ -68,6 +68,7 @@ SKIP_ON_AVR = {
     "esp32-twai-can",
     "irremoteesp8266",
     "painless_mesh",
+    "tft_espi",
 }
 
 # Official Arduino libraries whose `architectures=` omits `avr` (lists megaavr/samd/mbed)
@@ -179,6 +180,7 @@ HEADER_OVERRIDES = {
     "wifimanager": "WiFiManager.h",
     "base64": "base64.hpp",
     "rc-switch": "RCSwitch.h",
+    "tft_espi": "TFT_eSPI.h",
 }
 
 DEFAULT_BOARDS = [
@@ -199,6 +201,7 @@ PCH_ALL_ESP32_RECIPES = [
     ("wifi_gfx", "#include <WiFi.h>\n#include <WebServer.h>\n#include <Adafruit_GFX.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("wifi_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("core_u8g2", "#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("core_tft_espi", "#include <TFT_eSPI.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
 ]
 
 PCH_MAIN_ESP32_CHIPS = {"esp32", "esp32s3", "esp32c3", "esp32c6"}
