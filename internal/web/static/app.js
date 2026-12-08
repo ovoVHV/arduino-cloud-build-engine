@@ -892,13 +892,33 @@ async function runCompile(withFlash = false) {
         } catch (_) {}
       });
 
-      es.addEventListener('running', () => {
-        if (tracker.phase === 'queued') {
-          tracker.phase = 'gate';
-          setPipeline('queue', 'active');
-          setStage('等待空闲核...', 'pill-amber');
-          renderLivePhase();
-        }
+      const enterGateWait = () => {
+        if (tracker.phase === 'compiling') return;
+        tracker.phase = 'gate';
+        setPipeline('queue', 'active');
+        setStage('等待空闲核...', 'pill-amber');
+        renderLivePhase();
+      };
+
+      // Backend ClaimJob emits 'started' (keep 'running' as defensive alias).
+      es.addEventListener('started', enterGateWait);
+      es.addEventListener('running', enterGateWait);
+
+      // Worker crash recovery or retryable failure emits 'requeued' -> return cleanly to queue progress.
+      es.addEventListener('requeued', (e) => {
+        let reason = '节点重排';
+        try {
+          const obj = JSON.parse(e.data);
+          if (obj.reason) reason = obj.reason;
+          else if (obj.error_message) reason = obj.error_message;
+        } catch (_) {}
+        tracker.phase = 'queued';
+        tracker.compileStartAt = null;
+        tracker.lastSnap = null;
+        setPipeline('queue', 'active');
+        setStage('重新排队中...', 'pill-amber');
+        appendBuildLog(`[重排] 编译节点异常或触发重试（${reason}），已自动重新进入排队...`, 'log-line-warn');
+        renderLivePhase();
       });
 
       es.addEventListener('compiling', () => {

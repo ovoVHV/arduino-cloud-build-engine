@@ -335,6 +335,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 
 	// Step 4: Verified cache lookup (unless NoCache is explicitly requested).
+	var corruptArtifactKey string
 	if job.NoCache {
 		a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
 			"arch_pool": string(job.ArchPool),
@@ -377,6 +378,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 				return nil
 			}
 			if res.Invalidated {
+				corruptArtifactKey = cacheEntry.ArtifactKey
 				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
 					"arch_pool": string(job.ArchPool),
 					"result":    "invalidated_" + res.Reason,
@@ -488,6 +490,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 
 	// Step 6: Upload verified immutable firmware artifact to A5 Object Storage.
+	// If the canonical key holds corrupted/conflicting bytes (either detected during cache lookup
+	// or surfaced as ErrConflict on Put), publish to a new content-addressed immutable recovery key
+	// without ever mutating/overwriting existing objects, then advance the cache index pointer.
 	fwKey, err := storage.FirmwareObjectKey(bm.BuildHash, out.FirmwareExt)
 	if err != nil {
 		stopHeartbeat()
@@ -498,8 +503,13 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		})
 		return nil
 	}
+	if corruptArtifactKey != "" && corruptArtifactKey == fwKey {
+		if recKey, recErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, ""); recErr == nil {
+			fwKey = recKey
+		}
+	}
 
-	_, putErr := a.cfg.Storage.Put(jobCtx, fwKey, bytes.NewReader(out.FirmwareBytes), storage.PutOptions{
+	putOpts := storage.PutOptions{
 		ContentType:    "application/octet-stream",
 		ExpectedSHA256: out.SHA256,
 		ExpectedSize:   out.FirmwareSize,
@@ -507,7 +517,39 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			"fqbn":       normIn.Spec.BaseFQBN,
 			"build_hash": bm.BuildHash,
 		},
-	})
+	}
+	_, putErr := a.cfg.Storage.Put(jobCtx, fwKey, bytes.NewReader(out.FirmwareBytes), putOpts)
+	if errors.Is(putErr, storage.ErrConflict) {
+		// Existing object at fwKey has differing/corrupted content. Publish to a fresh immutable recovery key.
+		suffix := ""
+		recKey, recErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, suffix)
+		if recErr == nil && recKey == fwKey {
+			suffix = jobs.NewLeaseToken()[:8]
+			recKey, recErr = storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, suffix)
+		}
+		if recErr == nil {
+			_, putErr = a.cfg.Storage.Put(jobCtx, recKey, bytes.NewReader(out.FirmwareBytes), putOpts)
+			if errors.Is(putErr, storage.ErrConflict) && suffix == "" {
+				// Even the deterministic recovery key was corrupted on disk -> fall back to a unique suffix.
+				if uniqKey, uErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, jobs.NewLeaseToken()[:8]); uErr == nil {
+					recKey = uniqKey
+					_, putErr = a.cfg.Storage.Put(jobCtx, recKey, bytes.NewReader(out.FirmwareBytes), putOpts)
+				}
+			}
+			if putErr == nil {
+				oldKey := fwKey
+				fwKey = recKey
+				a.cfg.Metrics.IncCounter("acbe_artifact_recoveries_total", map[string]string{
+					"arch_pool": string(job.ArchPool),
+				}, 1)
+				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "artifact_healed", map[string]any{
+					"old_key": oldKey,
+					"new_key": fwKey,
+					"sha256":  out.SHA256,
+				})
+			}
+		}
+	}
 	if putErr != nil {
 		stopHeartbeat()
 		if leaseLost.Load() {

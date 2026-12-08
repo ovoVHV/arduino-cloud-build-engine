@@ -255,7 +255,39 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	probeCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	checks := map[string]string{
+		"repo":  "ok",
+		"queue": "ok",
+	}
+	ready := true
+
+	if hc, ok := s.cfg.Repo.(interface{ Ping(context.Context) error }); ok {
+		if err := hc.Ping(probeCtx); err != nil {
+			ready = false
+			checks["repo"] = err.Error()
+		}
+	}
+	if hc, ok := s.cfg.Broker.(interface{ Ping(context.Context) error }); ok {
+		if err := hc.Ping(probeCtx); err != nil {
+			ready = false
+			checks["queue"] = err.Error()
+		}
+	}
+
+	if !ready {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status": "not_ready",
+			"checks": checks,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ready",
+		"checks": checks,
+	})
 }
 
 type submitJobRequest struct {
@@ -370,17 +402,36 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isNew {
-		pubErr := s.cfg.Broker.PublishJob(r.Context(), queue.JobMessage{
+		ob, hasOutbox := s.cfg.Repo.(jobs.OutboxStore)
+		pubCtx := r.Context()
+		var pubCancel context.CancelFunc
+		if hasOutbox {
+			pubCtx, pubCancel = context.WithTimeout(r.Context(), 2*time.Second)
+		}
+		pubErr := s.cfg.Broker.PublishJob(pubCtx, queue.JobMessage{
 			JobID:      created.JobID,
 			ArchPool:   created.ArchPool,
 			Attempt:    0,
 			EnqueuedAt: created.CreatedAt,
 		})
+		if pubCancel != nil {
+			pubCancel()
+		}
 		if pubErr != nil {
-			_, _ = s.cfg.Repo.CancelJob(r.Context(), created.JobID, "queue dispatch failed: "+pubErr.Error())
-			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
-			writeJSONError(w, http.StatusServiceUnavailable, "enqueue job failed: "+pubErr.Error())
-			return
+			if !hasOutbox {
+				_, _ = s.cfg.Repo.CancelJob(r.Context(), created.JobID, "queue dispatch failed: "+pubErr.Error())
+				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+				writeJSONError(w, http.StatusServiceUnavailable, "enqueue job failed: "+pubErr.Error())
+				return
+			}
+			// Durable outbox entry was committed atomically in CreateJob; background Outbox Relay
+			// will deliver the job to JetStream automatically once the broker recovers.
+			s.cfg.Metrics.IncCounter("acbe_outbox_dispatches_total", map[string]string{
+				"arch_pool": string(created.ArchPool),
+				"outcome":   "deferred",
+			}, 1)
+		} else if hasOutbox {
+			_ = ob.MarkOutboxDispatchedByJob(r.Context(), created.JobID, 0)
 		}
 		s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
 			"arch_pool": string(created.ArchPool),

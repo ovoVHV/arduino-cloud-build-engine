@@ -33,6 +33,18 @@ func NewMemoryBroker(bufferSize int) *MemoryBroker {
 
 func (b *MemoryBroker) EnsureStreams(_ context.Context) error { return nil }
 
+func (b *MemoryBroker) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return errors.New("queue: memory broker closed")
+	}
+	return nil
+}
+
 func (b *MemoryBroker) channelFor(pool boards.ArchPool) (chan JobMessage, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

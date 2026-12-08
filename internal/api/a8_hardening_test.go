@@ -285,3 +285,63 @@ func TestSSEEmitsLiveQueueProgressAndETA(t *testing.T) {
 		t.Fatalf("expected SSE queue progress snapshot for job 2, got:\n%s", body)
 	}
 }
+
+func TestReadyzProbesDependenciesAndOutboxHandlesBrokerOutage(t *testing.T) {
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(8)
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Healthy dependencies -> /readyz returns 200
+	wOK := httptest.NewRecorder()
+	srv.ServeHTTP(wOK, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if wOK.Code != http.StatusOK || !strings.Contains(wOK.Body.String(), `"ready"`) {
+		t.Fatalf("expected 200 ready, got %d body=%s", wOK.Code, wOK.Body.String())
+	}
+
+	// 2. Close broker -> /readyz returns 503 not_ready
+	_ = broker.Close()
+	wDown := httptest.NewRecorder()
+	srv.ServeHTTP(wDown, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if wDown.Code != http.StatusServiceUnavailable || !strings.Contains(wDown.Body.String(), `"not_ready"`) {
+		t.Fatalf("expected 503 not_ready when broker closed, got %d body=%s", wDown.Code, wDown.Body.String())
+	}
+
+	// 3. Submit while broker is closed: with OutboxStore, job is durably accepted (202) and stays queued
+	//    with a pending outbox row so RecoverySweeper delivers it once broker comes back!
+	payload, _ := json.Marshal(map[string]any{"fqbn": "arduino:avr:uno", "code": "void setup(){} void loop(){}"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	wSub := httptest.NewRecorder()
+	srv.ServeHTTP(wSub, req)
+	if wSub.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 accepted with durable outbox during broker blip, got %d body=%s", wSub.Code, wSub.Body.String())
+	}
+	var created struct {
+		JobID string `json:"job_id"`
+	}
+	_ = json.Unmarshal(wSub.Body.Bytes(), &created)
+	pending, err := repo.ListPendingOutbox(context.Background(), time.Now().UTC().Add(time.Second), 10)
+	if err != nil || len(pending) != 1 || pending[0].JobID != created.JobID {
+		t.Fatalf("expected 1 pending outbox entry for %s, got %+v err=%v", created.JobID, pending, err)
+	}
+
+	// 4. Broker comes back -> sweeper relays the deferred job cleanly!
+	recoveredBroker := queue.NewMemoryBroker(8)
+	defer recoveredBroker.Close()
+	sweeper := jobs.NewRecoverySweeper(repo, recoveredBroker, nil, time.Second)
+	n, err := sweeper.DispatchOutboxOnce(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("expected outbox relay to deliver 1 job, got n=%d err=%v", n, err)
+	}
+	pendingAfter, _ := repo.ListPendingOutbox(context.Background(), time.Now().UTC().Add(time.Minute), 10)
+	if len(pendingAfter) != 0 {
+		t.Fatalf("expected 0 pending outbox entries after relay, got %d", len(pendingAfter))
+	}
+}

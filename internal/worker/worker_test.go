@@ -242,17 +242,82 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	}
 
 	// 5. Corrupt artifact object on disk -> Worker detects checksum_mismatch, invalidates cache index,
-	//    NEVER serves corrupt firmware!
+	//    NEVER serves corrupt firmware, publishes a fresh immutable recovery object, succeeds,
+	//    serves valid verified firmware on download, and repairs cache for subsequent builds!
 	corruptData := bytes.Repeat([]byte("CORRUPTED"), 4)
 	_ = os.WriteFile(filepath.Join(storageRoot, "objects", filepath.FromSlash(artKey)), corruptData, 0o644)
 	job5 := submit(sketchReq)
 	doc5 := waitJobTerminal(t, ts.URL, job5)
-	if doc5["cache_hit"] != false {
-		t.Fatalf("CRITICAL: worker served corrupted cache entry! doc5=%+v", doc5)
+	if doc5["status"] != "succeeded" || doc5["cache_hit"] != false {
+		t.Fatalf("expected self-healing rebuild to succeed after corrupt artifact, doc5=%+v", doc5)
+	}
+	healedKey, _ := doc5["artifact_key"].(string)
+	if healedKey == "" || healedKey == artKey {
+		t.Fatalf("expected new immutable recovery artifact_key != %q, got %q", artKey, healedKey)
+	}
+	wantSHA, _ := doc1["firmware_sha256"].(string)
+	dl5, err := http.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
+	if err != nil || dl5.StatusCode != http.StatusOK {
+		t.Fatalf("download healed firmware failed: status=%v err=%v", dl5.StatusCode, err)
+	}
+	fw5, _ := io.ReadAll(dl5.Body)
+	_ = dl5.Body.Close()
+	gotSHA5 := sha256.Sum256(fw5)
+	if hex.EncodeToString(gotSHA5[:]) != wantSHA || dl5.Header.Get("X-Firmware-SHA256") != wantSHA {
+		t.Fatalf("healed firmware SHA-256 mismatch: got=%x hdr=%s want=%s", gotSHA5, dl5.Header.Get("X-Firmware-SHA256"), wantSHA)
 	}
 	bh, _ := doc1["build_hash"].(string)
-	if _, err := repo.LookupCache(ctx, bh); err != jobs.ErrNotFound {
-		t.Fatalf("expected corrupted cache entry to be invalidated, got err=%v", err)
+	ce, err := repo.LookupCache(ctx, bh)
+	if err != nil || ce.ArtifactKey != healedKey {
+		t.Fatalf("expected cache index repaired to %q, got entry=%+v err=%v", healedKey, ce, err)
+	}
+
+	// 6. Subsequent identical submit hits the repaired cache (0 extra compiles) & downloads valid firmware!
+	callsBefore6 := fc.calls.Load()
+	job6 := submit(sketchReq)
+	doc6 := waitJobTerminal(t, ts.URL, job6)
+	if doc6["status"] != "succeeded" || doc6["cache_hit"] != true || fc.calls.Load() != callsBefore6 {
+		t.Fatalf("expected repaired cache hit on job6, doc6=%+v calls=%d/%d", doc6, fc.calls.Load(), callsBefore6)
+	}
+
+	// 7. Even with no_cache=true while the canonical key is still corrupted on disk,
+	//    Put ErrConflict triggers self-healing recovery key and succeeds!
+	job7 := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
+	doc7 := waitJobTerminal(t, ts.URL, job7)
+	if doc7["status"] != "succeeded" || doc7["cache_hit"] != false {
+		t.Fatalf("expected no_cache build to self-heal past corrupted canonical key, doc7=%+v", doc7)
+	}
+	dl7, err := http.Get(ts.URL + "/v1/jobs/" + job7 + "/firmware")
+	if err != nil || dl7.StatusCode != http.StatusOK {
+		t.Fatalf("download job7 firmware failed: status=%v err=%v", dl7.StatusCode, err)
+	}
+	fw7, _ := io.ReadAll(dl7.Body)
+	_ = dl7.Body.Close()
+	gotSHA7 := sha256.Sum256(fw7)
+	if hex.EncodeToString(gotSHA7[:]) != wantSHA {
+		t.Fatalf("job7 firmware SHA-256 mismatch: got=%x want=%s", gotSHA7, wantSHA)
+	}
+
+	// 8. Even if the deterministic recovery key ITSELF is later corrupted, unique-suffix recovery still heals!
+	_ = os.WriteFile(filepath.Join(storageRoot, "objects", filepath.FromSlash(healedKey)), corruptData, 0o644)
+	job8 := submit(sketchReq)
+	doc8 := waitJobTerminal(t, ts.URL, job8)
+	if doc8["status"] != "succeeded" || doc8["cache_hit"] != false {
+		t.Fatalf("expected double-corrupt rebuild to heal with unique recovery key, doc8=%+v", doc8)
+	}
+	healedKey2, _ := doc8["artifact_key"].(string)
+	if healedKey2 == "" || healedKey2 == artKey || healedKey2 == healedKey {
+		t.Fatalf("expected distinct unique recovery key, got %q", healedKey2)
+	}
+	dl8, err := http.Get(ts.URL + "/v1/jobs/" + job8 + "/firmware")
+	if err != nil || dl8.StatusCode != http.StatusOK {
+		t.Fatalf("download job8 firmware failed: status=%v err=%v", dl8.StatusCode, err)
+	}
+	fw8, _ := io.ReadAll(dl8.Body)
+	_ = dl8.Body.Close()
+	gotSHA8 := sha256.Sum256(fw8)
+	if hex.EncodeToString(gotSHA8[:]) != wantSHA {
+		t.Fatalf("job8 firmware SHA-256 mismatch: got=%x want=%s", gotSHA8, wantSHA)
 	}
 
 	cancel()

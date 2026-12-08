@@ -65,6 +65,14 @@ func (p *PostgresRepository) Close() {
 	}
 }
 
+// Ping verifies live connectivity to PostgreSQL for /readyz probes.
+func (p *PostgresRepository) Ping(ctx context.Context) error {
+	if p.pool == nil {
+		return errors.New("jobs: postgres pool is nil")
+	}
+	return p.pool.Ping(ctx)
+}
+
 // Migrate executes the embedded idempotent Phase-3A DDL migration.
 func (p *PostgresRepository) Migrate(ctx context.Context) error {
 	if _, err := p.pool.Exec(ctx, initialMigrationSQL); err != nil {
@@ -153,26 +161,27 @@ func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if idempPtr != nil {
-		existing, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE idempotency_key = $1`, *idempPtr))
-		if err == nil {
-			return existing, false, nil
-		}
-		if !errors.Is(err, ErrNotFound) {
-			return nil, false, err
-		}
-	}
-
 	created, err := scanJob(tx.QueryRow(ctx, `
 		INSERT INTO build_jobs (
 			job_id, idempotency_key, base_fqbn, full_fqbn, arch_pool,
 			board_options, source_files, no_cache, status, attempt, max_attempts
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', 0, $9)
+		ON CONFLICT (idempotency_key) DO NOTHING
 		RETURNING `+jobSelectCols,
 		in.JobID, idempPtr, in.BaseFQBN, in.FullFQBN, string(in.ArchPool),
 		optsJSON, filesJSON, in.NoCache, maxAtt,
 	))
 	if err != nil {
+		if errors.Is(err, ErrNotFound) && idempPtr != nil {
+			// Concurrent request with the same Idempotency-Key committed first; roll back our
+			// empty tx and return the winning job atomically instead of leaking a 23505 error.
+			_ = tx.Rollback(ctx)
+			existing, selErr := scanJob(p.pool.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE idempotency_key = $1`, *idempPtr))
+			if selErr != nil {
+				return nil, false, selErr
+			}
+			return existing, false, nil
+		}
 		return nil, false, err
 	}
 
@@ -183,6 +192,12 @@ func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool
 	})
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'queued', $2)`,
 		created.JobID, []byte(evPayload)); err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO job_dispatch_outbox (job_id, arch_pool, attempt, enqueued_at, next_retry_at)
+		VALUES ($1, $2, 0, $3, $3)`,
+		created.JobID, string(created.ArchPool), created.CreatedAt); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -242,6 +257,9 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 		"attempt":          j.Attempt,
 		"lease_expires_at": exp,
 	})
+	if _, err := tx.Exec(ctx, `DELETE FROM job_dispatch_outbox WHERE job_id = $1`, jobID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'started', $2)`,
 		jobID, []byte(evPayload)); err != nil {
 		return nil, err
@@ -382,8 +400,16 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 				Scan(&existKey, &existSHA, &existSize); err != nil {
 				return nil, err
 			}
-			if existKey != res.ArtifactKey || existSHA != res.FirmwareSHA256 || existSize != res.FirmwareSize {
+			if existSHA != res.FirmwareSHA256 || existSize != res.FirmwareSize {
 				return nil, fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, res.BuildHash)
+			}
+			if existKey != res.ArtifactKey {
+				// Same deterministic firmware SHA-256 & size published to a healthy recovery key
+				// after disk/object corruption at the old key: advance cache pointer safely.
+				if _, err := tx.Exec(ctx, `UPDATE artifact_cache_index SET artifact_key = $2 WHERE build_hash = $1`,
+					res.BuildHash, res.ArtifactKey); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -473,6 +499,16 @@ func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, lease
 		jobID, eventType, []byte(evPayload)); err != nil {
 		return nil, err
 	}
+	if requeue {
+		// Durable outbox safety net for retryable failures (next_retry_at=+5s so normal worker Nak
+		// redelivers immediately while crashes/dropped Naks are still guaranteed to dispatch).
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO job_dispatch_outbox (job_id, arch_pool, attempt, enqueued_at, next_retry_at)
+			VALUES ($1, $2, $3, $4, $5)`,
+			j.JobID, string(j.ArchPool), j.Attempt, now, now.Add(5*time.Second)); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -513,6 +549,9 @@ func (p *PostgresRepository) CancelJob(ctx context.Context, jobID, reason string
 		return nil, err
 	}
 
+	if _, err := tx.Exec(ctx, `DELETE FROM job_dispatch_outbox WHERE job_id = $1`, jobID); err != nil {
+		return nil, err
+	}
 	evPayload, _ := marshalEventPayload(map[string]any{"status": j.Status, "reason": reason})
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'cancelled', $2)`,
 		jobID, []byte(evPayload)); err != nil {
@@ -581,6 +620,12 @@ func (p *PostgresRepository) RecoverExpiredLeases(ctx context.Context, now time.
 			ev, _ := marshalEventPayload(map[string]any{"status": "queued", "attempt": r.attempt, "reason": "lease_expired"})
 			if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'requeued', $2)`,
 				r.jobID, []byte(ev)); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO job_dispatch_outbox (job_id, arch_pool, attempt, enqueued_at, next_retry_at)
+				VALUES ($1, $2, $3, $4, $4)`,
+				r.jobID, string(r.archPool), r.attempt, now); err != nil {
 				return nil, err
 			}
 			actions = append(actions, RecoveryAction{JobID: r.jobID, ArchPool: r.archPool, Attempt: r.attempt, Outcome: "requeued"})
@@ -717,4 +762,65 @@ func (p *PostgresRepository) QueuePosition(ctx context.Context, jobID string) (i
 		return 0, err
 	}
 	return pos, nil
+}
+
+func (p *PostgresRepository) ListPendingOutbox(ctx context.Context, now time.Time, limit int) ([]OutboxEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	// Prune stale outbox rows for jobs already claimed, cancelled, or completed.
+	_, _ = p.pool.Exec(ctx, `
+		DELETE FROM job_dispatch_outbox o
+		USING build_jobs j
+		WHERE o.job_id = j.job_id AND j.status <> 'queued'`)
+
+	rows, err := p.pool.Query(ctx, `
+		SELECT o.outbox_id, o.job_id, o.arch_pool, o.attempt, o.enqueued_at, o.publish_tries
+		FROM job_dispatch_outbox o
+		JOIN build_jobs j ON j.job_id = o.job_id
+		WHERE j.status = 'queued' AND o.next_retry_at <= $1
+		ORDER BY o.next_retry_at ASC, o.outbox_id ASC
+		LIMIT $2`,
+		now, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboxEntry
+	for rows.Next() {
+		var e OutboxEntry
+		var poolStr string
+		if err := rows.Scan(&e.OutboxID, &e.JobID, &poolStr, &e.Attempt, &e.EnqueuedAt, &e.PublishTries); err != nil {
+			return nil, err
+		}
+		e.ArchPool = boards.ArchPool(poolStr)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresRepository) MarkOutboxDispatched(ctx context.Context, outboxID int64) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM job_dispatch_outbox WHERE outbox_id = $1`, outboxID)
+	return err
+}
+
+func (p *PostgresRepository) MarkOutboxDispatchedByJob(ctx context.Context, jobID string, attempt int) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM job_dispatch_outbox WHERE job_id = $1 AND attempt = $2`, jobID, attempt)
+	return err
+}
+
+func (p *PostgresRepository) MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error {
+	if len(errMsg) > 512 {
+		errMsg = errMsg[:512]
+	}
+	_, err := p.pool.Exec(ctx, `
+		UPDATE job_dispatch_outbox
+		SET publish_tries = publish_tries + 1,
+		    next_retry_at = $2,
+		    last_error = $3
+		WHERE outbox_id = $1`,
+		outboxID, nextRetryAt, errMsg,
+	)
+	return err
 }

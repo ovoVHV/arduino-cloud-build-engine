@@ -166,6 +166,16 @@ func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, co
 	}
 }
 
+func (b *NATSBroker) Ping(ctx context.Context) error {
+	if b.nc == nil || !b.nc.IsConnected() {
+		return errors.New("queue: nats connection not connected")
+	}
+	if _, err := b.js.Stream(ctx, b.streamName); err != nil {
+		return fmt.Errorf("queue: jetstream stream %s unavailable: %w", b.streamName, err)
+	}
+	return nil
+}
+
 func (b *NATSBroker) Close() error {
 	if b.nc != nil {
 		b.nc.Close()

@@ -71,3 +71,21 @@ CREATE TABLE IF NOT EXISTS artifact_cache_index (
     ram_max_bytes       BIGINT NOT NULL DEFAULT 0,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Transactional outbox for reliable at-least-once dispatch onto NATS JetStream.
+-- Rows are written inside the same transaction that transitions build_jobs to 'queued'
+-- (CreateJob, RecoverExpiredLeases, retryable FailJob) and deleted upon dispatch, claim, or cancel.
+CREATE TABLE IF NOT EXISTS job_dispatch_outbox (
+    outbox_id      BIGSERIAL PRIMARY KEY,
+    job_id         TEXT NOT NULL REFERENCES build_jobs(job_id) ON DELETE CASCADE,
+    arch_pool      TEXT NOT NULL,
+    attempt        INTEGER NOT NULL DEFAULT 0,
+    enqueued_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    publish_tries  INTEGER NOT NULL DEFAULT 0,
+    next_retry_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_error     TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_dispatch_outbox_pending
+    ON job_dispatch_outbox (next_retry_at, outbox_id);

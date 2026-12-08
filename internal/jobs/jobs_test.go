@@ -197,3 +197,101 @@ func TestJobStateMachineLeaseFencingAndCrashRecovery(t *testing.T) {
 		t.Fatalf("missing expected recovery metrics:\n%s", prom)
 	}
 }
+
+type flakyBroker struct {
+	inner     *queue.MemoryBroker
+	failFirst int
+	calls     int
+}
+
+func (f *flakyBroker) EnsureStreams(ctx context.Context) error { return f.inner.EnsureStreams(ctx) }
+func (f *flakyBroker) Close() error                            { return f.inner.Close() }
+func (f *flakyBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, consumerName string, h func(context.Context, queue.Delivery) error) error {
+	return f.inner.SubscribePool(ctx, pool, consumerName, h)
+}
+func (f *flakyBroker) PublishJob(ctx context.Context, msg queue.JobMessage) error {
+	f.calls++
+	if f.calls <= f.failFirst {
+		return errors.New("simulated jetstream outage")
+	}
+	return f.inner.PublishJob(ctx, msg)
+}
+
+func TestOutboxReliableRelaySurvivesPartialPublishFailure(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	baseNow := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	repo.nowFunc = func() time.Time { return curNow }
+
+	// 1. Two expired running jobs + 1 newly created job whose API process crashed before PublishJob
+	j1, _, _ := repo.CreateJob(ctx, &Job{JobID: "job-rec-1", BaseFQBN: "esp32:esp32:esp32", FullFQBN: "esp32:esp32:esp32", ArchPool: boards.PoolESP32Xtensa, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "1"}})
+	j2, _, _ := repo.CreateJob(ctx, &Job{JobID: "job-rec-2", BaseFQBN: "esp32:esp32:esp32", FullFQBN: "esp32:esp32:esp32", ArchPool: boards.PoolESP32Xtensa, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "2"}})
+	j3, _, _ := repo.CreateJob(ctx, &Job{JobID: "job-api-stranded", BaseFQBN: "esp32:esp32:esp32", FullFQBN: "esp32:esp32:esp32", ArchPool: boards.PoolESP32Xtensa, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "3"}})
+
+	// Claim j1 & j2 (deletes their initial outbox entries); leave j3 stranded in queued+outbox!
+	if _, err := repo.ClaimJob(ctx, j1.JobID, "w1", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ClaimJob(ctx, j2.JobID, "w1", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock past lease expiry so both j1 and j2 expire.
+	curNow = baseNow.Add(15 * time.Second)
+	inner := queue.NewMemoryBroker(16)
+	defer inner.Close()
+	flaky := &flakyBroker{inner: inner, failFirst: 1}
+	sweeper := NewRecoverySweeper(repo, flaky, metrics.NewRegistry(), time.Second)
+	sweeper.nowFunc = func() time.Time { return curNow }
+
+	// First sweep: recovers j1 & j2 into queued+outbox, then dispatches outbox (3 entries total: j3, j1, j2).
+	// Entry #1 fails publish, yet entries #2 and #3 MUST still be dispatched in the same pass!
+	actions, err := sweeper.SweepOnce(ctx)
+	if err == nil {
+		t.Fatal("expected first sweep to report transient publish error on entry #1")
+	}
+	if len(actions) != 2 {
+		t.Fatalf("expected 2 recovered actions, got %d", len(actions))
+	}
+
+	// Verify 1 entry remains pending with backoff while 2 already reached the broker
+	pendingImmediate, _ := repo.ListPendingOutbox(ctx, curNow, 10)
+	if len(pendingImmediate) != 0 {
+		t.Fatalf("failed entry should be backed off, got %d immediately pending", len(pendingImmediate))
+	}
+
+	// Advance clock past 1s backoff -> retry dispatches the 3rd job cleanly!
+	curNow = curNow.Add(2 * time.Second)
+	n, err := sweeper.DispatchOutboxOnce(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("expected retry dispatch n=1 err=nil, got n=%d err=%v", n, err)
+	}
+	pendingAfter, _ := repo.ListPendingOutbox(ctx, curNow.Add(time.Minute), 10)
+	if len(pendingAfter) != 0 {
+		t.Fatalf("expected 0 pending outbox entries after retry, got %d", len(pendingAfter))
+	}
+
+	// Drain all 3 delivered messages from MemoryBroker and confirm all 3 unique jobs arrived!
+	subCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	got := map[string]bool{}
+	done := make(chan struct{})
+	go func() {
+		_ = inner.SubscribePool(subCtx, boards.PoolESP32Xtensa, "test-c", func(_ context.Context, d queue.Delivery) error {
+			got[d.Message().JobID] = true
+			_ = d.Ack()
+			if len(got) == 3 {
+				cancel()
+			}
+			return nil
+		})
+		close(done)
+	}()
+	<-done
+	for _, wantID := range []string{j1.JobID, j2.JobID, j3.JobID} {
+		if !got[wantID] {
+			t.Fatalf("job %s was stranded and never delivered! got=%v", wantID, got)
+		}
+	}
+}

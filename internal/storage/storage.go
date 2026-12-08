@@ -125,6 +125,33 @@ func FirmwareObjectKey(buildHash, ext string) (string, error) {
 	return fmt.Sprintf("artifacts/v3/%s/%s/firmware%s", bh[:2], bh, ext), nil
 }
 
+// FirmwareRecoveryObjectKey returns a new immutable, content-addressed object key used when
+// the canonical FirmwareObjectKey already holds corrupted/conflicting bytes in storage.
+// Optional non-empty suffix disambiguates even if a prior recovery key was subsequently corrupted.
+func FirmwareRecoveryObjectKey(buildHash, firmwareSHA256, ext, suffix string) (string, error) {
+	bh, err := NormalizeSHA256(buildHash)
+	if err != nil {
+		return "", err
+	}
+	sha, err := NormalizeSHA256(firmwareSHA256)
+	if err != nil {
+		return "", err
+	}
+	if ext != ".hex" && ext != ".bin" && ext != ".merged.bin" {
+		return "", fmt.Errorf("%w: unsupported firmware extension %q", ErrInvalidKey, ext)
+	}
+	if suffix != "" {
+		clean := strings.ToLower(strings.TrimSpace(suffix))
+		for _, r := range clean {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+				return "", fmt.Errorf("%w: invalid recovery suffix %q", ErrInvalidKey, suffix)
+			}
+		}
+		return fmt.Sprintf("artifacts/v3/%s/%s/firmware-%s-%s%s", bh[:2], bh, sha[:16], clean, ext), nil
+	}
+	return fmt.Sprintf("artifacts/v3/%s/%s/firmware-%s%s", bh[:2], bh, sha[:16], ext), nil
+}
+
 // BoMObjectKey returns the canonical immutable object key for a Schema v3 BoM manifest.
 func BoMObjectKey(digest string) (string, error) {
 	d, err := NormalizeSHA256(digest)

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,12 @@ import (
 
 // MemoryRepository is a concurrency-safe in-memory implementation of Repository
 // matching exact PostgreSQL state-machine, lease-fencing, event-seq, and recovery semantics.
+type memOutboxRow struct {
+	entry       OutboxEntry
+	nextRetryAt time.Time
+	lastError   string
+}
+
 type MemoryRepository struct {
 	mu            sync.RWMutex
 	jobs          map[string]*Job
@@ -20,6 +27,8 @@ type MemoryRepository struct {
 	nextSeq       int64
 	lastCreatedAt time.Time
 	cache         map[string]*ArtifactCacheEntry
+	outbox        map[int64]*memOutboxRow
+	nextOutboxID  int64
 	nowFunc       func() time.Time
 }
 
@@ -29,7 +38,35 @@ func NewMemoryRepository() *MemoryRepository {
 		idempIndex: make(map[string]string),
 		events:     make(map[string][]JobEvent),
 		cache:      make(map[string]*ArtifactCacheEntry),
+		outbox:     make(map[int64]*memOutboxRow),
 		nowFunc:    func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (m *MemoryRepository) Ping(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (m *MemoryRepository) enqueueOutboxLocked(jobID string, pool boards.ArchPool, attempt int, enqueuedAt, nextRetryAt time.Time) {
+	m.nextOutboxID++
+	id := m.nextOutboxID
+	m.outbox[id] = &memOutboxRow{
+		entry: OutboxEntry{
+			OutboxID:   id,
+			JobID:      jobID,
+			ArchPool:   pool,
+			Attempt:    attempt,
+			EnqueuedAt: enqueuedAt,
+		},
+		nextRetryAt: nextRetryAt,
+	}
+}
+
+func (m *MemoryRepository) deleteOutboxByJobLocked(jobID string) {
+	for id, row := range m.outbox {
+		if row.entry.JobID == jobID {
+			delete(m.outbox, id)
+		}
 	}
 }
 
@@ -100,6 +137,7 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 		"arch_pool": cp.ArchPool,
 		"fqbn":      cp.FullFQBN,
 	}, ts)
+	m.enqueueOutboxLocked(cp.JobID, cp.ArchPool, 0, ts, ts)
 	return cp.Clone(), true, nil
 }
 
@@ -149,6 +187,7 @@ func (m *MemoryRepository) ClaimJob(ctx context.Context, jobID, workerID string,
 		j.StartedAt = &started
 	}
 	j.UpdatedAt = ts
+	m.deleteOutboxByJobLocked(jobID)
 
 	_, _ = m.appendEventLocked(jobID, "started", map[string]any{
 		"status":           j.Status,
@@ -238,8 +277,11 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	ts := m.now()
 	if res.UpdateCacheIndex && res.BuildHash != "" && res.ArtifactKey != "" && res.FirmwareSHA256 != "" && res.FirmwareSize > 0 {
 		if existing, exists := m.cache[res.BuildHash]; exists {
-			if existing.FirmwareSHA256 != res.FirmwareSHA256 || existing.FirmwareSize != res.FirmwareSize || existing.ArtifactKey != res.ArtifactKey {
+			if existing.FirmwareSHA256 != res.FirmwareSHA256 || existing.FirmwareSize != res.FirmwareSize {
 				return nil, fmt.Errorf("%w: build_hash=%s", ErrCacheConflict, res.BuildHash)
+			}
+			if existing.ArtifactKey != res.ArtifactKey {
+				existing.ArtifactKey = res.ArtifactKey
 			}
 		} else {
 			m.cache[res.BuildHash] = &ArtifactCacheEntry{
@@ -328,6 +370,7 @@ func (m *MemoryRepository) FailJob(ctx context.Context, jobID, workerID, leaseTo
 			"attempt": j.Attempt,
 			"reason":  res.ErrorMessage,
 		}, ts)
+		m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, ts, ts.Add(5*time.Second))
 		return j.Clone(), nil
 	}
 
@@ -364,6 +407,7 @@ func (m *MemoryRepository) CancelJob(ctx context.Context, jobID, reason string) 
 	fin := ts
 	j.FinishedAt = &fin
 	j.UpdatedAt = ts
+	m.deleteOutboxByJobLocked(jobID)
 
 	_, _ = m.appendEventLocked(jobID, "cancelled", map[string]any{
 		"status": j.Status,
@@ -404,6 +448,7 @@ func (m *MemoryRepository) RecoverExpiredLeases(ctx context.Context, now time.Ti
 				"attempt": j.Attempt,
 				"reason":  "lease_expired",
 			}, now)
+			m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, now, now)
 			actions = append(actions, RecoveryAction{
 				JobID:    j.JobID,
 				ArchPool: j.ArchPool,
@@ -521,4 +566,78 @@ func (m *MemoryRepository) QueuePosition(ctx context.Context, jobID string) (int
 		}
 	}
 	return pos, nil
+}
+
+func (m *MemoryRepository) ListPendingOutbox(ctx context.Context, now time.Time, limit int) ([]OutboxEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows []*memOutboxRow
+	for id, row := range m.outbox {
+		j, ok := m.jobs[row.entry.JobID]
+		if !ok || j.Status != StatusQueued {
+			delete(m.outbox, id)
+			continue
+		}
+		if !row.nextRetryAt.After(now) {
+			rows = append(rows, row)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if !rows[i].nextRetryAt.Equal(rows[j].nextRetryAt) {
+			return rows[i].nextRetryAt.Before(rows[j].nextRetryAt)
+		}
+		return rows[i].entry.OutboxID < rows[j].entry.OutboxID
+	})
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([]OutboxEntry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
+	return out, nil
+}
+
+func (m *MemoryRepository) MarkOutboxDispatched(ctx context.Context, outboxID int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.outbox, outboxID)
+	return nil
+}
+
+func (m *MemoryRepository) MarkOutboxDispatchedByJob(ctx context.Context, jobID string, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, row := range m.outbox {
+		if row.entry.JobID == jobID && row.entry.Attempt == attempt {
+			delete(m.outbox, id)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryRepository) MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if row, ok := m.outbox[outboxID]; ok {
+		row.entry.PublishTries++
+		row.nextRetryAt = nextRetryAt
+		row.lastError = errMsg
+	}
+	return nil
 }

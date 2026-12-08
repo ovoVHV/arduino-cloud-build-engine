@@ -37,6 +37,21 @@ func TestKeyAndDigestValidation(t *testing.T) {
 	if fwKey != "artifacts/v3/aa/"+goodHash+"/firmware.merged.bin" {
 		t.Fatalf("unexpected fw key: %s", fwKey)
 	}
+	goodSHA := strings.Repeat("b", 64)
+	recKey, err := FirmwareRecoveryObjectKey(goodHash, goodSHA, ".hex", "")
+	if err != nil {
+		t.Fatalf("FirmwareRecoveryObjectKey: %v", err)
+	}
+	if recKey != "artifacts/v3/aa/"+goodHash+"/firmware-bbbbbbbbbbbbbbbb.hex" {
+		t.Fatalf("unexpected recovery key: %s", recKey)
+	}
+	recKey2, err := FirmwareRecoveryObjectKey(goodHash, goodSHA, ".hex", "a1b2c3d4")
+	if err != nil || recKey2 != "artifacts/v3/aa/"+goodHash+"/firmware-bbbbbbbbbbbbbbbb-a1b2c3d4.hex" {
+		t.Fatalf("unexpected suffixed recovery key: %s err=%v", recKey2, err)
+	}
+	if _, err := FirmwareRecoveryObjectKey(goodHash, goodSHA, ".hex", "../bad"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey on unsafe suffix, got %v", err)
+	}
 	bomKey, err := BoMObjectKey(goodHash)
 	if err != nil {
 		t.Fatalf("BoMObjectKey: %v", err)

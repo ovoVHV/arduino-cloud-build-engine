@@ -157,6 +157,31 @@ type QueueObserver interface {
 	QueuePosition(ctx context.Context, jobID string) (int, error)
 }
 
+// OutboxEntry is a durable pending queue dispatch written atomically in the same
+// transaction that sets a job's status to queued.
+type OutboxEntry struct {
+	OutboxID     int64
+	JobID        string
+	ArchPool     boards.ArchPool
+	Attempt      int
+	EnqueuedAt   time.Time
+	PublishTries int
+}
+
+// OutboxStore is an optional Repository capability enabling transactional outbox relay
+// so neither API crashes nor JetStream blips can strand jobs in status=queued.
+type OutboxStore interface {
+	ListPendingOutbox(ctx context.Context, now time.Time, limit int) ([]OutboxEntry, error)
+	MarkOutboxDispatched(ctx context.Context, outboxID int64) error
+	MarkOutboxDispatchedByJob(ctx context.Context, jobID string, attempt int) error
+	MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error
+}
+
+// HealthChecker is an optional readiness probe capability implemented by durable repositories.
+type HealthChecker interface {
+	Ping(ctx context.Context) error
+}
+
 // Repository defines the durable state-machine persistence contract (PostgreSQL in prod, Memory in unit tests).
 type Repository interface {
 	CreateJob(ctx context.Context, job *Job) (*Job, bool, error) // returns (job, createdNew, err)
