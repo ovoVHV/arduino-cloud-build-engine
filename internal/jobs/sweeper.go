@@ -14,15 +14,16 @@ import (
 // reconciles long-unclaimed queued jobs (e.g. JetStream MaxDeliver exhaustion during transient DB outages),
 // and runs an independent Outbox Relay loop with bounded round duration and failure-time backoff.
 type RecoverySweeper struct {
-	repo              Repository
-	broker            queue.Broker
-	reg               *metrics.Registry
-	interval          time.Duration
-	outboxInterval    time.Duration
-	outboxRoundBudget time.Duration
-	staleQueuedAge    time.Duration
-	batch             int
-	nowFunc           func() time.Time
+	repo                Repository
+	broker              queue.Broker
+	reg                 *metrics.Registry
+	interval            time.Duration
+	outboxInterval      time.Duration
+	outboxRoundBudget   time.Duration
+	recoveryRoundBudget time.Duration
+	staleQueuedAge      time.Duration
+	batch               int
+	nowFunc             func() time.Time
 }
 
 func NewRecoverySweeper(repo Repository, broker queue.Broker, reg *metrics.Registry, interval time.Duration) *RecoverySweeper {
@@ -34,15 +35,16 @@ func NewRecoverySweeper(repo Repository, broker queue.Broker, reg *metrics.Regis
 		outboxInt = interval
 	}
 	return &RecoverySweeper{
-		repo:              repo,
-		broker:            broker,
-		reg:               reg,
-		interval:          interval,
-		outboxInterval:    outboxInt,
-		outboxRoundBudget: 10 * time.Second,
-		staleQueuedAge:    60 * time.Second,
-		batch:             100,
-		nowFunc:           func() time.Time { return time.Now().UTC() },
+		repo:                repo,
+		broker:              broker,
+		reg:                 reg,
+		interval:            interval,
+		outboxInterval:      outboxInt,
+		outboxRoundBudget:   10 * time.Second,
+		recoveryRoundBudget: 10 * time.Second,
+		staleQueuedAge:      60 * time.Second,
+		batch:               100,
+		nowFunc:             func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -69,8 +71,9 @@ func outboxBackoff(tries int) time.Duration {
 }
 
 // DispatchOutboxOnce drains pending transactional outbox entries onto the queue broker.
-// Each round is bounded by outboxRoundBudget so a down broker never stalls the relay for minutes,
-// and failed entries compute their next_retry_at from the moment publish actually fails.
+// A single roundCtx deadline bounded by outboxRoundBudget constrains the entire round —
+// including ListPendingOutbox, PublishJob, and MarkOutboxDispatched/MarkOutboxFailed —
+// so neither a slow database nor a down broker can stall the relay past budget.
 func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 	if s.broker == nil {
 		return 0, nil
@@ -79,35 +82,52 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 	if !ok {
 		return 0, nil
 	}
-	roundStart := s.nowFunc()
-	entries, err := ob.ListPendingOutbox(ctx, roundStart, s.batch)
-	if err != nil {
-		return 0, err
-	}
-	dispatched := 0
-	var firstErr error
 	budget := s.outboxRoundBudget
 	if budget <= 0 {
 		budget = 10 * time.Second
 	}
-	roundWallStart := time.Now()
+	roundCtx, roundCancel := context.WithTimeout(ctx, budget)
+	defer roundCancel()
+	roundDeadline, _ := roundCtx.Deadline()
+
+	roundStart := s.nowFunc()
+	entries, err := ob.ListPendingOutbox(roundCtx, roundStart, s.batch)
+	if err != nil {
+		return 0, err
+	}
+
+	writeReserve := budget / 5
+	if writeReserve > 2*time.Second {
+		writeReserve = 2 * time.Second
+	}
+	dispatched := 0
+	var firstErr error
 	for _, entry := range entries {
-		if ctx.Err() != nil {
-			if firstErr == nil {
-				firstErr = ctx.Err()
+		if roundCtx.Err() != nil {
+			if firstErr == nil && dispatched == 0 {
+				firstErr = roundCtx.Err()
 			}
 			break
 		}
-		if dispatched > 0 || firstErr != nil {
-			if time.Since(roundWallStart) >= budget {
-				break
+		rem := time.Until(roundDeadline)
+		if rem <= 0 {
+			if firstErr == nil && dispatched == 0 {
+				firstErr = context.DeadlineExceeded
 			}
+			break
+		}
+		if (dispatched > 0 || firstErr != nil) && rem <= writeReserve {
+			break
 		}
 		pubTimeout := 5 * time.Second
-		if rem := budget - time.Since(roundWallStart); rem > 0 && rem < pubTimeout {
-			pubTimeout = rem
+		pubCap := rem
+		if rem > writeReserve {
+			pubCap = rem - writeReserve
 		}
-		pubCtx, pubCancel := context.WithTimeout(ctx, pubTimeout)
+		if pubCap < pubTimeout {
+			pubTimeout = pubCap
+		}
+		pubCtx, pubCancel := context.WithTimeout(roundCtx, pubTimeout)
 		pubErr := s.broker.PublishJob(pubCtx, queue.JobMessage{
 			JobID:      entry.JobID,
 			ArchPool:   entry.ArchPool,
@@ -120,7 +140,11 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 				firstErr = pubErr
 			}
 			failNow := s.nowFunc()
-			_ = ob.MarkOutboxFailed(ctx, entry.OutboxID, failNow.Add(outboxBackoff(entry.PublishTries)), pubErr.Error())
+			if wbErr := ob.MarkOutboxFailed(roundCtx, entry.OutboxID, failNow.Add(outboxBackoff(entry.PublishTries)), pubErr.Error()); wbErr != nil {
+				if roundCtx.Err() != nil {
+					break
+				}
+			}
 			if s.reg != nil {
 				s.reg.IncCounter("acbe_outbox_dispatches_total", map[string]string{
 					"arch_pool": string(entry.ArchPool),
@@ -129,7 +153,15 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		_ = ob.MarkOutboxDispatched(ctx, entry.OutboxID)
+		if wbErr := ob.MarkOutboxDispatched(roundCtx, entry.OutboxID); wbErr != nil {
+			if firstErr == nil {
+				firstErr = wbErr
+			}
+			if roundCtx.Err() != nil {
+				break
+			}
+			continue
+		}
 		dispatched++
 		if s.reg != nil {
 			s.reg.IncCounter("acbe_outbox_dispatches_total", map[string]string{
@@ -142,15 +174,14 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 }
 
 // ReconcileStaleQueuedOnce finds queued jobs that have gone unclaimed past staleQueuedAge
-// with no pending outbox row (e.g. after JetStream MaxDeliver exhaustion) and re-enqueues them.
+// (or their per-job exponential backoff window) with no pending outbox row and re-enqueues them.
 func (s *RecoverySweeper) ReconcileStaleQueuedOnce(ctx context.Context) (int, error) {
 	ob, ok := s.repo.(OutboxStore)
 	if !ok || s.staleQueuedAge <= 0 {
 		return 0, nil
 	}
 	now := s.nowFunc()
-	cutoff := now.Add(-s.staleQueuedAge)
-	n, err := ob.ReconcileStaleQueuedJobs(ctx, cutoff, now, s.batch)
+	n, err := ob.ReconcileStaleQueuedJobs(ctx, s.staleQueuedAge, now, s.batch)
 	if err != nil {
 		return 0, err
 	}
@@ -161,10 +192,17 @@ func (s *RecoverySweeper) ReconcileStaleQueuedOnce(ctx context.Context) (int, er
 }
 
 // recoverLeasesAndReconcile runs DB-only lease recovery and stale-queued reconciliation
-// without ever blocking on queue broker network I/O.
+// under a bounded per-round deadline without ever blocking on queue broker network I/O.
 func (s *RecoverySweeper) recoverLeasesAndReconcile(ctx context.Context) ([]RecoveryAction, int, error) {
+	recBudget := s.recoveryRoundBudget
+	if recBudget <= 0 {
+		recBudget = 10 * time.Second
+	}
+	recCtx, recCancel := context.WithTimeout(ctx, recBudget)
+	defer recCancel()
+
 	now := s.nowFunc()
-	actions, err := s.repo.RecoverExpiredLeases(ctx, now, s.batch)
+	actions, err := s.repo.RecoverExpiredLeases(recCtx, now, s.batch)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -176,7 +214,7 @@ func (s *RecoverySweeper) recoverLeasesAndReconcile(ctx context.Context) ([]Reco
 			}, 1)
 		}
 	}
-	reconciled, recErr := s.ReconcileStaleQueuedOnce(ctx)
+	reconciled, recErr := s.ReconcileStaleQueuedOnce(recCtx)
 	return actions, reconciled, recErr
 }
 

@@ -479,3 +479,263 @@ func TestOutboxRoundBudgetFailureTimeBackoffAndDecoupledLeaseLoop(t *testing.T) 
 		t.Fatal("lease recovery loop was blocked by stalled Outbox broker!")
 	}
 }
+
+func TestStaleQueuedReconciliationBackoffUnderSustainedBacklog(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	baseNow := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	repo.nowFunc = func() time.Time { return curNow }
+
+	broker := queue.NewMemoryBroker(32)
+	defer broker.Close()
+
+	// Create 1 job and dispatch its original message onto the broker (original message stays in queue
+	// throughout the sustained backlog — no consumer is pulling yet).
+	j, _, err := repo.CreateJob(ctx, &Job{
+		JobID:       "job-sustained-backlog",
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		MaxAttempts: 3,
+		SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweeper := NewRecoverySweeper(repo, broker, metrics.NewRegistry(), time.Second)
+	sweeper.SetStaleQueuedAge(60 * time.Second)
+	sweeper.nowFunc = func() time.Time { return curNow }
+
+	if n, err := sweeper.DispatchOutboxOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("initial dispatch: n=%d err=%v", n, err)
+	}
+
+	// Simulate 10 full minutes (600s) of sustained queue backlog, sweeping every 30s (20 ticks).
+	// With exponential per-job backoff (1x=60s, +2x=180s, +4x=420s, +8x=900s), the job MUST only
+	// reconcile at t=60s, t=180s, and t=420s (3 times total instead of 10 periodic floods).
+	var reconciledAt []time.Duration
+	for elapsed := 30 * time.Second; elapsed <= 600*time.Second; elapsed += 30 * time.Second {
+		curNow = baseNow.Add(elapsed)
+		n, err := sweeper.ReconcileStaleQueuedOnce(ctx)
+		if err != nil {
+			t.Fatalf("ReconcileStaleQueuedOnce at %v: %v", elapsed, err)
+		}
+		if n > 0 {
+			reconciledAt = append(reconciledAt, elapsed)
+			if disp, err := sweeper.DispatchOutboxOnce(ctx); err != nil || disp != n {
+				t.Fatalf("DispatchOutboxOnce at %v: disp=%d err=%v", elapsed, disp, err)
+			}
+		}
+	}
+
+	wantSchedule := []time.Duration{60 * time.Second, 180 * time.Second, 420 * time.Second}
+	if len(reconciledAt) != len(wantSchedule) {
+		t.Fatalf("unexpected reconciliation schedule under 10m backlog: got=%v want=%v", reconciledAt, wantSchedule)
+	}
+	for i := range wantSchedule {
+		if reconciledAt[i] != wantSchedule[i] {
+			t.Fatalf("reconcile[%d]: got %v want %v (full=%v)", i, reconciledAt[i], wantSchedule[i], reconciledAt)
+		}
+	}
+
+	// Now a worker drains the queue (1 original message + 3 reconciled duplicates = 4 messages).
+	// Exactly 1 ClaimJob succeeds; the 3 duplicate messages hit ErrInvalidTransition and ACK cleanly.
+	subCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	delivered := 0
+	claimed := 0
+	dupDropped := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = broker.SubscribePool(subCtx, boards.PoolAVR, "backlog-worker", func(hctx context.Context, d queue.Delivery) error {
+			delivered++
+			claim, cerr := repo.ClaimJob(hctx, d.Message().JobID, "worker-1", 30*time.Second)
+			if cerr == nil {
+				claimed++
+				if _, ferr := repo.CompleteJob(hctx, j.JobID, "worker-1", claim.LeaseToken, CompletionResult{
+					BuildHash:         strings.Repeat("a", 64),
+					EnvironmentDigest: strings.Repeat("b", 64),
+					ArtifactKey:       "artifacts/v3/aa/" + strings.Repeat("a", 64) + "/firmware.hex",
+					FirmwareName:      "firmware.hex",
+					FirmwareSize:      10,
+					FirmwareSHA256:    strings.Repeat("c", 64),
+				}); ferr != nil {
+					t.Errorf("CompleteJob: %v", ferr)
+				}
+			} else if errors.Is(cerr, ErrInvalidTransition) {
+				dupDropped++
+			} else {
+				t.Errorf("unexpected ClaimJob err: %v", cerr)
+			}
+			_ = d.Ack()
+			if delivered == 4 {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	<-done
+
+	if delivered != 4 || claimed != 1 || dupDropped != 3 {
+		t.Fatalf("expected delivered=4 claimed=1 dupDropped=3, got delivered=%d claimed=%d dupDropped=%d",
+			delivered, claimed, dupDropped)
+	}
+
+	// Also verify backoff resets when a job is retryably requeued.
+	j2, _, _ := repo.CreateJob(ctx, &Job{
+		JobID: "job-backoff-reset", BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno",
+		ArchPool: boards.PoolAVR, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "2"},
+	})
+	_ = repo.MarkOutboxDispatchedByJob(ctx, j2.JobID, 0)
+	curNow = curNow.Add(60 * time.Second)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("expected 1st reconcile for j2, n=%d err=%v", n, err)
+	}
+	claim2, err := repo.ClaimJob(ctx, j2.JobID, "w1", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.FailJob(ctx, j2.JobID, "w1", claim2.LeaseToken, FailureResult{
+		ErrorMessage: "transient", Retryable: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = repo.MarkOutboxDispatchedByJob(ctx, j2.JobID, 1)
+	// After reset, j2 MUST be eligible again at 1x staleQueuedAge (60s), NOT stuck at 2x (120s)!
+	curNow = curNow.Add(60 * time.Second)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("expected reconcile backoff reset after requeue (eligible at 1x=60s), got n=%d err=%v", n, err)
+	}
+}
+
+type slowDBOutboxRepo struct {
+	*MemoryRepository
+	listDelay           time.Duration
+	markDispatchedDelay time.Duration
+	markFailedDelay     time.Duration
+}
+
+func sleepOrCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *slowDBOutboxRepo) ListPendingOutbox(ctx context.Context, now time.Time, limit int) ([]OutboxEntry, error) {
+	if err := sleepOrCtx(ctx, r.listDelay); err != nil {
+		return nil, err
+	}
+	return r.MemoryRepository.ListPendingOutbox(ctx, now, limit)
+}
+
+func (r *slowDBOutboxRepo) MarkOutboxDispatched(ctx context.Context, outboxID int64) error {
+	if err := sleepOrCtx(ctx, r.markDispatchedDelay); err != nil {
+		return err
+	}
+	return r.MemoryRepository.MarkOutboxDispatched(ctx, outboxID)
+}
+
+func (r *slowDBOutboxRepo) MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error {
+	if err := sleepOrCtx(ctx, r.markFailedDelay); err != nil {
+		return err
+	}
+	return r.MemoryRepository.MarkOutboxFailed(ctx, outboxID, nextRetryAt, errMsg)
+}
+
+func TestOutboxRoundBudgetCoversSlowDBQueryAndWriteback(t *testing.T) {
+	ctx := context.Background()
+	const budget = 120 * time.Millisecond
+	const maxAllowed = 450 * time.Millisecond
+
+	seedJobs := func(m *MemoryRepository) {
+		for i := 0; i < 5; i++ {
+			_, _, _ = m.CreateJob(ctx, &Job{
+				JobID:       "job-slowdb-" + string(rune('a'+i)),
+				BaseFQBN:    "arduino:avr:uno",
+				FullFQBN:    "arduino:avr:uno",
+				ArchPool:    boards.PoolAVR,
+				MaxAttempts: 3,
+				SourceFiles: map[string]string{"sketch.ino": "1"},
+			})
+		}
+	}
+
+	t.Run("slow_list_query", func(t *testing.T) {
+		base := NewMemoryRepository()
+		seedJobs(base)
+		repo := &slowDBOutboxRepo{MemoryRepository: base, listDelay: 2 * time.Second}
+		broker := queue.NewMemoryBroker(16)
+		defer broker.Close()
+
+		sw := NewRecoverySweeper(repo, broker, nil, time.Second)
+		sw.outboxRoundBudget = budget
+
+		start := time.Now()
+		n, err := sw.DispatchOutboxOnce(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on slow ListPendingOutbox, got n=%d err=%v", n, err)
+		}
+		if elapsed > maxAllowed {
+			t.Fatalf("slow ListPendingOutbox exceeded round budget: elapsed=%v budget=%v", elapsed, budget)
+		}
+	})
+
+	t.Run("slow_mark_dispatched_writeback", func(t *testing.T) {
+		base := NewMemoryRepository()
+		seedJobs(base)
+		repo := &slowDBOutboxRepo{MemoryRepository: base, markDispatchedDelay: 2 * time.Second}
+		broker := queue.NewMemoryBroker(16)
+		defer broker.Close()
+
+		sw := NewRecoverySweeper(repo, broker, nil, time.Second)
+		sw.outboxRoundBudget = budget
+
+		start := time.Now()
+		n, err := sw.DispatchOutboxOnce(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded on slow MarkOutboxDispatched, got n=%d err=%v", n, err)
+		}
+		if n != 0 {
+			t.Fatalf("expected dispatched=0 when writeback timed out, got %d", n)
+		}
+		if elapsed > maxAllowed {
+			t.Fatalf("slow MarkOutboxDispatched exceeded round budget: elapsed=%v budget=%v", elapsed, budget)
+		}
+	})
+
+	t.Run("slow_mark_failed_writeback", func(t *testing.T) {
+		base := NewMemoryRepository()
+		seedJobs(base)
+		repo := &slowDBOutboxRepo{MemoryRepository: base, markFailedDelay: 2 * time.Second}
+		broker := &flakyBroker{inner: queue.NewMemoryBroker(16), failFirst: 10}
+		defer broker.Close()
+
+		sw := NewRecoverySweeper(repo, broker, nil, time.Second)
+		sw.outboxRoundBudget = budget
+
+		start := time.Now()
+		_, err := sw.DispatchOutboxOnce(ctx)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected error when publish and writeback fail")
+		}
+		if broker.calls != 1 {
+			t.Fatalf("expected round to stop immediately after slow writeback hit deadline (1 call), got %d calls", broker.calls)
+		}
+		if elapsed > maxAllowed {
+			t.Fatalf("slow MarkOutboxFailed exceeded round budget: elapsed=%v budget=%v", elapsed, budget)
+		}
+	})
+}

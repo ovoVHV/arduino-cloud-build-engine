@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS build_jobs (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at          TIMESTAMPTZ,
     finished_at         TIMESTAMPTZ,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reconcile_count     INTEGER NOT NULL DEFAULT 0,
+    next_reconcile_at   TIMESTAMPTZ
 );
 
 CREATE INDEX IF NOT EXISTS idx_build_jobs_recovery
@@ -89,3 +91,12 @@ CREATE TABLE IF NOT EXISTS job_dispatch_outbox (
 
 CREATE INDEX IF NOT EXISTS idx_job_dispatch_outbox_pending
     ON job_dispatch_outbox (next_retry_at, outbox_id);
+
+-- Idempotent column upgrades for existing Phase-3A deployments: per-job backoff state
+-- for stale-queued reconciliation so normal queue backlogs do not trigger periodic floods.
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS reconcile_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS next_reconcile_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_build_jobs_stale_queued
+    ON build_jobs (status, next_reconcile_at, updated_at)
+    WHERE status = 'queued';

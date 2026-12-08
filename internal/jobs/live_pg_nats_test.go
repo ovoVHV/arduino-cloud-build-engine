@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -334,5 +335,177 @@ func TestLivePostgresConditionalCacheInvalidation(t *testing.T) {
 	}
 	if _, err := repo.LookupCache(ctx, bh); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound after matching invalidation, got %v", err)
+	}
+}
+
+// TestLivePostgresJetStreamSustainedBacklogReconciliation verifies against real PostgreSQL and
+// real NATS JetStream that when the original message is STILL waiting in JetStream during a
+// sustained backlog, per-job exponential reconciliation backoff throttles duplicate re-enqueues,
+// and when a worker finally drains the queue, the job executes exactly once while duplicates ACK cleanly.
+func TestLivePostgresJetStreamSustainedBacklogReconciliation(t *testing.T) {
+	dsn := livePGDSN(t)
+	natsURL := liveNATSURL(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo, err := NewPostgresRepository(ctx, dsn, true)
+	if err != nil {
+		t.Fatalf("NewPostgresRepository: %v", err)
+	}
+	defer repo.Close()
+
+	suffix := NewLeaseToken()[:10]
+	streamName := "ACBE_BACKLOG_TEST_" + strings.ToUpper(suffix)
+	subjPrefix := "acbe.backlog." + suffix
+
+	broker, err := queue.NewNATSBroker(queue.NATSConfig{
+		URL:           natsURL,
+		StreamName:    streamName,
+		SubjectPrefix: subjPrefix,
+		AckWait:       5 * time.Second,
+		MaxDeliver:    5,
+	})
+	if err != nil {
+		t.Fatalf("NewNATSBroker: %v", err)
+	}
+	defer broker.Close()
+
+	if err := broker.EnsureStreams(ctx); err != nil {
+		t.Fatalf("EnsureStreams: %v", err)
+	}
+	defer func() {
+		if nc, err := nats.Connect(natsURL); err == nil {
+			defer nc.Close()
+			if js, err := jetstream.New(nc); err == nil {
+				_ = js.DeleteStream(context.Background(), streamName)
+			}
+		}
+	}()
+
+	jobID := NewJobID()
+	defer func() {
+		_, _ = repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE job_id = $1`, jobID)
+	}()
+
+	_, created, err := repo.CreateJob(ctx, &Job{
+		JobID:       jobID,
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+		MaxAttempts: 3,
+	})
+	if err != nil || !created {
+		t.Fatalf("CreateJob: created=%v err=%v", created, err)
+	}
+
+	sweeper := NewRecoverySweeper(repo, broker, metrics.NewRegistry(), time.Second)
+	sweeper.SetStaleQueuedAge(300 * time.Millisecond)
+
+	// Step 1: Dispatch original message onto JetStream; do NOT consume yet (sustained backlog).
+	if n, err := sweeper.DispatchOutboxOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("initial dispatch: n=%d err=%v", n, err)
+	}
+
+	// Step 2: After 1x staleAge (350ms), 1st reconciliation fires -> reconcile_count=1, next backoff=2x (600ms).
+	time.Sleep(350 * time.Millisecond)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("expected 1st reconciliation after 1x staleAge, got n=%d err=%v", n, err)
+	}
+	if n, err := sweeper.DispatchOutboxOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("dispatch 1st reconcile: n=%d err=%v", n, err)
+	}
+
+	// Step 3: After another 350ms (> 1x staleAge, < 2x backoff=600ms), reconciliation MUST be throttled (0)!
+	time.Sleep(350 * time.Millisecond)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("expected 0 reconciled during 2x exponential backoff window, got n=%d err=%v", n, err)
+	}
+	var recCnt int
+	var nextAt *time.Time
+	if err := repo.pool.QueryRow(ctx, `SELECT reconcile_count, next_reconcile_at FROM build_jobs WHERE job_id = $1`, jobID).Scan(&recCnt, &nextAt); err != nil {
+		t.Fatalf("query reconcile state: %v", err)
+	}
+	if recCnt != 1 || nextAt == nil {
+		t.Fatalf("expected reconcile_count=1 and non-nil next_reconcile_at, got count=%d next=%v", recCnt, nextAt)
+	}
+
+	// Step 4: After the remaining 300ms (total 650ms > 2x=600ms), 2nd reconciliation fires -> count=2, total 3 msgs in JetStream.
+	time.Sleep(300 * time.Millisecond)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("expected 2nd reconciliation after 2x backoff elapsed, got n=%d err=%v", n, err)
+	}
+	if n, err := sweeper.DispatchOutboxOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("dispatch 2nd reconcile: n=%d err=%v", n, err)
+	}
+
+	// Step 5: Worker wakes up and drains all 3 JetStream messages (1 original + 2 reconciled duplicates).
+	// Exactly 1 ClaimJob succeeds, reconcile_count resets to 0, and duplicates ACK cleanly via ErrInvalidTransition.
+	var delivered, claimed, dupDropped atomic.Int32
+	doneCh := make(chan struct{})
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	subDone := make(chan error, 1)
+	go func() {
+		subDone <- broker.SubscribePool(subCtx, boards.PoolAVR, "backlog_worker_"+suffix, func(hctx context.Context, del queue.Delivery) error {
+			if del.Message().JobID != jobID {
+				_ = del.Ack()
+				return nil
+			}
+			d := delivered.Add(1)
+			claim, cerr := repo.ClaimJob(hctx, jobID, "live-backlog-worker", 30*time.Second)
+			if cerr == nil {
+				claimed.Add(1)
+				if _, compErr := repo.CompleteJob(hctx, jobID, "live-backlog-worker", claim.LeaseToken, CompletionResult{
+					BuildHash:         strings.Repeat("a", 64),
+					EnvironmentDigest: strings.Repeat("b", 64),
+					ArtifactKey:       "artifacts/v3/aa/" + strings.Repeat("a", 64) + "/firmware.hex",
+					FirmwareName:      "firmware.hex",
+					FirmwareSize:      42,
+					FirmwareSHA256:    strings.Repeat("c", 64),
+					CompileMS:         55,
+				}); compErr != nil {
+					return compErr
+				}
+			} else if errors.Is(cerr, ErrInvalidTransition) {
+				dupDropped.Add(1)
+			} else {
+				return cerr
+			}
+			_ = del.Ack()
+			if d == 3 {
+				select {
+				case <-doneCh:
+				default:
+					close(doneCh)
+				}
+			}
+			return nil
+		})
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out draining backlog messages: delivered=%d claimed=%d dup=%d",
+			delivered.Load(), claimed.Load(), dupDropped.Load())
+	}
+	subCancel()
+	<-subDone
+
+	if delivered.Load() != 3 || claimed.Load() != 1 || dupDropped.Load() != 2 {
+		t.Fatalf("expected delivered=3 claimed=1 dupDropped=2, got delivered=%d claimed=%d dup=%d",
+			delivered.Load(), claimed.Load(), dupDropped.Load())
+	}
+	finalJob, err := repo.GetJob(ctx, jobID)
+	if err != nil || finalJob.Status != StatusSucceeded || finalJob.Attempt != 1 {
+		t.Fatalf("unexpected final job state: %+v err=%v", finalJob, err)
+	}
+	if err := repo.pool.QueryRow(ctx, `SELECT reconcile_count, next_reconcile_at FROM build_jobs WHERE job_id = $1`, jobID).Scan(&recCnt, &nextAt); err != nil {
+		t.Fatalf("query final reconcile state: %v", err)
+	}
+	if recCnt != 0 || nextAt != nil {
+		t.Fatalf("expected reconcile state reset after claim, got count=%d next=%v", recCnt, nextAt)
 	}
 }

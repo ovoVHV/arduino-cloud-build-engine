@@ -232,7 +232,9 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 		    lease_token = $3,
 		    lease_expires_at = $4,
 		    started_at = COALESCE(started_at, $5),
-		    updated_at = $5
+		    updated_at = $5,
+		    reconcile_count = 0,
+		    next_reconcile_at = NULL
 		WHERE job_id = $1 AND status = 'queued'
 		RETURNING `+jobSelectCols,
 		jobID, workerID, tok, exp, now,
@@ -481,7 +483,9 @@ func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, lease
 		    log_truncated = $6,
 		    error_message = $7,
 		    finished_at = COALESCE($8, finished_at),
-		    updated_at = $9
+		    updated_at = $9,
+		    reconcile_count = 0,
+		    next_reconcile_at = NULL
 		WHERE job_id = $1
 		RETURNING `+jobSelectCols,
 		jobID, nextStatus, nextWorker, res.CompileMS, res.LogTail, res.LogTruncated, res.ErrorMessage, finPtr, now,
@@ -613,7 +617,8 @@ func (p *PostgresRepository) RecoverExpiredLeases(ctx context.Context, now time.
 			if _, err := tx.Exec(ctx, `
 				UPDATE build_jobs
 				SET status = 'queued', worker_id = '', lease_token = '', lease_expires_at = NULL,
-				    error_message = 'worker lease expired; automatically requeued', updated_at = $2
+				    error_message = 'worker lease expired; automatically requeued', updated_at = $2,
+				    reconcile_count = 0, next_reconcile_at = NULL
 				WHERE job_id = $1`, r.jobID, now); err != nil {
 				return nil, err
 			}
@@ -833,10 +838,14 @@ func (p *PostgresRepository) MarkOutboxFailed(ctx context.Context, outboxID int6
 	return err
 }
 
-func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error) {
+func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, staleAge time.Duration, now time.Time, limit int) (int, error) {
+	if staleAge <= 0 {
+		return 0, nil
+	}
 	if limit <= 0 {
 		limit = 100
 	}
+	cutoff := now.Add(-staleAge)
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -844,30 +853,34 @@ func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutof
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT j.job_id, j.arch_pool, j.attempt
+		SELECT j.job_id, j.arch_pool, j.attempt, j.reconcile_count
 		FROM build_jobs j
 		WHERE j.status = 'queued'
-		  AND j.updated_at <= $1
+		  AND (
+		      (j.next_reconcile_at IS NULL AND j.updated_at <= $1)
+		      OR (j.next_reconcile_at IS NOT NULL AND j.next_reconcile_at <= $2)
+		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM job_dispatch_outbox o WHERE o.job_id = j.job_id
 		  )
-		ORDER BY j.updated_at ASC
-		LIMIT $2
+		ORDER BY COALESCE(j.next_reconcile_at, j.updated_at) ASC
+		LIMIT $3
 		FOR UPDATE OF j SKIP LOCKED`,
-		cutoff, limit,
+		cutoff, now, limit,
 	)
 	if err != nil {
 		return 0, err
 	}
 	type staleRow struct {
-		jobID    string
-		archPool string
-		attempt  int
+		jobID          string
+		archPool       string
+		attempt        int
+		reconcileCount int
 	}
 	var stale []staleRow
 	for rows.Next() {
 		var r staleRow
-		if err := rows.Scan(&r.jobID, &r.archPool, &r.attempt); err != nil {
+		if err := rows.Scan(&r.jobID, &r.archPool, &r.attempt, &r.reconcileCount); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -881,7 +894,15 @@ func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutof
 		return 0, nil
 	}
 	for _, r := range stale {
-		if _, err := tx.Exec(ctx, `UPDATE build_jobs SET updated_at = $2 WHERE job_id = $1`, r.jobID, now); err != nil {
+		nextCount := r.reconcileCount + 1
+		nextReconcileAt := now.Add(StaleQueuedReconcileBackoff(staleAge, nextCount))
+		if _, err := tx.Exec(ctx, `
+			UPDATE build_jobs
+			SET updated_at = $2,
+			    reconcile_count = $3,
+			    next_reconcile_at = $4
+			WHERE job_id = $1`,
+			r.jobID, now, nextCount, nextReconcileAt); err != nil {
 			return 0, err
 		}
 		if _, err := tx.Exec(ctx, `

@@ -19,6 +19,11 @@ type memOutboxRow struct {
 	lastError   string
 }
 
+type memReconcileState struct {
+	count  int
+	nextAt time.Time
+}
+
 type MemoryRepository struct {
 	mu            sync.RWMutex
 	jobs          map[string]*Job
@@ -28,6 +33,7 @@ type MemoryRepository struct {
 	lastCreatedAt time.Time
 	cache         map[string]*ArtifactCacheEntry
 	outbox        map[int64]*memOutboxRow
+	reconcile     map[string]memReconcileState
 	nextOutboxID  int64
 	nowFunc       func() time.Time
 }
@@ -39,6 +45,7 @@ func NewMemoryRepository() *MemoryRepository {
 		events:     make(map[string][]JobEvent),
 		cache:      make(map[string]*ArtifactCacheEntry),
 		outbox:     make(map[int64]*memOutboxRow),
+		reconcile:  make(map[string]memReconcileState),
 		nowFunc:    func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -188,6 +195,7 @@ func (m *MemoryRepository) ClaimJob(ctx context.Context, jobID, workerID string,
 	}
 	j.UpdatedAt = ts
 	m.deleteOutboxByJobLocked(jobID)
+	delete(m.reconcile, jobID)
 
 	_, _ = m.appendEventLocked(jobID, "started", map[string]any{
 		"status":           j.Status,
@@ -371,6 +379,7 @@ func (m *MemoryRepository) FailJob(ctx context.Context, jobID, workerID, leaseTo
 			"reason":  res.ErrorMessage,
 		}, ts)
 		m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, ts, ts.Add(5*time.Second))
+		delete(m.reconcile, j.JobID)
 		return j.Clone(), nil
 	}
 
@@ -408,6 +417,7 @@ func (m *MemoryRepository) CancelJob(ctx context.Context, jobID, reason string) 
 	j.FinishedAt = &fin
 	j.UpdatedAt = ts
 	m.deleteOutboxByJobLocked(jobID)
+	delete(m.reconcile, jobID)
 
 	_, _ = m.appendEventLocked(jobID, "cancelled", map[string]any{
 		"status": j.Status,
@@ -449,6 +459,7 @@ func (m *MemoryRepository) RecoverExpiredLeases(ctx context.Context, now time.Ti
 				"reason":  "lease_expired",
 			}, now)
 			m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, now, now)
+			delete(m.reconcile, j.JobID)
 			actions = append(actions, RecoveryAction{
 				JobID:    j.JobID,
 				ArchPool: j.ArchPool,
@@ -655,13 +666,17 @@ func (m *MemoryRepository) MarkOutboxFailed(ctx context.Context, outboxID int64,
 	return nil
 }
 
-func (m *MemoryRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error) {
+func (m *MemoryRepository) ReconcileStaleQueuedJobs(ctx context.Context, staleAge time.Duration, now time.Time, limit int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if staleAge <= 0 {
+		return 0, nil
 	}
 	if limit <= 0 {
 		limit = 100
 	}
+	cutoff := now.Add(-staleAge)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -669,24 +684,42 @@ func (m *MemoryRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutoff,
 	for _, row := range m.outbox {
 		hasPending[row.entry.JobID] = true
 	}
-	var cands []*Job
+	type cand struct {
+		job       *Job
+		eligibleT time.Time
+		count     int
+	}
+	var cands []cand
 	for _, j := range m.jobs {
-		if j.Status == StatusQueued && !j.UpdatedAt.After(cutoff) && !hasPending[j.JobID] {
-			cands = append(cands, j)
+		if j.Status != StatusQueued || hasPending[j.JobID] {
+			continue
+		}
+		st, hasRec := m.reconcile[j.JobID]
+		if !hasRec || st.nextAt.IsZero() {
+			if !j.UpdatedAt.After(cutoff) {
+				cands = append(cands, cand{job: j, eligibleT: j.UpdatedAt, count: 0})
+			}
+		} else if !st.nextAt.After(now) {
+			cands = append(cands, cand{job: j, eligibleT: st.nextAt, count: st.count})
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool {
-		if !cands[i].UpdatedAt.Equal(cands[j].UpdatedAt) {
-			return cands[i].UpdatedAt.Before(cands[j].UpdatedAt)
+		if !cands[i].eligibleT.Equal(cands[j].eligibleT) {
+			return cands[i].eligibleT.Before(cands[j].eligibleT)
 		}
-		return cands[i].JobID < cands[j].JobID
+		return cands[i].job.JobID < cands[j].job.JobID
 	})
 	if len(cands) > limit {
 		cands = cands[:limit]
 	}
-	for _, j := range cands {
-		j.UpdatedAt = now
-		m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, now, now)
+	for _, c := range cands {
+		nextCount := c.count + 1
+		c.job.UpdatedAt = now
+		m.reconcile[c.job.JobID] = memReconcileState{
+			count:  nextCount,
+			nextAt: now.Add(StaleQueuedReconcileBackoff(staleAge, nextCount)),
+		}
+		m.enqueueOutboxLocked(c.job.JobID, c.job.ArchPool, c.job.Attempt, now, now)
 	}
 	return len(cands), nil
 }

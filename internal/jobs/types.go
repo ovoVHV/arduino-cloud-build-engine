@@ -176,8 +176,32 @@ type OutboxStore interface {
 	MarkOutboxDispatchedByJob(ctx context.Context, jobID string, attempt int) error
 	MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error
 	// ReconcileStaleQueuedJobs re-inserts fresh outbox rows for jobs stuck in status='queued'
-	// past cutoff without any pending outbox entry (e.g., after JetStream MaxDeliver exhaustion).
-	ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error)
+	// past staleAge (or their per-job exponential backoff next_reconcile_at) without any
+	// pending outbox entry (e.g., after JetStream MaxDeliver exhaustion).
+	ReconcileStaleQueuedJobs(ctx context.Context, staleAge time.Duration, now time.Time, limit int) (int, error)
+}
+
+// StaleQueuedReconcileBackoff returns the per-job wait duration before the next stale-queued
+// reconciliation attempt after reconcileCount (1-based) reconciliations.
+// Backoff scales exponentially (2x, 4x, 8x, 16x of baseAge, capped at 30m) so sustained normal
+// queue backlogs do not flood JetStream with periodic duplicate messages.
+func StaleQueuedReconcileBackoff(baseAge time.Duration, reconcileCount int) time.Duration {
+	if baseAge <= 0 {
+		baseAge = 60 * time.Second
+	}
+	shift := reconcileCount
+	if shift < 1 {
+		shift = 1
+	}
+	if shift > 4 {
+		shift = 4
+	}
+	d := baseAge * (1 << shift)
+	const maxCap = 30 * time.Minute
+	if baseAge < maxCap && d > maxCap {
+		d = maxCap
+	}
+	return d
 }
 
 // ConditionalCacheInvalidator removes a cached build_hash entry ONLY when it still references
