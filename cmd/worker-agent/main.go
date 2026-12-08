@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,9 +128,16 @@ func main() {
 		poolEnvs[archPool] = envs
 	}
 
+	// Scope this worker's ephemeral job workspaces to a PID-isolated subdirectory under -tmp
+	// so co-located workers (e.g. rolling blue-green upgrades) never delete each other's active builds.
+	procTmpBase := filepath.Join(*tmpBase, fmt.Sprintf("w-%d", os.Getpid()))
+	if err := os.MkdirAll(procTmpBase, 0o755); err != nil {
+		log.Fatalf("create worker tmpfs subdir %s: %v", procTmpBase, err)
+	}
+
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
 		BaseDir:        *baseDir,
-		TmpBase:        *tmpBase,
+		TmpBase:        procTmpBase,
 		RequireTmpfs:    *requireTmpfs,
 		EnableFastPath:  *enableFastPath,
 		EnableSplitLink: *enableSplitLink,
@@ -142,13 +150,17 @@ func main() {
 		},
 	})
 	if err != nil {
+		_ = os.RemoveAll(procTmpBase)
 		log.Fatalf("init compiler runner: %v", err)
 	}
-	defer runner.WaitPendingMaterializations()
+	defer func() {
+		runner.WaitPendingMaterializations()
+		_ = os.RemoveAll(procTmpBase)
+	}()
 
-	// Purge any orphaned tmpfs job dirs left behind by a prior SIGKILL before claiming work.
-	if cleaned := runner.CleanupStaleWorkDirs(0); cleaned > 0 {
-		log.Printf("cleaned %d orphaned tmpfs work dirs in %s at startup", cleaned, *tmpBase)
+	// Reap orphaned tmpfs dirs left behind ONLY by dead worker PIDs (never live sibling workers).
+	if cleaned := compiler.CleanupDeadWorkerDirs(*tmpBase, 10*time.Minute); cleaned > 0 {
+		log.Printf("cleaned %d orphaned dead-worker tmpfs dir(s) in %s at startup", cleaned, *tmpBase)
 	}
 	go func() {
 		ticker := time.NewTicker(5 * time.Minute)
@@ -158,8 +170,10 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if n := runner.CleanupStaleWorkDirs(10 * time.Minute); n > 0 {
-					log.Printf("reaped %d stale tmpfs work dirs in %s", n, *tmpBase)
+				deadCleaned := compiler.CleanupDeadWorkerDirs(*tmpBase, 10*time.Minute)
+				staleCleaned := runner.CleanupStaleWorkDirs(10 * time.Minute)
+				if total := deadCleaned + staleCleaned; total > 0 {
+					log.Printf("reaped %d stale tmpfs work dir(s) in %s", total, *tmpBase)
 				}
 			}
 		}

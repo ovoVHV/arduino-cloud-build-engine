@@ -58,3 +58,21 @@ func TestPrometheusHistogramCumulativeBucketsAndConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestReliabilityCountersRegisteredAndExported(t *testing.T) {
+	reg := NewRegistry()
+	reg.IncCounter("acbe_outbox_dispatches_total", map[string]string{"arch_pool": "avr", "outcome": "ok"}, 3)
+	reg.IncCounter("acbe_stale_queued_reconciled_total", nil, 2)
+	reg.IncCounter("acbe_artifact_recoveries_total", map[string]string{"arch_pool": "esp32_xtensa"}, 1)
+
+	body := reg.Render()
+	for _, want := range []string{
+		`acbe_outbox_dispatches_total{arch_pool="avr",outcome="ok"} 3`,
+		`acbe_stale_queued_reconciled_total 2`,
+		`acbe_artifact_recoveries_total{arch_pool="esp32_xtensa"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected reliability counter %q in /metrics output:\n%s", want, body)
+		}
+	}
+}

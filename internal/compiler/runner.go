@@ -121,6 +121,59 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	return &Runner{cfg: cfg}, nil
 }
 
+var isProcessAliveFunc = isProcessAlive
+
+// CleanupDeadWorkerDirs scans a shared parent tmpfs directory (e.g. /dev/shm/arduino-jobs)
+// and removes per-worker w-<pid> subdirectories whose owning PID has exited (e.g. after SIGKILL),
+// while NEVER touching directories belonging to currently running sibling workers (critical for
+// zero-downtime co-located rolling upgrades). Legacy top-level job_*/libbuild-*/dynprof-*
+// directories are only reaped if older than staleLegacyAge (> 0).
+func CleanupDeadWorkerDirs(parentTmpBase string, staleLegacyAge time.Duration) int {
+	absParent, err := filepath.Abs(filepath.Clean(parentTmpBase))
+	if err != nil || filepath.Dir(absParent) == absParent {
+		return 0
+	}
+	entries, err := os.ReadDir(absParent)
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-staleLegacyAge)
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		target := filepath.Clean(filepath.Join(absParent, name))
+		if filepath.Dir(target) != absParent {
+			continue
+		}
+		if strings.HasPrefix(name, "w-") {
+			pid, parseErr := strconv.Atoi(strings.TrimPrefix(name, "w-"))
+			if parseErr != nil || pid <= 0 {
+				continue
+			}
+			if isProcessAliveFunc(pid) {
+				continue
+			}
+			if err := os.RemoveAll(target); err == nil {
+				removed++
+			}
+			continue
+		}
+		if staleLegacyAge > 0 && (strings.HasPrefix(name, "job_") || strings.HasPrefix(name, "libbuild-") || strings.HasPrefix(name, "dynprof-")) {
+			info, err := e.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+			if err := os.RemoveAll(target); err == nil {
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
 // CleanupStaleWorkDirs removes orphaned ephemeral job/library/profile directories inside TmpBase
 // (e.g., left behind after an abrupt SIGKILL). Never removes hidden directories such as .fastpath-runtime.
 func (r *Runner) CleanupStaleWorkDirs(maxAge time.Duration) int {

@@ -101,6 +101,9 @@ func NewRegistry() *Registry {
 	r.RegisterCounter("acbe_jobs_total", "Total number of build jobs transitioned by arch_pool, board, and status")
 	r.RegisterCounter("acbe_cache_lookups_total", "Total number of artifact cache lookups by arch_pool and verification result")
 	r.RegisterCounter("acbe_lease_recoveries_total", "Total expired worker leases processed by crash recovery sweeper")
+	r.RegisterCounter("acbe_outbox_dispatches_total", "Total transactional outbox relay dispatch outcomes by arch_pool and outcome")
+	r.RegisterCounter("acbe_stale_queued_reconciled_total", "Total long-unclaimed queued jobs reconciled back into transactional outbox")
+	r.RegisterCounter("acbe_artifact_recoveries_total", "Total corrupted firmware artifacts healed by publishing to a fresh immutable recovery key")
 	r.RegisterCounter("acbe_http_requests_total", "Total HTTP API requests by route and status class")
 
 	r.RegisterGauge("acbe_jobs_inflight", "Current in-flight jobs by arch_pool and state")
