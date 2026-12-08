@@ -23,12 +23,23 @@ SKIP_ON_ESP32 = {
     "fastled",       # FastLED@3.7.8 targets AVR; IDF v6.1 RMT API changed
     "ledcontrol",    # Legacy AVR library (incompatible with ESP32 4.0.0)
     "esp32encoder",  # Older PCNT API incompatible with ESP-IDF v6.1
+    "mstimer2",      # AVR-only timer registers
+    "pinchangeinterrupt",  # AVR-only avr/io.h
+    "softpwm",       # AVR-only avr/io.h
+    "softwarewire",  # AVR-only port register pointer types
+    "tm1650",        # Legacy avr/pgmspace.h include
+    "timerone",      # AVR-only timer1 registers
+    "firmata",       # Boards.h lacks ESP32-S3/C3/C5/C6 board abstraction
+    "blinker",       # Legacy BlinkerUpdater.cpp includes removed esp_spi_flash.h on IDF v6.1
 }
 
-# Libraries requiring user-defined compile-time macros before sketch compile;
-# skipped during batch prewarm unless --include-slow.
+# Libraries requiring user-defined compile-time macros or >100-file slow fallbacks;
+# skipped during default batch prewarm unless --include-slow.
 SKIP_SLOW_DEFAULT = {
-    "blynk",  # requires user-defined BLYNK_TEMPLATE_ID before sketch compile
+    "blynk",                              # requires user-defined BLYNK_TEMPLATE_ID before sketch compile
+    "blinker",                            # requires BLINKER_BLE/BLINKER_SERIAL mode macro
+    "irremoteesp8266",                    # 100+ protocol .cpp files (compiles on demand; slow batch warmup)
+    "adafruit_motor_shield_v2_library",   # utility/ subdir triggers slow fallback on ESP32
 }
 
 # Libraries targeting ESP32 explicitly that shouldn't be attempted on AVR Uno.
@@ -36,6 +47,7 @@ SKIP_ON_AVR = {
     "esp32servo",
     "nimble-arduino",
     "asynctcp",
+    "async_tcp",
     "espasyncwebserver",
     "esp_async_webserver",
     "websockets",
@@ -54,6 +66,8 @@ SKIP_ON_AVR = {
     "telegrambot",
     "universaltgrambot",
     "esp32-twai-can",
+    "irremoteesp8266",
+    "painless_mesh",
 }
 
 # Official Arduino libraries whose `architectures=` omits `avr` (lists megaavr/samd/mbed)
@@ -111,6 +125,60 @@ HEADER_OVERRIDES = {
     "serialtransfer": "SerialTransfer.h",
     "arduinors485": "ArduinoRS485.h",
     "arduinomodbus": "ArduinoModbus.h",
+    "adafruit_adxl345": "Adafruit_ADXL345_U.h",
+    "adafruit_bmp085_library": "Adafruit_BMP085.h",
+    "adafruit_fona_library": "Adafruit_FONA.h",
+    "adafruit_fingerprint_sensor_library": "Adafruit_Fingerprint.h",
+    "adafruit_gps_library": "Adafruit_GPS.h",
+    "adafruit_htu21df_library": "Adafruit_HTU21DF.h",
+    "adafruit_led_backpack_library": "Adafruit_LEDBackpack.h",
+    "adafruit_mcp23017_arduino_library": "Adafruit_MCP23X17.h",
+    "adafruit_mcp9808_library": "Adafruit_MCP9808.h",
+    "adafruit_mlx90614_library": "Adafruit_MLX90614.h",
+    "adafruit_mpr121": "Adafruit_MPR121.h",
+    "adafruit_mqtt_library": "Adafruit_MQTT.h",
+    "adafruit_motor_shield_v2_library": "Adafruit_MotorShield.h",
+    "adafruit_sht4x_library": "Adafruit_SHT4x.h",
+    "adafruit_sleepydog_library": "Adafruit_SleepyDog.h",
+    "adafruit_tcs34725": "Adafruit_TCS34725.h",
+    "async_tcp": "AsyncTCP.h",
+    "blinker": "Blinker.h",
+    "button2": "Button2.h",
+    "dfrobotdfplayermini": "DFRobotDFPlayerMini.h",
+    "dfrobot_sht20": "DFRobot_SHT20.h",
+    "esp_async_webserver": "ESPAsyncWebServer.h",
+    "esp_rotary": "ESPRotary.h",
+    "encoder": "Encoder.h",
+    "ethernet": "Ethernet.h",
+    "firmata": "Firmata.h",
+    "gesture_paj7620": "paj7620.h",
+    "irremoteesp8266": "IRremoteESP8266.h",
+    "liquidcrystal": "LiquidCrystal.h",
+    "max6675_library": "max6675.h",
+    "mpu6050_tockn": "MPU6050_tockn.h",
+    "mstimer2": "MsTimer2.h",
+    "pcf8574": "PCF8574.h",
+    "painless_mesh": "painlessMesh.h",
+    "pinchangeinterrupt": "PinChangeInterrupt.h",
+    "pulsesensor_playground": "PulseSensorPlayground.h",
+    "qrcode": "qrcode.h",
+    "rtc_by_makuna": "RtcDS1302.h",
+    "shiftregister74hc595": "ShiftRegister74HC595.h",
+    "softpwm": "SoftPWM.h",
+    "softwarewire": "SoftwareWire.h",
+    "sparkfun_apds9960_rgb_and_gesture_sensor": "SparkFun_APDS9960.h",
+    "stepper": "Stepper.h",
+    "tca9548a": "TCA9548A.h",
+    "tm1637": "TM1637Display.h",
+    "tm1650": "TM1650.h",
+    "time": "TimeLib.h",
+    "timerone": "TimerOne.h",
+    "tinygsm": "TinyGsmClient.h",
+    "u8g2_for_adafruit_gfx": "U8g2_for_Adafruit_GFX.h",
+    "ultrasonic": "Ultrasonic.h",
+    "wifimanager": "WiFiManager.h",
+    "base64": "base64.hpp",
+    "rc-switch": "RCSwitch.h",
 }
 
 DEFAULT_BOARDS = [
@@ -392,6 +460,10 @@ def main():
                 low = lib["dir"].lower()
                 if low == "blynk":
                     extra_pre = '#define BLYNK_TEMPLATE_ID "TMP_WARM"\n#define BLYNK_TEMPLATE_NAME "Warm"\n'
+                elif low == "blinker":
+                    extra_pre = "#define BLINKER_BLE\n"
+                elif low == "tinygsm":
+                    extra_pre = "#define TINY_GSM_MODEM_SIM800\n"
                 elif low == "md_parola":
                     extra_pre = "#include <MD_MAX72xx.h>\n"
                 elif low == "adafruit_ili9341":
