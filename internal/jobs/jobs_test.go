@@ -295,3 +295,187 @@ func TestOutboxReliableRelaySurvivesPartialPublishFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleQueuedReconciliationRecoversExhaustedDeliveries(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	baseNow := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	repo.nowFunc = func() time.Time { return curNow }
+
+	// 1. Job is created and eagerly dispatched (outbox row deleted), then JetStream MaxDeliver drops it
+	//    before any worker could ClaimJob -> job sits in status='queued' with ZERO outbox rows!
+	j, _, err := repo.CreateJob(ctx, &Job{
+		JobID:       "job-maxdeliver-stranded",
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		MaxAttempts: 3,
+		SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkOutboxDispatchedByJob(ctx, j.JobID, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	sweeper := NewRecoverySweeper(repo, broker, metrics.NewRegistry(), time.Second)
+	sweeper.SetStaleQueuedAge(30 * time.Second)
+	sweeper.nowFunc = func() time.Time { return curNow }
+
+	// Before staleQueuedAge (10s elapsed): must NOT prematurely re-enqueue.
+	curNow = baseNow.Add(10 * time.Second)
+	if n, err := sweeper.ReconcileStaleQueuedOnce(ctx); err != nil || n != 0 {
+		t.Fatalf("expected 0 reconciled before cutoff, got n=%d err=%v", n, err)
+	}
+
+	// Past staleQueuedAge (35s elapsed): SweepOnce reconciles job into outbox with fresh EnqueuedAt & dispatches!
+	curNow = baseNow.Add(35 * time.Second)
+	if _, err := sweeper.SweepOnce(ctx); err != nil {
+		t.Fatalf("SweepOnce: %v", err)
+	}
+	subCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	gotCh := make(chan queue.JobMessage, 1)
+	go func() {
+		_ = broker.SubscribePool(subCtx, boards.PoolAVR, "reconcile-c", func(_ context.Context, d queue.Delivery) error {
+			gotCh <- d.Message()
+			_ = d.Ack()
+			cancel()
+			return nil
+		})
+	}()
+	select {
+	case msg := <-gotCh:
+		if msg.JobID != j.JobID || !msg.EnqueuedAt.Equal(curNow) {
+			t.Fatalf("unexpected reconciled msg: %+v (want job=%s enqueuedAt=%v)", msg, j.JobID, curNow)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconciled stale queued job")
+	}
+}
+
+type slowFailingBroker struct {
+	delay time.Duration
+	calls int
+}
+
+func (b *slowFailingBroker) EnsureStreams(_ context.Context) error { return nil }
+func (b *slowFailingBroker) Close() error                          { return nil }
+func (b *slowFailingBroker) SubscribePool(_ context.Context, _ boards.ArchPool, _ string, _ func(context.Context, queue.Delivery) error) error {
+	return nil
+}
+func (b *slowFailingBroker) PublishJob(ctx context.Context, _ queue.JobMessage) error {
+	b.calls++
+	select {
+	case <-time.After(b.delay):
+		return errors.New("simulated broker timeout")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestOutboxRoundBudgetFailureTimeBackoffAndDecoupledLeaseLoop(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	baseNow := time.Date(2026, 12, 8, 4, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	repo.nowFunc = func() time.Time { return curNow }
+
+	// Create 10 pending outbox jobs
+	for i := 0; i < 10; i++ {
+		_, _, _ = repo.CreateJob(ctx, &Job{
+			JobID:       "job-budget-" + string(rune('a'+i)),
+			BaseFQBN:    "esp32:esp32:esp32",
+			FullFQBN:    "esp32:esp32:esp32",
+			ArchPool:    boards.PoolESP32Xtensa,
+			MaxAttempts: 3,
+			SourceFiles: map[string]string{"sketch.ino": "1"},
+		})
+	}
+
+	// 1. Round budget stops batch early & computes backoff from failure time (after delay), not batch start!
+	slow := &slowFailingBroker{delay: 80 * time.Millisecond}
+	sweeper := NewRecoverySweeper(repo, slow, nil, 50*time.Millisecond)
+	sweeper.outboxRoundBudget = 130 * time.Millisecond
+	sweeper.nowFunc = func() time.Time { return curNow }
+
+	// Advance fake clock during the simulated slow publish to prove backoff uses post-failure clock!
+	calls := 0
+	sweeper.nowFunc = func() time.Time {
+		calls++
+		if calls >= 2 {
+			// Simulate 10 seconds passing while PublishJob was waiting/failing
+			return baseNow.Add(10 * time.Second)
+		}
+		return baseNow
+	}
+	_, err := sweeper.DispatchOutboxOnce(ctx)
+	if err == nil {
+		t.Fatal("expected publish error from slowFailingBroker")
+	}
+	if slow.calls >= 10 {
+		t.Fatalf("expected outbox round budget to cap attempts <10, got %d", slow.calls)
+	}
+	// Backoff of 1s from failure time (baseNow+10s) -> next_retry_at = baseNow+11s,
+	// so checking at baseNow+10.5s MUST NOT immediately re-select the failed row!
+	repo.mu.RLock()
+	failedCount := 0
+	for _, row := range repo.outbox {
+		if row.entry.PublishTries > 0 {
+			failedCount++
+			if !row.nextRetryAt.After(baseNow.Add(10*time.Second + 500*time.Millisecond)) {
+				t.Errorf("expected failure-time backoff > baseNow+10.5s, got %v", row.nextRetryAt)
+			}
+		}
+	}
+	repo.mu.RUnlock()
+	if failedCount == 0 {
+		t.Fatal("expected at least one failed outbox row with backoff recorded")
+	}
+
+	// 2. Decoupled loops in Run(ctx): even while Outbox broker blocks for 3s per call,
+	//    the independent lease recovery loop MUST still recover an expired running job quickly!
+	repo2 := NewMemoryRepository()
+	jExp, _, _ := repo2.CreateJob(ctx, &Job{
+		JobID: "job-exp-decoupled", BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno",
+		ArchPool: boards.PoolAVR, MaxAttempts: 2, SourceFiles: map[string]string{"sketch.ino": "1"},
+	})
+	if _, err := repo2.ClaimJob(ctx, jExp.JobID, "w-dead", 40*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	// Also put one queued job in outbox so Outbox loop immediately enters a 3-second blocking PublishJob!
+	_, _, _ = repo2.CreateJob(ctx, &Job{
+		JobID: "job-blocker", BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno",
+		ArchPool: boards.PoolAVR, MaxAttempts: 2, SourceFiles: map[string]string{"sketch.ino": "2"},
+	})
+
+	blockingBroker := &slowFailingBroker{delay: 3 * time.Second}
+	sw2 := NewRecoverySweeper(repo2, blockingBroker, nil, 40*time.Millisecond)
+	sw2.outboxInterval = 40 * time.Millisecond
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		sw2.Run(runCtx)
+		close(runDone)
+	}()
+
+	recovered := false
+	deadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		gotJ, _ := repo2.GetJob(ctx, jExp.JobID)
+		if gotJ.Status == StatusQueued {
+			recovered = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-runDone
+	if !recovered {
+		t.Fatal("lease recovery loop was blocked by stalled Outbox broker!")
+	}
+}

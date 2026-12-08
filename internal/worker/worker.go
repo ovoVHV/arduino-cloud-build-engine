@@ -383,7 +383,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					"arch_pool": string(job.ArchPool),
 					"result":    "invalidated_" + res.Reason,
 				}, 1)
-				_ = a.cfg.Repo.InvalidateCacheEntry(jobCtx, bm.BuildHash)
+				_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, cacheEntry.ArtifactKey)
 				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "cache_invalidated", map[string]any{
 					"build_hash": bm.BuildHash,
 					"reason":     res.Reason,
@@ -503,9 +503,11 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		})
 		return nil
 	}
+	healedArtifact := false
 	if corruptArtifactKey != "" && corruptArtifactKey == fwKey {
 		if recKey, recErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, ""); recErr == nil {
 			fwKey = recKey
+			healedArtifact = true
 		}
 	}
 
@@ -539,6 +541,8 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			if putErr == nil {
 				oldKey := fwKey
 				fwKey = recKey
+				healedArtifact = true
+				_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, oldKey)
 				a.cfg.Metrics.IncCounter("acbe_artifact_recoveries_total", map[string]string{
 					"arch_pool": string(job.ArchPool),
 				}, 1)
@@ -588,7 +592,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		CompileMS:         out.CompileTime.Milliseconds(),
 		LogTail:           out.Logs,
 		LogTruncated:      out.LogTruncated,
-		UpdateCacheIndex:  !job.NoCache,
+		UpdateCacheIndex:  !job.NoCache || healedArtifact,
 	})
 	if compErr != nil {
 		if errors.Is(compErr, jobs.ErrLeaseMismatch) {

@@ -54,6 +54,13 @@ func main() {
 	corsOrigin := flag.String("cors-origin", envOrDefault("ACBE_CORS_ORIGIN", "*"), "CORS Access-Control-Allow-Origin header (empty to disable)")
 	maxQueueDepth := flag.Int("max-queue", 500, "maximum queued jobs before returning HTTP 429 backpressure")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
+	defaultStaleQueued := 60 * time.Second
+	if raw := os.Getenv("ACBE_STALE_QUEUED_AGE"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			defaultStaleQueued = d
+		}
+	}
+	staleQueuedAge := flag.Duration("stale-queued-age", defaultStaleQueued, "re-dispatch unclaimed queued jobs older than this duration")
 	flag.Parse()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -119,6 +126,7 @@ func main() {
 
 	reg := metrics.NewRegistry()
 	sweeper := jobs.NewRecoverySweeper(repo, broker, reg, *sweepInterval)
+	sweeper.SetStaleQueuedAge(*staleQueuedAge)
 	go sweeper.Run(ctx)
 
 	var webHandler http.Handler

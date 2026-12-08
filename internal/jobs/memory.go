@@ -523,6 +523,19 @@ func (m *MemoryRepository) InvalidateCacheEntry(ctx context.Context, buildHash s
 	return nil
 }
 
+func (m *MemoryRepository) InvalidateCacheEntryIfKey(ctx context.Context, buildHash, artifactKey string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, ok := m.cache[buildHash]; ok && existing.ArtifactKey == artifactKey {
+		delete(m.cache, buildHash)
+		return true, nil
+	}
+	return false, nil
+}
+
 func (m *MemoryRepository) QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -640,4 +653,40 @@ func (m *MemoryRepository) MarkOutboxFailed(ctx context.Context, outboxID int64,
 		row.lastError = errMsg
 	}
 	return nil
+}
+
+func (m *MemoryRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	hasPending := make(map[string]bool, len(m.outbox))
+	for _, row := range m.outbox {
+		hasPending[row.entry.JobID] = true
+	}
+	var cands []*Job
+	for _, j := range m.jobs {
+		if j.Status == StatusQueued && !j.UpdatedAt.After(cutoff) && !hasPending[j.JobID] {
+			cands = append(cands, j)
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].UpdatedAt.Equal(cands[j].UpdatedAt) {
+			return cands[i].UpdatedAt.Before(cands[j].UpdatedAt)
+		}
+		return cands[i].JobID < cands[j].JobID
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	for _, j := range cands {
+		j.UpdatedAt = now
+		m.enqueueOutboxLocked(j.JobID, j.ArchPool, j.Attempt, now, now)
+	}
+	return len(cands), nil
 }

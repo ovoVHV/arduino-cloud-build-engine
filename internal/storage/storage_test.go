@@ -724,19 +724,32 @@ func TestS3MinIOOSSAdaptersFullSuite(t *testing.T) {
 			}
 
 			// 5. Fault injection: bit-flip corruption -> ErrChecksumMismatch + cache invalidation
+			//    AND Put with identical valid payload MUST NOT trust HEAD metadata alone (must return ErrConflict!).
 			mock.setFault(fullMockKey, faultBitFlipBody)
 			var buf bytes.Buffer
 			invCorrupt := FetchVerifiedCacheArtifact(ctx, store, key, &buf, wantSHA, int64(len(payload)))
 			if invCorrupt.Hit || !invCorrupt.Invalidated || invCorrupt.Reason != "checksum_mismatch" || !errors.Is(invCorrupt.Cause, ErrChecksumMismatch) {
 				t.Fatalf("expected checksum_mismatch cache invalidation, got %+v", invCorrupt)
 			}
+			if _, err := store.Put(ctx, key, bytes.NewReader(payload), PutOptions{
+				ExpectedSHA256: wantSHA,
+				ExpectedSize:   int64(len(payload)),
+			}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected ErrConflict when existing S3 body is bit-flipped despite matching HEAD metadata, got %v", err)
+			}
 
-			// 6. Fault injection: truncated Content-Length -> ErrTruncatedObject
+			// 6. Fault injection: truncated Content-Length -> ErrTruncatedObject + Put ErrConflict
 			mock.setFault(fullMockKey, faultTruncateContentLen)
 			buf.Reset()
 			invTruncCL := FetchVerifiedCacheArtifact(ctx, store, key, &buf, wantSHA, int64(len(payload)))
 			if invTruncCL.Hit || !invTruncCL.Invalidated || invTruncCL.Reason != "truncated" || !errors.Is(invTruncCL.Cause, ErrTruncatedObject) {
 				t.Fatalf("expected truncated (Content-Length) cache invalidation, got %+v", invTruncCL)
+			}
+			if _, err := store.Put(ctx, key, bytes.NewReader(payload), PutOptions{
+				ExpectedSHA256: wantSHA,
+				ExpectedSize:   int64(len(payload)),
+			}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected ErrConflict when existing S3 body is truncated despite matching HEAD metadata, got %v", err)
 			}
 
 			// 7. Fault injection: mid-stream TCP abrupt drop -> ErrTruncatedObject

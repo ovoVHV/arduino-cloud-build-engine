@@ -175,6 +175,29 @@ type OutboxStore interface {
 	MarkOutboxDispatched(ctx context.Context, outboxID int64) error
 	MarkOutboxDispatchedByJob(ctx context.Context, jobID string, attempt int) error
 	MarkOutboxFailed(ctx context.Context, outboxID int64, nextRetryAt time.Time, errMsg string) error
+	// ReconcileStaleQueuedJobs re-inserts fresh outbox rows for jobs stuck in status='queued'
+	// past cutoff without any pending outbox entry (e.g., after JetStream MaxDeliver exhaustion).
+	ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error)
+}
+
+// ConditionalCacheInvalidator removes a cached build_hash entry ONLY when it still references
+// the failed artifactKey, preventing stale downloads/workers from deleting a healed cache entry.
+type ConditionalCacheInvalidator interface {
+	InvalidateCacheEntryIfKey(ctx context.Context, buildHash, artifactKey string) (bool, error)
+}
+
+// InvalidateCacheIfKey removes a cache entry conditionally when repo supports it.
+func InvalidateCacheIfKey(ctx context.Context, repo Repository, buildHash, artifactKey string) error {
+	if repo == nil || buildHash == "" {
+		return nil
+	}
+	if artifactKey != "" {
+		if ci, ok := repo.(ConditionalCacheInvalidator); ok {
+			_, err := ci.InvalidateCacheEntryIfKey(ctx, buildHash, artifactKey)
+			return err
+		}
+	}
+	return repo.InvalidateCacheEntry(ctx, buildHash)
 }
 
 // HealthChecker is an optional readiness probe capability implemented by durable repositories.

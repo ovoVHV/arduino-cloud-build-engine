@@ -752,7 +752,7 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 				"result":    "invalidated_" + res.Reason,
 			}, 1)
 			if j.BuildHash != "" {
-				_ = s.cfg.Repo.InvalidateCacheEntry(r.Context(), j.BuildHash)
+				_ = jobs.InvalidateCacheIfKey(r.Context(), s.cfg.Repo, j.BuildHash, j.ArtifactKey)
 			}
 			writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("artifact integrity verification failed (%s): %v", res.Reason, res.Cause))
 			return

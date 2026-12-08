@@ -711,6 +711,14 @@ func (p *PostgresRepository) InvalidateCacheEntry(ctx context.Context, buildHash
 	return err
 }
 
+func (p *PostgresRepository) InvalidateCacheEntryIfKey(ctx context.Context, buildHash, artifactKey string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM artifact_cache_index WHERE build_hash = $1 AND artifact_key = $2`, buildHash, artifactKey)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 func (p *PostgresRepository) QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT arch_pool, status, COUNT(*)
@@ -823,4 +831,68 @@ func (p *PostgresRepository) MarkOutboxFailed(ctx context.Context, outboxID int6
 		outboxID, nextRetryAt, errMsg,
 	)
 	return err
+}
+
+func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, cutoff, now time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT j.job_id, j.arch_pool, j.attempt
+		FROM build_jobs j
+		WHERE j.status = 'queued'
+		  AND j.updated_at <= $1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM job_dispatch_outbox o WHERE o.job_id = j.job_id
+		  )
+		ORDER BY j.updated_at ASC
+		LIMIT $2
+		FOR UPDATE OF j SKIP LOCKED`,
+		cutoff, limit,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type staleRow struct {
+		jobID    string
+		archPool string
+		attempt  int
+	}
+	var stale []staleRow
+	for rows.Next() {
+		var r staleRow
+		if err := rows.Scan(&r.jobID, &r.archPool, &r.attempt); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		stale = append(stale, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	for _, r := range stale {
+		if _, err := tx.Exec(ctx, `UPDATE build_jobs SET updated_at = $2 WHERE job_id = $1`, r.jobID, now); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO job_dispatch_outbox (job_id, arch_pool, attempt, enqueued_at, next_retry_at)
+			VALUES ($1, $2, $3, $4, $4)`,
+			r.jobID, r.archPool, r.attempt, now); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(stale), nil
 }

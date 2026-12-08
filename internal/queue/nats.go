@@ -15,19 +15,21 @@ import (
 
 // NATSConfig configures the NATS JetStream distributed queue broker.
 type NATSConfig struct {
-	URL        string
-	StreamName string        // defaults to ACBE_JOBS
-	AckWait    time.Duration // defaults to 45s (workers extend via InProgress heartbeats)
-	MaxDeliver int           // defaults to 5
+	URL           string
+	StreamName    string        // defaults to ACBE_JOBS
+	SubjectPrefix string        // defaults to acbe.jobs
+	AckWait       time.Duration // defaults to 45s (workers extend via InProgress heartbeats)
+	MaxDeliver    int           // defaults to 5
 }
 
 // NATSBroker implements Broker over NATS JetStream using durable per-ArchPool pull consumers.
 type NATSBroker struct {
-	nc         *nats.Conn
-	js         jetstream.JetStream
-	streamName string
-	ackWait    time.Duration
-	maxDeliver int
+	nc            *nats.Conn
+	js            jetstream.JetStream
+	streamName    string
+	subjectPrefix string
+	ackWait       time.Duration
+	maxDeliver    int
 }
 
 // NewNATSBroker connects to NATS and initializes JetStream.
@@ -37,6 +39,9 @@ func NewNATSBroker(cfg NATSConfig) (*NATSBroker, error) {
 	}
 	if cfg.StreamName == "" {
 		cfg.StreamName = StreamName
+	}
+	if strings.TrimSpace(cfg.SubjectPrefix) == "" {
+		cfg.SubjectPrefix = SubjectPrefix
 	}
 	if cfg.AckWait <= 0 {
 		cfg.AckWait = 45 * time.Second
@@ -58,19 +63,24 @@ func NewNATSBroker(cfg NATSConfig) (*NATSBroker, error) {
 		return nil, fmt.Errorf("queue: init jetstream: %w", err)
 	}
 	return &NATSBroker{
-		nc:         nc,
-		js:         js,
-		streamName: cfg.StreamName,
-		ackWait:    cfg.AckWait,
-		maxDeliver: cfg.MaxDeliver,
+		nc:            nc,
+		js:            js,
+		streamName:    cfg.StreamName,
+		subjectPrefix: strings.TrimSuffix(strings.TrimSpace(cfg.SubjectPrefix), "."),
+		ackWait:       cfg.AckWait,
+		maxDeliver:    cfg.MaxDeliver,
 	}, nil
+}
+
+func (b *NATSBroker) subjectForPool(pool boards.ArchPool) string {
+	return b.subjectPrefix + "." + string(pool)
 }
 
 // EnsureStreams creates or updates the durable JetStream stream covering all ArchPool subjects.
 func (b *NATSBroker) EnsureStreams(ctx context.Context) error {
 	_, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      b.streamName,
-		Subjects:  []string{SubjectPrefix + ".>"},
+		Subjects:  []string{b.subjectPrefix + ".>"},
 		Retention: jetstream.WorkQueuePolicy,
 		Storage:   jetstream.FileStorage,
 		MaxAge:    24 * time.Hour,
@@ -91,7 +101,7 @@ func (b *NATSBroker) PublishJob(ctx context.Context, msg JobMessage) error {
 	if err != nil {
 		return fmt.Errorf("queue: marshal job message: %w", err)
 	}
-	subject := SubjectForPool(msg.ArchPool)
+	subject := b.subjectForPool(msg.ArchPool)
 	msgID := fmt.Sprintf("%s-a%d-%d", msg.JobID, msg.Attempt, msg.EnqueuedAt.UnixNano())
 	if _, err := b.js.Publish(ctx, subject, raw, jetstream.WithMsgID(msgID)); err != nil {
 		return fmt.Errorf("queue: publish %s to %s: %w", msg.JobID, subject, err)
@@ -123,7 +133,7 @@ func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, co
 	}
 	consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.streamName, jetstream.ConsumerConfig{
 		Durable:       consumerName,
-		FilterSubject: SubjectForPool(pool),
+		FilterSubject: b.subjectForPool(pool),
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		AckWait:       b.ackWait,
 		MaxDeliver:    b.maxDeliver,

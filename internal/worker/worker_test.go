@@ -12,7 +12,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,6 +274,24 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 		t.Fatalf("expected cache index repaired to %q, got entry=%+v err=%v", healedKey, ce, err)
 	}
 
+	// 5b. Downloading the OLD job1 (which still references the corrupted artKey) returns 502
+	//     and MUST NOT delete the newly healed cache index pointing to healedKey!
+	oldDl, err := http.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
+	if err != nil {
+		t.Fatalf("download old job1: %v", err)
+	}
+	_ = oldDl.Body.Close()
+	if oldDl.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 downloading corrupted old job1, got %d", oldDl.StatusCode)
+	}
+	ceAfterOldDl, err := repo.LookupCache(ctx, bh)
+	if err != nil || ceAfterOldDl.ArtifactKey != healedKey {
+		t.Fatalf("old job download erroneously evicted healed cache entry! entry=%+v err=%v", ceAfterOldDl, err)
+	}
+	if deleted, err := repo.InvalidateCacheEntryIfKey(ctx, bh, artKey); err != nil || deleted {
+		t.Fatalf("expected conditional invalidation with stale key to be a no-op, deleted=%v err=%v", deleted, err)
+	}
+
 	// 6. Subsequent identical submit hits the repaired cache (0 extra compiles) & downloads valid firmware!
 	callsBefore6 := fc.calls.Load()
 	job6 := submit(sketchReq)
@@ -459,4 +479,201 @@ func TestWorkerCrashRecoveryAndStaleLeaseFencingCancellation(t *testing.T) {
 	if finalJob.Attempt != 2 || finalJob.WorkerID != "worker-healthy-2" || finalJob.FirmwareSHA256 == "" {
 		t.Fatalf("unexpected recovered job state: %+v", finalJob)
 	}
+}
+
+// TestWorkerS3BodyCorruptionSelfHealingWithNoCache reproduces the S3/MinIO/OSS silent body-corruption
+// scenario where HEAD metadata (x-amz-meta-sha256, x-amz-meta-size) stays intact while the stored
+// object body is bit-flipped. A no_cache=true rebuild MUST NOT reuse the corrupted key via the HEAD
+// fast-path: S3Store.Put must stream-verify, return ErrConflict, and Worker must publish a healthy
+// recovery object downloadable with HTTP 200 and matching SHA-256.
+func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type s3Obj struct {
+		body []byte
+		hdr  http.Header
+	}
+	var mu sync.Mutex
+	objs := make(map[string]*s3Obj)
+	const bucket = "acbe-s3-heal"
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				if _, exists := objs[key]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+			}
+			body, _ := io.ReadAll(r.Body)
+			hdr := make(http.Header)
+			for k, vals := range r.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") || strings.EqualFold(k, "Content-Type") {
+					hdr[k] = append([]string(nil), vals...)
+				}
+			}
+			hdr.Set("ETag", `"etag-`+strconv.Itoa(len(body))+`"`)
+			objs[key] = &s3Obj{body: body, hdr: hdr}
+			w.Header().Set("ETag", hdr.Get("ETag"))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead, http.MethodGet:
+			obj, ok := objs[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			for k, vals := range obj.hdr {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(obj.body)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(obj.body)
+			}
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer s3Srv.Close()
+
+	s3Store, err := storage.NewMinIOStore(storage.S3Config{
+		Endpoint:    s3Srv.URL,
+		Bucket:      bucket,
+		AccessKeyID: "ak",
+		SecretKey:   "sk",
+		SpoolDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewMinIOStore: %v", err)
+	}
+
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(32)
+	defer broker.Close()
+	reg := metrics.NewRegistry()
+
+	base := buildMockAVRBase(t)
+	envs, err := CollectPoolEnvironments(bom.CollectorOptions{
+		BaseDir:                base,
+		RequirePrecompiledCore: true,
+		SkipVersionExec:        true,
+	}, boards.PoolAVR)
+	if err != nil {
+		t.Fatalf("CollectPoolEnvironments: %v", err)
+	}
+
+	fc := &fakeCompiler{}
+	agent, err := NewAgent(Config{
+		WorkerID:          "s3-heal-worker",
+		ArchPool:          boards.PoolAVR,
+		Slots:             1,
+		LeaseDuration:     5 * time.Second,
+		HeartbeatInterval: 200 * time.Millisecond,
+		Repo:              repo,
+		Broker:            broker,
+		Storage:           s3Store,
+		Compiler:          fc,
+		Metrics:           reg,
+		Envs:              envs,
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	agentDone := make(chan error, 1)
+	go func() { agentDone <- agent.Run(ctx) }()
+
+	apiSrv, err := api.NewServer(api.Config{
+		Repo:            repo,
+		Broker:          broker,
+		Storage:         s3Store,
+		Metrics:         reg,
+		SpoolDir:        t.TempDir(),
+		SSEPollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("api.NewServer: %v", err)
+	}
+	ts := httptest.NewServer(apiSrv)
+	defer ts.Close()
+
+	submit := func(body string) string {
+		resp, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
+		if err != nil || resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("submit failed: status=%v err=%v", resp.StatusCode, err)
+		}
+		var out struct {
+			JobID string `json:"job_id"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return out.JobID
+	}
+
+	// 1. Initial compile populates canonical key in S3.
+	job1 := submit(`{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
+	doc1 := waitJobTerminal(t, ts.URL, job1)
+	if doc1["status"] != "succeeded" {
+		t.Fatalf("job1 failed: %+v", doc1)
+	}
+	canonicalKey, _ := doc1["artifact_key"].(string)
+	wantSHA, _ := doc1["firmware_sha256"].(string)
+
+	// 2. Silently bit-flip the stored S3 body while keeping x-amz-meta-sha256 and x-amz-meta-size intact!
+	mu.Lock()
+	obj := objs[canonicalKey]
+	if obj == nil || len(obj.body) == 0 {
+		mu.Unlock()
+		t.Fatalf("missing canonical S3 object %q", canonicalKey)
+	}
+	obj.body[0] ^= 0xFF
+	mu.Unlock()
+
+	// 3. Submit no_cache=true rebuild: S3Store.Put MUST NOT reuse the corrupted canonical key via HEAD!
+	job2 := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
+	doc2 := waitJobTerminal(t, ts.URL, job2)
+	if doc2["status"] != "succeeded" || doc2["cache_hit"] != false {
+		t.Fatalf("expected no_cache S3 rebuild to self-heal, got %+v", doc2)
+	}
+	healedKey, _ := doc2["artifact_key"].(string)
+	if healedKey == "" || healedKey == canonicalKey {
+		t.Fatalf("S3 no_cache rebuild reused corrupted key %q instead of publishing recovery key!", healedKey)
+	}
+	dl2, err := http.Get(ts.URL + "/v1/jobs/" + job2 + "/firmware")
+	if err != nil || dl2.StatusCode != http.StatusOK {
+		t.Fatalf("healed S3 firmware download failed: status=%v err=%v", dl2.StatusCode, err)
+	}
+	fw2, _ := io.ReadAll(dl2.Body)
+	_ = dl2.Body.Close()
+	gotSHA2 := sha256.Sum256(fw2)
+	if hex.EncodeToString(gotSHA2[:]) != wantSHA {
+		t.Fatalf("healed S3 firmware SHA mismatch: got=%x want=%s", gotSHA2, wantSHA)
+	}
+
+	// 4. Downloading old job1 returns 502 and leaves repaired cache pointing to healedKey intact.
+	dl1, err := http.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
+	if err != nil {
+		t.Fatalf("download old job1: %v", err)
+	}
+	_ = dl1.Body.Close()
+	if dl1.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 downloading corrupted S3 job1, got %d", dl1.StatusCode)
+	}
+
+	// 5. Next normal submit hits healed cache key cleanly with 0 extra compiles.
+	callsBefore3 := fc.calls.Load()
+	job3 := submit(`{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
+	doc3 := waitJobTerminal(t, ts.URL, job3)
+	if doc3["status"] != "succeeded" || doc3["cache_hit"] != true || doc3["artifact_key"] != healedKey || fc.calls.Load() != callsBefore3 {
+		t.Fatalf("expected cache hit on healed S3 key %q, got doc3=%+v calls=%d/%d", healedKey, doc3, fc.calls.Load(), callsBefore3)
+	}
+
+	cancel()
+	<-agentDone
 }

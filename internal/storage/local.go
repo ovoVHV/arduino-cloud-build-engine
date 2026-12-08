@@ -258,7 +258,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 		existingMeta, metaErr := s.readMeta(key)
 		if metaErr == nil {
 			if existingMeta.SHA256 != existSHA || existingMeta.Size != existSize {
-				return nil, fmt.Errorf("%w: existing meta mismatch for %s", ErrCorruptObject, key)
+				return nil, fmt.Errorf("%w: %w: existing meta mismatch for %s", ErrConflict, ErrCorruptObject, key)
 			}
 			return existingMeta, nil
 		}
@@ -267,6 +267,9 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 				return nil, fmt.Errorf("storage: link meta for %s: %w", key, linkMetaErr)
 			}
 			return s.readMeta(key)
+		}
+		if errors.Is(metaErr, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: %w", ErrConflict, metaErr)
 		}
 		return nil, metaErr
 	}

@@ -328,13 +328,26 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, opts PutOpti
 	}
 
 	// Fast-path immutability & idempotency check before uploading body over the network.
+	// NEVER trust HEAD metadata alone: stream-verify existing body bytes before reusing an existing key
+	// so corrupted S3/MinIO/OSS objects surface as ErrConflict and trigger recovery key publication.
 	if existing, headErr := s.Head(ctx, key); headErr == nil {
 		if existing.SHA256 == computedSHA && existing.Size == written {
-			return existing, nil
+			verifiedMeta, verErr := s.verifyExistingObject(ctx, key, computedSHA, written)
+			if verErr == nil {
+				return verifiedMeta, nil
+			}
+			if !errors.Is(verErr, ErrNotFound) {
+				return nil, verErr
+			}
+			// Object vanished between HEAD and GET; fall through to upload cleanly.
+		} else {
+			return nil, fmt.Errorf("%w: key=%s existing=%s(%dB) incoming=%s(%dB)",
+				ErrConflict, key, existing.SHA256, existing.Size, computedSHA, written)
 		}
-		return nil, fmt.Errorf("%w: key=%s existing=%s(%dB) incoming=%s(%dB)",
-			ErrConflict, key, existing.SHA256, existing.Size, computedSHA, written)
 	} else if !errors.Is(headErr, ErrNotFound) {
+		if errors.Is(headErr, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: %w", ErrConflict, headErr)
+		}
 		return nil, headErr
 	}
 
@@ -402,13 +415,48 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, opts PutOpti
 			return nil, fmt.Errorf("%w: key=%s after concurrent write rejection (head err: %v)", ErrConflict, key, headErr)
 		}
 		if existing.SHA256 == computedSHA && existing.Size == written {
-			return existing, nil // concurrent upload of identical content succeeded idempotently
+			verifiedMeta, verErr := s.verifyExistingObject(ctx, key, computedSHA, written)
+			if verErr != nil {
+				return nil, verErr
+			}
+			return verifiedMeta, nil // concurrent upload of identical content verified intact
 		}
 		return nil, fmt.Errorf("%w: key=%s existing=%s(%dB) incoming=%s(%dB)",
 			ErrConflict, key, existing.SHA256, existing.Size, computedSHA, written)
 	}
 
 	return nil, fmt.Errorf("storage: PUT %s failed with status %d: %s", key, resp.StatusCode, strings.TrimSpace(string(respBody)))
+}
+
+// verifyExistingObject streams the full body of an existing object and cryptographically verifies
+// its SHA-256 and exact byte length before allowing Put to reuse it idempotently.
+// Integrity mismatches return ErrConflict so callers can heal by publishing to a fresh immutable key.
+func (s *S3Store) verifyExistingObject(ctx context.Context, key, expectedSHA string, expectedSize int64) (*ObjectMeta, error) {
+	rc, meta, err := s.Get(ctx, key, GetOptions{
+		ExpectedSHA256: expectedSHA,
+		ExpectedSize:   expectedSize,
+	})
+	if err != nil {
+		if errors.Is(err, ErrChecksumMismatch) || errors.Is(err, ErrTruncatedObject) || errors.Is(err, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: existing object at key=%s failed body integrity check: %v", ErrConflict, key, err)
+		}
+		return nil, err
+	}
+	_, copyErr := io.Copy(io.Discard, rc)
+	closeErr := rc.Close()
+	if copyErr != nil {
+		if errors.Is(copyErr, ErrChecksumMismatch) || errors.Is(copyErr, ErrTruncatedObject) || errors.Is(copyErr, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: existing object at key=%s failed body integrity check: %v", ErrConflict, key, copyErr)
+		}
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		if errors.Is(closeErr, ErrChecksumMismatch) || errors.Is(closeErr, ErrTruncatedObject) || errors.Is(closeErr, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: existing object at key=%s failed body integrity check: %v", ErrConflict, key, closeErr)
+		}
+		return nil, closeErr
+	}
+	return meta, nil
 }
 
 // Get opens a streaming download from S3/OSS/MinIO wrapped in a VerifiedReadCloser that
