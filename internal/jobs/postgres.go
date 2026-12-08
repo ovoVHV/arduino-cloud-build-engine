@@ -558,6 +558,10 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		"firmware_name":      j.FirmwareName,
 		"firmware_size":      j.FirmwareSize,
 		"firmware_sha256":    j.FirmwareSHA256,
+		"flash_bytes":        j.FlashBytes,
+		"flash_max_bytes":    j.FlashMaxBytes,
+		"ram_bytes":          j.RAMBytes,
+		"ram_max_bytes":      j.RAMMaxBytes,
 		"compile_ms":         j.CompileMS,
 	})
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'succeeded', $2)`,

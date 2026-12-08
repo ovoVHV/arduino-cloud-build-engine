@@ -35,6 +35,7 @@ type MemoryRepository struct {
 	outbox        map[int64]*memOutboxRow
 	reconcile     map[string]memReconcileState
 	nextOutboxID  int64
+	watchers      map[string]map[chan struct{}]struct{}
 	nowFunc       func() time.Time
 }
 
@@ -46,8 +47,35 @@ func NewMemoryRepository() *MemoryRepository {
 		cache:      make(map[string]*ArtifactCacheEntry),
 		outbox:     make(map[int64]*memOutboxRow),
 		reconcile:  make(map[string]memReconcileState),
+		watchers:   make(map[string]map[chan struct{}]struct{}),
 		nowFunc:    func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (m *MemoryRepository) WatchJobEvents(_ context.Context, jobID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	if m.watchers == nil {
+		m.watchers = make(map[string]map[chan struct{}]struct{})
+	}
+	set := m.watchers[jobID]
+	if set == nil {
+		set = make(map[chan struct{}]struct{})
+		m.watchers[jobID] = set
+	}
+	set[ch] = struct{}{}
+	m.mu.Unlock()
+	unsub := func() {
+		m.mu.Lock()
+		if set := m.watchers[jobID]; set != nil {
+			delete(set, ch)
+			if len(set) == 0 {
+				delete(m.watchers, jobID)
+			}
+		}
+		m.mu.Unlock()
+	}
+	return ch, unsub
 }
 
 func (m *MemoryRepository) Ping(ctx context.Context) error {
@@ -98,6 +126,12 @@ func (m *MemoryRepository) appendEventLocked(jobID, eventType string, payload an
 		CreatedAt: ts,
 	}
 	m.events[jobID] = append(m.events[jobID], ev)
+	for ch := range m.watchers[jobID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	return &ev, nil
 }
 
@@ -349,6 +383,10 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 		"firmware_name":      j.FirmwareName,
 		"firmware_size":      j.FirmwareSize,
 		"firmware_sha256":    j.FirmwareSHA256,
+		"flash_bytes":        j.FlashBytes,
+		"flash_max_bytes":    j.FlashMaxBytes,
+		"ram_bytes":          j.RAMBytes,
+		"ram_max_bytes":      j.RAMMaxBytes,
 		"compile_ms":         j.CompileMS,
 	}, ts)
 	return j.Clone(), nil

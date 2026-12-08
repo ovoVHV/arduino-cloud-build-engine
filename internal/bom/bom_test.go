@@ -2,6 +2,8 @@ package bom
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -241,6 +243,18 @@ func TestStoreImmutabilityTamperingAndConcurrency(t *testing.T) {
 		t.Fatal("immutable file on disk was modified after conflict!")
 	}
 
+	if err := store.SaveBuildRaw(bm.BuildHash, origBytes); err != nil {
+		t.Fatalf("idempotent SaveBuildRaw failed: %v", err)
+	}
+	origSum := sha256.Sum256(origBytes)
+	origSHA := hex.EncodeToString(origSum[:])
+	if !store.VerifyFileSHA(bm.BuildHash, origSHA, int64(len(origBytes))) {
+		t.Fatal("VerifyFileSHA returned false for intact manifest")
+	}
+	if store.VerifyFileSHA(bm.BuildHash, origSHA, int64(len(origBytes))+1) {
+		t.Fatal("VerifyFileSHA returned true for wrong expectedSize")
+	}
+
 	// 4. Valid HTTP GET /v1/bom/{digest} works for both build_hash and environment_digest
 	for _, digest := range []string{bm.BuildHash, env.EnvironmentDigest} {
 		rec := httptest.NewRecorder()
@@ -268,6 +282,9 @@ func TestStoreImmutabilityTamperingAndConcurrency(t *testing.T) {
 
 	if _, err := store.Get(bm.BuildHash); !errors.Is(err, ErrManifestTampered) {
 		t.Fatalf("TAMPER DETECTION FAILED: expected ErrManifestTampered, got %v", err)
+	}
+	if store.VerifyFileSHA(bm.BuildHash, origSHA, int64(len(origBytes))) {
+		t.Fatal("VerifyFileSHA returned true after disk tamper!")
 	}
 	recTamper := httptest.NewRecorder()
 	store.HandleGetBoM(recTamper, httptest.NewRequest(http.MethodGet, "/v1/bom/"+bm.BuildHash, nil))

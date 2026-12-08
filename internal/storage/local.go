@@ -154,6 +154,36 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 		}
 	}
 
+	// Fast path for idempotent immutable writes (e.g. cache-hit BoM manifests): when expected
+	// size + SHA-256 are provided and the existing on-disk object + meta already verify byte-exact,
+	// skip creating and fsyncing temporary files while draining r only to verify caller bytes.
+	if wantSHA != "" && opts.ExpectedSize > 0 {
+		mu := s.keyMutex(key)
+		mu.Lock()
+		dstData := filepath.Clean(s.objectPath(key))
+		if existingMeta, mErr := s.readMeta(key); mErr == nil && existingMeta.SHA256 == wantSHA && existingMeta.Size == opts.ExpectedSize {
+			if actualSize, actualSHA, hErr := hashFileOnDisk(dstData); hErr == nil && actualSize == opts.ExpectedSize && actualSHA == wantSHA {
+				mu.Unlock()
+				// Still verify caller reader matches expected size & digest fail-closed.
+				written, computedSHA, copyErr := copyContextAndHash(ctx, io.Discard, r)
+				if copyErr != nil {
+					return nil, copyErr
+				}
+				if written < opts.ExpectedSize {
+					return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d", ErrTruncatedObject, written, opts.ExpectedSize)
+				}
+				if written > opts.ExpectedSize {
+					return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d", ErrCorruptObject, written, opts.ExpectedSize)
+				}
+				if computedSHA != wantSHA {
+					return nil, fmt.Errorf("%w: uploaded sha256=%s, expected %s", ErrChecksumMismatch, computedSHA, wantSHA)
+				}
+				return existingMeta, nil
+			}
+		}
+		mu.Unlock()
+	}
+
 	tmpDir := filepath.Join(s.root, ".tmp")
 	tmpData, err := os.CreateTemp(tmpDir, "obj-*.tmp")
 	if err != nil {

@@ -325,3 +325,129 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 		}
 	}
 }
+
+func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
+	ctx := context.Background()
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(64)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	srv, err := NewServer(Config{
+		Repo:     repo,
+		Broker:   broker,
+		Storage:  store,
+		SpoolDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Simulated worker handles two modes based on sketch code:
+	//   - "CACHE_HIT" -> claims & completes immediately with cache_hit=true
+	//   - "FRESH"     -> claims & emits 'compiling' immediately (does not finish yet)
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	defer workerCancel()
+	go func() {
+		_ = broker.SubscribePool(workerCtx, boards.PoolAVR, "w-wait-test", func(c context.Context, d queue.Delivery) error {
+			claim, claimErr := repo.ClaimJob(c, d.Message().JobID, "w-wait-test", 30*time.Second)
+			_ = d.Ack()
+			if claimErr != nil {
+				return nil
+			}
+			if strings.Contains(claim.Job.SourceFiles["sketch.ino"], "CACHE_HIT") {
+				fwSHA := shaHex([]byte("AVRHEX"))
+				_, _ = repo.CompleteJob(c, claim.Job.JobID, "w-wait-test", claim.LeaseToken, jobs.CompletionResult{
+					BuildHash:         strings.Repeat("a", 64),
+					EnvironmentDigest: strings.Repeat("b", 64),
+					CacheHit:          true,
+					ArtifactKey:       "artifacts/v3/aa/" + strings.Repeat("a", 64) + "/firmware.hex",
+					FirmwareName:      "firmware.hex",
+					FirmwareSize:      6,
+					FirmwareSHA256:    fwSHA,
+					FlashBytes:        924,
+					FlashMaxBytes:     32256,
+					RAMBytes:          9,
+					RAMMaxBytes:       2048,
+					CompileMS:         0,
+				})
+			} else {
+				_, _ = repo.AppendEvent(c, claim.Job.JobID, "compiling", map[string]any{"worker_id": "w-wait-test"})
+			}
+			return nil
+		})
+	}()
+
+	// 1. Cache hit with ?wait_ms=500 returns HTTP 200 directly in 1 RTT with complete metadata.
+	t0 := time.Now()
+	respHit, err := http.Post(ts.URL+"/v1/jobs?wait_ms=500", "application/json",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"// CACHE_HIT\nvoid setup(){} void loop(){}"}`))
+	if err != nil {
+		t.Fatalf("POST cache hit: %v", err)
+	}
+	defer respHit.Body.Close()
+	if respHit.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for fast-return cache hit, got %d", respHit.StatusCode)
+	}
+	var hitBody struct {
+		JobID         string      `json:"job_id"`
+		Status        jobs.Status `json:"status"`
+		CacheHit      bool        `json:"cache_hit"`
+		FirmwareSize  int64       `json:"firmware_size"`
+		FlashBytes    int64       `json:"flash_bytes"`
+		RAMBytes      int64       `json:"ram_bytes"`
+	}
+	_ = json.NewDecoder(respHit.Body).Decode(&hitBody)
+	if hitBody.Status != jobs.StatusSucceeded || !hitBody.CacheHit || hitBody.FlashBytes != 924 || hitBody.RAMBytes != 9 {
+		t.Fatalf("unexpected fast-return body: %+v", hitBody)
+	}
+	if elapsed := time.Since(t0); elapsed > 400*time.Millisecond {
+		t.Fatalf("fast-return cache hit took too long: %v", elapsed)
+	}
+
+	// Verify SSE 'succeeded' event also carries flash/ram metrics.
+	evs, _ := repo.ListEvents(ctx, hitBody.JobID, 0)
+	foundSucceededWithMem := false
+	for _, ev := range evs {
+		if ev.EventType == "succeeded" && strings.Contains(string(ev.Payload), `"flash_bytes":924`) && strings.Contains(string(ev.Payload), `"ram_bytes":9`) {
+			foundSucceededWithMem = true
+		}
+	}
+	if !foundSucceededWithMem {
+		t.Fatalf("expected succeeded SSE event to include flash_bytes & ram_bytes, got %+v", evs)
+	}
+
+	// 2. Fresh compile emitting 'compiling' bails out of ?wait_ms=800 immediately (<300ms) with HTTP 202!
+	t1 := time.Now()
+	respMiss, err := http.Post(ts.URL+"/v1/jobs?wait_ms=800", "application/json",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"// FRESH\nvoid setup(){} void loop(){}"}`))
+	if err != nil {
+		t.Fatalf("POST fresh compile: %v", err)
+	}
+	defer respMiss.Body.Close()
+	if respMiss.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected HTTP 202 for fresh compile bailout, got %d", respMiss.StatusCode)
+	}
+	if elapsed := time.Since(t1); elapsed > 400*time.Millisecond {
+		t.Fatalf("expected early bailout on 'compiling' well before 800ms, took %v", elapsed)
+	}
+
+	// 3. no_cache=true skips ?wait_ms=800 completely and returns HTTP 202 immediately!
+	t2 := time.Now()
+	respNoCache, err := http.Post(ts.URL+"/v1/jobs?wait_ms=800", "application/json",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"// CACHE_HIT\nvoid setup(){} void loop(){}"}`))
+	if err != nil {
+		t.Fatalf("POST no_cache: %v", err)
+	}
+	defer respNoCache.Body.Close()
+	if respNoCache.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected HTTP 202 when no_cache=true, got %d", respNoCache.StatusCode)
+	}
+	if elapsed := time.Since(t2); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected immediate 202 for no_cache=true, took %v", elapsed)
+	}
+}

@@ -182,13 +182,38 @@ func (s *Store) SaveBuild(m *BuildManifest) error {
 	if err != nil {
 		return err
 	}
-	if err := VerifyRawManifest(m.BuildHash, raw); err != nil {
+	return s.SaveBuildRaw(m.BuildHash, raw)
+}
+
+// SaveBuildRaw verifies and immutably persists pre-marshaled BuildManifest JSON bytes,
+// avoiding redundant json.MarshalIndent passes when callers also upload raw to object storage.
+func (s *Store) SaveBuildRaw(digest string, raw []byte) error {
+	if !hexDigestRe.MatchString(digest) {
+		return errors.New("invalid build manifest or digest")
+	}
+	if err := VerifyRawManifest(digest, raw); err != nil {
 		return err
 	}
-	return s.putImmutable(m.BuildHash, raw)
+	return s.putImmutable(digest, raw)
+}
+
+// VerifyFileSHA checks that <dir>/<digest>.json exists on disk with exact size and raw SHA-256.
+// Used by workers on repeated cache hits to cryptographically confirm local BoM presence (~1ms)
+// without repeating multi-megabyte JSON marshal/unmarshal passes.
+func (s *Store) VerifyFileSHA(digest, expectedSHA string, expectedSize int64) bool {
+	if !hexDigestRe.MatchString(digest) || expectedSHA == "" || expectedSize <= 0 {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(s.dir, digest+".json"))
+	if err != nil || int64(len(raw)) != expectedSize {
+		return false
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]) == expectedSHA
 }
 
 // putImmutable writes raw to <dir>/<digest>.json using create-only atomic linking (os.Link).
+// Callers MUST have already validated raw via VerifyRawManifest(digest, raw).
 // Existing files are NEVER overwritten. Identical retries are idempotent; different bytes fail with ErrImmutableConflict.
 func (s *Store) putImmutable(digest string, raw []byte) error {
 	if !hexDigestRe.MatchString(digest) {
@@ -199,6 +224,20 @@ func (s *Store) putImmutable(digest string, raw []byte) error {
 	defer mu.Unlock()
 
 	dst := filepath.Join(s.dir, digest+".json")
+
+	// Fast path for idempotent retries / cache hits: if dst already exists on disk and is
+	// byte-identical to freshly-verified raw, skip temp-file fsync and redundant JSON re-parse.
+	if existing, readErr := os.ReadFile(dst); readErr == nil {
+		if bytes.Equal(existing, raw) {
+			return nil
+		}
+		if verErr := VerifyRawManifest(digest, existing); verErr != nil {
+			return fmt.Errorf("existing manifest corrupted for %s: %w", digest, verErr)
+		}
+		return fmt.Errorf("%w: digest=%s", ErrImmutableConflict, digest)
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read existing manifest %s: %w", dst, readErr)
+	}
 
 	// Write into a unique temporary file in the same directory so concurrent writers never collide.
 	tmpFile, err := os.CreateTemp(s.dir, digest+".*.tmp")

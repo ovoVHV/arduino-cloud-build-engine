@@ -395,10 +395,32 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		MaxAttempts:    req.MaxAttempts,
 	}
 
+	var waitDur time.Duration
+	if rawWait := strings.TrimSpace(r.URL.Query().Get("wait_ms")); rawWait != "" {
+		if ms, err := strconv.Atoi(rawWait); err == nil && ms > 0 {
+			if ms > 1000 {
+				ms = 1000
+			}
+			waitDur = time.Duration(ms) * time.Millisecond
+		}
+	}
+
 	created, isNew, err := s.cfg.Repo.CreateJob(r.Context(), jobIn)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "create job failed: "+err.Error())
 		return
+	}
+
+	var (
+		waitCh    <-chan struct{}
+		waitUnsub func()
+		published bool
+	)
+	if waitDur > 0 && !req.NoCache && isNew && created.Status == jobs.StatusQueued {
+		if watcher, ok := s.cfg.Repo.(jobs.EventWatcher); ok {
+			waitCh, waitUnsub = watcher.WatchJobEvents(r.Context(), created.JobID)
+			defer waitUnsub()
+		}
 	}
 
 	if isNew {
@@ -430,8 +452,11 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 				"arch_pool": string(created.ArchPool),
 				"outcome":   "deferred",
 			}, 1)
-		} else if hasOutbox {
-			_ = ob.MarkOutboxDispatchedByJob(r.Context(), created.JobID, 0)
+		} else {
+			published = true
+			if hasOutbox {
+				_ = ob.MarkOutboxDispatchedByJob(r.Context(), created.JobID, 0)
+			}
 		}
 		s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
 			"arch_pool": string(created.ArchPool),
@@ -446,8 +471,69 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 			qPos, _ = obs.QueuePosition(r.Context(), created.JobID)
 		}
 	}
+
+	// Optional fast-return wait (?wait_ms=N, clamped to 1000ms): when the queue is idle (qPos <= 1),
+	// wait briefly for instant cache hits (~20-40ms) to complete in ONE single HTTP round-trip.
+	// The moment 'compiling', 'log', or 'requeued' arrives, bail out immediately so fresh compiles
+	// incur zero extra latency and transition straight to SSE streaming.
+	if waitDur > 0 && waitCh != nil && published && qPos <= 1 && !created.Status.IsTerminal() {
+		timer := time.NewTimer(waitDur)
+		defer timer.Stop()
+		var lastSeq int64
+		checkFastWait := func() (done bool, terminal *jobs.Job) {
+			evs, lerr := s.cfg.Repo.ListEvents(r.Context(), created.JobID, lastSeq)
+			if lerr != nil {
+				return true, nil
+			}
+			for _, ev := range evs {
+				lastSeq = ev.Seq
+				switch ev.EventType {
+				case "succeeded", "failed", "cancelled":
+					if latest, gerr := s.cfg.Repo.GetJob(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
+						return true, latest
+					}
+				case "compiling", "log", "requeued":
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		if done, terminal := checkFastWait(); done {
+			if terminal != nil {
+				created = terminal
+				qPos = 0
+			}
+		} else {
+		waitLoop:
+			for {
+				select {
+				case <-r.Context().Done():
+					break waitLoop
+				case <-timer.C:
+					if latest, gerr := s.cfg.Repo.GetJob(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
+						created = latest
+						qPos = 0
+					}
+					break waitLoop
+				case <-waitCh:
+					if done, terminal := checkFastWait(); done {
+						if terminal != nil {
+							created = terminal
+							qPos = 0
+						}
+						break waitLoop
+					}
+				}
+			}
+		}
+	}
+
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
-	writeJSON(w, http.StatusAccepted, formatJobResponse(created, !isNew, qPos))
+	statusCode := http.StatusAccepted
+	if waitDur > 0 && created.Status.IsTerminal() {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, formatJobResponse(created, !isNew, qPos))
 }
 
 func (s *Server) handleJobSubroutes(w http.ResponseWriter, r *http.Request) {
@@ -819,7 +905,7 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Add("Vary", "Accept-Encoding")
 		w.WriteHeader(http.StatusOK)
-		gz, err := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
 		if err != nil {
 			_, _ = io.Copy(w, spool)
 			return

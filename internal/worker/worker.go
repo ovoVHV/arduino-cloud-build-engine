@@ -3,6 +3,8 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,11 +81,41 @@ func CollectPoolEnvironments(opts bom.CollectorOptions, archPool boards.ArchPool
 	return envs, nil
 }
 
+type verifiedBoMRef struct {
+	rawSHA  string
+	rawSize int64
+}
+
 // Agent consumes jobs strictly for one ArchPool, renews leases via heartbeats, executes
 // isolated compilations, verifies cache integrity via A5 streaming SHA-256, and uploads
 // immutable firmware artifacts and BoM v3 manifests.
 type Agent struct {
 	cfg Config
+
+	verifiedBoMMu     sync.Mutex
+	verifiedBuildBoMs map[string]verifiedBoMRef
+}
+
+func (a *Agent) lookupVerifiedBuildBoM(buildHash string) (verifiedBoMRef, bool) {
+	a.verifiedBoMMu.Lock()
+	defer a.verifiedBoMMu.Unlock()
+	if a.verifiedBuildBoMs == nil {
+		return verifiedBoMRef{}, false
+	}
+	ref, ok := a.verifiedBuildBoMs[buildHash]
+	return ref, ok
+}
+
+func (a *Agent) rememberVerifiedBuildBoM(buildHash, rawSHA string, rawSize int64) {
+	a.verifiedBoMMu.Lock()
+	defer a.verifiedBoMMu.Unlock()
+	if a.verifiedBuildBoMs == nil {
+		a.verifiedBuildBoMs = make(map[string]verifiedBoMRef, 64)
+	}
+	if len(a.verifiedBuildBoMs) >= 4096 {
+		a.verifiedBuildBoMs = make(map[string]verifiedBoMRef, 64)
+	}
+	a.verifiedBuildBoMs[buildHash] = verifiedBoMRef{rawSHA: rawSHA, rawSize: rawSize}
 }
 
 func NewAgent(cfg Config) (*Agent, error) {
@@ -164,22 +196,38 @@ func (a *Agent) persistEnvironmentBoM(ctx context.Context, env *bom.EnvironmentM
 }
 
 func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) error {
-	raw, err := json.MarshalIndent(bm, "", "  ")
-	if err != nil {
-		return err
-	}
 	objKey, err := storage.BoMObjectKey(bm.BuildHash)
 	if err != nil {
 		return err
 	}
-	// Persist to local BoM store and object storage concurrently so both fsyncs overlap cleanly.
+
+	// Fast path on repeated cache hits: when this worker already cryptographically verified
+	// and persisted bm.BuildHash, confirm both object storage metadata (Head) and local BoM
+	// file SHA-256 (~1.5ms total instead of ~230ms multi-MB JSON marshal + re-parse).
+	if ref, ok := a.lookupVerifiedBuildBoM(bm.BuildHash); ok {
+		if meta, herr := a.cfg.Storage.Head(ctx, objKey); herr == nil && meta.SHA256 == ref.rawSHA && meta.Size == ref.rawSize {
+			if a.cfg.BoMStore == nil || a.cfg.BoMStore.VerifyFileSHA(bm.BuildHash, ref.rawSHA, ref.rawSize) {
+				return nil
+			}
+		}
+	}
+
+	raw, err := json.MarshalIndent(bm, "", "  ")
+	if err != nil {
+		return err
+	}
+	rawSum := sha256.Sum256(raw)
+	rawSHA := hex.EncodeToString(rawSum[:])
+
+	// Persist to local BoM store and object storage concurrently so both fsyncs overlap cleanly,
+	// sharing the single marshaled raw slice without marshaling twice.
 	var localErr, objErr error
 	var wg sync.WaitGroup
 	if a.cfg.BoMStore != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := a.cfg.BoMStore.SaveBuild(bm); err != nil {
+			if err := a.cfg.BoMStore.SaveBuildRaw(bm.BuildHash, raw); err != nil {
 				localErr = fmt.Errorf("save local build BoM %s: %w", bm.BuildHash, err)
 			}
 		}()
@@ -188,8 +236,10 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 	go func() {
 		defer wg.Done()
 		if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
-			ContentType: "application/json",
-			UserMeta:    map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
+			ContentType:    "application/json",
+			ExpectedSHA256: rawSHA,
+			ExpectedSize:   int64(len(raw)),
+			UserMeta:       map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
 		}); err != nil {
 			objErr = fmt.Errorf("upload build BoM %s to object store: %w", bm.BuildHash, err)
 		}
@@ -198,7 +248,11 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 	if localErr != nil {
 		return localErr
 	}
-	return objErr
+	if objErr != nil {
+		return objErr
+	}
+	a.rememberVerifiedBuildBoM(bm.BuildHash, rawSHA, int64(len(raw)))
+	return nil
 }
 
 // Run starts Slots concurrent consumer loops for ArchPool and blocks until ctx is cancelled.

@@ -936,3 +936,61 @@ func TestBoMV3CacheInvalidationWithObjectStore(t *testing.T) {
 		t.Fatalf("expected v1 artifact to remain immutably intact, got %+v", hit1Again)
 	}
 }
+
+func TestLocalStorePutIdempotentFastPathFailClosed(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := NewLocalStore(root)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	payload := []byte(`{"schema_version":3,"hello":"world"}`)
+	sha := sha256Hex(payload)
+	key := "bom/v3/ab/" + sha + ".json"
+
+	m1, err := store.Put(ctx, key, bytes.NewReader(payload), PutOptions{
+		ContentType:    "application/json",
+		ExpectedSHA256: sha,
+		ExpectedSize:   int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("initial Put failed: %v", err)
+	}
+
+	// Idempotent repeat with ExpectedSHA256 + ExpectedSize hits fast path and returns identical metadata.
+	m2, err := store.Put(ctx, key, bytes.NewReader(payload), PutOptions{
+		ContentType:    "application/json",
+		ExpectedSHA256: sha,
+		ExpectedSize:   int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("idempotent fast-path Put failed: %v", err)
+	}
+	if m2.SHA256 != m1.SHA256 || m2.Size != m1.Size {
+		t.Fatalf("meta mismatch: got %+v want %+v", m2, m1)
+	}
+
+	// Fast path MUST still reject truncated or mismatched caller readers fail-closed!
+	if _, err := store.Put(ctx, key, bytes.NewReader(payload[:len(payload)-3]), PutOptions{
+		ExpectedSHA256: sha,
+		ExpectedSize:   int64(len(payload)),
+	}); !errors.Is(err, ErrTruncatedObject) {
+		t.Fatalf("expected ErrTruncatedObject on truncated reader, got %v", err)
+	}
+	wrongSameLen := bytes.Repeat([]byte("X"), len(payload))
+	if _, err := store.Put(ctx, key, bytes.NewReader(wrongSameLen), PutOptions{
+		ExpectedSHA256: sha,
+		ExpectedSize:   int64(len(payload)),
+	}); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("expected ErrChecksumMismatch on wrong bytes, got %v", err)
+	}
+
+	// Different expected digest for same immutable key MUST still fail with ErrConflict!
+	other := []byte(`{"schema_version":3,"hello":"other"}`)
+	if _, err := store.Put(ctx, key, bytes.NewReader(other), PutOptions{
+		ExpectedSHA256: sha256Hex(other),
+		ExpectedSize:   int64(len(other)),
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on differing content for same key, got %v", err)
+	}
+}

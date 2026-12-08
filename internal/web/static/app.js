@@ -5,6 +5,39 @@ import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
 const THEME_KEY = 'acbe_cloud_ide_theme';
+const MAX_LOCAL_FW_CACHE = 10;
+const firmwareCacheBySHA = new Map(); // sha256 -> { bytes, flashOffset }
+
+function rememberVerifiedFirmware(sha256, bytes, flashOffset) {
+  if (!sha256 || !bytes) return;
+  if (firmwareCacheBySHA.has(sha256)) firmwareCacheBySHA.delete(sha256);
+  firmwareCacheBySHA.set(sha256, { bytes, flashOffset });
+  while (firmwareCacheBySHA.size > MAX_LOCAL_FW_CACHE) {
+    const oldest = firmwareCacheBySHA.keys().next().value;
+    firmwareCacheBySHA.delete(oldest);
+  }
+}
+
+async function fetchAndVerifyFirmwareBytes(jobId, expectedSha, fallbackOffset) {
+  if (expectedSha && firmwareCacheBySHA.has(expectedSha)) {
+    return { ...firmwareCacheBySHA.get(expectedSha), sha256: expectedSha, fromLocalCache: true };
+  }
+  const dlResp = await fetch(`/v1/jobs/${jobId}/firmware`);
+  if (!dlResp.ok) {
+    throw new Error(`下载固件失败 HTTP ${dlResp.status}`);
+  }
+  const buf = await dlResp.arrayBuffer();
+  const fwBytes = new Uint8Array(buf);
+  const shaHdr = dlResp.headers.get('X-Firmware-SHA256') || expectedSha || '';
+  const gotSha = await sha256Hex(fwBytes);
+  if (gotSha && shaHdr && gotSha !== shaHdr) {
+    throw new Error(`固件 SHA-256 校验不一致！got=${gotSha} want=${shaHdr}`);
+  }
+  const finalSha = shaHdr || gotSha;
+  const flashOffset = dlResp.headers.get('X-Flash-Offset') || fallbackOffset || '0x0';
+  rememberVerifiedFirmware(finalSha, fwBytes, flashOffset);
+  return { bytes: fwBytes, flashOffset, sha256: finalSha, fromLocalCache: false };
+}
 
 const state = {
   boards: [],
@@ -18,6 +51,7 @@ const state = {
   errorLinesByFile: {}, // { filename: Set<number> }
   busy: false,
   lastFirmware: null,
+  pendingFirmwarePromise: null,
   serial: {
     port: null,
     reader: null,
@@ -738,6 +772,7 @@ async function runCompile(withFlash = false) {
   hideBuildBadges();
   $('downloadBtn').disabled = true;
   state.lastFirmware = null;
+  state.pendingFirmwarePromise = null;
 
   const t0 = performance.now();
   setPipeline('submit', 'active');
@@ -752,7 +787,8 @@ async function runCompile(withFlash = false) {
     no_cache: $('noCacheChk').checked,
   };
 
-  const submitResp = await fetch('/v1/jobs', {
+  const submitUrl = payload.no_cache ? '/v1/jobs' : '/v1/jobs?wait_ms=500';
+  const submitResp = await fetch(submitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -765,18 +801,25 @@ async function runCompile(withFlash = false) {
 
   const jobId = submitData.job_id;
   stopActiveJobTimer();
-  const initPos = Math.max(1, submitData.queue_position || 1);
-  const tracker = {
-    jobId,
-    phase: submitData.queue_position > 1 ? 'queued' : 'gate',
-    initialPos: initPos,
-    currentPos: initPos,
-    submitAt: t0,
-    compileStartAt: null,
-    lastSnap: null,
-    timer: null,
-  };
-  activeJobTracker = tracker;
+  const streamedLogLines = new Set();
+  let job = null;
+
+  if (['succeeded', 'failed', 'cancelled'].includes(submitData.status)) {
+    // Fast-path single-RTT completion (cache hit returned directly by POST /v1/jobs?wait_ms=500)!
+    job = submitData;
+  } else {
+    const initPos = Math.max(1, submitData.queue_position || 1);
+    const tracker = {
+      jobId,
+      phase: submitData.queue_position > 1 ? 'queued' : 'gate',
+      initialPos: initPos,
+      currentPos: initPos,
+      submitAt: t0,
+      compileStartAt: null,
+      lastSnap: null,
+      timer: null,
+    };
+    activeJobTracker = tracker;
 
   const renderLivePhase = () => {
     const now = performance.now();
@@ -854,9 +897,9 @@ async function runCompile(withFlash = false) {
     renderLivePhase();
   };
 
-  const streamedLogLines = new Set();
+  let sseOutcome = null;
   try {
-    await new Promise((resolve, reject) => {
+    sseOutcome = await new Promise((resolve, reject) => {
       const es = new EventSource(`/v1/jobs/${jobId}/events?queue_progress=1`);
       let finished = false;
       const finish = (fn, arg) => {
@@ -927,9 +970,13 @@ async function runCompile(withFlash = false) {
         enterCompiling();
       });
 
-      es.addEventListener('succeeded', () => finish(resolve, 'succeeded'));
-      es.addEventListener('failed', () => finish(resolve, 'failed'));
-      es.addEventListener('cancelled', () => finish(resolve, 'cancelled'));
+      es.addEventListener('succeeded', (e) => {
+        let payload = null;
+        try { payload = JSON.parse(e.data); } catch (_) {}
+        finish(resolve, { status: 'succeeded', payload });
+      });
+      es.addEventListener('failed', () => finish(resolve, { status: 'failed', payload: null }));
+      es.addEventListener('cancelled', () => finish(resolve, { status: 'cancelled', payload: null }));
 
       es.onerror = () => {
         setTimeout(async () => {
@@ -938,7 +985,7 @@ async function runCompile(withFlash = false) {
             const r = await fetch(`/v1/jobs/${jobId}`);
             const j = await r.json();
             if (['succeeded', 'failed', 'cancelled'].includes(j.status)) {
-              finish(resolve, j.status);
+              finish(resolve, { status: j.status, payload: j });
             }
           } catch (err) {
             finish(reject, err);
@@ -950,8 +997,14 @@ async function runCompile(withFlash = false) {
     stopActiveJobTimer();
   }
 
-  const jobResp = await fetch(`/v1/jobs/${jobId}`);
-  const job = await jobResp.json();
+  // Skip the redundant GET /v1/jobs/{id} round-trip when SSE succeeded already carries full metadata!
+  if (sseOutcome && sseOutcome.status === 'succeeded' && sseOutcome.payload && sseOutcome.payload.firmware_sha256 && sseOutcome.payload.firmware_size > 0) {
+    job = { ...sseOutcome.payload, status: 'succeeded' };
+  } else {
+    const jobResp = await fetch(`/v1/jobs/${jobId}`);
+    job = await jobResp.json();
+  }
+  }
   if (job.status !== 'succeeded') {
     const endS = ((performance.now() - t0) / 1000).toFixed(1);
     setPipeline(job.status === 'cancelled' ? 'queue' : 'compile', 'error');
@@ -979,48 +1032,82 @@ async function runCompile(withFlash = false) {
     throw new Error(job.error_message || `编译失败 (${job.status})`);
   }
 
-  setPipeline('verify', 'active');
-  setStage('SHA-256 验签下载...', 'pill-blue');
-  setProgress(90, false);
-  updateQueueCard({
-    mode: 'compile',
-    title: '编译完成 · 正在验签并下载固件...',
-    sub: board.display_name,
-    eta: '90%',
-    pct: 95,
-    meta: `正在校验 SHA-256 完整性...`,
-    showCancel: false,
-    elapsedText: `${((performance.now() - t0) / 1000).toFixed(1)}s`,
-  });
-  const dlResp = await fetch(`/v1/jobs/${jobId}/firmware`);
-  if (!dlResp.ok) {
-    setPipeline('verify', 'error');
-    throw new Error(`下载固件失败 HTTP ${dlResp.status}`);
-  }
-  const buf = await dlResp.arrayBuffer();
-  const fwBytes = new Uint8Array(buf);
-  const expectedSha = dlResp.headers.get('X-Firmware-SHA256') || job.firmware_sha256 || '';
-  const gotSha = await sha256Hex(fwBytes);
-  if (gotSha && expectedSha && gotSha !== expectedSha) {
-    setPipeline('verify', 'error');
-    throw new Error(`固件 SHA-256 校验不一致！got=${gotSha} want=${expectedSha}`);
+  const expectedSha = job.firmware_sha256 || '';
+  const fwName = job.firmware_name || `firmware${board.firmware_ext}`;
+  const fwSize = job.firmware_size || 0;
+  const cachedLocal = expectedSha ? firmwareCacheBySHA.get(expectedSha) : null;
+
+  let fwBytes = cachedLocal ? cachedLocal.bytes : null;
+  let flashOffset = (cachedLocal && cachedLocal.flashOffset) || board.flash_offset || '0x0';
+  let finalSha = expectedSha;
+
+  if (withFlash) {
+    // Flashing requires verified firmware bytes immediately (0ms if already cached in browser memory!).
+    if (!fwBytes) {
+      setPipeline('verify', 'active');
+      setStage('SHA-256 验签下载...', 'pill-blue');
+      setProgress(90, false);
+      updateQueueCard({
+        mode: 'compile',
+        title: '编译完成 · 正在验签并下载固件...',
+        sub: board.display_name,
+        eta: '90%',
+        pct: 95,
+        meta: '正在校验 SHA-256 完整性...',
+        showCancel: false,
+        elapsedText: `${((performance.now() - t0) / 1000).toFixed(1)}s`,
+      });
+    }
+    try {
+      const dl = await fetchAndVerifyFirmwareBytes(jobId, expectedSha, board.flash_offset || '0x0');
+      fwBytes = dl.bytes;
+      flashOffset = dl.flashOffset;
+      finalSha = dl.sha256;
+    } catch (err) {
+      setPipeline('verify', 'error');
+      throw err;
+    }
   }
 
   const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
-  const compileSec = job.compile_ms != null ? (job.compile_ms / 1000).toFixed(2) : totalSec;
+  const compileMs = job.cache_hit ? 0 : (job.compile_ms != null ? job.compile_ms : null);
+  const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
 
-  state.lastFirmware = {
+  const fwRecord = {
+    jobId,
     bytes: fwBytes,
-    name: job.firmware_name || `firmware${board.firmware_ext}`,
-    sha256: expectedSha || gotSha,
+    size: fwBytes ? fwBytes.length : fwSize,
+    name: fwName,
+    sha256: finalSha,
     fqbn: board.base_fqbn,
     archPool: board.arch_pool,
-    flashOffset: dlResp.headers.get('X-Flash-Offset') || board.flash_offset || '0x0',
+    flashOffset,
     ext: board.firmware_ext,
     baseFqbn: board.base_fqbn,
     displayName: board.display_name || board.base_fqbn,
     boardOptions: { ...state.boardOptions },
   };
+  state.lastFirmware = fwRecord;
+  state.pendingFirmwarePromise = null;
+
+  // For Compile-only builds, report completion IMMEDIATELY on SSE terminal event and prefetch +
+  // SHA-256 verify the firmware silently in the background so subsequent Download/Flash is instant!
+  if (!withFlash && !fwBytes) {
+    state.pendingFirmwarePromise = fetchAndVerifyFirmwareBytes(jobId, expectedSha, board.flash_offset || '0x0')
+      .then((dl) => {
+        fwRecord.bytes = dl.bytes;
+        fwRecord.size = dl.bytes.length;
+        fwRecord.flashOffset = dl.flashOffset;
+        fwRecord.sha256 = dl.sha256;
+        return fwRecord;
+      })
+      .catch((err) => {
+        if (state.lastFirmware === fwRecord) {
+          appendBuildLog(`[提示] 后台预取固件失败（点击下载时将自动重试）：${err.message}`, 'log-line-warn');
+        }
+        return fwRecord;
+      });
+  }
 
   $('downloadBtn').disabled = false;
   if (!withFlash) {
@@ -1030,12 +1117,12 @@ async function runCompile(withFlash = false) {
   }
 
   const timePill = $('timePill');
-  timePill.textContent = `编译 ${compileSec}s · 总计 ${totalSec}s`;
+  timePill.textContent = job.cache_hit ? `缓存命中 · 总计 ${totalSec}s` : `编译 ${compileSec}s · 总计 ${totalSec}s`;
   timePill.className = 'pill pill-green';
   timePill.classList.remove('hidden');
 
   const sizePill = $('sizePill');
-  sizePill.textContent = `${state.lastFirmware.name} (${formatBytes(fwBytes.length)})`;
+  sizePill.textContent = `${fwRecord.name} (${formatBytes(fwRecord.size)})`;
   sizePill.className = 'pill pill-blue';
   sizePill.classList.remove('hidden');
 
@@ -1053,7 +1140,7 @@ async function runCompile(withFlash = false) {
   }
 
   const shaPill = $('shaPill');
-  shaPill.textContent = `SHA-256 ✓ ${(expectedSha || gotSha).slice(0, 10)}`;
+  shaPill.textContent = `SHA-256 ✓ ${finalSha.slice(0, 10)}`;
   shaPill.className = 'pill pill-green';
   shaPill.classList.remove('hidden');
 
@@ -1064,24 +1151,25 @@ async function runCompile(withFlash = false) {
     cp.classList.remove('hidden');
   }
 
+  const cacheNote = cachedLocal ? '（本地复用，0 字节传输）' : (withFlash ? '（端到端 SHA-256 校验通过）' : '（服务端 SHA-256 已验签）');
   appendBuildLog(
-    `[完成] ${state.lastFirmware.name} (${fwBytes.length} B) 端到端 SHA-256 校验通过！编译 ${compileSec}s / 总计 ${totalSec}s`,
+    `[完成] ${fwRecord.name} (${fwRecord.size} B)${cacheNote} 编译 ${compileSec}s / 总计 ${totalSec}s`,
     'log-line-ok',
   );
-  const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(1);
+  const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(2);
   updateQueueCard({
     mode: 'done',
-    title: job.cache_hit ? '缓存秒出 · 固件已就绪' : '固件已就绪（SHA-256 校验通过）',
-    sub: `${state.lastFirmware.name} (${formatBytes(fwBytes.length)})`,
+    title: job.cache_hit ? '缓存秒出 · 固件已就绪' : '固件已就绪（SHA-256 已验签）',
+    sub: `${fwRecord.name} (${formatBytes(fwRecord.size)})`,
     eta: job.cache_hit ? '命中缓存' : `纯编译 ${compileSec}s`,
     pct: 100,
-    meta: `排队/传输 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  端到端总计 ${totalSec}s`,
+    meta: `排队/网络 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  端到端总计 ${totalSec}s`,
     showCancel: false,
     elapsedText: `${totalSec}s`,
   });
   activeJobTracker = null;
   refreshBoards(false);
-  return state.lastFirmware;
+  return fwRecord;
 }
 
 async function flashFirmwareToHardware(fw) {
@@ -1201,9 +1289,29 @@ async function handleAction(withFlash) {
   }
 }
 
-function downloadLastFirmware() {
+async function downloadLastFirmware() {
   const fw = state.lastFirmware;
   if (!fw) return;
+  if (!fw.bytes) {
+    try {
+      showToast('正在校验下载固件...');
+      if (state.pendingFirmwarePromise) {
+        await state.pendingFirmwarePromise;
+      }
+      if (!fw.bytes && fw.jobId) {
+        const dl = await fetchAndVerifyFirmwareBytes(fw.jobId, fw.sha256, fw.flashOffset);
+        fw.bytes = dl.bytes;
+        fw.size = dl.bytes.length;
+        fw.flashOffset = dl.flashOffset;
+        fw.sha256 = dl.sha256;
+      }
+    } catch (err) {
+      appendBuildLog(`[错误] ${err?.message || err}`, 'log-line-err');
+      showToast('下载固件失败');
+      return;
+    }
+  }
+  if (!fw.bytes) return;
   const blob = new Blob([fw.bytes], { type: 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
