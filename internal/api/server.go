@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -49,6 +48,11 @@ type Server struct {
 	cfg  Config
 	mux  *http.ServeMux
 	libs *libraryCatalog
+
+	firmwareSmallBuffers firmwareBufferPool
+	firmwareLargeBuffers firmwareBufferPool
+	firmwareFullBuffers  firmwareBufferPool
+	firmwareGzipCache    firmwareGzipCache
 
 	qStatsMu sync.Mutex
 	qStatsAt time.Time
@@ -833,20 +837,47 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	// Stream from A5 Object Storage into an O(1)-RAM temp spool file while cryptographically
-	// recomputing SHA-256 and exact byte length BEFORE sending HTTP 200 headers.
-	spool, err := os.CreateTemp(s.cfg.SpoolDir, "acbe-dl-*.tmp")
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to allocate download spool")
-		return
-	}
-	spoolPath := spool.Name()
-	defer func() {
-		_ = spool.Close()
-		_ = os.Remove(spoolPath)
-	}()
+	gzipEligible := j.FirmwareSize >= smallFirmwareBuffer
+	useGzip := gzipEligible && r.Method == http.MethodGet && acceptsFirmwareGzip(r.Header)
+	var cachedGzip []byte
 
-	res := storage.FetchVerifiedCacheArtifact(r.Context(), s.cfg.Storage, j.ArtifactKey, spool, j.FirmwareSHA256, j.FirmwareSize)
+	// Verify the full object before sending success headers, including HEAD and cached gzip.
+	var (
+		dst   io.Writer = io.Discard
+		buf   *firmwareBuffer
+		spool *os.File
+	)
+	if r.Method == http.MethodGet {
+		compressedOnly := useGzip && j.FirmwareSize > largeFirmwareBuffer
+		bufferSize := j.FirmwareSize
+		if compressedOnly {
+			// Only the compressed representation can fit in a buffer.
+			bufferSize = maxCachedGzipBytes
+		}
+		buf = s.takeFirmwareBuffer(bufferSize)
+		if buf != nil {
+			defer buf.release()
+			if useGzip && s.firmwareGzipCache.copyTo(j.FirmwareSHA256, buf) {
+				cachedGzip = buf.data
+			} else if !compressedOnly {
+				dst = buf
+			}
+		}
+		if dst == io.Discard && cachedGzip == nil {
+			spool, err = os.CreateTemp(s.cfg.SpoolDir, "acbe-dl-*.tmp")
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "failed to allocate download spool")
+				return
+			}
+			defer func() {
+				_ = spool.Close()
+				_ = os.Remove(spool.Name())
+			}()
+			dst = spool
+		}
+	}
+
+	res := storage.FetchVerifiedCacheArtifact(r.Context(), s.cfg.Storage, j.ArtifactKey, dst, j.FirmwareSHA256, j.FirmwareSize)
 	if !res.Hit {
 		if res.Invalidated {
 			s.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
@@ -867,9 +898,15 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to rewind verified artifact")
-		return
+	var body io.Reader
+	if spool != nil {
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to rewind verified artifact")
+			return
+		}
+		body = spool
+	} else if buf != nil && cachedGzip == nil {
+		body = bytes.NewReader(buf.data)
 	}
 
 	fwName := j.FirmwareName
@@ -896,29 +933,22 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("X-Firmware-Ext", ".hex")
 	}
 
-	// Stream ESP32 ~1.1 MB binaries gzip-compressed (~50% bandwidth savings) when client supports gzip.
-	// X-Firmware-SHA256 always reflects the uncompressed firmware so clients verify post-gunzip bytes.
-	useGzip := r.Method == http.MethodGet &&
-		j.FirmwareSize >= 16*1024 &&
-		strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip")
-	if useGzip {
-		w.Header().Set("Content-Encoding", "gzip")
+	if gzipEligible {
 		w.Header().Add("Vary", "Accept-Encoding")
-		w.WriteHeader(http.StatusOK)
-		gz, err := gzip.NewWriterLevel(w, gzip.DefaultCompression)
-		if err != nil {
-			_, _ = io.Copy(w, spool)
-			return
+	}
+	if useGzip {
+		captureLimit := 0
+		if buf != nil && cachedGzip == nil && s.firmwareGzipCache.shouldCapture(j.FirmwareSHA256) {
+			captureLimit = min(maxCachedGzipBytes, buf.size)
 		}
-		_, _ = io.Copy(gz, spool)
-		_ = gz.Close()
+		s.writeFirmwareGzip(w, body, j.FirmwareSHA256, cachedGzip, captureLimit)
 		return
 	}
 
 	w.Header().Set("Content-Length", strconv.FormatInt(j.FirmwareSize, 10))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = io.Copy(w, spool)
+		_, _ = io.Copy(w, body)
 	}
 }
 
