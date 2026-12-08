@@ -600,21 +600,42 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 		t.Fatal("rolled-back PG ErrCacheConflict left artifact_healed row")
 	}
 
-	// 3. Valid commit -> artifact_healed immediately before succeeded
+	// 3. Requeue and reclaim under the same worker ID. The old token must not publish events.
 	j3 := NewJobID()
 	createdJobs = append(createdJobs, j3)
 	if _, _, err := repo.CreateJob(ctx, &Job{JobID: j3, BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "3"}}); err != nil {
 		t.Fatal(err)
 	}
-	cl3, err := repo.ClaimJob(ctx, j3, "w1", 30*time.Second)
+	oldClaim, err := repo.ClaimJob(ctx, j3, "w1", 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.CompleteJob(ctx, j3, "w1", cl3.LeaseToken, CompletionResult{
+	if _, err := repo.FailJob(ctx, j3, "w1", oldClaim.LeaseToken, FailureResult{
+		Retryable: true, ErrorMessage: "retry after interrupted attempt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newClaim, err := repo.ClaimJob(ctx, j3, "w1", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := CompletionResult{
 		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",
 		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
 		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhOK + "/firmware.hex",
-	}); err != nil {
+	}
+	if _, err := repo.CompleteJob(ctx, j3, "w1", oldClaim.LeaseToken, res); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatalf("expected ErrLeaseMismatch from previous attempt, got %v", err)
+	}
+	if countHealed(j3) != 0 {
+		t.Fatal("previous PG lease left artifact_healed row")
+	}
+	if _, err := repo.LookupCache(ctx, bhOK); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("previous PG lease must not publish a cache entry, got %v", err)
+	}
+
+	// 4. Only the current attempt commits artifact_healed immediately before succeeded.
+	if _, err := repo.CompleteJob(ctx, j3, "w1", newClaim.LeaseToken, res); err != nil {
 		t.Fatalf("valid CompleteJob failed: %v", err)
 	}
 	evs, err := repo.ListEvents(ctx, j3, 0)
