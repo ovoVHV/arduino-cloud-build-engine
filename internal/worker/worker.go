@@ -168,22 +168,37 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 	if err != nil {
 		return err
 	}
-	if a.cfg.BoMStore != nil {
-		if err := a.cfg.BoMStore.SaveBuild(bm); err != nil {
-			return fmt.Errorf("save local build BoM %s: %w", bm.BuildHash, err)
-		}
-	}
 	objKey, err := storage.BoMObjectKey(bm.BuildHash)
 	if err != nil {
 		return err
 	}
-	if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
-		ContentType: "application/json",
-		UserMeta:    map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
-	}); err != nil {
-		return fmt.Errorf("upload build BoM %s to object store: %w", bm.BuildHash, err)
+	// Persist to local BoM store and object storage concurrently so both fsyncs overlap cleanly.
+	var localErr, objErr error
+	var wg sync.WaitGroup
+	if a.cfg.BoMStore != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.cfg.BoMStore.SaveBuild(bm); err != nil {
+				localErr = fmt.Errorf("save local build BoM %s: %w", bm.BuildHash, err)
+			}
+		}()
 	}
-	return nil
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
+			ContentType: "application/json",
+			UserMeta:    map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
+		}); err != nil {
+			objErr = fmt.Errorf("upload build BoM %s to object store: %w", bm.BuildHash, err)
+		}
+	}()
+	wg.Wait()
+	if localErr != nil {
+		return localErr
+	}
+	return objErr
 }
 
 // Run starts Slots concurrent consumer loops for ArchPool and blocks until ctx is cancelled.
@@ -321,18 +336,26 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	if err := a.persistBuildBoM(jobCtx, bm); err != nil {
-		stopHeartbeat()
-		if leaseLost.Load() {
-			_ = del.Ack()
-			return nil
-		}
-		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
-			ErrorMessage: "persist BoM manifest failed: " + err.Error(),
-			Retryable:    true,
+	// Overlap immutable BoM v3 persistence with cache verification / compilation so its ~150ms
+	// disk/storage fsyncs add 0ms to the compile critical path, while still strictly awaiting
+	// persistence before committing CompleteJob!
+	bomErrCh := make(chan error, 1)
+	go func() {
+		bomErrCh <- a.persistBuildBoM(jobCtx, bm)
+	}()
+	var bomOnce sync.Once
+	var bomPersistErr error
+	waitBoM := func() error {
+		bomOnce.Do(func() {
+			bomPersistErr = <-bomErrCh
 		})
-		return nil
+		return bomPersistErr
 	}
+	defer func() {
+		// Ensure background BoM goroutine always exits cleanly on early return/failure/cancel.
+		cancelJob()
+		_ = waitBoM()
+	}()
 
 	// Step 4: Verified cache lookup (unless NoCache is explicitly requested).
 	var corruptArtifactKey string
@@ -347,6 +370,18 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			// NEVER trust cache index blindly: stream-verify stored artifact SHA-256 & exact size in A5!
 			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, io.Discard, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
 			if res.Hit {
+				if err := waitBoM(); err != nil {
+					stopHeartbeat()
+					if leaseLost.Load() {
+						_ = del.Ack()
+						return nil
+					}
+					a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+						ErrorMessage: "persist BoM manifest failed: " + err.Error(),
+						Retryable:    true,
+					})
+					return nil
+				}
 				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
 					"arch_pool": string(job.ArchPool),
 					"result":    "hit",
@@ -567,8 +602,23 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	// Step 7: Commit fenced terminal success (atomically including any artifact_healed event)
-	// and record Prometheus metrics only after commit succeeds.
+	// Step 7: Ensure BoM v3 persistence finished cleanly, then commit fenced terminal success
+	// (atomically including any artifact_healed event) and record Prometheus metrics only after commit.
+	if err := waitBoM(); err != nil {
+		stopHeartbeat()
+		if leaseLost.Load() {
+			_ = del.Ack()
+			return nil
+		}
+		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+			ErrorMessage: "persist BoM manifest failed: " + err.Error(),
+			CompileMS:    out.CompileTime.Milliseconds(),
+			LogTail:      out.Logs,
+			LogTruncated: out.LogTruncated,
+			Retryable:    true,
+		})
+		return nil
+	}
 	stopHeartbeat()
 	if leaseLost.Load() {
 		_ = del.Ack()

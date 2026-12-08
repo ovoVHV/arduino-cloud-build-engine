@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +21,11 @@ var initialMigrationSQL string
 // PostgresRepository implements durable distributed job state management on PostgreSQL using pgx/v5.
 type PostgresRepository struct {
 	pool *pgxpool.Pool
+
+	watchMu      sync.Mutex
+	watchStarted bool
+	watchCancel  context.CancelFunc
+	watchSubs    map[string]map[chan struct{}]struct{}
 }
 
 // NewPostgresRepository connects to PostgreSQL and optionally runs idempotent schema migrations.
@@ -58,10 +64,126 @@ func NewPostgresRepository(ctx context.Context, dsn string, autoMigrate bool) (*
 	return repo, nil
 }
 
-// Close releases the PostgreSQL connection pool.
+// Close releases the PostgreSQL connection pool and stops any background LISTEN loop.
 func (p *PostgresRepository) Close() {
+	p.watchMu.Lock()
+	cancel := p.watchCancel
+	p.watchCancel = nil
+	p.watchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if p.pool != nil {
 		p.pool.Close()
+	}
+}
+
+const pgNotifyChannel = "acbe_job_events"
+
+// WatchJobEvents subscribes to near-instant PostgreSQL LISTEN/NOTIFY wakeups whenever any row
+// is committed into build_job_events for jobID. A single shared LISTEN connection serves all
+// concurrent SSE clients and reconnects automatically if the database restarts.
+func (p *PostgresRepository) WatchJobEvents(ctx context.Context, jobID string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	if p.pool == nil || jobID == "" {
+		return ch, func() {}
+	}
+
+	p.watchMu.Lock()
+	if p.watchSubs == nil {
+		p.watchSubs = make(map[string]map[chan struct{}]struct{})
+	}
+	if p.watchSubs[jobID] == nil {
+		p.watchSubs[jobID] = make(map[chan struct{}]struct{})
+	}
+	p.watchSubs[jobID][ch] = struct{}{}
+	if !p.watchStarted {
+		p.watchStarted = true
+		loopCtx, cancel := context.WithCancel(context.Background())
+		p.watchCancel = cancel
+		go p.runNotifyListener(loopCtx)
+	}
+	p.watchMu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			p.watchMu.Lock()
+			if set, ok := p.watchSubs[jobID]; ok {
+				delete(set, ch)
+				if len(set) == 0 {
+					delete(p.watchSubs, jobID)
+				}
+			}
+			p.watchMu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+func (p *PostgresRepository) notifySubscribers(jobID string) {
+	p.watchMu.Lock()
+	defer p.watchMu.Unlock()
+	if jobID == "" {
+		// Broadcast on reconnect so any waiting SSE stream flushes missed events immediately.
+		for _, set := range p.watchSubs {
+			for ch := range set {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return
+	}
+	for ch := range p.watchSubs[jobID] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *PostgresRepository) runNotifyListener(ctx context.Context) {
+	backoff := 200 * time.Millisecond
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		conn, err := p.pool.Acquire(ctx)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 3*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		if _, err := conn.Exec(ctx, "LISTEN "+pgNotifyChannel); err != nil {
+			conn.Release()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			continue
+		}
+		backoff = 200 * time.Millisecond
+		// Wake active watchers once on (re)connect in case events landed during reconnect.
+		p.notifySubscribers("")
+		for {
+			n, err := conn.Conn().WaitForNotification(ctx)
+			if err != nil {
+				conn.Release()
+				break
+			}
+			if n != nil && n.Payload != "" {
+				p.notifySubscribers(n.Payload)
+			}
+		}
 	}
 }
 

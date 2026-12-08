@@ -274,6 +274,20 @@ func buildOverriddenLibIncludeFlags(workSketchDir string, lib *LibraryInfo, ownI
 	return out
 }
 
+// prependPipeFlag inserts GCC's -pipe option (streams assembly in memory between cc1/cc1plus
+// and as instead of writing temporary .s files, overlapping frontend + assembler across cores).
+func prependPipeFlag(args []string) []string {
+	for _, a := range args {
+		if a == "-pipe" {
+			return args
+		}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, "-pipe")
+	out = append(out, args...)
+	return out
+}
+
 // ensureSketchDirFirst guarantees -I<workSketchDir> appears at index 0 of compiler args so
 // sketch-local config headers (e.g. User_Setup.h / User_Setup_Select.h / tft_setup.h) shadow
 // library defaults identically in both library and sketch translation units.
@@ -813,6 +827,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	var libObjs []string
 	var precompiledLinkArgs []string
 	var overriddenLibs []*LibraryInfo
+	var overrideCacheHits int
+	var pendingOverrideSaves []pendingOverrideCacheSave
+	sketchHdrHash := ""
+	hasAnyOverriddenLib := false
 	builtColdHeavyLib := false
 	libsCached := 0
 	libsInherited := 0
@@ -822,9 +840,26 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		// Libraries customized via sketch-local config headers (e.g. TFT_eSPI + User_Setup.h /
-		// User_Setup_Select.h / tft_setup.h) must NOT reuse the shared default precompiled cache;
-		// compile them per-job inside this sandbox with -I<sketchDir> preceding -I<lib.IncludeDir>.
+		// User_Setup_Select.h / tft_setup.h) must NOT reuse the shared default precompiled cache.
+		// Check content-addressed per-config override cache first (0ms hit when only sketch.ino
+		// changed!); on miss, compile inside this sandbox with -I<sketchDir> preceding -I<lib.IncludeDir>.
 		if len(sketchLibraryOverrideFiles(validated.Files, lib)) > 0 && len(lib.SourceFiles) > 0 && !lib.PrecompiledFull {
+			hasAnyOverriddenLib = true
+			if sketchHdrHash == "" {
+				sketchHdrHash = computeSketchHeadersHash(validated.Files)
+			}
+			if art, hit := r.lookupOverrideLibCache(prof, lib, sketchDepHash, sketchHdrHash); hit {
+				overrideCacheHits++
+				libsCached++
+				libArts[lib.Key] = art
+				addROBind(art.ExtraROBind)
+				if art.ArchivePath != "" {
+					libObjs = append(libObjs, art.ArchivePath)
+				}
+				libObjs = append(libObjs, art.ObjFiles...)
+				precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
+				continue
+			}
 			overriddenLibs = append(overriddenLibs, lib)
 			libsOverridden++
 			continue
@@ -916,6 +951,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		ownInc, _, _ := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg)
 		incFlags := buildOverriddenLibIncludeFlags(workSketchDir, lib, ownInc, resolved.IncludeFlags)
 		var overrideObjs []string
+		var hostObjs []string
+		var relObjNames []string
 		for idx, srcPath := range lib.SourceFiles {
 			ext := strings.ToLower(filepath.Ext(srcPath))
 			var bin string
@@ -934,9 +971,12 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			if bin == "" || len(templateArgs) == 0 {
 				return nil, false, fpRetryNone, nil
 			}
-			objWork := fmt.Sprintf("%s/override_%s_%03d_%s.o",
-				workOutDir, sanitizeCacheToken(lib.DirName), idx, sanitizeCacheToken(filepath.Base(srcPath)))
+			relName := fmt.Sprintf("override_%s_%03d_%s.o",
+				sanitizeCacheToken(lib.DirName), idx, sanitizeCacheToken(filepath.Base(srcPath)))
+			objWork := workOutDir + "/" + relName
 			overrideObjs = append(overrideObjs, objWork)
+			hostObjs = append(hostObjs, filepath.Join(outDir, relName))
+			relObjNames = append(relObjNames, relName)
 			repl := map[string]string{
 				"{{SKETCH_DIR}}": workSketchDir,
 				"{{OUT_DIR}}":    workOutDir,
@@ -954,6 +994,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				cleanedArgs = append(cleanedArgs, a)
 			}
 			cleanedArgs = append(incFlags, cleanedArgs...)
+			if ext != ".s" {
+				cleanedArgs = prependPipeFlag(cleanedArgs)
+			}
 			script.WriteString(formatShellCmd(bin, cleanedArgs))
 			script.WriteByte('\n')
 		}
@@ -966,6 +1009,15 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		libArts[lib.Key] = art
 		libObjs = append(libObjs, overrideObjs...)
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
+		ovParent, ovFinalDir, ovKey, _ := r.overrideLibCacheLocation(prof, lib, sketchDepHash, sketchHdrHash)
+		pendingOverrideSaves = append(pendingOverrideSaves, pendingOverrideCacheSave{
+			lib:          lib,
+			cacheParent:  ovParent,
+			finalDir:     ovFinalDir,
+			cacheKey:     ovKey,
+			hostObjPaths: hostObjs,
+			relObjNames:  relObjNames,
+		})
 	}
 
 	var sketchObjs []string
@@ -983,9 +1035,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
 	compArgs = append(compArgs, resolved.IncludeFlags...)
-	if len(overriddenLibs) > 0 {
+	if hasAnyOverriddenLib {
 		compArgs = ensureSketchDirFirst(compArgs, workSketchDir)
 	}
+	compArgs = prependPipeFlag(compArgs)
 	skipPCH, pchSkipReason := checkPreIncludePCHConflict(prep, reg, resolved)
 	if !allowStaticPCH {
 		skipPCH = true
@@ -997,7 +1050,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	usedDynPCH := false
 	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
 	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
-	if !skipPCH && allowDynPCH && len(overriddenLibs) == 0 && !boards.IsAVRChip(validated.Spec.Chip) {
+	if !skipPCH && allowDynPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
 		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, builtColdHeavyLib); dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
@@ -1012,8 +1065,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
 	libsDiag := fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold)
-	if libsOverridden > 0 {
-		libsDiag = fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d,override:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold, libsOverridden)
+	if libsOverridden > 0 || overrideCacheHits > 0 {
+		libsDiag = fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d,override:%d,ovcache:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold, libsOverridden, overrideCacheHits)
 	}
 	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
 	script.WriteByte('\n')
@@ -1032,9 +1085,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 		args := expandProfileArgs(prof.CompileArgs, repl)
 		args = append(args, resolved.IncludeFlags...)
-		if len(overriddenLibs) > 0 {
+		if hasAnyOverriddenLib {
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
+		args = prependPipeFlag(args)
 		script.WriteString(formatShellCmd(prof.CompilerBin, args))
 		script.WriteByte('\n')
 	}
@@ -1056,9 +1110,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 		args := expandProfileArgs(prof.CCompileArgs, repl)
 		args = append(args, resolved.IncludeFlags...)
-		if len(overriddenLibs) > 0 {
+		if hasAnyOverriddenLib {
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
+		args = prependPipeFlag(args)
 		script.WriteString(formatShellCmd(prof.CCompilerBin, args))
 		script.WriteByte('\n')
 	}
@@ -1186,11 +1241,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			// Ambiguous failure under dynamic PCH -> retry cleanly with offline static PCH!
 			return nil, false, fpRetryNoDynPCH, nil
 		}
-		if pchHdr != "" && (len(prep.PreIncludeMacros) > 0 || len(overriddenLibs) > 0) && phase == "compile" {
+		if pchHdr != "" && (len(prep.PreIncludeMacros) > 0 || hasAnyOverriddenLib) && phase == "compile" {
 			// Ambiguous failure when pre-include macros or sketch library config overrides kept PCH active -> retry cleanly without PCH!
 			return nil, false, fpRetryNoPCH, nil
 		}
-		if len(overriddenLibs) > 0 && phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown {
+		if hasAnyOverriddenLib && phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown {
 			// Sketch-local library config overrides (e.g. User_Setup.h / tft_setup.h for TFT_eSPI)
 			// are NOT applied by stock arduino-cli when compiling library sources; returning the
 			// direct compiler diagnostic prevents silently discarding the user's custom setup!
@@ -1209,6 +1264,12 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (phase=%s)", phase))
 		}
 		return nil, false, fpRetryNone, nil
+	}
+
+	// Promote any freshly compiled sketch-overridden library objects into the bounded LRU cache
+	// so subsequent sketch.ino edits with the same User_Setup.h / tft_setup.h hit in 0ms!
+	for _, pending := range pendingOverrideSaves {
+		saveOverrideLibCache(pending)
 	}
 
 	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
@@ -1262,7 +1323,7 @@ func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, vali
 		"{{HEX}}":        workOutDir + "/sketch.ino.hex",
 	}
 
-	compArgs := expandProfileArgs(prof.CompileArgs, repl)
+	compArgs := prependPipeFlag(expandProfileArgs(prof.CompileArgs, repl))
 	if usePCH && prof.PCHHeader != "" {
 		if _, statErr := os.Stat(prof.PCHHeader + ".gch"); statErr == nil {
 			compArgs = append([]string{"-include", prof.PCHHeader}, compArgs...)

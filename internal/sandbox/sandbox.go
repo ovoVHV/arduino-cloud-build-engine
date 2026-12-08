@@ -176,8 +176,28 @@ func (c Config) Run(parentCtx context.Context, req ExecRequest) ExecResult {
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	cmd, unitName := c.BuildCommand(ctx, req)
+	var (
+		cmd      *exec.Cmd
+		unitName string
+		directCG *directCgroupHandle
+	)
+	if c.EnableCgroupV2 {
+		if cg, ok := createDirectCgroup(req.JobID, req.Limits); ok {
+			directCG = cg
+			cfgDirect := c
+			cfgDirect.EnableCgroupV2 = false
+			cmd, _ = cfgDirect.BuildCommand(ctx, req)
+			unitName = cg.unitName
+		}
+	}
+	if cmd == nil {
+		cmd, unitName = c.BuildCommand(ctx, req)
+	}
 	configureProcessGroup(cmd)
+	if directCG != nil {
+		directCG.attach(cmd)
+		defer directCG.cleanup()
+	}
 
 	maxLog := req.Limits.MaxLogBytes
 	if maxLog <= 0 {
@@ -189,11 +209,17 @@ func (c Config) Run(parentCtx context.Context, req ExecRequest) ExecResult {
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		if directCG != nil {
+			directCG.closeFD()
+		}
 		return ExecResult{
 			Duration:   time.Since(start),
 			CgroupUnit: unitName,
 			Err:        fmt.Errorf("sandbox start failed: %w", err),
 		}
+	}
+	if directCG != nil {
+		directCG.closeFD()
 	}
 
 	waitCh := make(chan error, 1)
@@ -205,6 +231,9 @@ func (c Config) Run(parentCtx context.Context, req ExecRequest) ExecResult {
 	case runErr = <-waitCh:
 	case <-ctx.Done():
 		timedOut = ctx.Err() == context.DeadlineExceeded
+		if directCG != nil {
+			directCG.kill()
+		}
 		killProcessGroup(cmd, unitName)
 		<-waitCh
 		if timedOut {

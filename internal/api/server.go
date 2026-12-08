@@ -681,22 +681,38 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 		return runningInterval
 	}
 
+	var notifyCh <-chan struct{}
+	if watcher, ok := s.cfg.Repo.(jobs.EventWatcher); ok {
+		var unsub func()
+		notifyCh, unsub = watcher.WatchJobEvents(r.Context(), jobID)
+		defer unsub()
+	}
+
 	done, curStatus, _ := flushEvents()
 	if done {
 		return
 	}
-	if !pollTimer.Stop() {
-		select {
-		case <-pollTimer.C:
-		default:
+	resetPoll := func(st jobs.Status) {
+		if !pollTimer.Stop() {
+			select {
+			case <-pollTimer.C:
+			default:
+			}
 		}
+		pollTimer.Reset(nextInterval(st))
 	}
-	pollTimer.Reset(nextInterval(curStatus))
+	resetPoll(curStatus)
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-notifyCh:
+			done, st, _ := flushEvents()
+			if done {
+				return
+			}
+			resetPoll(st)
 		case <-pollTimer.C:
 			done, st, _ := flushEvents()
 			if done {

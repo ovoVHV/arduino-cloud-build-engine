@@ -100,3 +100,16 @@ ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS next_reconcile_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_build_jobs_stale_queued
     ON build_jobs (status, next_reconcile_at, updated_at)
     WHERE status = 'queued';
+
+-- Instant SSE push notification on every committed build_job_events row (sub-5ms delivery).
+CREATE OR REPLACE FUNCTION notify_build_job_event() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('acbe_job_events', NEW.job_id);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_notify_build_job_event ON build_job_events;
+CREATE TRIGGER trg_notify_build_job_event
+    AFTER INSERT ON build_job_events
+    FOR EACH ROW EXECUTE FUNCTION notify_build_job_event();

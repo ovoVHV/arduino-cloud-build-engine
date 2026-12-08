@@ -232,6 +232,12 @@ type HealthChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// EventWatcher is an optional Repository capability enabling sub-millisecond push
+// wakeups for SSE event streams (PostgreSQL LISTEN/NOTIFY in production).
+type EventWatcher interface {
+	WatchJobEvents(ctx context.Context, jobID string) (<-chan struct{}, func())
+}
+
 // Repository defines the durable state-machine persistence contract (PostgreSQL in prod, Memory in unit tests).
 type Repository interface {
 	CreateJob(ctx context.Context, job *Job) (*Job, bool, error) // returns (job, createdNew, err)

@@ -748,19 +748,56 @@ func targetArchForSpec(spec boards.Spec) string {
 	return "esp32"
 }
 
+type cachedLibRegistryEntry struct {
+	coreRoot   string
+	coreMtime  int64
+	userRoot   string
+	userMtime  int64
+	reg        *LibraryRegistry
+}
+
+var (
+	libRegCacheMu sync.RWMutex
+	libRegCache   = make(map[string]cachedLibRegistryEntry)
+)
+
+func cloneRegistryFreshHashes(src *LibraryRegistry) *LibraryRegistry {
+	dst := &LibraryRegistry{
+		TargetArch: src.TargetArch,
+		Chip:       src.Chip,
+		Libs:       make([]*LibraryInfo, len(src.Libs)),
+		ByKey:      make(map[string]*LibraryInfo, len(src.ByKey)),
+		ByName:     make(map[string][]*LibraryInfo, len(src.ByName)),
+		ByHeader:   make(map[string][]*LibraryInfo, len(src.ByHeader)),
+	}
+	for i, orig := range src.Libs {
+		cp := *orig
+		cp.ContentHash = "" // Always verify resolved library files via fileSHACache (fail-closed)
+		dst.Libs[i] = &cp
+		dst.ByKey[cp.Key] = &cp
+		lowName := strings.ToLower(cp.Name)
+		dst.ByName[lowName] = append(dst.ByName[lowName], &cp)
+		lowDir := strings.ToLower(cp.DirName)
+		if lowDir != lowName {
+			dst.ByName[lowDir] = append(dst.ByName[lowDir], &cp)
+		}
+		for hdr := range cp.Headers {
+			dst.ByHeader[hdr] = append(dst.ByHeader[hdr], &cp)
+		}
+	}
+	return dst
+}
+
 // DiscoverLibraries scans both platform-bundled libraries and user/libraries according to
-// Arduino Library Specification 1.5.
+// Arduino Library Specification 1.5. Mature library directories (mtime > 2s) are cached in
+// memory and automatically invalidated whenever core or user library directories change.
 func DiscoverLibraries(baseDir string, spec boards.Spec) (*LibraryRegistry, error) {
 	arch := targetArchForSpec(spec)
-	reg := &LibraryRegistry{
-		TargetArch: arch,
-		Chip:       spec.Chip,
-		ByKey:      make(map[string]*LibraryInfo),
-		ByName:     make(map[string][]*LibraryInfo),
-		ByHeader:   make(map[string][]*LibraryInfo),
-	}
 
-	// 1. Platform bundled libraries
+	// Determine core & user library roots + directory mtimes first (2 fast stat calls).
+	coreLibRoot := ""
+	var coreMtime int64
+	coreCacheable := true
 	platParent := filepath.Join(baseDir, spec.PlatSubdir)
 	if entries, err := os.ReadDir(platParent); err == nil {
 		var verDirs []string
@@ -771,21 +808,74 @@ func DiscoverLibraries(baseDir string, spec boards.Spec) (*LibraryRegistry, erro
 		}
 		sort.Strings(verDirs)
 		if len(verDirs) == 1 {
-			coreLibRoot := filepath.Join(platParent, verDirs[0], "libraries")
-			if err := scanLibraryRoot(coreLibRoot, "core", arch, spec.Chip, reg); err != nil {
-				return nil, err
+			coreLibRoot = filepath.Join(platParent, verDirs[0], "libraries")
+			if fi, err := os.Stat(coreLibRoot); err == nil && fi.IsDir() {
+				coreMtime = fi.ModTime().UnixNano()
+				if time.Since(fi.ModTime()) <= fileStatCacheMinAge {
+					coreCacheable = false
+				}
 			}
 		}
 	}
 
-	// 2. User / third-party libraries
 	userLibRoot := filepath.Join(baseDir, "user", "libraries")
-	if st, err := os.Stat(userLibRoot); err == nil && st.IsDir() {
+	var userMtime int64
+	userExists := false
+	userCacheable := true
+	if fi, err := os.Stat(userLibRoot); err == nil && fi.IsDir() {
+		userExists = true
+		userMtime = fi.ModTime().UnixNano()
+		if time.Since(fi.ModTime()) <= fileStatCacheMinAge {
+			userCacheable = false
+		}
+	}
+
+	cacheKey := baseDir + "|" + spec.PlatSubdir + "|" + arch + "|" + spec.Chip
+	if coreCacheable && userCacheable {
+		libRegCacheMu.RLock()
+		if ent, ok := libRegCache[cacheKey]; ok &&
+			ent.coreRoot == coreLibRoot && ent.coreMtime == coreMtime &&
+			ent.userRoot == userLibRoot && ent.userMtime == userMtime {
+			libRegCacheMu.RUnlock()
+			return cloneRegistryFreshHashes(ent.reg), nil
+		}
+		libRegCacheMu.RUnlock()
+	}
+
+	reg := &LibraryRegistry{
+		TargetArch: arch,
+		Chip:       spec.Chip,
+		ByKey:      make(map[string]*LibraryInfo),
+		ByName:     make(map[string][]*LibraryInfo),
+		ByHeader:   make(map[string][]*LibraryInfo),
+	}
+
+	// 1. Platform bundled libraries
+	if coreLibRoot != "" {
+		if err := scanLibraryRoot(coreLibRoot, "core", arch, spec.Chip, reg); err != nil {
+			return nil, err
+		}
+	}
+
+	// 2. User / third-party libraries
+	if userExists {
 		if err := scanLibraryRoot(userLibRoot, "user", arch, spec.Chip, reg); err != nil {
 			return nil, err
 		}
 	}
 
+	if coreCacheable && userCacheable {
+		libRegCacheMu.Lock()
+		libRegCache[cacheKey] = cachedLibRegistryEntry{
+			coreRoot:  coreLibRoot,
+			coreMtime: coreMtime,
+			userRoot:  userLibRoot,
+			userMtime: userMtime,
+			reg:       reg,
+		}
+		libRegCacheMu.Unlock()
+		return cloneRegistryFreshHashes(reg), nil
+	}
 	return reg, nil
 }
 
@@ -1815,6 +1905,9 @@ func (r *Runner) compileLibraryToCache(
 			cleanedArgs = append(cleanedArgs, a)
 		}
 		cleanedArgs = append(incFlags, cleanedArgs...)
+		if ext != ".s" {
+			cleanedArgs = prependPipeFlag(cleanedArgs)
+		}
 		compileCmds = append(compileCmds, formatShellCmd(bin, cleanedArgs))
 	}
 

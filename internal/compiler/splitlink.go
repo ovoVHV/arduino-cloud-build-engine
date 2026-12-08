@@ -108,7 +108,7 @@ func loadSplitLinkBase(baseDir, chip, tier string) (*SplitLinkBaseMeta, []byte, 
 }
 
 // selectSplitLinkTier selects "wifi" if any resolved library belongs to the networking/WiFi stack,
-// or "core" for leaner non-WiFi sketches (~350 KB base).
+// or "core" for leaner non-WiFi sketches (~400 KB base including Wire/SPI/FS/SPIFFS/spi_master).
 func selectSplitLinkTier(resolved *ResolvedLibraries) string {
 	if resolved == nil {
 		return "core"
@@ -116,7 +116,7 @@ func selectSplitLinkTier(resolved *ResolvedLibraries) string {
 	for _, lib := range resolved.Libs {
 		switch lib.DirName {
 		case "WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer",
-			"FS", "AsyncUDP", "DNSServer", "ESPmDNS", "Update", "Ethernet", "PPP":
+			"AsyncUDP", "DNSServer", "ESPmDNS", "Update", "Ethernet", "PPP":
 			return "wifi"
 		}
 	}

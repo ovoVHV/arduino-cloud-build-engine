@@ -475,6 +475,39 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         "defines": defs,
     }
 
+    def build_pch(hdr_name, hdr_body, extra_inc):
+        hdr_path = os.path.join(chip_dir, hdr_name)
+        gch_path = hdr_path + ".gch"
+        if os.path.isfile(hdr_path) and os.path.isfile(gch_path) and open(hdr_path, "r").read() == hdr_body:
+            print(f"  reused {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
+            return hdr_path
+        open(hdr_path, "w").write(hdr_body)
+        pch_cmd = [cpp_cmd[0]]
+        skip = False
+        for a in norm_cpp:
+            if skip:
+                skip = False
+                continue
+            if a == "-I{{SKETCH_DIR}}":
+                continue
+            if a == "-c":
+                pch_cmd.extend(["-x", "c++-header"])
+                continue
+            if a == "-o":
+                pch_cmd.extend(["-o", gch_path])
+                skip = True
+                continue
+            if a == "{{SRC_FILE}}":
+                pch_cmd.append(hdr_path)
+                continue
+            pch_cmd.append(a)
+        pch_cmd.extend(extra_inc)
+        rp = subprocess.run(pch_cmd, capture_output=True, text=True)
+        if rp.returncode != 0:
+            sys.exit(f"PCH build failed for {chip}/{hdr_name}:\n{rp.stderr}")
+        print(f"  built {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
+        return hdr_path
+
     if is_avr_chip(chip):
         assert objcopy_cmd, "missing avr-objcopy command"
         norm_oc = []
@@ -485,6 +518,8 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                 norm_oc.append("{{HEX}}")
             else:
                 norm_oc.append(a)
+        avr_core_pch = build_pch("core.h", "#pragma once\n#include <Arduino.h>\n", [])
+        profile["core_pch_header"] = avr_core_pch
         profile["objcopy_bin"] = objcopy_cmd[0]
         profile["objcopy_args"] = norm_oc
     else:
@@ -580,39 +615,6 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                         app0_off = val
                     elif fn.endswith("sketch.ino.bin"):
                         app_off = val
-
-        def build_pch(hdr_name, hdr_body, extra_inc):
-            hdr_path = os.path.join(chip_dir, hdr_name)
-            gch_path = hdr_path + ".gch"
-            if os.path.isfile(hdr_path) and os.path.isfile(gch_path) and open(hdr_path, "r").read() == hdr_body:
-                print(f"  reused {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
-                return hdr_path
-            open(hdr_path, "w").write(hdr_body)
-            pch_cmd = [cpp_cmd[0]]
-            skip = False
-            for a in norm_cpp:
-                if skip:
-                    skip = False
-                    continue
-                if a == "-I{{SKETCH_DIR}}":
-                    continue
-                if a == "-c":
-                    pch_cmd.extend(["-x", "c++-header"])
-                    continue
-                if a == "-o":
-                    pch_cmd.extend(["-o", gch_path])
-                    skip = True
-                    continue
-                if a == "{{SRC_FILE}}":
-                    pch_cmd.append(hdr_path)
-                    continue
-                pch_cmd.append(a)
-            pch_cmd.extend(extra_inc)
-            rp = subprocess.run(pch_cmd, capture_output=True, text=True)
-            if rp.returncode != 0:
-                sys.exit(f"PCH build failed for {chip}/{hdr_name}:\n{rp.stderr}")
-            print(f"  built {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
-            return hdr_path
 
         core_pch = build_pch("core.h", "#pragma once\n#include <Arduino.h>\n", [])
         wifi_incs = [
@@ -992,8 +994,11 @@ extern const AcbeUserHeader __acbe_user_hdr = {
         CORE_STUB_BODY = """#include <Arduino.h>
 #include <Wire.h>
 #include <SPI.h>
+#include <FS.h>
+#include <SPIFFS.h>
 #include <Preferences.h>
 #include <EEPROM.h>
+#include <driver/spi_master.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1024,6 +1029,22 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     uint8_t tb[2] = {0, 0};
     Wire.begin(); Wire.setClock(400000); Wire.getClock(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.write((const uint8_t*)tb, 1); Wire.endTransmission(); Wire.endTransmission(false); Wire.requestFrom(0x40, 1); Wire.requestFrom((uint8_t)0x40, (uint8_t)1, (uint8_t)1); Wire.available(); Wire.read(); Wire.flush();
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.transfer16(0); SPI.transfer32(0); SPI.write(0); SPI.write16(0); SPI.write32(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.transferBytes((const uint8_t*)"a", tb, 1); SPI.endTransaction(); SPI.end();
+    if (SPIFFS.begin(false)) {
+      (void)SPIFFS.exists("/a");
+      fs::File f = SPIFFS.open("/a", "r");
+      if (f) {
+        (void)f.isDirectory(); (void)f.size(); (void)f.available(); (void)f.read(); (void)f.read(tb, 1);
+        (void)f.seek(0, fs::SeekSet); (void)f.position(); (void)f.write(tb, 1); f.close();
+      }
+      SPIFFS.end();
+    }
+    spi_bus_config_t buscfg = {}; spi_device_interface_config_t devcfg = {}; spi_device_handle_t dh = nullptr; spi_transaction_t *rt = nullptr;
+    (void)spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    (void)spi_bus_add_device(SPI2_HOST, &devcfg, &dh);
+    (void)spi_device_queue_trans(dh, rt, 0);
+    (void)spi_device_get_trans_result(dh, &rt, 0);
+    (void)spi_bus_remove_device(dh);
+    (void)spi_bus_free(SPI2_HOST);
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
@@ -1104,7 +1125,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 """
 
         SPLIT_TIERS = [
-            ("core", CORE_STUB_BODY, ["Wire", "SPI", "Preferences", "EEPROM"], []),
+            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM"], []),
             ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "Preferences"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"]),
         ]
         for tier, stub_body, obj_libs, pre_libs in SPLIT_TIERS:

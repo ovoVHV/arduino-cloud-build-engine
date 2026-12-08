@@ -214,3 +214,65 @@ func TestCanInheritBaseThirdPartyLibScansV10SubdirsForPSRAM(t *testing.T) {
 		t.Fatal("expected TFT_eSPI NOT to inherit non-PSRAM object when Extensions/Sprite.cpp references BOARD_HAS_PSRAM/ps_calloc")
 	}
 }
+
+func TestOverrideLibCacheKeyStabilityAndSaveLookup(t *testing.T) {
+	h1 := computeSketchHeadersHash(map[string]string{
+		"sketch.ino":   "void setup(){}\nvoid loop(){}\n",
+		"User_Setup.h": "#define ST7789_DRIVER\n",
+	})
+	h2 := computeSketchHeadersHash(map[string]string{
+		"sketch.ino":   "void setup(){ Serial.begin(115200); }\nvoid loop(){ delay(100); }\n",
+		"User_Setup.h": "#define ST7789_DRIVER\n",
+	})
+	h3 := computeSketchHeadersHash(map[string]string{
+		"sketch.ino":   "void setup(){ Serial.begin(115200); }\nvoid loop(){ delay(100); }\n",
+		"User_Setup.h": "#define GC9A01_DRIVER\n",
+	})
+	if h1 != h2 {
+		t.Fatalf("editing sketch.ino must not change override header hash: %s != %s", h1, h2)
+	}
+	if h1 == h3 {
+		t.Fatalf("editing User_Setup.h must invalidate override header hash: %s", h3)
+	}
+
+	base := t.TempDir()
+	tmpBase := t.TempDir()
+	r := &Runner{cfg: RunnerConfig{BaseDir: base, TmpBase: tmpBase}}
+	prof := &FastPathProfile{SchemaVersion: 2, Chip: "esp32s3", BaseFQBN: "esp32:esp32:esp32s3", CompilerBin: "/bin/g++"}
+	lib := &LibraryInfo{Key: "user:TFT_eSPI", Scope: "user", DirName: "TFT_eSPI", ContentHash: "deadbeef1234"}
+
+	if _, hit := r.lookupOverrideLibCache(prof, lib, "dep1", h1); hit {
+		t.Fatal("expected initial override cache miss")
+	}
+
+	// Simulate freshly compiled object file and promote to cache
+	srcObj := filepath.Join(tmpBase, "override_TFT_eSPI_000_TFT_eSPI.cpp.o")
+	if err := os.WriteFile(srcObj, []byte("ELF_MOCK_OBJ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parent, finalDir, key, _ := r.overrideLibCacheLocation(prof, lib, "dep1", h1)
+	saveOverrideLibCache(pendingOverrideCacheSave{
+		lib:          lib,
+		cacheParent:  parent,
+		finalDir:     finalDir,
+		cacheKey:     key,
+		hostObjPaths: []string{srcObj},
+		relObjNames:  []string{"override_TFT_eSPI_000_TFT_eSPI.cpp.o"},
+	})
+
+	art, hit := r.lookupOverrideLibCache(prof, lib, "dep1", h2)
+	if !hit || art == nil || len(art.ObjFiles) != 1 || !art.FromCache {
+		t.Fatalf("expected override cache hit for unchanged User_Setup.h, got hit=%v art=%+v", hit, art)
+	}
+	if _, hit3 := r.lookupOverrideLibCache(prof, lib, "dep1", h3); hit3 {
+		t.Fatal("expected cache miss when User_Setup.h changed")
+	}
+
+	args := prependPipeFlag([]string{"-Os", "-c"})
+	if len(args) != 3 || args[0] != "-pipe" {
+		t.Fatalf("prependPipeFlag unexpected: %v", args)
+	}
+	if args2 := prependPipeFlag(args); len(args2) != 3 {
+		t.Fatalf("prependPipeFlag should not duplicate -pipe: %v", args2)
+	}
+}
