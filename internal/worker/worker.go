@@ -504,8 +504,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 	healedArtifact := false
+	healedOldKey := ""
 	if corruptArtifactKey != "" && corruptArtifactKey == fwKey {
 		if recKey, recErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, ""); recErr == nil {
+			healedOldKey = fwKey
 			fwKey = recKey
 			healedArtifact = true
 		}
@@ -541,16 +543,11 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			if putErr == nil {
 				oldKey := fwKey
 				fwKey = recKey
+				if healedOldKey == "" {
+					healedOldKey = oldKey
+				}
 				healedArtifact = true
 				_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, oldKey)
-				a.cfg.Metrics.IncCounter("acbe_artifact_recoveries_total", map[string]string{
-					"arch_pool": string(job.ArchPool),
-				}, 1)
-				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "artifact_healed", map[string]any{
-					"old_key": oldKey,
-					"new_key": fwKey,
-					"sha256":  out.SHA256,
-				})
 			}
 		}
 	}
@@ -570,11 +567,18 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	// Step 7: Commit fenced terminal success and record Prometheus histograms.
+	// Step 7: Commit fenced terminal success and record Prometheus metrics.
 	stopHeartbeat()
 	if leaseLost.Load() {
 		_ = del.Ack()
 		return nil
+	}
+	if healedArtifact {
+		_, _ = a.cfg.Repo.AppendEvent(context.Background(), job.JobID, "artifact_healed", map[string]any{
+			"old_key": healedOldKey,
+			"new_key": fwKey,
+			"sha256":  out.SHA256,
+		})
 	}
 
 	_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
@@ -603,6 +607,11 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return compErr
 	}
 
+	if healedArtifact {
+		a.cfg.Metrics.IncCounter("acbe_artifact_recoveries_total", map[string]string{
+			"arch_pool": string(job.ArchPool),
+		}, 1)
+	}
 	a.recordTerminalSuccessMetrics(job, out.CompileTime.Seconds())
 	_ = del.Ack()
 	return nil

@@ -273,6 +273,9 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	if err != nil || ce.ArtifactKey != healedKey {
 		t.Fatalf("expected cache index repaired to %q, got entry=%+v err=%v", healedKey, ce, err)
 	}
+	if prom := reg.Render(); !strings.Contains(prom, `acbe_artifact_recoveries_total{arch_pool="avr"} 1`) {
+		t.Fatalf("expected acbe_artifact_recoveries_total=1 after direct cache-path recovery (2D), got:\n%s", prom)
+	}
 
 	// 5b. Downloading the OLD job1 (which still references the corrupted artKey) returns 502
 	//     and MUST NOT delete the newly healed cache index pointing to healedKey!
@@ -338,6 +341,9 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	gotSHA8 := sha256.Sum256(fw8)
 	if hex.EncodeToString(gotSHA8[:]) != wantSHA {
 		t.Fatalf("job8 firmware SHA-256 mismatch: got=%x want=%s", gotSHA8, wantSHA)
+	}
+	if prom := reg.Render(); !strings.Contains(prom, `acbe_artifact_recoveries_total{arch_pool="avr"} 3`) {
+		t.Fatalf("expected acbe_artifact_recoveries_total=3 after direct + no_cache + double-corrupt recoveries, got:\n%s", prom)
 	}
 
 	cancel()
@@ -672,6 +678,46 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	doc3 := waitJobTerminal(t, ts.URL, job3)
 	if doc3["status"] != "succeeded" || doc3["cache_hit"] != true || doc3["artifact_key"] != healedKey || fc.calls.Load() != callsBefore3 {
 		t.Fatalf("expected cache hit on healed S3 key %q, got doc3=%+v calls=%d/%d", healedKey, doc3, fc.calls.Load(), callsBefore3)
+	}
+	if prom := reg.Render(); !strings.Contains(prom, `acbe_artifact_recoveries_total{arch_pool="avr"} 1`) {
+		t.Fatalf("expected acbe_artifact_recoveries_total=1 after no_cache S3 self-heal, got:\n%s", prom)
+	}
+
+	// 6. Normal cache-path S3 bit-flip (2D): cache lookup detects corruption, worker writes directly
+	//    to recovery key without hitting Put ErrConflict, AND MUST increment acbe_artifact_recoveries_total!
+	sketch2 := `{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(12,OUTPUT);} void loop(){}"}`
+	job4 := submit(sketch2)
+	doc4 := waitJobTerminal(t, ts.URL, job4)
+	if doc4["status"] != "succeeded" {
+		t.Fatalf("job4 failed: %+v", doc4)
+	}
+	key4, _ := doc4["artifact_key"].(string)
+	wantSHA4, _ := doc4["firmware_sha256"].(string)
+	mu.Lock()
+	objs[key4].body[0] ^= 0xFF
+	mu.Unlock()
+
+	job5 := submit(sketch2)
+	doc5 := waitJobTerminal(t, ts.URL, job5)
+	if doc5["status"] != "succeeded" || doc5["cache_hit"] != false {
+		t.Fatalf("expected normal cache-path S3 self-heal on job5, got %+v", doc5)
+	}
+	healedKey5, _ := doc5["artifact_key"].(string)
+	if healedKey5 == "" || healedKey5 == key4 {
+		t.Fatalf("expected distinct recovery key on 2D S3 self-heal, got %q", healedKey5)
+	}
+	dl5, err := http.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
+	if err != nil || dl5.StatusCode != http.StatusOK {
+		t.Fatalf("download job5 failed: status=%v err=%v", dl5.StatusCode, err)
+	}
+	fw5, _ := io.ReadAll(dl5.Body)
+	_ = dl5.Body.Close()
+	gotSHA5 := sha256.Sum256(fw5)
+	if hex.EncodeToString(gotSHA5[:]) != wantSHA4 {
+		t.Fatalf("job5 SHA mismatch: got=%x want=%s", gotSHA5, wantSHA4)
+	}
+	if prom := reg.Render(); !strings.Contains(prom, `acbe_artifact_recoveries_total{arch_pool="avr"} 2`) {
+		t.Fatalf("expected acbe_artifact_recoveries_total=2 after direct 2D S3 recovery, got:\n%s", prom)
 	}
 
 	cancel()
