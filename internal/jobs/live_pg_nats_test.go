@@ -509,3 +509,119 @@ func TestLivePostgresJetStreamSustainedBacklogReconciliation(t *testing.T) {
 		t.Fatalf("expected reconcile state reset after claim, got count=%d next=%v", recCnt, nextAt)
 	}
 }
+
+// TestLivePostgresCompleteJobTransactionalArtifactHealedEvent verifies in real PostgreSQL that
+// artifact_healed is rolled back cleanly when CompleteJob fails (cancel, lease mismatch, or
+// ErrCacheConflict) and committed atomically immediately before succeeded when CompleteJob commits.
+func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
+	dsn := livePGDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, err := NewPostgresRepository(ctx, dsn, true)
+	if err != nil {
+		t.Fatalf("NewPostgresRepository: %v", err)
+	}
+	defer repo.Close()
+
+	sumA := sha256.Sum256([]byte("live-heal-tx-conflict-" + NewLeaseToken()))
+	bhConflict := hex.EncodeToString(sumA[:])
+	sumB := sha256.Sum256([]byte("live-heal-tx-ok-" + NewLeaseToken()))
+	bhOK := hex.EncodeToString(sumB[:])
+	envD := strings.Repeat("b", 64)
+	shaGood := strings.Repeat("c", 64)
+	shaOther := strings.Repeat("d", 64)
+
+	var createdJobs []string
+	defer func() {
+		for _, jid := range createdJobs {
+			_, _ = repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE job_id = $1`, jid)
+		}
+		_, _ = repo.pool.Exec(context.Background(), `DELETE FROM artifact_cache_index WHERE build_hash IN ($1, $2)`, bhConflict, bhOK)
+	}()
+
+	countHealed := func(jobID string) int {
+		var n int
+		if err := repo.pool.QueryRow(ctx, `SELECT COUNT(*) FROM build_job_events WHERE job_id = $1 AND event_type = 'artifact_healed'`, jobID).Scan(&n); err != nil {
+			t.Fatalf("count healed events: %v", err)
+		}
+		return n
+	}
+
+	// 1. Cancelled job -> ErrLeaseMismatch & 0 artifact_healed rows
+	j1 := NewJobID()
+	createdJobs = append(createdJobs, j1)
+	if _, _, err := repo.CreateJob(ctx, &Job{JobID: j1, BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	cl1, err := repo.ClaimJob(ctx, j1, "w1", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CancelJob(ctx, j1, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CompleteJob(ctx, j1, "w1", cl1.LeaseToken, CompletionResult{
+		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",
+		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
+		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhOK + "/firmware.hex",
+	}); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatalf("expected ErrLeaseMismatch on cancelled job, got %v", err)
+	}
+	if countHealed(j1) != 0 {
+		t.Fatal("cancelled PG job left artifact_healed row")
+	}
+
+	// 2. Cache conflict rollback -> ErrCacheConflict & 0 artifact_healed rows
+	if err := repo.PutCacheEntry(ctx, &ArtifactCacheEntry{
+		BuildHash: bhConflict, BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR,
+		EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhConflict + "/firmware.hex",
+		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaOther,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j2 := NewJobID()
+	createdJobs = append(createdJobs, j2)
+	if _, _, err := repo.CreateJob(ctx, &Job{JobID: j2, BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "2"}}); err != nil {
+		t.Fatal(err)
+	}
+	cl2, err := repo.ClaimJob(ctx, j2, "w1", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CompleteJob(ctx, j2, "w1", cl2.LeaseToken, CompletionResult{
+		BuildHash: bhConflict, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhConflict + "/firmware-healed.hex",
+		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
+		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhConflict + "/firmware.hex",
+	}); !errors.Is(err, ErrCacheConflict) {
+		t.Fatalf("expected ErrCacheConflict, got %v", err)
+	}
+	if countHealed(j2) != 0 {
+		t.Fatal("rolled-back PG ErrCacheConflict left artifact_healed row")
+	}
+
+	// 3. Valid commit -> artifact_healed immediately before succeeded
+	j3 := NewJobID()
+	createdJobs = append(createdJobs, j3)
+	if _, _, err := repo.CreateJob(ctx, &Job{JobID: j3, BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR, MaxAttempts: 3, SourceFiles: map[string]string{"sketch.ino": "3"}}); err != nil {
+		t.Fatal(err)
+	}
+	cl3, err := repo.ClaimJob(ctx, j3, "w1", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CompleteJob(ctx, j3, "w1", cl3.LeaseToken, CompletionResult{
+		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",
+		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
+		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhOK + "/firmware.hex",
+	}); err != nil {
+		t.Fatalf("valid CompleteJob failed: %v", err)
+	}
+	evs, err := repo.ListEvents(ctx, j3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) < 2 || evs[len(evs)-2].EventType != "artifact_healed" || evs[len(evs)-1].EventType != "succeeded" {
+		t.Fatalf("expected [..., artifact_healed, succeeded] in PG, got %+v", evs)
+	}
+}

@@ -567,18 +567,12 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	// Step 7: Commit fenced terminal success and record Prometheus metrics.
+	// Step 7: Commit fenced terminal success (atomically including any artifact_healed event)
+	// and record Prometheus metrics only after commit succeeds.
 	stopHeartbeat()
 	if leaseLost.Load() {
 		_ = del.Ack()
 		return nil
-	}
-	if healedArtifact {
-		_, _ = a.cfg.Repo.AppendEvent(context.Background(), job.JobID, "artifact_healed", map[string]any{
-			"old_key": healedOldKey,
-			"new_key": fwKey,
-			"sha256":  out.SHA256,
-		})
 	}
 
 	_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
@@ -597,6 +591,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		LogTail:           out.Logs,
 		LogTruncated:      out.LogTruncated,
 		UpdateCacheIndex:  !job.NoCache || healedArtifact,
+		HealedFromKey:     healedOldKey,
 	})
 	if compErr != nil {
 		if errors.Is(compErr, jobs.ErrLeaseMismatch) {

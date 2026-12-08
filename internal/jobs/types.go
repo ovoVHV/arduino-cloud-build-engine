@@ -125,6 +125,9 @@ type CompletionResult struct {
 	LogTail           string
 	LogTruncated      bool
 	UpdateCacheIndex  bool
+	// HealedFromKey, when non-empty, causes CompleteJob to record an artifact_healed event
+	// inside the same fenced transaction immediately before the terminal succeeded event.
+	HealedFromKey string
 }
 
 // FailureResult carries build failure diagnostics committed under a worker's lease fencing token.

@@ -333,6 +333,14 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	j.FinishedAt = &fin
 	j.UpdatedAt = ts
 
+	if res.HealedFromKey != "" {
+		_, _ = m.appendEventLocked(jobID, "artifact_healed", map[string]any{
+			"old_key": res.HealedFromKey,
+			"new_key": j.ArtifactKey,
+			"sha256":  j.FirmwareSHA256,
+		}, ts)
+	}
+
 	_, _ = m.appendEventLocked(jobID, "succeeded", map[string]any{
 		"status":             j.Status,
 		"build_hash":         j.BuildHash,

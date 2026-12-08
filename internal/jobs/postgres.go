@@ -416,6 +416,18 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		}
 	}
 
+	if res.HealedFromKey != "" {
+		healPayload, _ := marshalEventPayload(map[string]any{
+			"old_key": res.HealedFromKey,
+			"new_key": j.ArtifactKey,
+			"sha256":  j.FirmwareSHA256,
+		})
+		if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'artifact_healed', $2)`,
+			jobID, []byte(healPayload)); err != nil {
+			return nil, err
+		}
+	}
+
 	evPayload, _ := marshalEventPayload(map[string]any{
 		"status":             j.Status,
 		"build_hash":         j.BuildHash,
