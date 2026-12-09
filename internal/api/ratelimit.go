@@ -6,6 +6,12 @@ import (
 	"time"
 )
 
+const (
+	rateLimiterMaxBuckets = 4096
+	rateLimiterIdleTTL    = 15 * time.Minute
+	rateLimiterFullRetry  = 60
+)
+
 type tokenBucket struct {
 	tokens   float64
 	lastRef  time.Time
@@ -45,16 +51,22 @@ func (rl *rateLimiter) Allow(key string) (bool, int) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if len(rl.buckets) > 4096 {
-		cutoff := now.Add(-15 * time.Minute)
+	if len(key) > 128 {
+		return false, rateLimiterFullRetry
+	}
+	b, ok := rl.buckets[key]
+	if !ok && len(rl.buckets) >= rateLimiterMaxBuckets {
+		cutoff := now.Add(-rateLimiterIdleTTL)
 		for k, b := range rl.buckets {
 			if b.lastSeen.Before(cutoff) {
 				delete(rl.buckets, k)
 			}
 		}
+		if len(rl.buckets) >= rateLimiterMaxBuckets {
+			return false, rateLimiterFullRetry
+		}
 	}
 
-	b, ok := rl.buckets[key]
 	if !ok {
 		b = &tokenBucket{tokens: rl.burst, lastRef: now, lastSeen: now}
 		rl.buckets[key] = b

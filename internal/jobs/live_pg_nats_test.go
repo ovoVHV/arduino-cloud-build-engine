@@ -285,6 +285,125 @@ func TestLivePostgresConcurrentIdempotentCreateJob(t *testing.T) {
 	}
 }
 
+func TestLivePostgresConcurrentAdmissionLimits(t *testing.T) {
+	dsn := livePGDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	repo, err := NewPostgresRepository(ctx, dsn, true)
+	if err != nil {
+		t.Fatalf("NewPostgresRepository: %v", err)
+	}
+	defer repo.Close()
+
+	const (
+		concurrency = 24
+		capacity    = 3
+	)
+	ownerPrefix := "live-admission-" + NewLeaseToken()[:12]
+	defer func() {
+		_, _ = repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE owner_id LIKE $1`, ownerPrefix+"%")
+	}()
+
+	t.Run("per_owner_cap", func(t *testing.T) {
+		ownerID := ownerPrefix + "-shared"
+		start := make(chan struct{})
+		errs := make([]error, concurrency)
+		created := make([]bool, concurrency)
+		var wg sync.WaitGroup
+		for i := range concurrency {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_, created[i], errs[i] = repo.CreateJobWithLimits(ctx, &Job{
+					JobID:       NewJobID(),
+					OwnerID:     ownerID,
+					BaseFQBN:    "arduino:avr:uno",
+					FullFQBN:    "arduino:avr:uno",
+					ArchPool:    boards.PoolAVR,
+					SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+					MaxAttempts: 3,
+				}, CreateLimits{MaxActivePerOwner: capacity})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		accepted, limited := 0, 0
+		for i, err := range errs {
+			switch {
+			case err == nil && created[i]:
+				accepted++
+			case errors.Is(err, ErrOwnerActiveLimit):
+				limited++
+			default:
+				t.Errorf("caller %d: created=%v err=%v", i, created[i], err)
+			}
+		}
+		if accepted != capacity || limited != concurrency-capacity {
+			t.Fatalf("PostgreSQL owner cap: accepted=%d limited=%d, want %d/%d",
+				accepted, limited, capacity, concurrency-capacity)
+		}
+		if active, err := repo.CountActiveByOwner(ctx, ownerID); err != nil || active != capacity {
+			t.Fatalf("active owner rows=%d err=%v, want %d", active, err, capacity)
+		}
+	})
+
+	t.Run("global_queue_cap", func(t *testing.T) {
+		var queuedBefore int
+		if err := repo.pool.QueryRow(ctx, `SELECT COUNT(*) FROM build_jobs WHERE status = 'queued'`).Scan(&queuedBefore); err != nil {
+			t.Fatal(err)
+		}
+		queueCap := queuedBefore + capacity
+		start := make(chan struct{})
+		errs := make([]error, concurrency)
+		created := make([]bool, concurrency)
+		var wg sync.WaitGroup
+		for i := range concurrency {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				_, created[i], errs[i] = repo.CreateJobWithLimits(ctx, &Job{
+					JobID:       NewJobID(),
+					OwnerID:     fmt.Sprintf("%s-queue-%02d", ownerPrefix, i),
+					BaseFQBN:    "arduino:avr:uno",
+					FullFQBN:    "arduino:avr:uno",
+					ArchPool:    boards.PoolAVR,
+					SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+					MaxAttempts: 3,
+				}, CreateLimits{MaxQueueDepth: queueCap})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		accepted, limited := 0, 0
+		for i, err := range errs {
+			switch {
+			case err == nil && created[i]:
+				accepted++
+			case errors.Is(err, ErrQueueFull):
+				limited++
+			default:
+				t.Errorf("caller %d: created=%v err=%v", i, created[i], err)
+			}
+		}
+		if accepted != capacity || limited != concurrency-capacity {
+			t.Fatalf("PostgreSQL queue cap: accepted=%d limited=%d, want %d/%d",
+				accepted, limited, capacity, concurrency-capacity)
+		}
+		var queuedAfter int
+		if err := repo.pool.QueryRow(ctx, `SELECT COUNT(*) FROM build_jobs WHERE status = 'queued'`).Scan(&queuedAfter); err != nil {
+			t.Fatal(err)
+		}
+		if queuedAfter != queueCap {
+			t.Fatalf("queued rows=%d, want queue cap %d", queuedAfter, queueCap)
+		}
+	})
+}
+
 // TestLivePostgresConditionalCacheInvalidation verifies InvalidateCacheEntryIfKey in PostgreSQL
 // only deletes artifact_cache_index when BOTH build_hash and artifact_key match.
 func TestLivePostgresConditionalCacheInvalidation(t *testing.T) {

@@ -355,6 +355,69 @@ func TestStrictRequireAuthRejectsExistingGuestCookieWithSameSecret(t *testing.T)
 	}
 }
 
+func TestStrictRequireAuthCoversAllAPIEndpointsButLeavesHealthPublic(t *testing.T) {
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{
+		Repo:        repo,
+		Broker:      broker,
+		Storage:     store,
+		RequireAuth: true,
+		APIKeys:     ParseAPIKeys("tenant:key"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/v1/boards", "/v1/libraries", "/v1/jobs", "/v1/bom/" + strings.Repeat("a", 64), "/metrics"} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("unauthenticated GET %s: status=%d, want 401", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/healthz", "/readyz"} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("public GET %s: status=%d, want 200", path, w.Code)
+		}
+	}
+
+	for _, path := range []string{"/v1/boards", "/v1/libraries", "/metrics"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", "key")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("authenticated GET %s: status=%d, want 200", path, w.Code)
+		}
+	}
+}
+
+func TestHardAdmissionRequiresAtomicRepositoryCapability(t *testing.T) {
+	repo := &failingStatsRepo{Repository: jobs.NewMemoryRepository()}
+	broker := queue.NewMemoryBroker(1)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store}); err == nil {
+		t.Fatal("expected default hard queue cap to reject repository without AdmissionStore")
+	}
+	if _, err := NewServer(Config{
+		Repo: repo, Broker: broker, Storage: store, MaxQueueDepth: -1,
+	}); err != nil {
+		t.Fatalf("disabled admission caps should allow a legacy repository: %v", err)
+	}
+}
+
 func TestOwnerlessLegacyJobsAreAdminOnly(t *testing.T) {
 	ctx := context.Background()
 	repo := jobs.NewMemoryRepository()
@@ -513,6 +576,15 @@ type failingStatsRepo struct {
 	err error
 }
 
+type failingAdmissionRepo struct {
+	jobs.Repository
+	err error
+}
+
+func (f *failingAdmissionRepo) CreateJobWithLimits(context.Context, *jobs.Job, jobs.CreateLimits) (*jobs.Job, bool, error) {
+	return nil, false, f.err
+}
+
 func (f *failingStatsRepo) QueueStats(ctx context.Context) (map[boards.ArchPool]jobs.PoolQueueStats, error) {
 	return nil, f.err
 }
@@ -653,10 +725,10 @@ func TestAtomicHardAdmissionUnderConcurrentBurstAndFailClosedOnRepoError(t *test
 		}
 	})
 
-	// Part C: Fail-closed when queue/quota stats are unavailable -> HTTP 503 with Retry-After!
-	t.Run("fail_closed_on_stats_error", func(t *testing.T) {
+	// Part C: Fail closed when the atomic admission operation fails.
+	t.Run("fail_closed_on_admission_error", func(t *testing.T) {
 		baseRepo := jobs.NewMemoryRepository()
-		repo := &failingStatsRepo{Repository: baseRepo, err: errors.New("postgres read timeout")}
+		repo := &failingAdmissionRepo{Repository: baseRepo, err: errors.New("postgres read timeout")}
 		broker := queue.NewMemoryBroker(8)
 		defer broker.Close()
 		store, err := storage.NewLocalStore(t.TempDir())

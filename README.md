@@ -49,7 +49,7 @@
 1. **身份与任务归属隔离**
    - **浏览器 Web IDE 模式（默认 `ACBE_REQUIRE_AUTH=false`）**：服务端自动签发 `HttpOnly; SameSite=Lax`（HTTPS 下附带 `Secure`）的 HMAC-SHA256 签名会话 Cookie（`acbe_sid`，含服务端校验的签名过期时间，默认 7 天，可通过 `ACBE_SESSION_TTL` 调整；**不**在响应头回显凭据）。学生零登录即可使用，不同会话之间不能查看、订阅 SSE、下载固件或取消彼此的任务（跨归属访问统一返回 `404`）。
    - **无主历史任务隔离**：迁移前遗留的空 `owner_id` 记录默认 fail-closed，仅管理员 API Key 可访问，普通访客与租户统一返回 `404`。
-   - **多租户 / 严格鉴权模式**：通过 `ACBE_API_KEYS`（格式 `tenantA:secret1,ops:secret2:admin`）支持 `Authorization: Bearer <key>` 与 `X-API-Key`；设置 `ACBE_REQUIRE_AUTH=true` 后在访客 Cookie 解析之前拦截所有非 API Key 请求（即使保留同一 `ACBE_SESSION_SECRET`，已有访客会话也会收到 `401`）。
+   - **多租户 / 严格鉴权模式**：通过 `ACBE_API_KEYS`（格式 `tenantA:secret1,ops:secret2:admin`）支持 `Authorization: Bearer <key>` 与 `X-API-Key`；设置 `ACBE_REQUIRE_AUTH=true` 后，所有 `/v1/*` API 与 `/metrics` 都要求有效 API Key，即使请求携带有效访客 Cookie 仍返回 `401`。`/healthz`、`/readyz`、网页静态资源与 CORS `OPTIONS` 预检保持公开；严格模式下 Web IDE 的 API 调用仍须提供 API Key。
    - **持久化签名密钥**：生产环境务必配置固定随机的 `ACBE_SESSION_SECRET`（至少 32 字节十六进制），避免重启或多 API 副本导致会话失效。
 2. **作用域幂等与载荷冲突校验**
    - 幂等键按 `(owner_id, idempotency_key)` 隔离，同时校验规范化请求指纹 `request_hash`：同键同载荷返回已有任务（`deduplicated: true`），同键异载荷返回 **`409 Conflict`**。
@@ -57,7 +57,8 @@
 3. **限流与原子硬上限配额**
    - 单会话/租户令牌桶限流：`ACBE_RATE_LIMIT_OWNER_RPM`（默认 `20` 次/分，突发 `10`）。
    - 单 IP 防刷上限：`ACBE_RATE_LIMIT_IP_RPM`（默认 `240` 次/分，突发 `120`，兼容单教室出口 NAT 共用 IP）。
-   - **原子在途配额与队列硬上限**：单会话在途（`queued + running`）上限 `ACBE_MAX_ACTIVE_PER_OWNER`（默认 `3`）、API Key 租户上限 `ACBE_MAX_ACTIVE_PER_TENANT`（默认 `50`）与全局队列上限 `ACBE_MAX_QUEUE`（默认 `500`）在同一事务内受数据库事务级咨询锁（`pg_advisory_xact_lock`）保护并与建任务原子提交；超限返回 `429 Too Many Requests` + `Retry-After`，统计/存储不可用时 fail-closed 返回 `503 Service Unavailable` + `Retry-After`。
+   - **原子在途配额与队列硬上限**：单会话在途（`queued + running`）上限 `ACBE_MAX_ACTIVE_PER_OWNER`（默认 `3`）、API Key 租户上限 `ACBE_MAX_ACTIVE_PER_TENANT`（默认 `50`）与全局队列上限 `ACBE_MAX_QUEUE`（默认 `500`）在同一事务内受数据库事务级咨询锁（`pg_advisory_xact_lock`）保护并与建任务原子提交；超限返回 `429 Too Many Requests` + `Retry-After`，存储不可用时 fail-closed 返回 `503 Service Unavailable` + `Retry-After`。配置了任一硬上限时，仓储必须实现原子 `AdmissionStore`，否则 API 启动失败。
+   - **有界限流状态**：owner/IP 令牌桶各最多保留 4096 个近期 key；容量耗尽时拒绝新的 key 并返回 `429`，清理 15 分钟未活跃的记录后恢复接入。
 
 ---
 

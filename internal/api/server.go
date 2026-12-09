@@ -44,7 +44,7 @@ type Config struct {
 	SessionSecret          string        // HMAC-SHA256 secret signing browser acbe_sid cookies (random if empty)
 	SessionTTL             time.Duration // server-enforced lifetime of signed acbe_sid cookies (defaults to 7d)
 	APIKeys                []APIKeyEntry // optional API keys mapping credentials -> tenant/admin principals
-	RequireAuth            bool          // when true, reject requests without a valid API key with HTTP 401
+	RequireAuth            bool          // when true, require a valid API key on /v1/* and /metrics
 	TrustProxy             bool          // honor X-Forwarded-For / X-Real-IP when RemoteAddr is loopback/private
 	RateLimitPerOwnerRPM   int           // per-owner submit rate limit (requests/min; <=0 disables)
 	RateLimitPerOwnerBurst int           // per-owner submit burst
@@ -175,6 +175,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.MaxQueueDepth == 0 {
 		cfg.MaxQueueDepth = 500
 	}
+	if cfg.MaxQueueDepth > 0 || cfg.MaxActivePerOwner > 0 || cfg.MaxActivePerTenant > 0 {
+		if _, ok := cfg.Repo.(jobs.AdmissionStore); !ok {
+			return nil, errors.New("api: configured admission limits require a repository implementing jobs.AdmissionStore")
+		}
+	}
 
 	sessionKey := []byte(strings.TrimSpace(cfg.SessionSecret))
 	if len(sessionKey) == 0 {
@@ -232,7 +237,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.cfg.RequireAuth && requiresStrictAPIAuth(r.URL.Path) {
+		if _, ok := s.resolvePrincipal(w, r, false); !ok {
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func requiresStrictAPIAuth(path string) bool {
+	switch path {
+	case "/healthz", "/readyz":
+		return false
+	case "/metrics", "/v1":
+		return true
+	default:
+		return strings.HasPrefix(path, "/v1/")
+	}
 }
 
 func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
@@ -507,40 +528,8 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	if adm, ok := s.cfg.Repo.(jobs.AdmissionStore); ok {
 		created, isNew, err = adm.CreateJobWithLimits(r.Context(), jobIn, admissionLimits)
 	} else {
-		// Fallback for custom repositories without AdmissionStore: check quotas fail-closed.
-		if admissionLimits.MaxActivePerOwner > 0 && hasOwnerStore {
-			activeCnt, cerr := ownerStore.CountActiveByOwner(r.Context(), principal.OwnerID)
-			if cerr != nil {
-				w.Header().Set("Retry-After", "3")
-				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
-				writeJSONError(w, http.StatusServiceUnavailable, "quota check temporarily unavailable; retry shortly")
-				return
-			}
-			if activeCnt >= admissionLimits.MaxActivePerOwner {
-				err = jobs.ErrOwnerActiveLimit
-			}
-		}
-		if err == nil && admissionLimits.MaxQueueDepth > 0 {
-			if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
-				stats, serr := obs.QueueStats(r.Context())
-				if serr != nil {
-					w.Header().Set("Retry-After", "3")
-					s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
-					writeJSONError(w, http.StatusServiceUnavailable, "queue stats temporarily unavailable; retry shortly")
-					return
-				}
-				totalQueued := 0
-				for _, st := range stats {
-					totalQueued += st.Queued
-				}
-				if totalQueued >= admissionLimits.MaxQueueDepth {
-					err = jobs.ErrQueueFull
-				}
-			}
-		}
-		if err == nil {
-			created, isNew, err = s.cfg.Repo.CreateJob(r.Context(), jobIn)
-		}
+		// NewServer rejects repositories without atomic admission whenever any hard cap is active.
+		created, isNew, err = s.cfg.Repo.CreateJob(r.Context(), jobIn)
 	}
 	if err != nil {
 		switch {
