@@ -1002,6 +1002,7 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <stdint.h>
 #include <ctype.h>
 #include <freertos/FreeRTOS.h>
@@ -1023,7 +1024,7 @@ static volatile int __acbe_never_true = 0;
 extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
   if (__acbe_never_true == 1234567) {
     __acbe_user_ram[0] = 1;
-    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si); sscanf(sp, "%d", &si); strtol(sp, nullptr, 10); strtod(sp, nullptr);
+    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si); sscanf(sp, "%d", &si); (void)atoi(sp); (void)atol(sp); (void)atof(sp); (void)strtol(sp, nullptr, 10); (void)strtoul(sp, nullptr, 10); (void)strtof(sp, nullptr); (void)strtod(sp, nullptr); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)strncasecmp(sp, "1", 1); (void)abs(si); (void)labs((long)si); (void)bsearch(&si, sb, 1, 1, nullptr);
     Serial.begin(115200); Serial.print("a"); Serial.print(si); Serial.print((long)si, 10); Serial.print((unsigned long)si, 10); Serial.print(1.5, 2); Serial.println("a"); Serial.println(si); Serial.println((long)si, 10); Serial.println((unsigned long)si, 16); Serial.println(1.5); Serial.println(); Serial.printf("%d %s %f\\n", si, sb, 1.5); Serial.available(); Serial.read(); Serial.write((uint8_t)1); Serial.write((const uint8_t*)sb, 1);
     String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
     uint8_t tb[2] = {0, 0};
@@ -1048,7 +1049,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
-    (void)tolower(si); (void)random((long)(si + 10));
+    (void)tolower(si); (void)toupper(si); randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
     rmtInit(2, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000); rmtWrite(2, nullptr, 0, 0); rmtDeinit(2);
     BaseType_t __acbe_hpw = 0; xEventGroupSetBitsFromISR((EventGroupHandle_t)nullptr, (EventBits_t)1, &__acbe_hpw);
     static volatile uint8_t __acbe_ab = 0; (void)__atomic_exchange_n(&__acbe_ab, (uint8_t)si, __ATOMIC_SEQ_CST);
@@ -1079,6 +1080,8 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 #include <Wire.h>
 #include <Preferences.h>
 #include <string.h>
+#include <strings.h>
+#include <stdlib.h>
 #include <stdint.h>
 struct AcbeUserHeader {
   uint32_t magic;
@@ -1106,6 +1109,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
     WebServer srv(80); srv.on("/", [](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); srv.begin(); srv.handleClient();
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); delay(1); delayMicroseconds(1); millis(); micros();
+    int si = __acbe_never_true; char sb[8] = "1"; sb[0] = (char)si; const char * volatile sp = "1"; randomSeed((unsigned long)si); (void)random(10); srand((unsigned int)si); (void)rand(); (void)atoi(sp); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
     void *m = operator new(16); operator delete(m);
   }
 }
