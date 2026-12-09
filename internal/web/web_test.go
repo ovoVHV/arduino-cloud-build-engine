@@ -15,7 +15,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		wantStatus  int
 		wantContain string
 	}{
-		{"/", http.StatusOK, "Arduino Cloud Studio"},
+		{"/", http.StatusOK, "CK Arduino Studio"},
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
 		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
 		{"/static/avr-flasher.js", http.StatusOK, "flashAvrUno"},

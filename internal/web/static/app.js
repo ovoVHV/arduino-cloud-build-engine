@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
-import { TEMPLATES } from '/static/templates.js?v=5';
+import { TEMPLATES } from '/static/templates.js?v=6';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';

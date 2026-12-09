@@ -1,6 +1,9 @@
-﻿# Arduino Cloud Build Engine
+﻿# CK Arduino Studio (Arduino Cloud Build Engine)
 
-面向 **Arduino C/C++** 生态的云端分布式固件构建引擎，全面支持 **AVR（`uno` / `nano` / `mega`）+ 全 6 款 ESP32 系列（`esp32` / `esp32s2` / `esp32s3` / `esp32c3` / `esp32c5` / `esp32c6`）共 9 块开发板**。
+面向 **Arduino C/C++** 生态的开源云端在线 IDE 与分布式固件构建引擎，全面支持 **AVR（`uno` / `nano` / `mega`）+ 全 6 款 ESP32 系列（`esp32` / `esp32s2` / `esp32s3` / `esp32c3` / `esp32c5` / `esp32c6`）共 9 块开发板**，内置 **132 个预装教学库** 与 **WebSerial 浏览器一键烧录 / 硬件复位 / 串口监视器**。
+
+- **开源协议**：[MIT License](./LICENSE)
+- **源码仓库**：<https://github.com/ovoVHV/arduino-cloud-build-engine>
 
 > **阶段边界说明**：本分支（`feat/phase3a`）完成 **Phase-3A** 生产候选架构、代码实现与单机/本地多机模拟验证，保持 [`phase2-baseline/`](./phase2-baseline/) 冻结零改动。最终多机云环境生产验收属于 **Phase-3B**。
 
@@ -165,3 +168,7 @@ ACBE_LIVE_BASE=/opt/arduino-cloud-bench go test -v ./internal/worker -run TestLi
 # 本地多机分布式拓扑模拟（PostgreSQL + NATS JetStream + MinIO + API + 3 架构 Worker 池 + Prometheus）
 docker compose -f deploy/docker-compose.yml up --build
 ```
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。

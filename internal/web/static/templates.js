@@ -17,7 +17,7 @@ WebServer server(80);
 unsigned long bootCount = 0;
 
 void handleRoot() {
-  String html = "<h1>Arduino Cloud IDE · ESP32 Live</h1>";
+  String html = "<h1>CK Arduino Studio · ESP32 Live</h1>";
   html += "<p>Uptime: " + String(millis() / 1000) + "s</p>";
   html += "<p>Free Heap: " + String(ESP.getFreeHeap()) + " B</p>";
   server.send(200, "text/html", html);
