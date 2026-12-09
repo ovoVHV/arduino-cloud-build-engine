@@ -389,7 +389,7 @@ function renderOptionsDrawer() {
     nameSpan.textContent = menu.label;
     const tag = document.createElement('span');
     tag.className = 'opt-tag ' + (menu.fast_path === 'zero_cold_start' ? 'opt-tag-fast' : 'opt-tag-dyn');
-    tag.textContent = menu.fast_path === 'zero_cold_start' ? '1s' : '动态';
+    tag.textContent = menu.fast_path === 'zero_cold_start' ? '预编' : '动态';
     label.appendChild(nameSpan);
     label.appendChild(tag);
 

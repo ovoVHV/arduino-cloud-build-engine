@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Arduino Cloud Studio · 极速云编译与 WebSerial 一键烧录</title>
+  <title>Arduino Cloud Studio · 在线编译与 WebSerial 烧录</title>
   <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
@@ -18,7 +18,7 @@
         </div>
         <div class="brand-title">
           <strong>Arduino Cloud Studio</strong>
-          <small>Split-Link 亚秒引擎 · 9 板全支持</small>
+          <small>云端编译 · 9 款开发板 · WebSerial</small>
         </div>
         <div class="queue-pill-wrap" id="queuePillWrap">
           <button type="button" class="pill pill-green queue-pill-btn" id="queuePill" title="点击查看实时排队进度表">
@@ -89,8 +89,8 @@
       <div class="options-header">
         <div class="preset-row" id="presetRow"></div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span class="pill pill-green">1s = 零冷启动纯 Go 打包</span>
-          <span class="pill pill-amber">动态 = 首次物化后持久化复用</span>
+          <span class="pill pill-green">预编 = 复用预编译底座</span>
+          <span class="pill pill-amber">动态 = 首次配置后缓存复用</span>
           <button class="btn btn-sm" id="resetOptsBtn">恢复默认</button>
           <button class="btn btn-sm" id="closeOptsBtn">收起</button>
         </div>
@@ -250,6 +250,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=11"></script>
+  <script type="module" src="/static/app.js?v=12"></script>
 </body>
 </html>
