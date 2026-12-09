@@ -497,21 +497,21 @@ function renderLibraries(filter = '') {
     }
     const card = document.createElement('div');
     card.className = 'lib-card';
+    card.title = lib.sentence ? `${lib.name} — ${lib.sentence}` : lib.name;
     card.innerHTML = `
       <div class="lib-card-top">
-        <span class="lib-name" title="${lib.name}">${lib.name}</span>
+        <span class="lib-name">${lib.name}</span>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           ${archBadge}
           <span class="lib-ver">${lib.version ? 'v' + lib.version : ''}</span>
         </div>
       </div>
-      <div class="lib-desc">${lib.sentence || ''}</div>
-      <div class="lib-card-foot">
+      <div class="lib-card-sub">
         <span class="lib-hdr">&lt;${lib.header}&gt;</span>
-        <button class="lib-insert-btn">+ #include</button>
+        <button class="lib-insert-btn" type="button">+ 引入</button>
       </div>
     `;
-    card.querySelector('.lib-insert-btn').onclick = () => {
+    const insertLib = () => {
       const inc = `#include <${lib.header}>`;
       const cur = state.files['sketch.ino'] || '';
       if (cur.includes(inc)) {
@@ -525,6 +525,11 @@ function renderLibraries(filter = '') {
       savePersisted();
       showToast(`已插入 #include <${lib.header}>`);
     };
+    card.querySelector('.lib-insert-btn').onclick = (e) => {
+      e.stopPropagation();
+      insertLib();
+    };
+    card.onclick = insertLib;
     list.appendChild(card);
   }
 }
@@ -1156,8 +1161,8 @@ async function runCompile(withFlash = false) {
 
   if (job.cache_hit) {
     const cp = $('cachePill');
-    cp.textContent = '缓存秒出';
-    cp.className = 'pill pill-amber';
+    cp.textContent = '命中缓存';
+    cp.className = 'pill pill-green';
     cp.classList.remove('hidden');
   }
 
@@ -1169,7 +1174,7 @@ async function runCompile(withFlash = false) {
   const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(2);
   updateQueueCard({
     mode: 'done',
-    title: job.cache_hit ? '缓存秒出 · 固件已就绪' : '固件已就绪（SHA-256 已验签）',
+    title: job.cache_hit ? '命中缓存 · 固件已就绪' : '固件已就绪（SHA-256 已验签）',
     sub: `${fwRecord.name} (${formatBytes(fwRecord.size)})`,
     eta: job.cache_hit ? '命中缓存' : `纯编译 ${compileSec}s`,
     pct: 100,
@@ -1544,7 +1549,7 @@ function setupConsoleResizer() {
   window.addEventListener('mousemove', (e) => {
     if (!dragging) return;
     const delta = startY - e.clientY;
-    const nextH = Math.max(150, Math.min(window.innerHeight * 0.72, startH + delta));
+    const nextH = Math.max(120, Math.min(window.innerHeight * 0.72, startH + delta));
     pane.style.height = `${nextH}px`;
   });
   window.addEventListener('mouseup', () => {

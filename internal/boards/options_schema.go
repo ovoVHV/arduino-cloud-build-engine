@@ -326,40 +326,40 @@ func presetsForChip(chip string) []OptionPreset {
 		}
 	case "esp32s3":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
-			{ID: "s3_8m_huge", Label: "8MB Huge App (1s)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
+			{ID: "s3_8m_huge", Label: "8MB Huge App (预编)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
 			{ID: "s3_n16r8", Label: "N16R8 (16MB+OPI PSRAM+CDC)", Options: map[string]string{"FlashSize": "16M", "PartitionScheme": "app3M_fat9M_16MB", "PSRAM": "opi", "CDCOnBoot": "cdc"}},
 			{ID: "s3_cdc", Label: "USB-CDC 串口直出", Options: map[string]string{"CDCOnBoot": "cdc"}},
 		}
 	case "esp32c3":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
 			{ID: "c3_supermini", Label: "SuperMini (USB-CDC)", Options: map[string]string{"CDCOnBoot": "cdc"}},
-			{ID: "c3_huge", Label: "4MB Huge App (1s)", Options: map[string]string{"PartitionScheme": "huge_app"}},
+			{ID: "c3_huge", Label: "4MB Huge App (预编)", Options: map[string]string{"PartitionScheme": "huge_app"}},
 			{ID: "c3_80m", Label: "80MHz 低功耗", Options: map[string]string{"CPUFreq": "80"}},
 		}
 	case "esp32c6":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
 			{ID: "c6_cdc", Label: "USB-CDC 串口直出", Options: map[string]string{"CDCOnBoot": "cdc"}},
-			{ID: "c6_8m", Label: "8MB Flash (1s)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
+			{ID: "c6_8m", Label: "8MB Flash (预编)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
 		}
 	case "esp32":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
-			{ID: "esp32_huge", Label: "4MB Huge App (1s)", Options: map[string]string{"PartitionScheme": "huge_app"}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
+			{ID: "esp32_huge", Label: "4MB Huge App (预编)", Options: map[string]string{"PartitionScheme": "huge_app"}},
 			{ID: "esp32_wrover", Label: "WROVER (PSRAM+8MB)", Options: map[string]string{"PSRAM": "enabled", "FlashSize": "8M", "PartitionScheme": "default_8MB"}},
 		}
 	case "esp32s2":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
-			{ID: "s2_huge", Label: "4MB Huge App (1s)", Options: map[string]string{"PartitionScheme": "huge_app"}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
+			{ID: "s2_huge", Label: "4MB Huge App (预编)", Options: map[string]string{"PartitionScheme": "huge_app"}},
 			{ID: "s2_cdc_psram", Label: "USB-CDC + PSRAM", Options: map[string]string{"CDCOnBoot": "cdc", "PSRAM": "enabled"}},
 		}
 	case "esp32c5":
 		return []OptionPreset{
-			{ID: "default", Label: "标准 4MB (1s 极速)", Options: map[string]string{}},
-			{ID: "c5_8m", Label: "8MB Flash (1s)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
+			{ID: "default", Label: "标准 4MB (预编)", Options: map[string]string{}},
+			{ID: "c5_8m", Label: "8MB Flash (预编)", Options: map[string]string{"FlashSize": "8M", "PartitionScheme": "default_8MB"}},
 			{ID: "c5_cdc", Label: "USB-CDC 串口直出", Options: map[string]string{"CDCOnBoot": "cdc"}},
 		}
 	default:
