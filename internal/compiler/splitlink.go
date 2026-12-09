@@ -34,7 +34,9 @@ type SplitLinkBaseMeta struct {
 	Entry         uint32                 `json:"entry"`
 	LDBin         string                 `json:"ld_bin"`
 	CoreAPath     string                 `json:"core_a_path"`
+	LibStdCPPPath string                 `json:"libstdcpp_path,omitempty"`
 	LibMPath      string                 `json:"libm_path,omitempty"`
+	LibCPath      string                 `json:"libc_path,omitempty"`
 	LibGCCPath    string                 `json:"libgcc_path,omitempty"`
 	SymELFPath    string                 `json:"sym_elf_path"`
 	OverlayLDPath string                 `json:"overlay_ld_path"`
@@ -99,6 +101,23 @@ func loadSplitLinkBase(baseDir, chip, tier string) (*SplitLinkBaseMeta, []byte, 
 	blob, err := os.ReadFile(m.BaseSegsPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("splitlink: read %s: %w", m.BaseSegsPath, err)
+	}
+	// Auto-discover sibling libstdc++.a and libc.a next to libm.a when loading existing meta.json
+	// so every C/C++ stdlib symbol not already in base.sym.elf links directly into the overlay!
+	if m.LibMPath != "" {
+		libDir := filepath.Dir(m.LibMPath)
+		if m.LibStdCPPPath == "" {
+			cand := filepath.Join(libDir, "libstdc++.a")
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				m.LibStdCPPPath = cand
+			}
+		}
+		if m.LibCPath == "" {
+			cand := filepath.Join(libDir, "libc.a")
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				m.LibCPath = cand
+			}
+		}
 	}
 
 	splitBaseCacheMu.Lock()

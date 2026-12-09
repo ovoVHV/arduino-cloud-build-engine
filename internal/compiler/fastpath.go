@@ -487,6 +487,7 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allo
 		"default argument given for parameter",
 		"redefinition of default argument",
 		"redefinition of ",
+		"conflicting declaration",
 		"does not name a type",
 	}
 	for _, sig := range fallbackSignals {
@@ -505,19 +506,21 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allo
 		return hasSafeUndeclaredIdentifierError(logs, userFiles)
 	}
 
-	// Require at least one unambiguous C/C++ syntax/type error signature.
+	// When allowUndeclared is true (no PCH active, clean direct g++ pass) and EVERY GCC error
+	// originates strictly inside user files with zero missing-header/linker/ctags-ambiguous signals
+	// above, any remaining C/C++ error (overload mismatch, wrong member, invalid types, break outside
+	// loop, void value not ignored, etc.) is guaranteed to fail identically in arduino-cli.
+	if allowUndeclared && allCompileErrorsInUserFiles(logs, userFiles) {
+		return true
+	}
+
+	// Under PCH (allowUndeclared=false), only fast-fail on unmistakable syntax errors so any
+	// PCH-sensitive type/overload diagnostic still gets a clean non-PCH retry pass first.
 	definitiveSignals := []string{
 		"expected '",
 		"expected ",
-		"invalid conversion from",
-		"cannot convert",
 		"stray '",
 		"unterminated ",
-		"too few arguments to function",
-		"too many arguments to function",
-		"lvalue required",
-		"invalid operands of types",
-		"has no member named",
 		"expected primary-expression",
 		"expected unqualified-id",
 		"missing terminating",
@@ -1223,8 +1226,14 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		if splitMeta.CoreAPath != "" {
 			ovArgs = append(ovArgs, splitMeta.CoreAPath)
 		}
+		if splitMeta.LibStdCPPPath != "" {
+			ovArgs = append(ovArgs, splitMeta.LibStdCPPPath)
+		}
 		if splitMeta.LibMPath != "" {
 			ovArgs = append(ovArgs, splitMeta.LibMPath)
+		}
+		if splitMeta.LibCPath != "" {
+			ovArgs = append(ovArgs, splitMeta.LibCPath)
 		}
 		if splitMeta.LibGCCPath != "" {
 			ovArgs = append(ovArgs, splitMeta.LibGCCPath)

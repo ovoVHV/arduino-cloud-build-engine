@@ -903,7 +903,9 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
         def resolve_compiler_lib(name):
             rp = subprocess.run([cpp_cmd[0]] + abi_flags + [f"-print-file-name={name}"], capture_output=True, text=True, check=True).stdout.strip()
             return os.path.realpath(rp) if os.path.isfile(rp) else ""
+        libstdcpp_path = resolve_compiler_lib("libstdc++.a")
         libm_path = resolve_compiler_lib("libm.a")
+        libc_path = resolve_compiler_lib("libc.a")
         libgcc_path = resolve_compiler_lib("libgcc.a")
 
         # Locate stock sections.ld (qio_qspi on S3, ld/ on all other chips) and build private patched copy in tmp!
@@ -1293,7 +1295,9 @@ SECTIONS {{
                 "entry": entry_pt,
                 "ld_bin": ld_bin,
                 "core_a_path": core_a_path,
+                "libstdcpp_path": libstdcpp_path,
                 "libm_path": libm_path,
+                "libc_path": libc_path,
                 "libgcc_path": libgcc_path,
                 "sym_elf_path": sym_elf_path,
                 "overlay_ld_path": overlay_ld_path,

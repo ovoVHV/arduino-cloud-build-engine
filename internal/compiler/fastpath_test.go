@@ -313,6 +313,21 @@ In file included from sketch.ino:1:
 	if isDefinitiveUserCompileError(sameLibLog, esp32Files, true) {
 		t.Fatal("same-library redefinition MUST still fall back to arduino-cli")
 	}
+
+	// 8. General user-file C++ errors (overload mismatch, void value, break outside loop) -> fast-fail when allowUndeclared=true!
+	for _, msg := range []string{
+		"sketch.ino:5:12: error: no matching function for call to 'HardwareSerial::begin(const char [4], int, int, int, int)'\n",
+		"sketch.ino:6:10: error: void value not ignored as it ought to be\n",
+		"sketch.ino:7:3: error: break statement not within loop or switch\n",
+	} {
+		if !isDefinitiveUserCompileError(msg, esp32Files, true) {
+			t.Fatalf("expected user-file C++ error to fast-fail: %s", msg)
+		}
+	}
+	// Conflicting declaration in sketch (could be ctags prototype signature clash) MUST still fall back!
+	if isDefinitiveUserCompileError("sketch.ino:4:5: error: conflicting declaration 'int foo(int)'\n", esp32Files, true) {
+		t.Fatal("conflicting declaration inside sketch MUST fall back to arduino-cli")
+	}
 }
 
 func TestExpandLinkArgsAndSplitShellWords(t *testing.T) {
