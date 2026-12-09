@@ -537,6 +537,7 @@ function updateFqbnPreview() {
   if (!hasOpts) $('optionsDrawer').classList.remove('open');
   $('espFlashOptsWrap').classList.toggle('hidden', isAvr);
   $('eraseAllWrap').classList.toggle('hidden', isAvr);
+  $('stdLinkWrap')?.classList.toggle('hidden', isAvr);
 }
 
 const ESSENTIAL_OPT_KEYS = new Set([
@@ -1075,14 +1076,16 @@ async function runCompile(withFlash = false) {
   setProgress(12, true);
   appendBuildLog(`[提交] ${board.display_name} · ${$('fqbnPreview').textContent}`, 'log-line-info');
 
+  const stdLink = board.arch_pool !== 'avr' && Boolean($('standardLinkChk')?.checked);
   const payload = {
     fqbn: board.base_fqbn,
     board_options: Object.keys(state.boardOptions).length ? state.boardOptions : undefined,
     files: state.files,
     no_cache: $('noCacheChk').checked,
+    standard_link: stdLink || undefined,
   };
 
-  const submitUrl = payload.no_cache ? '/v1/jobs' : '/v1/jobs?wait_ms=500';
+  const submitUrl = (payload.no_cache || stdLink) ? '/v1/jobs' : '/v1/jobs?wait_ms=500';
   const submitResp = await fetch(submitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1456,9 +1459,10 @@ async function runCompile(withFlash = false) {
     cp.classList.remove('hidden');
   }
 
+  const linkTag = job.link_mode === 'split-link' ? ' · 分体链接' : (job.link_mode === 'standard' ? ' · 标准链接' : '');
   const cacheNote = cachedLocal ? '（本地复用，0 字节传输）' : (withFlash ? '（端到端 SHA-256 校验通过）' : '（服务端 SHA-256 已验签）');
   appendBuildLog(
-    `[完成] ${fwRecord.name} (${fwRecord.size} B)${cacheNote} 编译 ${compileSec}s / 总计 ${totalSec}s`,
+    `[完成] ${fwRecord.name} (${fwRecord.size} B)${cacheNote} 编译 ${compileSec}s / 总计 ${totalSec}s${linkTag}`,
     'log-line-ok',
   );
   const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(2);

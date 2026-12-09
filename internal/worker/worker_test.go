@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -149,11 +150,11 @@ func TestPersistBuildBoMRejectsCorruptObjectOnHotPath(t *testing.T) {
 	}
 }
 
-func waitJobTerminal(t *testing.T, baseURL, jobID string) map[string]any {
+func waitJobTerminal(t *testing.T, client *http.Client, baseURL, jobID string) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(baseURL + "/v1/jobs/" + jobID)
+		resp, err := client.Get(baseURL + "/v1/jobs/" + jobID)
 		if err != nil {
 			t.Fatalf("get job: %v", err)
 		}
@@ -228,9 +229,11 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	}
 	ts := httptest.NewServer(apiSrv)
 	defer ts.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
 
 	submit := func(body string) string {
-		resp, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
+		resp, err := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
 		if err != nil || resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("submit failed: status=%v err=%v", resp.StatusCode, err)
 		}
@@ -246,7 +249,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 
 	// 1. First submit: fresh compile -> populates verified cache & BoM v3 in A5 storage
 	job1 := submit(sketchReq)
-	doc1 := waitJobTerminal(t, ts.URL, job1)
+	doc1 := waitJobTerminal(t, client, ts.URL, job1)
 	if doc1["status"] != "succeeded" || doc1["cache_hit"] != false {
 		t.Fatalf("job1 unexpected result: %+v", doc1)
 	}
@@ -255,7 +258,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	}
 
 	// Verify GET /v1/jobs/{id}/firmware & GET /v1/bom/{build_hash} & GET /v1/bom/{environment_digest}
-	fwResp, _ := http.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
+	fwResp, _ := client.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
 	fwBytes, _ := io.ReadAll(fwResp.Body)
 	_ = fwResp.Body.Close()
 	if fwResp.StatusCode != http.StatusOK || len(fwBytes) == 0 {
@@ -263,7 +266,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	}
 	for _, digestField := range []string{"build_hash", "environment_digest"} {
 		d, _ := doc1[digestField].(string)
-		bResp, err := http.Get(ts.URL + "/v1/bom/" + d)
+		bResp, err := client.Get(ts.URL + "/v1/bom/" + d)
 		if err != nil || bResp.StatusCode != http.StatusOK {
 			t.Fatalf("GET /v1/bom/%s (%s) failed: status=%v err=%v", d, digestField, bResp.StatusCode, err)
 		}
@@ -272,7 +275,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 
 	// 2. Second submit of identical sketch: verified cache hit -> ZERO extra compile!
 	job2 := submit(sketchReq)
-	doc2 := waitJobTerminal(t, ts.URL, job2)
+	doc2 := waitJobTerminal(t, client, ts.URL, job2)
 	if doc2["status"] != "succeeded" || doc2["cache_hit"] != true {
 		t.Fatalf("expected verified cache hit for job2, got %+v", doc2)
 	}
@@ -282,7 +285,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 
 	// 3. Third submit with no_cache=true: bypasses cache -> compiles fresh!
 	job3 := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
-	doc3 := waitJobTerminal(t, ts.URL, job3)
+	doc3 := waitJobTerminal(t, client, ts.URL, job3)
 	if doc3["status"] != "succeeded" || doc3["cache_hit"] != false {
 		t.Fatalf("expected no_cache fresh compile for job3, got %+v", doc3)
 	}
@@ -296,7 +299,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	_ = os.Remove(filepath.Join(storageRoot, "objects", filepath.FromSlash(artKey)))
 	_ = os.Remove(filepath.Join(storageRoot, "meta", filepath.FromSlash(artKey)+".meta.json"))
 	job4 := submit(sketchReq)
-	doc4 := waitJobTerminal(t, ts.URL, job4)
+	doc4 := waitJobTerminal(t, client, ts.URL, job4)
 	if doc4["status"] != "succeeded" || doc4["cache_hit"] != false || fc.calls.Load() != 3 {
 		t.Fatalf("expected automatic rebuild after evicted artifact, doc4=%+v calls=%d", doc4, fc.calls.Load())
 	}
@@ -307,7 +310,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	corruptData := bytes.Repeat([]byte("CORRUPTED"), 4)
 	_ = os.WriteFile(filepath.Join(storageRoot, "objects", filepath.FromSlash(artKey)), corruptData, 0o644)
 	job5 := submit(sketchReq)
-	doc5 := waitJobTerminal(t, ts.URL, job5)
+	doc5 := waitJobTerminal(t, client, ts.URL, job5)
 	if doc5["status"] != "succeeded" || doc5["cache_hit"] != false {
 		t.Fatalf("expected self-healing rebuild to succeed after corrupt artifact, doc5=%+v", doc5)
 	}
@@ -316,7 +319,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 		t.Fatalf("expected new immutable recovery artifact_key != %q, got %q", artKey, healedKey)
 	}
 	wantSHA, _ := doc1["firmware_sha256"].(string)
-	dl5, err := http.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
+	dl5, err := client.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
 	if err != nil || dl5.StatusCode != http.StatusOK {
 		t.Fatalf("download healed firmware failed: status=%v err=%v", dl5.StatusCode, err)
 	}
@@ -337,7 +340,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 
 	// 5b. Downloading the OLD job1 (which still references the corrupted artKey) returns 502
 	//     and MUST NOT delete the newly healed cache index pointing to healedKey!
-	oldDl, err := http.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
+	oldDl, err := client.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
 	if err != nil {
 		t.Fatalf("download old job1: %v", err)
 	}
@@ -356,7 +359,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	// 6. Subsequent identical submit hits the repaired cache (0 extra compiles) & downloads valid firmware!
 	callsBefore6 := fc.calls.Load()
 	job6 := submit(sketchReq)
-	doc6 := waitJobTerminal(t, ts.URL, job6)
+	doc6 := waitJobTerminal(t, client, ts.URL, job6)
 	if doc6["status"] != "succeeded" || doc6["cache_hit"] != true || fc.calls.Load() != callsBefore6 {
 		t.Fatalf("expected repaired cache hit on job6, doc6=%+v calls=%d/%d", doc6, fc.calls.Load(), callsBefore6)
 	}
@@ -364,11 +367,11 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	// 7. Even with no_cache=true while the canonical key is still corrupted on disk,
 	//    Put ErrConflict triggers self-healing recovery key and succeeds!
 	job7 := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
-	doc7 := waitJobTerminal(t, ts.URL, job7)
+	doc7 := waitJobTerminal(t, client, ts.URL, job7)
 	if doc7["status"] != "succeeded" || doc7["cache_hit"] != false {
 		t.Fatalf("expected no_cache build to self-heal past corrupted canonical key, doc7=%+v", doc7)
 	}
-	dl7, err := http.Get(ts.URL + "/v1/jobs/" + job7 + "/firmware")
+	dl7, err := client.Get(ts.URL + "/v1/jobs/" + job7 + "/firmware")
 	if err != nil || dl7.StatusCode != http.StatusOK {
 		t.Fatalf("download job7 firmware failed: status=%v err=%v", dl7.StatusCode, err)
 	}
@@ -382,7 +385,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	// 8. Even if the deterministic recovery key ITSELF is later corrupted, unique-suffix recovery still heals!
 	_ = os.WriteFile(filepath.Join(storageRoot, "objects", filepath.FromSlash(healedKey)), corruptData, 0o644)
 	job8 := submit(sketchReq)
-	doc8 := waitJobTerminal(t, ts.URL, job8)
+	doc8 := waitJobTerminal(t, client, ts.URL, job8)
 	if doc8["status"] != "succeeded" || doc8["cache_hit"] != false {
 		t.Fatalf("expected double-corrupt rebuild to heal with unique recovery key, doc8=%+v", doc8)
 	}
@@ -390,7 +393,7 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	if healedKey2 == "" || healedKey2 == artKey || healedKey2 == healedKey {
 		t.Fatalf("expected distinct unique recovery key, got %q", healedKey2)
 	}
-	dl8, err := http.Get(ts.URL + "/v1/jobs/" + job8 + "/firmware")
+	dl8, err := client.Get(ts.URL + "/v1/jobs/" + job8 + "/firmware")
 	if err != nil || dl8.StatusCode != http.StatusOK {
 		t.Fatalf("download job8 firmware failed: status=%v err=%v", dl8.StatusCode, err)
 	}
@@ -666,9 +669,11 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	}
 	ts := httptest.NewServer(apiSrv)
 	defer ts.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
 
 	submit := func(body string) string {
-		resp, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
+		resp, err := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
 		if err != nil || resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("submit failed: status=%v err=%v", resp.StatusCode, err)
 		}
@@ -682,7 +687,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 
 	// 1. Initial compile populates canonical key in S3.
 	job1 := submit(`{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
-	doc1 := waitJobTerminal(t, ts.URL, job1)
+	doc1 := waitJobTerminal(t, client, ts.URL, job1)
 	if doc1["status"] != "succeeded" {
 		t.Fatalf("job1 failed: %+v", doc1)
 	}
@@ -701,7 +706,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 
 	// 3. Submit no_cache=true rebuild: S3Store.Put MUST NOT reuse the corrupted canonical key via HEAD!
 	job2 := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
-	doc2 := waitJobTerminal(t, ts.URL, job2)
+	doc2 := waitJobTerminal(t, client, ts.URL, job2)
 	if doc2["status"] != "succeeded" || doc2["cache_hit"] != false {
 		t.Fatalf("expected no_cache S3 rebuild to self-heal, got %+v", doc2)
 	}
@@ -709,7 +714,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	if healedKey == "" || healedKey == canonicalKey {
 		t.Fatalf("S3 no_cache rebuild reused corrupted key %q instead of publishing recovery key!", healedKey)
 	}
-	dl2, err := http.Get(ts.URL + "/v1/jobs/" + job2 + "/firmware")
+	dl2, err := client.Get(ts.URL + "/v1/jobs/" + job2 + "/firmware")
 	if err != nil || dl2.StatusCode != http.StatusOK {
 		t.Fatalf("healed S3 firmware download failed: status=%v err=%v", dl2.StatusCode, err)
 	}
@@ -721,7 +726,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	}
 
 	// 4. Downloading old job1 returns 502 and leaves repaired cache pointing to healedKey intact.
-	dl1, err := http.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
+	dl1, err := client.Get(ts.URL + "/v1/jobs/" + job1 + "/firmware")
 	if err != nil {
 		t.Fatalf("download old job1: %v", err)
 	}
@@ -733,7 +738,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	// 5. Next normal submit hits healed cache key cleanly with 0 extra compiles.
 	callsBefore3 := fc.calls.Load()
 	job3 := submit(`{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
-	doc3 := waitJobTerminal(t, ts.URL, job3)
+	doc3 := waitJobTerminal(t, client, ts.URL, job3)
 	if doc3["status"] != "succeeded" || doc3["cache_hit"] != true || doc3["artifact_key"] != healedKey || fc.calls.Load() != callsBefore3 {
 		t.Fatalf("expected cache hit on healed S3 key %q, got doc3=%+v calls=%d/%d", healedKey, doc3, fc.calls.Load(), callsBefore3)
 	}
@@ -745,7 +750,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	//    to recovery key without hitting Put ErrConflict, AND MUST increment acbe_artifact_recoveries_total!
 	sketch2 := `{"fqbn":"arduino:avr:uno","code":"void setup(){pinMode(12,OUTPUT);} void loop(){}"}`
 	job4 := submit(sketch2)
-	doc4 := waitJobTerminal(t, ts.URL, job4)
+	doc4 := waitJobTerminal(t, client, ts.URL, job4)
 	if doc4["status"] != "succeeded" {
 		t.Fatalf("job4 failed: %+v", doc4)
 	}
@@ -756,7 +761,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	mu.Unlock()
 
 	job5 := submit(sketch2)
-	doc5 := waitJobTerminal(t, ts.URL, job5)
+	doc5 := waitJobTerminal(t, client, ts.URL, job5)
 	if doc5["status"] != "succeeded" || doc5["cache_hit"] != false {
 		t.Fatalf("expected normal cache-path S3 self-heal on job5, got %+v", doc5)
 	}
@@ -764,7 +769,7 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	if healedKey5 == "" || healedKey5 == key4 {
 		t.Fatalf("expected distinct recovery key on 2D S3 self-heal, got %q", healedKey5)
 	}
-	dl5, err := http.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
+	dl5, err := client.Get(ts.URL + "/v1/jobs/" + job5 + "/firmware")
 	if err != nil || dl5.StatusCode != http.StatusOK {
 		t.Fatalf("download job5 failed: status=%v err=%v", dl5.StatusCode, err)
 	}

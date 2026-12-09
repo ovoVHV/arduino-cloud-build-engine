@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +25,15 @@ import (
 func envOrDefault(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
 	}
 	return fallback
 }
@@ -52,7 +63,17 @@ func main() {
 	librariesDir := flag.String("libraries-dir", defaultLibsDir, "optional read-only user/libraries directory for GET /v1/libraries")
 	serveWeb := flag.Bool("web", envOrDefault("ACBE_SERVE_WEB", "true") != "false", "serve embedded Classroom Web IDE & WebSerial flasher on /")
 	corsOrigin := flag.String("cors-origin", envOrDefault("ACBE_CORS_ORIGIN", "*"), "CORS Access-Control-Allow-Origin header (empty to disable)")
-	maxQueueDepth := flag.Int("max-queue", 500, "maximum queued jobs before returning HTTP 429 backpressure")
+	maxQueueDepth := flag.Int("max-queue", envIntOrDefault("ACBE_MAX_QUEUE", 500), "maximum queued jobs before returning HTTP 429 backpressure")
+	sessionSecret := flag.String("session-secret", envOrDefault("ACBE_SESSION_SECRET", ""), "HMAC-SHA256 secret for signing browser session cookies (set persistently in production)")
+	apiKeysRaw := flag.String("api-keys", envOrDefault("ACBE_API_KEYS", ""), "comma-separated API keys (tenant:secret or tenant:secret:admin)")
+	requireAuth := flag.Bool("require-auth", strings.EqualFold(envOrDefault("ACBE_REQUIRE_AUTH", "false"), "true"), "require valid API key on job submission and access (disables anonymous browser sessions)")
+	trustProxy := flag.Bool("trust-proxy", !strings.EqualFold(envOrDefault("ACBE_TRUST_PROXY", "true"), "false"), "trust X-Forwarded-For / X-Real-IP from loopback/private reverse proxies")
+	rateOwnerRPM := flag.Int("rate-limit-owner-rpm", envIntOrDefault("ACBE_RATE_LIMIT_OWNER_RPM", 20), "per-session/tenant job submit rate limit (req/min; 0 disables)")
+	rateOwnerBurst := flag.Int("rate-limit-owner-burst", envIntOrDefault("ACBE_RATE_LIMIT_OWNER_BURST", 10), "per-session/tenant job submit burst")
+	rateIPRPM := flag.Int("rate-limit-ip-rpm", envIntOrDefault("ACBE_RATE_LIMIT_IP_RPM", 240), "per-IP job submit flood ceiling (req/min; NAT-friendly default; 0 disables)")
+	rateIPBurst := flag.Int("rate-limit-ip-burst", envIntOrDefault("ACBE_RATE_LIMIT_IP_BURST", 120), "per-IP job submit burst")
+	maxActiveOwner := flag.Int("max-active-per-owner", envIntOrDefault("ACBE_MAX_ACTIVE_PER_OWNER", 3), "max concurrent queued+running builds per browser session (0 disables)")
+	maxActiveTenant := flag.Int("max-active-per-tenant", envIntOrDefault("ACBE_MAX_ACTIVE_PER_TENANT", 50), "max concurrent queued+running builds per API-key tenant (0 disables)")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
 	defaultStaleQueued := 60 * time.Second
 	if raw := os.Getenv("ACBE_STALE_QUEUED_AGE"); raw != "" {
@@ -134,16 +155,34 @@ func main() {
 		webHandler = web.Handler()
 	}
 
+	if *sessionSecret == "" && !*requireAuth {
+		log.Printf("WARNING: ACBE_SESSION_SECRET not set; using ephemeral per-process cookie signing key (set ACBE_SESSION_SECRET in production)")
+	}
+	parsedKeys := api.ParseAPIKeys(*apiKeysRaw)
+	if *requireAuth && len(parsedKeys) == 0 {
+		log.Fatalf("ACBE_REQUIRE_AUTH=true requires at least one entry in -api-keys / ACBE_API_KEYS")
+	}
+
 	srv, err := api.NewServer(api.Config{
-		Repo:          repo,
-		Broker:        broker,
-		Storage:       store,
-		BoMStore:      bomStore,
-		Metrics:       reg,
-		CORSOrigin:    *corsOrigin,
-		MaxQueueDepth: *maxQueueDepth,
-		LibrariesDir:  *librariesDir,
-		WebHandler:    webHandler,
+		Repo:                   repo,
+		Broker:                 broker,
+		Storage:                store,
+		BoMStore:               bomStore,
+		Metrics:                reg,
+		CORSOrigin:             *corsOrigin,
+		MaxQueueDepth:          *maxQueueDepth,
+		LibrariesDir:           *librariesDir,
+		WebHandler:             webHandler,
+		SessionSecret:          *sessionSecret,
+		APIKeys:                parsedKeys,
+		RequireAuth:            *requireAuth,
+		TrustProxy:             *trustProxy,
+		RateLimitPerOwnerRPM:   *rateOwnerRPM,
+		RateLimitPerOwnerBurst: *rateOwnerBurst,
+		RateLimitPerIPRPM:      *rateIPRPM,
+		RateLimitPerIPBurst:    *rateIPBurst,
+		MaxActivePerOwner:      *maxActiveOwner,
+		MaxActivePerTenant:     *maxActiveTenant,
 	})
 	if err != nil {
 		log.Fatalf("init API server: %v", err)

@@ -219,6 +219,7 @@ func scanJob(row pgx.Row) (*Job, error) {
 		&j.FlashBytes, &j.FlashMaxBytes, &j.RAMBytes, &j.RAMMaxBytes,
 		&j.CompileMS, &j.LogTail, &j.LogTruncated, &j.ErrorMessage,
 		&j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.UpdatedAt,
+		&j.OwnerID, &j.RequestHash, &j.StandardLink, &j.LinkMode,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -249,7 +250,8 @@ const jobSelectCols = `
 	artifact_key, firmware_name, firmware_size, firmware_sha256,
 	flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes,
 	compile_ms, log_tail, log_truncated, error_message,
-	created_at, started_at, finished_at, updated_at`
+	created_at, started_at, finished_at, updated_at,
+	owner_id, request_hash, standard_link, link_mode`
 
 func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
 	if in == nil || strings.TrimSpace(in.JobID) == "" {
@@ -285,22 +287,27 @@ func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool
 
 	created, err := scanJob(tx.QueryRow(ctx, `
 		INSERT INTO build_jobs (
-			job_id, idempotency_key, base_fqbn, full_fqbn, arch_pool,
-			board_options, source_files, no_cache, status, attempt, max_attempts
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', 0, $9)
-		ON CONFLICT (idempotency_key) DO NOTHING
+			job_id, idempotency_key, owner_id, request_hash, base_fqbn, full_fqbn, arch_pool,
+			board_options, source_files, no_cache, standard_link, status, attempt, max_attempts
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', 0, $12)
+		ON CONFLICT (owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING `+jobSelectCols,
-		in.JobID, idempPtr, in.BaseFQBN, in.FullFQBN, string(in.ArchPool),
-		optsJSON, filesJSON, in.NoCache, maxAtt,
+		in.JobID, idempPtr, in.OwnerID, in.RequestHash, in.BaseFQBN, in.FullFQBN, string(in.ArchPool),
+		optsJSON, filesJSON, in.NoCache, in.StandardLink, maxAtt,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) && idempPtr != nil {
-			// Concurrent request with the same Idempotency-Key committed first; roll back our
-			// empty tx and return the winning job atomically instead of leaking a 23505 error.
+			// Concurrent request with the same (owner_id, idempotency_key) committed first; roll back our
+			// empty tx and return the winning job (or 409 conflict if request_hash differs).
 			_ = tx.Rollback(ctx)
-			existing, selErr := scanJob(p.pool.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE idempotency_key = $1`, *idempPtr))
+			existing, selErr := scanJob(p.pool.QueryRow(ctx,
+				`SELECT `+jobSelectCols+` FROM build_jobs WHERE owner_id = $1 AND idempotency_key = $2`,
+				in.OwnerID, *idempPtr))
 			if selErr != nil {
 				return nil, false, selErr
+			}
+			if existing.RequestHash != "" && in.RequestHash != "" && existing.RequestHash != in.RequestHash {
+				return nil, false, ErrIdempotencyConflict
 			}
 			return existing, false, nil
 		}
@@ -326,6 +333,25 @@ func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool
 		return nil, false, err
 	}
 	return created, true, nil
+}
+
+func (p *PostgresRepository) LookupByIdempotencyKey(ctx context.Context, ownerID, idempotencyKey string) (*Job, error) {
+	if idempotencyKey == "" {
+		return nil, ErrNotFound
+	}
+	return scanJob(p.pool.QueryRow(ctx,
+		`SELECT `+jobSelectCols+` FROM build_jobs WHERE owner_id = $1 AND idempotency_key = $2`,
+		ownerID, idempotencyKey))
+}
+
+func (p *PostgresRepository) CountActiveByOwner(ctx context.Context, ownerID string) (int, error) {
+	var n int
+	if err := p.pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM build_jobs WHERE owner_id = $1 AND status IN ('queued', 'running')`,
+		ownerID).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (p *PostgresRepository) GetJob(ctx context.Context, jobID string) (*Job, error) {
@@ -486,14 +512,15 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		    log_truncated = $17,
 		    error_message = '',
 		    finished_at = $18,
-		    updated_at = $18
+		    updated_at = $18,
+		    link_mode = $19
 		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3
 		RETURNING `+jobSelectCols,
 		jobID, workerID, leaseToken,
 		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
 		res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
 		res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
-		res.CompileMS, res.LogTail, res.LogTruncated, now,
+		res.CompileMS, res.LogTail, res.LogTruncated, now, res.LinkMode,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -563,6 +590,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		"ram_bytes":          j.RAMBytes,
 		"ram_max_bytes":      j.RAMMaxBytes,
 		"compile_ms":         j.CompileMS,
+		"link_mode":          j.LinkMode,
 	})
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'succeeded', $2)`,
 		jobID, []byte(evPayload)); err != nil {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"sort"
 	"strings"
@@ -109,7 +110,14 @@ func makeSketch(mode string, userID int, runNonce string) (fqbn string, code str
 	}
 }
 
-func runOneUser(ctx context.Context, client *http.Client, apiBase string, userID int, fqbn, code string, noCache bool) userResult {
+func runOneUser(ctx context.Context, transport *http.Transport, apiBase, apiKey string, userID int, fqbn, code string, noCache bool) userResult {
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Transport: transport, Jar: jar}
+	applyAuth := func(req *http.Request) {
+		if apiKey != "" {
+			req.Header.Set("X-API-Key", apiKey)
+		}
+	}
 	res := userResult{UserID: userID, FQBN: fqbn}
 	tStart := time.Now()
 
@@ -121,6 +129,7 @@ func runOneUser(ctx context.Context, client *http.Client, apiBase string, userID
 		return res
 	}
 	req.Header.Set("Content-Type", "application/json")
+	applyAuth(req)
 	resp, err := client.Do(req)
 	if err != nil {
 		res.Err = fmt.Errorf("submit: %w", err)
@@ -147,6 +156,7 @@ func runOneUser(ctx context.Context, client *http.Client, apiBase string, userID
 		res.Err = err
 		return res
 	}
+	applyAuth(sseReq)
 	sseResp, err := client.Do(sseReq)
 	if err != nil {
 		res.Err = fmt.Errorf("sse open: %w", err)
@@ -196,6 +206,7 @@ func runOneUser(ctx context.Context, client *http.Client, apiBase string, userID
 		res.Err = err
 		return res
 	}
+	applyAuth(dlReq)
 	dlResp, err := client.Do(dlReq)
 	if err != nil {
 		res.Err = fmt.Errorf("download firmware: %w", err)
@@ -245,6 +256,7 @@ func percentile(sorted []int64, p int) int64 {
 
 func main() {
 	apiBase := flag.String("api", "http://127.0.0.1:8088", "API server base URL")
+	apiKey := flag.String("api-key", os.Getenv("ACBE_API_KEY"), "optional API key (X-API-Key)")
 	users := flag.Int("users", 100, "number of simultaneous users")
 	mode := flag.String("mode", "mixed100", "workload mode: avr | esp32c3 | esp32c3_sensor | esp32 | mixed100")
 	noCache := flag.Bool("no-cache", true, "force zero-cache unique compilation")
@@ -261,7 +273,6 @@ func main() {
 		MaxConnsPerHost:     *users * 2,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	client := &http.Client{Transport: transport}
 
 	runNonce := fmt.Sprintf("r%d", time.Now().Unix()%100000)
 	fmt.Printf("=== ACBE 100-User Live Compile+SSE+Download Load Test ===\n")
@@ -281,7 +292,7 @@ func main() {
 			defer doneWG.Done()
 			readyWG.Done()
 			<-startBarrier
-			results[uid] = runOneUser(ctx, client, base, uid, fqbn, code, *noCache)
+			results[uid] = runOneUser(ctx, transport, base, *apiKey, uid, fqbn, code, *noCache)
 		}()
 	}
 

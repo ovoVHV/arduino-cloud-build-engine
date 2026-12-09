@@ -3,13 +3,17 @@
 
 CREATE TABLE IF NOT EXISTS build_jobs (
     job_id              TEXT PRIMARY KEY,
-    idempotency_key     TEXT UNIQUE,
+    idempotency_key     TEXT,
+    owner_id            TEXT NOT NULL DEFAULT '',
+    request_hash        TEXT NOT NULL DEFAULT '',
     base_fqbn           TEXT NOT NULL,
     full_fqbn           TEXT NOT NULL,
     arch_pool           TEXT NOT NULL,
     board_options       JSONB NOT NULL DEFAULT '{}'::jsonb,
     source_files        JSONB NOT NULL,
     no_cache            BOOLEAN NOT NULL DEFAULT FALSE,
+    standard_link       BOOLEAN NOT NULL DEFAULT FALSE,
+    link_mode           TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     attempt             INTEGER NOT NULL DEFAULT 0,
     max_attempts        INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts >= 1),
@@ -96,6 +100,20 @@ CREATE INDEX IF NOT EXISTS idx_job_dispatch_outbox_pending
 -- for stale-queued reconciliation so normal queue backlogs do not trigger periodic floods.
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS reconcile_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS next_reconcile_at TIMESTAMPTZ;
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS request_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS standard_link BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS link_mode TEXT NOT NULL DEFAULT '';
+
+-- Replace legacy global idempotency constraint with per-owner scoped uniqueness.
+ALTER TABLE build_jobs DROP CONSTRAINT IF EXISTS build_jobs_idempotency_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_build_jobs_owner_idempotency
+    ON build_jobs (owner_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_build_jobs_owner_active
+    ON build_jobs (owner_id, status)
+    WHERE status IN ('queued', 'running');
 
 CREATE INDEX IF NOT EXISTS idx_build_jobs_stale_queued
     ON build_jobs (status, next_reconcile_at, updated_at)

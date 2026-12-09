@@ -20,22 +20,25 @@ import (
 
 // RunnerConfig controls the decoupled compilation kernel.
 type RunnerConfig struct {
-	BaseDir        string         // read-only arduino-cli / data / user / precompiled-cores root
-	TmpBase        string         // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
-	RequireTmpfs    bool           // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
-	EnableFastPath  bool           // enable direct sandboxed fast-path with transparent arduino-cli fallback
-	EnableSplitLink bool           // enable A10 ESP32 Split-Link Base+Overlay sub-second linking (auto-fallback to full-link)
-	CompileJobs     int            // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
-	Sandbox        sandbox.Config // bwrap + optional cgroup v2 configuration
-	MaxLogBytes    int            // bounded log memory cap (defaults to 256 KiB)
+	BaseDir                   string          // read-only arduino-cli / data / user / precompiled-cores root
+	TmpBase                   string          // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
+	RequireTmpfs              bool            // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
+	EnableFastPath            bool            // enable direct sandboxed fast-path with transparent arduino-cli fallback
+	EnableSplitLink           bool            // enable experimental ESP32 Split-Link Base+Overlay linking (default false; auto-fallback to full-link)
+	SplitLinkBoards           map[string]bool // optional BaseFQBN allowlist when EnableSplitLink is true (empty = all ESP32 boards)
+	EnableHeuristicLibInherit bool            // opt-in heuristic cross-compile-option library inheritance (default false)
+	CompileJobs               int             // arduino-cli --jobs per compile slot (Phase-2 verified optimal: 1)
+	Sandbox                   sandbox.Config  // bwrap + optional cgroup v2 configuration
+	MaxLogBytes               int             // bounded log memory cap (defaults to 256 KiB)
 }
 
 // CompileInput is a single validated compilation task passed into the kernel.
 type CompileInput struct {
-	JobID     string
-	Input     *boards.NormalizedInput
-	Limits    sandbox.Limits // zero fields inherit board defaults
-	OnLogLine func(string)
+	JobID        string
+	Input        *boards.NormalizedInput
+	StandardLink bool           // when true, force standard full linking (disable Split-Link for this build)
+	Limits       sandbox.Limits // zero fields inherit board defaults
+	OnLogLine    func(string)
 }
 
 // MemoryUsage captures flash/RAM telemetry parsed from arduino-cli output.

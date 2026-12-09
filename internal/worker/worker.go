@@ -412,12 +412,16 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		_ = waitBoM()
 	}()
 
-	// Step 4: Verified cache lookup (unless NoCache is explicitly requested).
+	// Step 4: Verified cache lookup (bypassed when NoCache or explicit StandardLink override is requested).
 	var corruptArtifactKey string
-	if job.NoCache {
+	if job.NoCache || job.StandardLink {
+		reason := "bypass_no_cache"
+		if job.StandardLink && !job.NoCache {
+			reason = "bypass_standard_link"
+		}
 		a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
 			"arch_pool": string(job.ArchPool),
-			"result":    "bypass_no_cache",
+			"result":    reason,
 		}, 1)
 	} else {
 		cacheEntry, cacheErr := a.cfg.Repo.LookupCache(jobCtx, bm.BuildHash)
@@ -544,8 +548,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	var logEventsSent atomic.Int32
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
 	out, compileErr := a.cfg.Compiler.Compile(jobCtx, compiler.CompileInput{
-		JobID: runnerJobID,
-		Input: normIn,
+		JobID:        runnerJobID,
+		Input:        normIn,
+		StandardLink: job.StandardLink,
 		OnLogLine: func(line string) {
 			if int(logEventsSent.Add(1)) <= a.cfg.LogLineLimit {
 				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "log", map[string]string{"line": line})
@@ -583,7 +588,12 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	// If the canonical key holds corrupted/conflicting bytes (either detected during cache lookup
 	// or surfaced as ErrConflict on Put), publish to a new content-addressed immutable recovery key
 	// without ever mutating/overwriting existing objects, then advance the cache index pointer.
-	fwKey, err := storage.FirmwareObjectKey(bm.BuildHash, out.FirmwareExt)
+	var fwKey string
+	if job.StandardLink {
+		fwKey, err = storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, "std")
+	} else {
+		fwKey, err = storage.FirmwareObjectKey(bm.BuildHash, out.FirmwareExt)
+	}
 	if err != nil {
 		stopHeartbeat()
 		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
@@ -680,6 +690,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
+	linkMode := "standard"
+	if out.SplitLink {
+		linkMode = "split-link"
+	}
 	_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
 		BuildHash:         bm.BuildHash,
 		EnvironmentDigest: env.EnvironmentDigest,
@@ -693,9 +707,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		RAMBytes:          out.Usage.RAMBytes,
 		RAMMaxBytes:       out.Usage.RAMMaxBytes,
 		CompileMS:         out.CompileTime.Milliseconds(),
+		LinkMode:          linkMode,
 		LogTail:           out.Logs,
 		LogTruncated:      out.LogTruncated,
-		UpdateCacheIndex:  !job.NoCache || healedArtifact,
+		UpdateCacheIndex:  (!job.NoCache && !job.StandardLink) || healedArtifact,
 		HealedFromKey:     healedOldKey,
 	})
 	if compErr != nil {

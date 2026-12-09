@@ -28,11 +28,12 @@ func (s Status) IsTerminal() bool {
 }
 
 var (
-	ErrNotFound          = errors.New("jobs: job or cache entry not found")
-	ErrInvalidTransition = errors.New("jobs: invalid state transition")
-	ErrLeaseMismatch     = errors.New("jobs: worker lease token mismatch or expired")
-	ErrDuplicateJob      = errors.New("jobs: duplicate job id")
-	ErrCacheConflict     = errors.New("jobs: immutable cache index conflict for build_hash")
+	ErrNotFound            = errors.New("jobs: job or cache entry not found")
+	ErrInvalidTransition   = errors.New("jobs: invalid state transition")
+	ErrLeaseMismatch       = errors.New("jobs: worker lease token mismatch or expired")
+	ErrDuplicateJob        = errors.New("jobs: duplicate job id")
+	ErrCacheConflict       = errors.New("jobs: immutable cache index conflict for build_hash")
+	ErrIdempotencyConflict = errors.New("jobs: idempotency_key reused with different request payload")
 )
 
 const DefaultMaxAttempts = 3
@@ -41,12 +42,16 @@ const DefaultMaxAttempts = 3
 type Job struct {
 	JobID             string            `json:"job_id"`
 	IdempotencyKey    string            `json:"idempotency_key,omitempty"`
+	OwnerID           string            `json:"-"` // session or tenant identity; never leaked publicly
+	RequestHash       string            `json:"-"` // canonical submission fingerprint for idempotency payload checks
 	BaseFQBN          string            `json:"base_fqbn"`
 	FullFQBN          string            `json:"full_fqbn"`
 	ArchPool          boards.ArchPool   `json:"arch_pool"`
 	BoardOptions      map[string]string `json:"board_options,omitempty"`
 	SourceFiles       map[string]string `json:"-"` // persisted in DB; omitted from public status JSON by default
 	NoCache           bool              `json:"no_cache"`
+	StandardLink      bool              `json:"standard_link,omitempty"`
+	LinkMode          string            `json:"link_mode,omitempty"`
 	Status            Status            `json:"status"`
 	Attempt           int               `json:"attempt"`
 	MaxAttempts       int               `json:"max_attempts"`
@@ -122,6 +127,7 @@ type CompletionResult struct {
 	RAMBytes          int64
 	RAMMaxBytes       int64
 	CompileMS         int64
+	LinkMode          string
 	LogTail           string
 	LogTruncated      bool
 	UpdateCacheIndex  bool
@@ -158,6 +164,13 @@ type PoolQueueStats struct {
 type QueueObserver interface {
 	QueueStats(ctx context.Context) (map[boards.ArchPool]PoolQueueStats, error)
 	QueuePosition(ctx context.Context, jobID string) (int, error)
+}
+
+// OwnerStore is an optional Repository capability supporting per-owner scoped idempotency
+// lookup and per-owner active (queued + running) concurrency quota checks.
+type OwnerStore interface {
+	LookupByIdempotencyKey(ctx context.Context, ownerID, idempotencyKey string) (*Job, error)
+	CountActiveByOwner(ctx context.Context, ownerID string) (int, error)
 }
 
 // OutboxEntry is a durable pending queue dispatch written atomically in the same

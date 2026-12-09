@@ -765,7 +765,10 @@ const (
 // standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	overallT0 := time.Now()
-	allowSplit := r.cfg.EnableSplitLink
+	allowSplit := r.cfg.EnableSplitLink && !in.StandardLink
+	if allowSplit && len(r.cfg.SplitLinkBoards) > 0 && !r.cfg.SplitLinkBoards[validated.Spec.BaseFQBN] {
+		allowSplit = false
+	}
 	allowDynPCH := true
 	allowStaticPCH := true
 	for attempt := 0; attempt < 4; attempt++ {
@@ -928,7 +931,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		inherited := false
 		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
 			targetProf := prof
-			if isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
+			if r.cfg.EnableHeuristicLibInherit && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
 				targetProf = baseProf
 				inherited = true
 			}

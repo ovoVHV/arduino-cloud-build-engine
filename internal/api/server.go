@@ -29,25 +29,39 @@ const maxSubmitBodyBytes = 2 * 1024 * 1024 // 2 MiB hard JSON body limit
 // Config wires dependencies into the stateless Control Plane API server.
 // Notice: zero compiler Runner or arduino-cli dependency lives inside the API process.
 type Config struct {
-	Repo            jobs.Repository
-	Broker          queue.Broker
-	Storage         storage.Store
-	BoMStore        *bom.Store // optional local BoM store; falls back to Storage(BoMObjectKey)
-	Metrics         *metrics.Registry
-	SpoolDir        string
-	SSEPollInterval time.Duration
-	SSEKeepalive    time.Duration
-	CORSOrigin      string       // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
-	MaxQueueDepth   int          // backpressure limit on total queued jobs (defaults to 500; <0 disables)
-	LibrariesDir    string       // optional read-only user/libraries directory for GET /v1/libraries
-	WebHandler      http.Handler // optional embedded Web IDE handler served at /
+	Repo                   jobs.Repository
+	Broker                 queue.Broker
+	Storage                storage.Store
+	BoMStore               *bom.Store // optional local BoM store; falls back to Storage(BoMObjectKey)
+	Metrics                *metrics.Registry
+	SpoolDir               string
+	SSEPollInterval        time.Duration
+	SSEKeepalive           time.Duration
+	CORSOrigin             string        // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
+	MaxQueueDepth          int           // backpressure limit on total queued jobs (defaults to 500; <0 disables)
+	LibrariesDir           string        // optional read-only user/libraries directory for GET /v1/libraries
+	WebHandler             http.Handler  // optional embedded Web IDE handler served at /
+	SessionSecret          string        // HMAC-SHA256 secret signing browser acbe_sid cookies (random if empty)
+	APIKeys                []APIKeyEntry // optional API keys mapping credentials -> tenant/admin principals
+	RequireAuth            bool          // when true, reject requests without a valid API key with HTTP 401
+	TrustProxy             bool          // honor X-Forwarded-For / X-Real-IP when RemoteAddr is loopback/private
+	RateLimitPerOwnerRPM   int           // per-owner submit rate limit (requests/min; <=0 disables)
+	RateLimitPerOwnerBurst int           // per-owner submit burst
+	RateLimitPerIPRPM      int           // per-IP submit flood ceiling (requests/min; <=0 disables)
+	RateLimitPerIPBurst    int           // per-IP submit burst
+	MaxActivePerOwner      int           // max concurrent queued+running jobs per guest session (<=0 disables)
+	MaxActivePerTenant     int           // max concurrent queued+running jobs per API-key tenant (<=0 disables)
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
 type Server struct {
-	cfg  Config
-	mux  *http.ServeMux
-	libs *libraryCatalog
+	cfg          Config
+	mux          *http.ServeMux
+	libs         *libraryCatalog
+	sessionKey   []byte
+	apiKeys      []APIKeyEntry
+	ownerLimiter *rateLimiter
+	ipLimiter    *rateLimiter
 
 	firmwareSmallBuffers firmwareBufferPool
 	firmwareLargeBuffers firmwareBufferPool
@@ -159,10 +173,18 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.MaxQueueDepth = 500
 	}
 
+	sessionKey := []byte(strings.TrimSpace(cfg.SessionSecret))
+	if len(sessionKey) == 0 {
+		sessionKey = []byte(randomHexBytes(32))
+	}
 	s := &Server{
-		cfg:  cfg,
-		mux:  http.NewServeMux(),
-		libs: newLibraryCatalog(cfg.LibrariesDir),
+		cfg:          cfg,
+		mux:          http.NewServeMux(),
+		libs:         newLibraryCatalog(cfg.LibrariesDir),
+		sessionKey:   sessionKey,
+		apiKeys:      append([]APIKeyEntry(nil), cfg.APIKeys...),
+		ownerLimiter: newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
+		ipLimiter:    newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
 	}
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
@@ -176,7 +198,12 @@ func NewServer(cfg Config) (*Server, error) {
 		writeJSONError(w, http.StatusNotFound, "unknown api route")
 	})
 	if cfg.WebHandler != nil {
-		s.mux.Handle("/", cfg.WebHandler)
+		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+				s.ensureBrowserSessionCookie(w, r)
+			}
+			cfg.WebHandler.ServeHTTP(w, r)
+		})
 	}
 	return s, nil
 }
@@ -184,9 +211,13 @@ func NewServer(cfg Config) (*Server, error) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.CORSOrigin != "" {
 		w.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
+		if s.cfg.CORSOrigin != "*" {
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Add("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization, X-API-Key, X-ACBE-Session")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, X-ACBE-Session, Content-Disposition, Content-Length")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -200,6 +231,7 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	s.ensureBrowserSessionCookie(w, r)
 	var poolStats map[boards.ArchPool]jobs.PoolQueueStats
 	if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
 		poolStats, _ = obs.QueueStats(r.Context())
@@ -300,6 +332,7 @@ type submitJobRequest struct {
 	Code           string            `json:"code,omitempty"`
 	Files          map[string]string `json:"files,omitempty"`
 	NoCache        bool              `json:"no_cache,omitempty"`
+	StandardLink   bool              `json:"standard_link,omitempty"`
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
 	MaxAttempts    int               `json:"max_attempts,omitempty"`
 }
@@ -330,6 +363,12 @@ func formatJobResponse(j *jobs.Job, deduplicated bool, queuePos int) jobResponse
 func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	principal, ok := s.resolvePrincipal(w, r, true)
+	if !ok {
+		s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
 		return
 	}
 
@@ -369,8 +408,61 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Queue backpressure guard for extreme floods while easily admitting 100+ simultaneous bursts.
-	if s.cfg.MaxQueueDepth > 0 && req.IdempotencyKey == "" {
+	reqHash := computeSubmitRequestHash(norm, req.NoCache, req.StandardLink)
+	ownerStore, hasOwnerStore := s.cfg.Repo.(jobs.OwnerStore)
+
+	// Step 1: Resolve existing scoped idempotency entry BEFORE rate/queue guards so genuine
+	// client retries succeed even under load, while mismatched payloads fail with 409 Conflict.
+	if req.IdempotencyKey != "" && hasOwnerStore {
+		if existing, lerr := ownerStore.LookupByIdempotencyKey(r.Context(), principal.OwnerID, req.IdempotencyKey); lerr == nil && existing != nil {
+			if existing.RequestHash != "" && existing.RequestHash != reqHash {
+				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+				writeJSONError(w, http.StatusConflict, "idempotency_key was already used with a different request payload")
+				return
+			}
+			qPos := 0
+			if existing.Status == jobs.StatusQueued {
+				if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+					qPos, _ = obs.QueuePosition(r.Context(), existing.JobID)
+				}
+			}
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
+			writeJSON(w, http.StatusAccepted, formatJobResponse(existing, true, qPos))
+			return
+		}
+	}
+
+	// Step 2: Rate limit & fair concurrency guards apply unconditionally to every new job
+	// (including requests carrying a brand-new Idempotency-Key).
+	if !principal.IsAdmin {
+		if allowed, retrySec := s.ownerLimiter.Allow(principal.OwnerID); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("rate limit exceeded for session; retry after %ds", retrySec))
+			return
+		}
+		if allowed, retrySec := s.ipLimiter.Allow(extractClientIP(r, s.cfg.TrustProxy)); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("rate limit exceeded for client network; retry after %ds", retrySec))
+			return
+		}
+		activeCap := s.cfg.MaxActivePerOwner
+		if principal.IsAPIKey {
+			activeCap = s.cfg.MaxActivePerTenant
+		}
+		if activeCap > 0 && hasOwnerStore {
+			if activeCnt, cerr := ownerStore.CountActiveByOwner(r.Context(), principal.OwnerID); cerr == nil && activeCnt >= activeCap {
+				w.Header().Set("Retry-After", "5")
+				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+				writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many active builds (%d/%d) for current session; wait for an in-flight build to finish", activeCnt, activeCap))
+				return
+			}
+		}
+	}
+
+	// Step 3: Global queue backpressure guard (cannot be bypassed by supplying a fresh Idempotency-Key).
+	if s.cfg.MaxQueueDepth > 0 {
 		if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
 			if stats, serr := obs.QueueStats(r.Context()); serr == nil {
 				totalQueued := 0
@@ -390,12 +482,15 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	jobIn := &jobs.Job{
 		JobID:          jobs.NewJobID(),
 		IdempotencyKey: req.IdempotencyKey,
+		OwnerID:        principal.OwnerID,
+		RequestHash:    reqHash,
 		BaseFQBN:       norm.Spec.BaseFQBN,
 		FullFQBN:       norm.FullFQBN,
 		ArchPool:       norm.Spec.ArchPool,
 		BoardOptions:   norm.BoardOptions,
 		SourceFiles:    norm.Files,
 		NoCache:        req.NoCache,
+		StandardLink:   req.StandardLink,
 		MaxAttempts:    req.MaxAttempts,
 	}
 
@@ -411,6 +506,11 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 
 	created, isNew, err := s.cfg.Repo.CreateJob(r.Context(), jobIn)
 	if err != nil {
+		if errors.Is(err, jobs.ErrIdempotencyConflict) {
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+			writeJSONError(w, http.StatusConflict, "idempotency_key was already used with a different request payload")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "create job failed: "+err.Error())
 		return
 	}
@@ -586,6 +686,10 @@ func (s *Server) handleJobSubroutes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	principal, ok := s.resolvePrincipal(w, r, false)
+	if !ok {
+		return
+	}
 	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
@@ -593,6 +697,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.canAccessJob(principal, j) {
+		writeJSONError(w, http.StatusNotFound, "job not found")
 		return
 	}
 	qPos := 0
@@ -606,6 +714,23 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 }
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID string) {
+	principal, ok := s.resolvePrincipal(w, r, false)
+	if !ok {
+		return
+	}
+	existing, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.canAccessJob(principal, existing) {
+		writeJSONError(w, http.StatusNotFound, "job not found")
+		return
+	}
 	j, err := s.cfg.Repo.CancelJob(r.Context(), jobID, "cancelled by client")
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
@@ -628,12 +753,21 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID s
 }
 
 func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobID string) {
-	if _, err := s.cfg.Repo.GetJob(r.Context(), jobID); err != nil {
+	principal, ok := s.resolvePrincipal(w, r, false)
+	if !ok {
+		return
+	}
+	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.canAccessJob(principal, j) {
+		writeJSONError(w, http.StatusNotFound, "job not found")
 		return
 	}
 
@@ -819,6 +953,10 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 }
 
 func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, jobID string) {
+	principal, ok := s.resolvePrincipal(w, r, false)
+	if !ok {
+		return
+	}
 	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
@@ -826,6 +964,10 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !s.canAccessJob(principal, j) {
+		writeJSONError(w, http.StatusNotFound, "job not found")
 		return
 	}
 	if j.Status != jobs.StatusSucceeded {
@@ -958,6 +1100,9 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 func (s *Server) handleGetBoM(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.resolvePrincipal(w, r, false); !ok {
 		return
 	}
 	digest := strings.TrimPrefix(r.URL.Path, "/v1/bom/")

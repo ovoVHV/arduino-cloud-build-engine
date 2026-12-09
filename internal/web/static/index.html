@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio · 在线编译与 WebSerial 烧录</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <div class="app">
@@ -57,6 +57,13 @@
             </div>
             <div class="preset-row" id="presetRow"></div>
             <div class="options-list" id="optionsGrid"></div>
+            <div class="options-foot" id="stdLinkWrap">
+              <label class="switch-wrap switch-sm" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
+                <input type="checkbox" id="standardLinkChk" />
+                <span>标准链接模式</span>
+              </label>
+              <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
+            </div>
           </section>
         </div>
 
@@ -271,6 +278,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=16"></script>
+  <script type="module" src="/static/app.js?v=17"></script>
 </body>
 </html>

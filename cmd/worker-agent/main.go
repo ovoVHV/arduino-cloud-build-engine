@@ -87,7 +87,10 @@ func main() {
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap filesystem/network sandbox")
 	enableCgroup := flag.Bool("cgroup", true, "enable cgroup v2 hard resource limits via systemd-run")
 	enableFastPath := flag.Bool("fastpath", true, "enable direct sandboxed fast-path with automatic arduino-cli fallback")
-	enableSplitLink := flag.Bool("splitlink", true, "enable A10 ESP32 Split-Link Base+Overlay sub-second linking with automatic full-link fallback")
+	splitLinkMode := flag.String("splitlink-mode", envOrDefault("ACBE_SPLIT_LINK_MODE", "off"), "experimental ESP32 Split-Link policy: off | allowlist | on (default off for strict toolchain equivalence)")
+	splitLinkBoardsCSV := flag.String("splitlink-boards", envOrDefault("ACBE_SPLIT_LINK_BOARDS", ""), "comma-separated BaseFQBN allowlist when -splitlink-mode=allowlist")
+	enableSplitLinkLegacy := flag.Bool("splitlink", false, "legacy alias for -splitlink-mode=on when explicitly set")
+	enableHeuristicLibInherit := flag.Bool("heuristic-lib-inherit", strings.EqualFold(envOrDefault("ACBE_HEURISTIC_LIB_INHERIT", "false"), "true"), "opt-in heuristic cross-compile-option library inheritance (default false)")
 	requirePrecompiled := flag.Bool("require-precompiled", true, "fail closed at startup if precompiled core.a is missing")
 	pgDSN := flag.String("postgres", envOrDefault("ACBE_POSTGRES_DSN", ""), "PostgreSQL DSN (required in distributed mode)")
 	natsURL := flag.String("nats", envOrDefault("ACBE_NATS_URL", ""), "NATS JetStream URL (required in distributed mode)")
@@ -103,6 +106,42 @@ func main() {
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
 	flag.Parse()
+
+	legacySplitSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "splitlink" {
+			legacySplitSet = true
+		}
+	})
+	modeStr := strings.ToLower(strings.TrimSpace(*splitLinkMode))
+	if legacySplitSet {
+		if *enableSplitLinkLegacy {
+			modeStr = "on"
+		} else {
+			modeStr = "off"
+		}
+	}
+	var splitEnabled bool
+	var splitAllowlist map[string]bool
+	switch modeStr {
+	case "", "off", "false", "0":
+		splitEnabled = false
+	case "on", "true", "1":
+		splitEnabled = true
+	case "allowlist":
+		splitEnabled = true
+		splitAllowlist = make(map[string]bool)
+		for _, part := range strings.Split(*splitLinkBoardsCSV, ",") {
+			if f := strings.TrimSpace(part); f != "" {
+				splitAllowlist[f] = true
+			}
+		}
+		if len(splitAllowlist) == 0 {
+			log.Fatalf("-splitlink-mode=allowlist requires at least one board in -splitlink-boards / ACBE_SPLIT_LINK_BOARDS")
+		}
+	default:
+		log.Fatalf("invalid -splitlink-mode %q (allowed: off, allowlist, on)", *splitLinkMode)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -136,12 +175,14 @@ func main() {
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:        *baseDir,
-		TmpBase:        procTmpBase,
-		RequireTmpfs:    *requireTmpfs,
-		EnableFastPath:  *enableFastPath,
-		EnableSplitLink: *enableSplitLink,
-		CompileJobs:     1, // Phase-2 verified optimal per-slot parallelism
+		BaseDir:                   *baseDir,
+		TmpBase:                   procTmpBase,
+		RequireTmpfs:              *requireTmpfs,
+		EnableFastPath:            *enableFastPath,
+		EnableSplitLink:           splitEnabled,
+		SplitLinkBoards:           splitAllowlist,
+		EnableHeuristicLibInherit: *enableHeuristicLibInherit,
+		CompileJobs:               1, // Phase-2 verified optimal per-slot parallelism
 		Sandbox: sandbox.Config{
 			BaseDir:        *baseDir,
 			EnableBwrap:    *enableBwrap,
@@ -282,8 +323,8 @@ func main() {
 		}()
 	}
 
-	log.Printf("worker-agent starting (pools=%v slots_per_pool=%d max_compiles=%d bwrap=%v cgroupv2=%v fastpath=%v tmpfs=%v)",
-		pools, *slots, capCompiles, *enableBwrap, *enableCgroup, *enableFastPath, *requireTmpfs)
+	log.Printf("worker-agent starting (pools=%v slots_per_pool=%d max_compiles=%d bwrap=%v cgroupv2=%v fastpath=%v splitlink=%s heuristic_lib_inherit=%v tmpfs=%v)",
+		pools, *slots, capCompiles, *enableBwrap, *enableCgroup, *enableFastPath, modeStr, *enableHeuristicLibInherit, *requireTmpfs)
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(agents))

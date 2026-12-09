@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -57,9 +58,11 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
 
 	// 1. Reject unsupported board & unknown JSON field
-	respBad, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"rp2040:rp2040:pico","code":"void setup(){} void loop(){}"}`))
+	respBad, err := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"rp2040:rp2040:pico","code":"void setup(){} void loop(){}"}`))
 	if err != nil || respBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unsupported board, got status=%v err=%v", respBad.StatusCode, err)
 	}
@@ -70,7 +73,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	req1, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/jobs", strings.NewReader(submitBody))
 	req1.Header.Set("Content-Type", "application/json")
 	req1.Header.Set("Idempotency-Key", "client-submit-001")
-	resp1, err := http.DefaultClient.Do(req1)
+	resp1, err := client.Do(req1)
 	if err != nil || resp1.StatusCode != http.StatusAccepted {
 		t.Fatalf("submit failed: status=%v err=%v", resp1.StatusCode, err)
 	}
@@ -91,7 +94,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	reqDup, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/jobs", strings.NewReader(submitBody))
 	reqDup.Header.Set("Content-Type", "application/json")
 	reqDup.Header.Set("Idempotency-Key", "client-submit-001")
-	respDup, err := http.DefaultClient.Do(reqDup)
+	respDup, err := client.Do(reqDup)
 	if err != nil || respDup.StatusCode != http.StatusAccepted {
 		t.Fatalf("dup submit failed: %v", err)
 	}
@@ -106,7 +109,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 
 	// Firmware download while queued must return 409 Conflict
-	respEarly, _ := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	respEarly, _ := client.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
 	if respEarly.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 for early firmware download, got %d", respEarly.StatusCode)
 	}
@@ -120,7 +123,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 	sseDone := make(chan []sseEvent, 1)
 	go func() {
-		resp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/events")
+		resp, err := client.Get(ts.URL + "/v1/jobs/" + created.JobID + "/events")
 		if err != nil {
 			sseDone <- nil
 			return
@@ -221,7 +224,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	// 5. Test SSE Last-Event-ID replay (should return ONLY events after seq of first event)
 	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/jobs/"+created.JobID+"/events", nil)
 	replayReq.Header.Set("Last-Event-ID", strconv.FormatInt(receivedSSE[0].id, 10))
-	replayResp, err := http.DefaultClient.Do(replayReq)
+	replayResp, err := client.Do(replayReq)
 	if err != nil || replayResp.StatusCode != http.StatusOK {
 		t.Fatalf("SSE replay failed: %v", err)
 	}
@@ -238,7 +241,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 
 	// 6. Verified firmware download via GET /v1/jobs/{id}/firmware
-	dlResp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	dlResp, err := client.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
 	if err != nil || dlResp.StatusCode != http.StatusOK {
 		t.Fatalf("firmware download failed: status=%v err=%v", dlResp.StatusCode, err)
 	}
@@ -249,7 +252,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 
 	// 7. Official Control Plane GET /v1/bom/{digest} verified from A5 Object Storage!
-	bomResp, err := http.Get(ts.URL + "/v1/bom/" + buildManifest.BuildHash)
+	bomResp, err := client.Get(ts.URL + "/v1/bom/" + buildManifest.BuildHash)
 	if err != nil || bomResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/bom/{digest} failed: status=%v err=%v", bomResp.StatusCode, err)
 	}
@@ -265,26 +268,26 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	fakeDigest := strings.Repeat("9", 64)
 	fakeBoMKey, _ := storage.BoMObjectKey(fakeDigest)
 	_, _ = store.Put(ctx, fakeBoMKey, bytes.NewReader(tamperedBytes), storage.PutOptions{ContentType: "application/json"})
-	badBoMResp, err := http.Get(ts.URL + "/v1/bom/" + fakeDigest)
+	badBoMResp, err := client.Get(ts.URL + "/v1/bom/" + fakeDigest)
 	if err != nil || badBoMResp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("expected 500 on tampered BoM manifest, got status=%v err=%v", badBoMResp.StatusCode, err)
 	}
 	_ = badBoMResp.Body.Close()
 
 	// Cancel endpoint: cancelling succeeded job returns 409; cancelling a fresh queued job succeeds
-	cancelDoneResp, _ := http.Post(ts.URL+"/v1/jobs/"+created.JobID+"/cancel", "", nil)
+	cancelDoneResp, _ := client.Post(ts.URL+"/v1/jobs/"+created.JobID+"/cancel", "", nil)
 	if cancelDoneResp.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 cancelling terminal job, got %d", cancelDoneResp.StatusCode)
 	}
 	_ = cancelDoneResp.Body.Close()
 
-	respQ2, _ := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`))
+	respQ2, _ := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`))
 	var q2 struct {
 		JobID string `json:"job_id"`
 	}
 	_ = json.NewDecoder(respQ2.Body).Decode(&q2)
 	_ = respQ2.Body.Close()
-	cancelQ2Resp, _ := http.Post(ts.URL+"/v1/jobs/"+q2.JobID+"/cancel", "", nil)
+	cancelQ2Resp, _ := client.Post(ts.URL+"/v1/jobs/"+q2.JobID+"/cancel", "", nil)
 	if cancelQ2Resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 cancelling queued job, got %d", cancelQ2Resp.StatusCode)
 	}
@@ -297,7 +300,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	if err := os.WriteFile(fwDiskPath, corrupt, 0o644); err != nil {
 		t.Fatalf("corrupt firmware file: %v", err)
 	}
-	corruptResp, err := http.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
+	corruptResp, err := client.Get(ts.URL + "/v1/jobs/" + created.JobID + "/firmware")
 	if err != nil || corruptResp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 Bad Gateway on corrupted firmware, got status=%v err=%v", corruptResp.StatusCode, err)
 	}

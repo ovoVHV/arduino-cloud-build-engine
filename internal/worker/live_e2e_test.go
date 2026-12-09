@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -123,6 +124,8 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 	}
 	ts := httptest.NewServer(apiSrv)
 	defer ts.Close()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
 
 	// Exact Phase-2 frozen golden cases (AVR Uno + ESP32 Classic WiFi+HTTP)
 	goldenCases := []struct {
@@ -157,7 +160,7 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 			"code":     code,
 			"no_cache": noCache,
 		})
-		resp, err := http.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(string(body)))
+		resp, err := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(string(body)))
 		if err != nil || resp.StatusCode != http.StatusAccepted {
 			t.Fatalf("POST /v1/jobs (%s) failed: status=%v err=%v", fqbn, resp.StatusCode, err)
 		}
@@ -168,7 +171,7 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 		_ = resp.Body.Close()
 
 		// Stream SSE until terminal event
-		sseResp, err := http.Get(ts.URL + "/v1/jobs/" + sub.JobID + "/events")
+		sseResp, err := client.Get(ts.URL + "/v1/jobs/" + sub.JobID + "/events")
 		if err != nil || sseResp.StatusCode != http.StatusOK {
 			t.Fatalf("GET SSE (%s) failed: status=%v err=%v", sub.JobID, sseResp.StatusCode, err)
 		}
@@ -182,7 +185,7 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 		}
 		_ = sseResp.Body.Close()
 
-		stResp, err := http.Get(ts.URL + "/v1/jobs/" + sub.JobID)
+		stResp, err := client.Get(ts.URL + "/v1/jobs/" + sub.JobID)
 		if err != nil || stResp.StatusCode != http.StatusOK {
 			t.Fatalf("GET job (%s) failed: %v", sub.JobID, err)
 		}
@@ -204,7 +207,7 @@ func TestLiveDecoupledAPIAndWorkerPhase2Parity(t *testing.T) {
 			}
 
 			// Download verified firmware and strictly assert Phase-2 golden parity!
-			dlResp, err := http.Get(ts.URL + "/v1/jobs/" + jobID + "/firmware")
+			dlResp, err := client.Get(ts.URL + "/v1/jobs/" + jobID + "/firmware")
 			if err != nil || dlResp.StatusCode != http.StatusOK {
 				t.Fatalf("firmware download failed: status=%v err=%v", dlResp.StatusCode, err)
 			}

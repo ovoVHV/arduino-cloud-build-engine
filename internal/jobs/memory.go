@@ -135,6 +135,10 @@ func (m *MemoryRepository) appendEventLocked(jobID, eventType string, payload an
 	return &ev, nil
 }
 
+func scopedIdempKey(ownerID, key string) string {
+	return ownerID + "\x00" + key
+}
+
 func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -147,8 +151,13 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 	defer m.mu.Unlock()
 
 	if in.IdempotencyKey != "" {
-		if existingID, ok := m.idempIndex[in.IdempotencyKey]; ok {
-			return m.jobs[existingID].Clone(), false, nil
+		sk := scopedIdempKey(in.OwnerID, in.IdempotencyKey)
+		if existingID, ok := m.idempIndex[sk]; ok {
+			existing := m.jobs[existingID]
+			if existing.RequestHash != "" && in.RequestHash != "" && existing.RequestHash != in.RequestHash {
+				return nil, false, ErrIdempotencyConflict
+			}
+			return existing.Clone(), false, nil
 		}
 	}
 	if _, exists := m.jobs[in.JobID]; exists {
@@ -171,7 +180,7 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 
 	m.jobs[cp.JobID] = cp
 	if cp.IdempotencyKey != "" {
-		m.idempIndex[cp.IdempotencyKey] = cp.JobID
+		m.idempIndex[scopedIdempKey(cp.OwnerID, cp.IdempotencyKey)] = cp.JobID
 	}
 	_, _ = m.appendEventLocked(cp.JobID, "queued", map[string]any{
 		"status":    cp.Status,
@@ -180,6 +189,37 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 	}, ts)
 	m.enqueueOutboxLocked(cp.JobID, cp.ArchPool, 0, ts, ts)
 	return cp.Clone(), true, nil
+}
+
+func (m *MemoryRepository) LookupByIdempotencyKey(ctx context.Context, ownerID, idempotencyKey string) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if idempotencyKey == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.idempIndex[scopedIdempKey(ownerID, idempotencyKey)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return m.jobs[id].Clone(), nil
+}
+
+func (m *MemoryRepository) CountActiveByOwner(ctx context.Context, ownerID string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, j := range m.jobs {
+		if j.OwnerID == ownerID && (j.Status == StatusQueued || j.Status == StatusRunning) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (m *MemoryRepository) GetJob(ctx context.Context, jobID string) (*Job, error) {
@@ -360,6 +400,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	j.RAMBytes = res.RAMBytes
 	j.RAMMaxBytes = res.RAMMaxBytes
 	j.CompileMS = res.CompileMS
+	j.LinkMode = res.LinkMode
 	j.LogTail = res.LogTail
 	j.LogTruncated = res.LogTruncated
 	j.ErrorMessage = ""
@@ -388,6 +429,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 		"ram_bytes":          j.RAMBytes,
 		"ram_max_bytes":      j.RAMMaxBytes,
 		"compile_ms":         j.CompileMS,
+		"link_mode":          j.LinkMode,
 	}, ts)
 	return j.Clone(), nil
 }

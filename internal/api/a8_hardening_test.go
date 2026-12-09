@@ -257,14 +257,21 @@ func TestSSEEmitsLiveQueueProgressAndETA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var sessTok string
 	submit := func(code string) string {
 		b, _ := json.Marshal(map[string]any{"fqbn": "esp32:esp32:esp32s3", "code": code})
 		req := httptest.NewRequest(http.MethodPost, "/v1/jobs", bytes.NewReader(b))
 		req.Header.Set("Content-Type", "application/json")
+		if sessTok != "" {
+			req.Header.Set(sessionHeaderName, sessTok)
+		}
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
 		if w.Code != http.StatusAccepted {
 			t.Fatalf("submit status=%d body=%s", w.Code, w.Body.String())
+		}
+		if tok := w.Header().Get(sessionHeaderName); tok != "" {
+			sessTok = tok
 		}
 		var out struct {
 			JobID string `json:"job_id"`
@@ -278,6 +285,7 @@ func TestSSEEmitsLiveQueueProgressAndETA(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	req := httptest.NewRequest(http.MethodGet, "/v1/jobs/"+j2+"/events?queue_progress=1", nil).WithContext(ctx)
+	req.Header.Set(sessionHeaderName, sessTok)
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)
 	body := w.Body.String()

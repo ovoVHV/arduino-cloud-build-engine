@@ -779,6 +779,21 @@ input[type="text"]:focus {
 
 .opt-adv-toggle:hover { color: var(--text); }
 
+.options-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--chrome-bg);
+}
+
+.opt-foot-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
 /* ================= Full-Bleed Hairline Workspace ================= */
 .workspace {
   display: flex;

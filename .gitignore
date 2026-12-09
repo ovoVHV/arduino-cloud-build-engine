@@ -9,6 +9,7 @@ artifacts/
 # Local secrets & env
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 id_*

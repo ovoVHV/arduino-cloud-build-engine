@@ -1061,15 +1061,26 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
   }
 }
 static const AcbeUserHeader *g_acbe_hdr = nullptr;
-void setup() {
-  __acbe_keep_refs();
+static bool g_acbe_user_inited = false;
+static void __acbe_init_user_once() {
+  if (g_acbe_user_inited) return;
+  g_acbe_user_inited = true;
   const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
   g_acbe_hdr = hdr;
   if (hdr && hdr->magic == 0x41434245u) {
     size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
     if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
     for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
-    if (hdr->setup_fn) hdr->setup_fn();
+  }
+}
+__attribute__((constructor(65535))) static void __acbe_early_user_init() {
+  __acbe_init_user_once();
+}
+void setup() {
+  __acbe_keep_refs();
+  __acbe_init_user_once();
+  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
+    g_acbe_hdr->setup_fn();
   }
 }
 void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
@@ -1116,15 +1127,26 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
   }
 }
 static const AcbeUserHeader *g_acbe_hdr = nullptr;
-void setup() {
-  __acbe_keep_refs();
+static bool g_acbe_user_inited = false;
+static void __acbe_init_user_once() {
+  if (g_acbe_user_inited) return;
+  g_acbe_user_inited = true;
   const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
   g_acbe_hdr = hdr;
   if (hdr && hdr->magic == 0x41434245u) {
     size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
     if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
     for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
-    if (hdr->setup_fn) hdr->setup_fn();
+  }
+}
+__attribute__((constructor(65535))) static void __acbe_early_user_init() {
+  __acbe_init_user_once();
+}
+void setup() {
+  __acbe_keep_refs();
+  __acbe_init_user_once();
+  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
+    g_acbe_hdr->setup_fn();
   }
 }
 void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
