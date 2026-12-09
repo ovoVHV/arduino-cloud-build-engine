@@ -323,6 +323,47 @@ func prepareSketchCPP(sketchCode string) string {
 }
 
 var undeclaredScopeRe = regexp.MustCompile(`error:\s+['` + "`" + `\x{2018}]([A-Za-z_][A-Za-z0-9_]*)['` + "`" + `\x{2019}]\s+was not declared in this scope`)
+var userLibPathRe = regexp.MustCompile(`/user/libraries/([^/\s:]+)/`)
+
+// isDefinitiveCrossLibraryConflict detects unambiguous mutually-exclusive third-party library
+// header collisions (e.g. #include <U8g2_for_Adafruit_GFX.h> + #include <U8g2lib.h>), where
+// two DISTINCT /user/libraries/<LibA> and /user/libraries/<LibB> headers directly collide on
+// struct/class/enum redefinition or conflicting C/C++ linkage. Full arduino-cli can never resolve
+// this and would waste 30-60s recompiling heavy libraries from scratch before failing identically.
+func isDefinitiveCrossLibraryConflict(logs string) bool {
+	if !strings.Contains(logs, "note: previous definition of") &&
+		!strings.Contains(logs, "note: previous declaration") {
+		return false
+	}
+	hasCollisionErr := strings.Contains(logs, "error: redefinition of 'struct ") ||
+		strings.Contains(logs, "error: redefinition of 'class ") ||
+		strings.Contains(logs, "error: redefinition of 'enum ") ||
+		strings.Contains(logs, "error: conflicting declaration of ")
+	if !hasCollisionErr {
+		return false
+	}
+	errLibs := map[string]bool{}
+	noteLibs := map[string]bool{}
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, ": error:") {
+			if m := userLibPathRe.FindStringSubmatch(line); len(m) == 2 {
+				errLibs[m[1]] = true
+			}
+		} else if strings.Contains(line, ": note: previous ") {
+			if m := userLibPathRe.FindStringSubmatch(line); len(m) == 2 {
+				noteLibs[m[1]] = true
+			}
+		}
+	}
+	for el := range errLibs {
+		for nl := range noteLibs {
+			if el != nl {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // allCompileErrorsInUserFiles reports whether logs contains at least one GCC `error:`
 // diagnostic and EVERY `error:` line originates inside one of userFiles (never inside
@@ -420,18 +461,33 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allo
 		return false
 	}
 
-	// Any ambiguous diagnostic that full arduino-cli might resolve -> ALWAYS fall back!
-	fallbackSignals := []string{
+	// Hard fallback signals that full arduino-cli might resolve -> ALWAYS fall back!
+	hardFallbackSignals := []string{
 		"No such file or directory",
-		"default argument given for parameter",
-		"redefinition of default argument",
-		"redefinition of ",
 		"invalid-pch",
 		"precompiled header",
 		"undefined reference",
-		"does not name a type",
 		"collect2:",
 		"ld returned",
+	}
+	for _, sig := range hardFallbackSignals {
+		if strings.Contains(logs, sig) {
+			return false
+		}
+	}
+
+	// Mutually exclusive third-party library header collision (e.g. U8g2 + U8g2_for_Adafruit_GFX)
+	// fails identically in arduino-cli after wasting 30-60s recompiling libraries from scratch.
+	if allowUndeclared && isDefinitiveCrossLibraryConflict(logs) {
+		return true
+	}
+
+	// Remaining ambiguous diagnostics (e.g. ctags forward-prototype clashes or missing types) -> fall back!
+	fallbackSignals := []string{
+		"default argument given for parameter",
+		"redefinition of default argument",
+		"redefinition of ",
+		"does not name a type",
 	}
 	for _, sig := range fallbackSignals {
 		if strings.Contains(logs, sig) {

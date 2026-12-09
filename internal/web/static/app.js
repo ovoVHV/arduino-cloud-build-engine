@@ -1020,10 +1020,20 @@ async function runCompile(withFlash = false) {
     });
     if (job.log_tail) {
       const tailLines = job.log_tail.split('\n').filter((l) => l.trim());
-      const alreadyStreamed =
-        streamedLogLines.size > 0 && tailLines.every((l) => streamedLogLines.has(l.trim()));
-      if (!alreadyStreamed) {
+      if (streamedLogLines.size === 0) {
         for (const line of tailLines) {
+          const diag = parseGccDiagnostic(line);
+          appendBuildLog(line, 'log-line-err', diag);
+        }
+      } else {
+        // Avoid duplicating lines already streamed via SSE (even when backend LogLineLimit capped live events).
+        let unseenStart = tailLines.length;
+        for (let i = tailLines.length - 1; i >= 0; i--) {
+          if (streamedLogLines.has(tailLines[i].trim())) break;
+          unseenStart = i;
+        }
+        for (let i = unseenStart; i < tailLines.length; i++) {
+          const line = tailLines[i];
           const diag = parseGccDiagnostic(line);
           appendBuildLog(line, 'log-line-err', diag);
         }

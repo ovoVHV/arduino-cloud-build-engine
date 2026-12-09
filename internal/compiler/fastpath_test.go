@@ -291,6 +291,28 @@ func TestIsDefinitiveUserCompileError(t *testing.T) {
 	if isDefinitiveUserCompileError("sketch.ino:2:5: error: 'ns::foo' was not declared in this scope\n", esp32Files, true) {
 		t.Fatal("qualified undeclared expression MUST fall back fail-closed")
 	}
+
+	// 7. Mutually exclusive cross-library header conflict (e.g. U8g2 + U8g2_for_Adafruit_GFX) -> fast-fail (<1s)!
+	conflictLog := `In file included from /opt/arduino-cloud-bench/user/libraries/U8g2/src/U8g2lib.h:44,
+                 from sketch.ino:2:
+/opt/arduino-cloud-bench/user/libraries/U8g2/src/clib/u8g2.h:231:8: error: redefinition of 'struct _u8g2_font_info_t'
+In file included from sketch.ino:1:
+/opt/arduino-cloud-bench/user/libraries/U8g2_for_Adafruit_GFX/src/U8g2_for_Adafruit_GFX.h:49:8: note: previous definition of 'struct _u8g2_font_info_t'
+`
+	if !isDefinitiveUserCompileError(conflictLog, esp32Files, true) {
+		t.Fatal("distinct cross-library struct redefinition should fast-fail instead of 50s arduino-cli fallback")
+	}
+	if isDefinitiveUserCompileError(conflictLog, esp32Files, false) {
+		t.Fatal("allowUndeclared=false must still retry without PCH before fast-failing")
+	}
+	// Single-library redefinition MUST still fall back!
+	sameLibLog := `In file included from sketch.ino:1:
+/opt/arduino-cloud-bench/user/libraries/Foo/src/a.h:10:8: error: redefinition of 'struct Foo'
+/opt/arduino-cloud-bench/user/libraries/Foo/src/b.h:5:8: note: previous definition of 'struct Foo'
+`
+	if isDefinitiveUserCompileError(sameLibLog, esp32Files, true) {
+		t.Fatal("same-library redefinition MUST still fall back to arduino-cli")
+	}
 }
 
 func TestExpandLinkArgsAndSplitShellWords(t *testing.T) {
