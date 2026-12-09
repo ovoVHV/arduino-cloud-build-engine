@@ -1,13 +1,19 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
@@ -275,4 +281,405 @@ func TestAPIKeyTenantIsolationRequireAuthAndQuotas(t *testing.T) {
 	if respA3.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 after exhausting per-owner rate limit burst, got %d", respA3.StatusCode)
 	}
+}
+
+func TestStrictRequireAuthRejectsExistingGuestCookieWithSameSecret(t *testing.T) {
+	const sharedSecret = "persistent-session-secret-0123456789abcdef"
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(16)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Mint a valid guest session cookie while RequireAuth=false.
+	guestSrv, err := NewServer(Config{
+		Repo:          repo,
+		Broker:        broker,
+		Storage:       store,
+		SessionSecret: sharedSecret,
+		RequireAuth:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wMint := httptest.NewRecorder()
+	guestSrv.ServeHTTP(wMint, httptest.NewRequest(http.MethodGet, "/v1/boards", nil))
+	var guestCookie *http.Cookie
+	for _, c := range wMint.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			guestCookie = c
+		}
+	}
+	if guestCookie == nil {
+		t.Fatal("expected acbe_sid cookie to be issued in guest mode")
+	}
+
+	// 2. Switch to RequireAuth=true keeping the EXACT SAME SessionSecret.
+	//    The existing signed guest cookie MUST be rejected with 401 on all protected routes!
+	strictSrv, err := NewServer(Config{
+		Repo:          repo,
+		Broker:        broker,
+		Storage:       store,
+		SessionSecret: sharedSecret,
+		APIKeys:       ParseAPIKeys("tenant1:secret-t1"),
+		RequireAuth:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/jobs", `{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`},
+		{http.MethodGet, "/v1/jobs/job_any", ""},
+		{http.MethodGet, "/v1/jobs/job_any/events", ""},
+		{http.MethodGet, "/v1/jobs/job_any/firmware", ""},
+		{http.MethodPost, "/v1/jobs/job_any/cancel", ""},
+		{http.MethodGet, "/v1/bom/" + strings.Repeat("a", 64), ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.AddCookie(guestCookie)
+		w := httptest.NewRecorder()
+		strictSrv.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("strict mode %s %s with valid guest cookie expected 401, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestOwnerlessLegacyJobsAreAdminOnly(t *testing.T) {
+	ctx := context.Background()
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(16)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a pre-migration legacy row with empty owner_id.
+	_, _, err = repo.CreateJob(ctx, &jobs.Job{
+		JobID:       "job_legacy_unowned",
+		OwnerID:     "",
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		Repo:          repo,
+		Broker:        broker,
+		Storage:       store,
+		SessionSecret: "test-secret-0123456789abcdef0123",
+		APIKeys:       ParseAPIKeys("schoolA:key-a,ops:key-admin:admin"),
+		RequireAuth:   false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Guest browser session -> 404 on every job endpoint.
+	guest := newTestCookieClient(t)
+	_, _ = guest.Get(ts.URL + "/v1/boards")
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/jobs/job_legacy_unowned"},
+		{http.MethodGet, "/v1/jobs/job_legacy_unowned/events"},
+		{http.MethodGet, "/v1/jobs/job_legacy_unowned/firmware"},
+		{http.MethodPost, "/v1/jobs/job_legacy_unowned/cancel"},
+	} {
+		req, _ := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+		resp, err := guest.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("guest %s %s on ownerless job expected 404, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// Non-admin tenant API key -> 404.
+	reqTenant, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/jobs/job_legacy_unowned", nil)
+	reqTenant.Header.Set("X-API-Key", "key-a")
+	respTenant, _ := http.DefaultClient.Do(reqTenant)
+	_ = respTenant.Body.Close()
+	if respTenant.StatusCode != http.StatusNotFound {
+		t.Fatalf("non-admin tenant on ownerless job expected 404, got %d", respTenant.StatusCode)
+	}
+
+	// Admin API key -> 200 OK.
+	reqAdmin, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/jobs/job_legacy_unowned", nil)
+	reqAdmin.Header.Set("Authorization", "Bearer key-admin")
+	respAdmin, _ := http.DefaultClient.Do(reqAdmin)
+	_ = respAdmin.Body.Close()
+	if respAdmin.StatusCode != http.StatusOK {
+		t.Fatalf("admin on ownerless job expected 200, got %d", respAdmin.StatusCode)
+	}
+}
+
+func TestHttpOnlyCookieNotEchoedAndServerEnforcesExpiry(t *testing.T) {
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(16)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	srv, err := NewServer(Config{
+		Repo:          repo,
+		Broker:        broker,
+		Storage:       store,
+		SessionSecret: "expiry-secret-0123456789abcdef0123",
+		SessionTTL:    1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.nowFunc = func() time.Time { return now }
+
+	// 1. Submit job -> must set HttpOnly acbe_sid cookie and MUST NOT echo X-ACBE-Session header!
+	wSub := httptest.NewRecorder()
+	reqSub := httptest.NewRequest(http.MethodPost, "/v1/jobs",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`))
+	reqSub.Header.Set("Content-Type", "application/json")
+	srv.ServeHTTP(wSub, reqSub)
+	if wSub.Code != http.StatusAccepted {
+		t.Fatalf("submit failed: %d %s", wSub.Code, wSub.Body.String())
+	}
+	if echoed := wSub.Header().Get("X-ACBE-Session"); echoed != "" {
+		t.Fatalf("session credential must NEVER be echoed in X-ACBE-Session response header, got %q", echoed)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range wSub.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly acbe_sid cookie, got %+v", sessCookie)
+	}
+	var subDoc struct {
+		JobID string `json:"job_id"`
+	}
+	_ = json.Unmarshal(wSub.Body.Bytes(), &subDoc)
+
+	// 2. Passing the cookie token via X-ACBE-Session header alone MUST NOT grant access.
+	wHdr := httptest.NewRecorder()
+	reqHdr := httptest.NewRequest(http.MethodGet, "/v1/jobs/"+subDoc.JobID, nil)
+	reqHdr.Header.Set("X-ACBE-Session", sessCookie.Value)
+	srv.ServeHTTP(wHdr, reqHdr)
+	if wHdr.Code != http.StatusNotFound {
+		t.Fatalf("header-only session token must be ignored (expected 404), got %d", wHdr.Code)
+	}
+
+	// 3. Before expiry, cookie grants access (200).
+	wBefore := httptest.NewRecorder()
+	reqBefore := httptest.NewRequest(http.MethodGet, "/v1/jobs/"+subDoc.JobID, nil)
+	reqBefore.AddCookie(sessCookie)
+	srv.ServeHTTP(wBefore, reqBefore)
+	if wBefore.Code != http.StatusOK {
+		t.Fatalf("expected 200 before session expiry, got %d", wBefore.Code)
+	}
+
+	// 4. Advance server clock past SessionTTL -> server MUST reject expired cookie (404)!
+	now = now.Add(61 * time.Minute)
+	wAfter := httptest.NewRecorder()
+	reqAfter := httptest.NewRequest(http.MethodGet, "/v1/jobs/"+subDoc.JobID, nil)
+	reqAfter.AddCookie(sessCookie)
+	srv.ServeHTTP(wAfter, reqAfter)
+	if wAfter.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after server-side session expiry, got %d", wAfter.Code)
+	}
+}
+
+type failingStatsRepo struct {
+	jobs.Repository
+	err error
+}
+
+func (f *failingStatsRepo) QueueStats(ctx context.Context) (map[boards.ArchPool]jobs.PoolQueueStats, error) {
+	return nil, f.err
+}
+func (f *failingStatsRepo) QueuePosition(ctx context.Context, jobID string) (int, error) {
+	return 0, f.err
+}
+
+func TestAtomicHardAdmissionUnderConcurrentBurstAndFailClosedOnRepoError(t *testing.T) {
+	// Part A: 20 concurrent submissions from ONE session under MaxActivePerOwner=3 -> EXACTLY 3 accepted, 17 get 429!
+	t.Run("atomic_per_owner_cap", func(t *testing.T) {
+		repo := jobs.NewMemoryRepository()
+		broker := queue.NewMemoryBroker(64)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{
+			Repo:              repo,
+			Broker:            broker,
+			Storage:           store,
+			MaxActivePerOwner: 3,
+			MaxQueueDepth:     100,
+			SessionSecret:     "burst-secret-0123456789abcdef0123",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		// Prime one shared guest session cookie.
+		client := newTestCookieClient(t)
+		_, _ = client.Get(ts.URL + "/v1/boards")
+
+		const N = 20
+		start := make(chan struct{})
+		codes := make([]int, N)
+		var wg sync.WaitGroup
+		wg.Add(N)
+		for i := 0; i < N; i++ {
+			idx := i
+			go func() {
+				defer wg.Done()
+				<-start
+				body := fmt.Sprintf(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){delay(%d);}"}`, idx+1)
+				resp, err := client.Post(ts.URL+"/v1/jobs", "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Errorf("req %d: %v", idx, err)
+					return
+				}
+				codes[idx] = resp.StatusCode
+				_ = resp.Body.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		accepted, limited := 0, 0
+		for _, c := range codes {
+			switch c {
+			case http.StatusAccepted:
+				accepted++
+			case http.StatusTooManyRequests:
+				limited++
+			default:
+				t.Fatalf("unexpected status code %d in burst", c)
+			}
+		}
+		if accepted != 3 || limited != N-3 {
+			t.Fatalf("hard per-owner cap violated: accepted=%d limited=%d (want 3 / %d)", accepted, limited, N-3)
+		}
+	})
+
+	// Part B: 20 concurrent submissions from 20 DISTINCT sessions under MaxQueueDepth=2 -> EXACTLY 2 accepted, 18 get 429!
+	t.Run("atomic_global_queue_cap", func(t *testing.T) {
+		repo := jobs.NewMemoryRepository()
+		broker := queue.NewMemoryBroker(64)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{
+			Repo:              repo,
+			Broker:            broker,
+			Storage:           store,
+			MaxActivePerOwner: 10,
+			MaxQueueDepth:     2,
+			SessionSecret:     "qcap-secret-0123456789abcdef0123",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		defer ts.Close()
+
+		const N = 20
+		start := make(chan struct{})
+		codes := make([]int, N)
+		var wg sync.WaitGroup
+		wg.Add(N)
+		for i := 0; i < N; i++ {
+			idx := i
+			c := newTestCookieClient(t)
+			go func() {
+				defer wg.Done()
+				<-start
+				body := fmt.Sprintf(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){delay(%d);}"}`, idx+1)
+				req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/jobs", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Idempotency-Key", fmt.Sprintf("fresh-k-%d", idx))
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Errorf("req %d: %v", idx, err)
+					return
+				}
+				codes[idx] = resp.StatusCode
+				_ = resp.Body.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		accepted, limited := 0, 0
+		for _, c := range codes {
+			switch c {
+			case http.StatusAccepted:
+				accepted++
+			case http.StatusTooManyRequests:
+				limited++
+			default:
+				t.Fatalf("unexpected status code %d in queue burst", c)
+			}
+		}
+		if accepted != 2 || limited != N-2 {
+			t.Fatalf("hard global queue cap violated: accepted=%d limited=%d (want 2 / %d)", accepted, limited, N-2)
+		}
+	})
+
+	// Part C: Fail-closed when queue/quota stats are unavailable -> HTTP 503 with Retry-After!
+	t.Run("fail_closed_on_stats_error", func(t *testing.T) {
+		baseRepo := jobs.NewMemoryRepository()
+		repo := &failingStatsRepo{Repository: baseRepo, err: errors.New("postgres read timeout")}
+		broker := queue.NewMemoryBroker(8)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{
+			Repo:          repo,
+			Broker:        broker,
+			Storage:       store,
+			MaxQueueDepth: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/jobs",
+			strings.NewReader(`{"fqbn":"arduino:avr:uno","code":"void setup(){} void loop(){}"}`))
+		req.Header.Set("Content-Type", "application/json")
+		srv.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected 503 + Retry-After when stats query fails, got status=%d retry=%q body=%s",
+				w.Code, w.Header().Get("Retry-After"), w.Body.String())
+		}
+	})
 }

@@ -20,7 +20,10 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
 
-const firmwareTestURL = "/v1/jobs/job-firmware/firmware"
+const (
+	firmwareTestURL    = "/v1/jobs/job-firmware/firmware"
+	firmwareTestAPIKey = "bench-secret-key"
+)
 
 func newFirmwareFixture(t testing.TB, payload []byte) (*Server, *storage.LocalStore, string, string) {
 	t.Helper()
@@ -32,7 +35,13 @@ func newFirmwareFixture(t testing.TB, payload []byte) (*Server, *storage.LocalSt
 	repo := jobs.NewMemoryRepository()
 	broker := queue.NewMemoryBroker(8)
 	t.Cleanup(func() { _ = broker.Close() })
-	srv, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store, SpoolDir: t.TempDir()})
+	srv, err := NewServer(Config{
+		Repo:     repo,
+		Broker:   broker,
+		Storage:  store,
+		SpoolDir: t.TempDir(),
+		APIKeys:  ParseAPIKeys("bench:" + firmwareTestAPIKey),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +58,7 @@ func putFirmwareFixture(t testing.TB, repo jobs.Repository, store *storage.Local
 		t.Fatal(err)
 	}
 	_, _, err = repo.CreateJob(ctx, &jobs.Job{
-		JobID: jobID, FullFQBN: "esp32:esp32:esp32s3", BaseFQBN: "esp32:esp32:esp32s3",
+		JobID: jobID, OwnerID: "key:bench", FullFQBN: "esp32:esp32:esp32s3", BaseFQBN: "esp32:esp32:esp32s3",
 		ArchPool: boards.PoolESP32Xtensa, SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
 	})
 	if err != nil {
@@ -116,7 +125,9 @@ func TestVerifiedFirmwareDownloadBufferAndSpool(t *testing.T) {
 				}
 				for _, method := range []string{http.MethodGet, http.MethodHead} {
 					w := httptest.NewRecorder()
-					srv.ServeHTTP(w, httptest.NewRequest(method, firmwareTestURL, nil))
+					req := httptest.NewRequest(method, firmwareTestURL, nil)
+					req.Header.Set("X-API-Key", firmwareTestAPIKey)
+					srv.ServeHTTP(w, req)
 					if corrupt {
 						if w.Code != http.StatusBadGateway || w.Header().Get("X-Firmware-SHA256") != "" {
 							t.Fatalf("%s sent success or firmware metadata for corrupt object: %d", method, w.Code)
@@ -151,7 +162,9 @@ func TestVerifiedFirmwareDownloadRejectsStoredLengthMismatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := httptest.NewRecorder()
-			srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, firmwareTestURL, nil))
+			req := httptest.NewRequest(http.MethodGet, firmwareTestURL, nil)
+			req.Header.Set("X-API-Key", firmwareTestAPIKey)
+			srv.ServeHTTP(w, req)
 			if w.Code != http.StatusBadGateway || w.Header().Get("X-Firmware-SHA256") != "" {
 				t.Fatalf("expected length rejection before firmware response: status=%d", w.Code)
 			}
@@ -173,6 +186,7 @@ func testFirmwareGzipCache(t *testing.T, size int) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, firmwareTestURL, nil)
+		req.Header.Set("X-API-Key", firmwareTestAPIKey)
 		req.Header.Set("Accept-Encoding", accept)
 		srv.ServeHTTP(w, req)
 		return w
@@ -275,6 +289,7 @@ func BenchmarkVerifiedFirmwareDownload(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
+				req.Header.Set("X-API-Key", firmwareTestAPIKey)
 				encoding := "identity"
 				wantEncoding := ""
 				if tc.gzip {
@@ -296,6 +311,7 @@ func BenchmarkVerifiedFirmwareDownload(b *testing.B) {
 				reqs := make([]*http.Request, 0, len(urls))
 				for _, path := range urls {
 					req := httptest.NewRequest(http.MethodGet, path, nil)
+					req.Header.Set("X-API-Key", firmwareTestAPIKey)
 					if tc.gzip {
 						req.Header.Set("Accept-Encoding", "gzip")
 					}

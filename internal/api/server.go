@@ -42,6 +42,7 @@ type Config struct {
 	LibrariesDir           string        // optional read-only user/libraries directory for GET /v1/libraries
 	WebHandler             http.Handler  // optional embedded Web IDE handler served at /
 	SessionSecret          string        // HMAC-SHA256 secret signing browser acbe_sid cookies (random if empty)
+	SessionTTL             time.Duration // server-enforced lifetime of signed acbe_sid cookies (defaults to 7d)
 	APIKeys                []APIKeyEntry // optional API keys mapping credentials -> tenant/admin principals
 	RequireAuth            bool          // when true, reject requests without a valid API key with HTTP 401
 	TrustProxy             bool          // honor X-Forwarded-For / X-Real-IP when RemoteAddr is loopback/private
@@ -59,6 +60,8 @@ type Server struct {
 	mux          *http.ServeMux
 	libs         *libraryCatalog
 	sessionKey   []byte
+	sessionTTL   time.Duration
+	nowFunc      func() time.Time
 	apiKeys      []APIKeyEntry
 	ownerLimiter *rateLimiter
 	ipLimiter    *rateLimiter
@@ -177,11 +180,17 @@ func NewServer(cfg Config) (*Server, error) {
 	if len(sessionKey) == 0 {
 		sessionKey = []byte(randomHexBytes(32))
 	}
+	sessionTTL := cfg.SessionTTL
+	if sessionTTL <= 0 {
+		sessionTTL = defaultSessionTTL
+	}
 	s := &Server{
 		cfg:          cfg,
 		mux:          http.NewServeMux(),
 		libs:         newLibraryCatalog(cfg.LibrariesDir),
 		sessionKey:   sessionKey,
+		sessionTTL:   sessionTTL,
+		nowFunc:      time.Now,
 		apiKeys:      append([]APIKeyEntry(nil), cfg.APIKeys...),
 		ownerLimiter: newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
 		ipLimiter:    newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
@@ -216,8 +225,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add("Vary", "Origin")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization, X-API-Key, X-ACBE-Session")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, X-ACBE-Session, Content-Disposition, Content-Length")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization, X-API-Key")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -411,10 +420,17 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	reqHash := computeSubmitRequestHash(norm, req.NoCache, req.StandardLink)
 	ownerStore, hasOwnerStore := s.cfg.Repo.(jobs.OwnerStore)
 
-	// Step 1: Resolve existing scoped idempotency entry BEFORE rate/queue guards so genuine
-	// client retries succeed even under load, while mismatched payloads fail with 409 Conflict.
+	// Step 1: Fast-path lookup of existing scoped idempotency entry BEFORE consuming rate-limit
+	// tokens so genuine client retries succeed even under load. Fail closed (503) on DB errors.
 	if req.IdempotencyKey != "" && hasOwnerStore {
-		if existing, lerr := ownerStore.LookupByIdempotencyKey(r.Context(), principal.OwnerID, req.IdempotencyKey); lerr == nil && existing != nil {
+		existing, lerr := ownerStore.LookupByIdempotencyKey(r.Context(), principal.OwnerID, req.IdempotencyKey)
+		if lerr != nil && !errors.Is(lerr, jobs.ErrNotFound) {
+			w.Header().Set("Retry-After", "3")
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+			writeJSONError(w, http.StatusServiceUnavailable, "idempotency check temporarily unavailable; retry shortly")
+			return
+		}
+		if lerr == nil && existing != nil {
 			if existing.RequestHash != "" && existing.RequestHash != reqHash {
 				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
 				writeJSONError(w, http.StatusConflict, "idempotency_key was already used with a different request payload")
@@ -432,8 +448,11 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Step 2: Rate limit & fair concurrency guards apply unconditionally to every new job
-	// (including requests carrying a brand-new Idempotency-Key).
+	// Step 2: Rate limit checks apply to every new job submission (including fresh Idempotency-Keys).
+	var admissionLimits jobs.CreateLimits
+	if s.cfg.MaxQueueDepth > 0 {
+		admissionLimits.MaxQueueDepth = s.cfg.MaxQueueDepth
+	}
 	if !principal.IsAdmin {
 		if allowed, retrySec := s.ownerLimiter.Allow(principal.OwnerID); !allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
@@ -447,35 +466,10 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("rate limit exceeded for client network; retry after %ds", retrySec))
 			return
 		}
-		activeCap := s.cfg.MaxActivePerOwner
 		if principal.IsAPIKey {
-			activeCap = s.cfg.MaxActivePerTenant
-		}
-		if activeCap > 0 && hasOwnerStore {
-			if activeCnt, cerr := ownerStore.CountActiveByOwner(r.Context(), principal.OwnerID); cerr == nil && activeCnt >= activeCap {
-				w.Header().Set("Retry-After", "5")
-				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
-				writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many active builds (%d/%d) for current session; wait for an in-flight build to finish", activeCnt, activeCap))
-				return
-			}
-		}
-	}
-
-	// Step 3: Global queue backpressure guard (cannot be bypassed by supplying a fresh Idempotency-Key).
-	if s.cfg.MaxQueueDepth > 0 {
-		if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
-			if stats, serr := obs.QueueStats(r.Context()); serr == nil {
-				totalQueued := 0
-				for _, st := range stats {
-					totalQueued += st.Queued
-				}
-				if totalQueued >= s.cfg.MaxQueueDepth {
-					w.Header().Set("Retry-After", "5")
-					s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
-					writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("build queue busy (%d queued, max %d); retry shortly", totalQueued, s.cfg.MaxQueueDepth))
-					return
-				}
-			}
+			admissionLimits.MaxActivePerOwner = s.cfg.MaxActivePerTenant
+		} else {
+			admissionLimits.MaxActivePerOwner = s.cfg.MaxActivePerOwner
 		}
 	}
 
@@ -504,14 +498,68 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	created, isNew, err := s.cfg.Repo.CreateJob(r.Context(), jobIn)
+	// Step 3: Atomically enforce per-owner active cap, global queue depth, and scoped idempotency
+	// inside a single concurrency-protected repository admission operation (fail-closed on DB error).
+	var (
+		created *jobs.Job
+		isNew   bool
+	)
+	if adm, ok := s.cfg.Repo.(jobs.AdmissionStore); ok {
+		created, isNew, err = adm.CreateJobWithLimits(r.Context(), jobIn, admissionLimits)
+	} else {
+		// Fallback for custom repositories without AdmissionStore: check quotas fail-closed.
+		if admissionLimits.MaxActivePerOwner > 0 && hasOwnerStore {
+			activeCnt, cerr := ownerStore.CountActiveByOwner(r.Context(), principal.OwnerID)
+			if cerr != nil {
+				w.Header().Set("Retry-After", "3")
+				s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+				writeJSONError(w, http.StatusServiceUnavailable, "quota check temporarily unavailable; retry shortly")
+				return
+			}
+			if activeCnt >= admissionLimits.MaxActivePerOwner {
+				err = jobs.ErrOwnerActiveLimit
+			}
+		}
+		if err == nil && admissionLimits.MaxQueueDepth > 0 {
+			if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
+				stats, serr := obs.QueueStats(r.Context())
+				if serr != nil {
+					w.Header().Set("Retry-After", "3")
+					s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+					writeJSONError(w, http.StatusServiceUnavailable, "queue stats temporarily unavailable; retry shortly")
+					return
+				}
+				totalQueued := 0
+				for _, st := range stats {
+					totalQueued += st.Queued
+				}
+				if totalQueued >= admissionLimits.MaxQueueDepth {
+					err = jobs.ErrQueueFull
+				}
+			}
+		}
+		if err == nil {
+			created, isNew, err = s.cfg.Repo.CreateJob(r.Context(), jobIn)
+		}
+	}
 	if err != nil {
-		if errors.Is(err, jobs.ErrIdempotencyConflict) {
+		switch {
+		case errors.Is(err, jobs.ErrIdempotencyConflict):
 			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
 			writeJSONError(w, http.StatusConflict, "idempotency_key was already used with a different request payload")
-			return
+		case errors.Is(err, jobs.ErrOwnerActiveLimit):
+			w.Header().Set("Retry-After", "5")
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("too many active builds (max %d) for current session; wait for an in-flight build to finish", admissionLimits.MaxActivePerOwner))
+		case errors.Is(err, jobs.ErrQueueFull):
+			w.Header().Set("Retry-After", "5")
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "4xx"}, 1)
+			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("build queue busy (max %d queued); retry shortly", admissionLimits.MaxQueueDepth))
+		default:
+			w.Header().Set("Retry-After", "3")
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+			writeJSONError(w, http.StatusServiceUnavailable, "create job temporarily unavailable: "+err.Error())
 		}
-		writeJSONError(w, http.StatusInternalServerError, "create job failed: "+err.Error())
 		return
 	}
 

@@ -253,7 +253,16 @@ const jobSelectCols = `
 	created_at, started_at, finished_at, updated_at,
 	owner_id, request_hash, standard_link, link_mode`
 
+const (
+	pgLockQueueAdmission int32 = 728391001
+	pgLockOwnerAdmission int32 = 728391002
+)
+
 func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
+	return p.CreateJobWithLimits(ctx, in, CreateLimits{})
+}
+
+func (p *PostgresRepository) CreateJobWithLimits(ctx context.Context, in *Job, limits CreateLimits) (*Job, bool, error) {
 	if in == nil || strings.TrimSpace(in.JobID) == "" {
 		return nil, false, errors.New("jobs: JobID is required")
 	}
@@ -284,6 +293,57 @@ func (p *PostgresRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool
 		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Acquire deterministic transaction-scoped advisory locks in canonical order
+	// (global queue lock -> per-owner lock) so concurrent admission checks and inserts
+	// are strictly serialized with zero deadlock risk.
+	if limits.MaxQueueDepth > 0 {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, 0)`, pgLockQueueAdmission); err != nil {
+			return nil, false, err
+		}
+	}
+	if limits.MaxActivePerOwner > 0 {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, pgLockOwnerAdmission, in.OwnerID); err != nil {
+			return nil, false, err
+		}
+	}
+
+	// Re-check scoped idempotency inside the locked transaction so genuine retries never fail quotas.
+	if idempPtr != nil {
+		existing, selErr := scanJob(tx.QueryRow(ctx,
+			`SELECT `+jobSelectCols+` FROM build_jobs WHERE owner_id = $1 AND idempotency_key = $2`,
+			in.OwnerID, *idempPtr))
+		if selErr == nil && existing != nil {
+			if existing.RequestHash != "" && in.RequestHash != "" && existing.RequestHash != in.RequestHash {
+				return nil, false, ErrIdempotencyConflict
+			}
+			return existing, false, nil
+		}
+		if selErr != nil && !errors.Is(selErr, ErrNotFound) {
+			return nil, false, selErr
+		}
+	}
+
+	if limits.MaxActivePerOwner > 0 {
+		var active int
+		if err := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM build_jobs WHERE owner_id = $1 AND status IN ('queued', 'running')`,
+			in.OwnerID).Scan(&active); err != nil {
+			return nil, false, err
+		}
+		if active >= limits.MaxActivePerOwner {
+			return nil, false, ErrOwnerActiveLimit
+		}
+	}
+	if limits.MaxQueueDepth > 0 {
+		var queued int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM build_jobs WHERE status = 'queued'`).Scan(&queued); err != nil {
+			return nil, false, err
+		}
+		if queued >= limits.MaxQueueDepth {
+			return nil, false, ErrQueueFull
+		}
+	}
 
 	created, err := scanJob(tx.QueryRow(ctx, `
 		INSERT INTO build_jobs (

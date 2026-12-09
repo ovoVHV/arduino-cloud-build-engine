@@ -34,6 +34,8 @@ var (
 	ErrDuplicateJob        = errors.New("jobs: duplicate job id")
 	ErrCacheConflict       = errors.New("jobs: immutable cache index conflict for build_hash")
 	ErrIdempotencyConflict = errors.New("jobs: idempotency_key reused with different request payload")
+	ErrOwnerActiveLimit    = errors.New("jobs: active build limit reached for owner")
+	ErrQueueFull           = errors.New("jobs: global build queue capacity reached")
 )
 
 const DefaultMaxAttempts = 3
@@ -171,6 +173,18 @@ type QueueObserver interface {
 type OwnerStore interface {
 	LookupByIdempotencyKey(ctx context.Context, ownerID, idempotencyKey string) (*Job, error)
 	CountActiveByOwner(ctx context.Context, ownerID string) (int, error)
+}
+
+// CreateLimits specifies hard admission ceilings enforced atomically during job creation.
+type CreateLimits struct {
+	MaxActivePerOwner int // maximum concurrent queued+running jobs for job.OwnerID (<=0 disables)
+	MaxQueueDepth     int // maximum total queued jobs globally (<=0 disables)
+}
+
+// AdmissionStore atomically enforces idempotency, per-owner active limits, and global queue
+// depth inside a single concurrency-protected database transaction / critical section.
+type AdmissionStore interface {
+	CreateJobWithLimits(ctx context.Context, job *Job, limits CreateLimits) (*Job, bool, error)
 }
 
 // OutboxEntry is a durable pending queue dispatch written atomically in the same

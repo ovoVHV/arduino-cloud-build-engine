@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
@@ -18,7 +20,7 @@ import (
 
 const (
 	sessionCookieName = "acbe_sid"
-	sessionHeaderName = "X-ACBE-Session"
+	defaultSessionTTL = 7 * 24 * time.Hour
 )
 
 // APIKeyEntry describes one configured API key credential mapped to a tenant identity.
@@ -28,13 +30,12 @@ type APIKeyEntry struct {
 	IsAdmin  bool
 }
 
-// Principal represents the authenticated (or signed-session) caller identity for a request.
+// Principal represents the authenticated (or signed-cookie session) caller identity for a request.
 type Principal struct {
 	OwnerID       string
 	TenantID      string
 	IsAPIKey      bool
 	IsAdmin       bool
-	SessionToken  string
 	Authenticated bool
 }
 
@@ -81,22 +82,38 @@ func randomHexBytes(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Server) signSessionID(sid string) string {
+func (s *Server) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) signSessionToken(sid string, exp time.Time) string {
+	expStr := strconv.FormatInt(exp.UTC().Unix(), 10)
+	payload := "v2." + sid + "." + expStr
 	mac := hmac.New(sha256.New, s.sessionKey)
-	mac.Write([]byte("v1."))
-	mac.Write([]byte(sid))
+	mac.Write([]byte(payload))
 	sig := hex.EncodeToString(mac.Sum(nil))
-	return "v1." + sid + "." + sig
+	return payload + "." + sig
 }
 
 func (s *Server) verifySessionToken(tok string) (string, bool) {
 	tok = strings.TrimSpace(tok)
 	parts := strings.Split(tok, ".")
-	if len(parts) != 3 || parts[0] != "v1" || len(parts[1]) < 16 || len(parts[1]) > 64 || len(parts[2]) != 64 {
+	if len(parts) != 4 || parts[0] != "v2" || len(parts[1]) < 16 || len(parts[1]) > 64 || len(parts[3]) != 64 {
 		return "", false
 	}
-	expected := s.signSessionID(parts[1])
+	expUnix, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || expUnix <= 0 {
+		return "", false
+	}
+	expected := s.signSessionToken(parts[1], time.Unix(expUnix, 0).UTC())
 	if subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) != 1 {
+		return "", false
+	}
+	// Server-enforced expiration check (never trust client cookie lifetime alone).
+	if s.now().Unix() >= expUnix {
 		return "", false
 	}
 	return parts[1], true
@@ -118,7 +135,13 @@ func isSecureRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
+// setSessionCookie issues a strictly HttpOnly signed session cookie and never echoes the
+// credential in response headers readable by browser JavaScript.
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, signedToken string) {
+	maxAge := int(s.sessionTTL.Seconds())
+	if maxAge < 60 {
+		maxAge = 60
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    signedToken,
@@ -126,13 +149,13 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, signed
 		HttpOnly: true,
 		Secure:   isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   30 * 24 * 3600,
+		MaxAge:   maxAge,
 	})
-	w.Header().Set(sessionHeaderName, signedToken)
 }
 
-// resolvePrincipal extracts the caller's Principal from API key, signed session cookie, or
-// X-ACBE-Session header. Returns (principal, ok); when ok is false an HTTP 401 has already been written.
+// resolvePrincipal extracts the caller's Principal from API key or (when RequireAuth is false)
+// the HttpOnly signed session cookie. In strict RequireAuth mode, guest session cookies are
+// rejected with HTTP 401 before cookie parsing even if signed with the same SessionSecret.
 func (s *Server) resolvePrincipal(w http.ResponseWriter, r *http.Request, mintGuestIfMissing bool) (Principal, bool) {
 	if presented := extractAPIKey(r); presented != "" {
 		for _, entry := range s.apiKeys {
@@ -150,40 +173,28 @@ func (s *Server) resolvePrincipal(w http.ResponseWriter, r *http.Request, mintGu
 		return Principal{}, false
 	}
 
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		if sid, ok := s.verifySessionToken(c.Value); ok {
-			return Principal{
-				OwnerID:       "sess:" + sid,
-				TenantID:      "guest",
-				SessionToken:  c.Value,
-				Authenticated: !s.cfg.RequireAuth,
-			}, true
-		}
-	}
-	if hdrTok := r.Header.Get(sessionHeaderName); hdrTok != "" {
-		if sid, ok := s.verifySessionToken(hdrTok); ok {
-			return Principal{
-				OwnerID:       "sess:" + sid,
-				TenantID:      "guest",
-				SessionToken:  hdrTok,
-				Authenticated: !s.cfg.RequireAuth,
-			}, true
-		}
-	}
-
 	if s.cfg.RequireAuth {
 		writeJSONError(w, http.StatusUnauthorized, "authentication required (provide Authorization: Bearer <key> or X-API-Key)")
 		return Principal{}, false
 	}
 
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		if sid, ok := s.verifySessionToken(c.Value); ok {
+			return Principal{
+				OwnerID:       "sess:" + sid,
+				TenantID:      "guest",
+				Authenticated: true,
+			}, true
+		}
+	}
+
 	if mintGuestIfMissing {
 		sid := randomHexBytes(16)
-		signed := s.signSessionID(sid)
+		signed := s.signSessionToken(sid, s.now().Add(s.sessionTTL))
 		s.setSessionCookie(w, r, signed)
 		return Principal{
 			OwnerID:       "sess:" + sid,
 			TenantID:      "guest",
-			SessionToken:  signed,
 			Authenticated: true,
 		}, true
 	}
@@ -200,9 +211,11 @@ func (s *Server) ensureBrowserSessionCookie(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	sid := randomHexBytes(16)
-	s.setSessionCookie(w, r, s.signSessionID(sid))
+	s.setSessionCookie(w, r, s.signSessionToken(sid, s.now().Add(s.sessionTTL)))
 }
 
+// canAccessJob enforces strict job ownership isolation. Legacy/ownerless rows with empty
+// OwnerID are fail-closed and accessible only to explicit admin API keys.
 func (s *Server) canAccessJob(p Principal, j *jobs.Job) bool {
 	if j == nil {
 		return false
@@ -210,10 +223,7 @@ func (s *Server) canAccessJob(p Principal, j *jobs.Job) bool {
 	if p.IsAdmin {
 		return true
 	}
-	if j.OwnerID == "" {
-		return !s.cfg.RequireAuth
-	}
-	return p.OwnerID != "" && p.OwnerID == j.OwnerID
+	return p.OwnerID != "" && j.OwnerID != "" && p.OwnerID == j.OwnerID
 }
 
 // computeSubmitRequestHash returns a canonical SHA-256 fingerprint of a build submission

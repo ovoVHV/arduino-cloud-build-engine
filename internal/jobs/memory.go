@@ -140,6 +140,10 @@ func scopedIdempKey(ownerID, key string) string {
 }
 
 func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, error) {
+	return m.CreateJobWithLimits(ctx, in, CreateLimits{})
+}
+
+func (m *MemoryRepository) CreateJobWithLimits(ctx context.Context, in *Job, limits CreateLimits) (*Job, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -162,6 +166,29 @@ func (m *MemoryRepository) CreateJob(ctx context.Context, in *Job) (*Job, bool, 
 	}
 	if _, exists := m.jobs[in.JobID]; exists {
 		return nil, false, ErrDuplicateJob
+	}
+
+	if limits.MaxActivePerOwner > 0 {
+		active := 0
+		for _, j := range m.jobs {
+			if j.OwnerID == in.OwnerID && (j.Status == StatusQueued || j.Status == StatusRunning) {
+				active++
+			}
+		}
+		if active >= limits.MaxActivePerOwner {
+			return nil, false, ErrOwnerActiveLimit
+		}
+	}
+	if limits.MaxQueueDepth > 0 {
+		queued := 0
+		for _, j := range m.jobs {
+			if j.Status == StatusQueued {
+				queued++
+			}
+		}
+		if queued >= limits.MaxQueueDepth {
+			return nil, false, ErrQueueFull
+		}
 	}
 
 	ts := m.now()

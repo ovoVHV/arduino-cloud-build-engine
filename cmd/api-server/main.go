@@ -65,6 +65,13 @@ func main() {
 	corsOrigin := flag.String("cors-origin", envOrDefault("ACBE_CORS_ORIGIN", "*"), "CORS Access-Control-Allow-Origin header (empty to disable)")
 	maxQueueDepth := flag.Int("max-queue", envIntOrDefault("ACBE_MAX_QUEUE", 500), "maximum queued jobs before returning HTTP 429 backpressure")
 	sessionSecret := flag.String("session-secret", envOrDefault("ACBE_SESSION_SECRET", ""), "HMAC-SHA256 secret for signing browser session cookies (set persistently in production)")
+	defaultSessionTTL := 7 * 24 * time.Hour
+	if raw := strings.TrimSpace(os.Getenv("ACBE_SESSION_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			defaultSessionTTL = d
+		}
+	}
+	sessionTTL := flag.Duration("session-ttl", defaultSessionTTL, "server-enforced lifetime of signed browser session cookies")
 	apiKeysRaw := flag.String("api-keys", envOrDefault("ACBE_API_KEYS", ""), "comma-separated API keys (tenant:secret or tenant:secret:admin)")
 	requireAuth := flag.Bool("require-auth", strings.EqualFold(envOrDefault("ACBE_REQUIRE_AUTH", "false"), "true"), "require valid API key on job submission and access (disables anonymous browser sessions)")
 	trustProxy := flag.Bool("trust-proxy", !strings.EqualFold(envOrDefault("ACBE_TRUST_PROXY", "true"), "false"), "trust X-Forwarded-For / X-Real-IP from loopback/private reverse proxies")
@@ -174,6 +181,7 @@ func main() {
 		LibrariesDir:           *librariesDir,
 		WebHandler:             webHandler,
 		SessionSecret:          *sessionSecret,
+		SessionTTL:             *sessionTTL,
 		APIKeys:                parsedKeys,
 		RequireAuth:            *requireAuth,
 		TrustProxy:             *trustProxy,

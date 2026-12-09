@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CK Arduino Studio · 在线编译与 WebSerial 烧录</title>
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <div class="app">
@@ -17,6 +18,7 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
         </div>
         <span class="brand-name">CK Arduino Studio</span>
+        <span class="alpha-badge" title="Alpha 测试版 · 云端编译与浏览器烧录持续迭代中">ALPHA</span>
 
         <div class="popover-anchor" id="queuePillWrap">
           <button type="button" class="status-chip status-green" id="queuePill" title="点击查看实时排队进度">
@@ -36,43 +38,47 @@
       </div>
 
       <div class="top-center">
-        <div class="csel" id="boardPicker">
-          <select id="boardSelect" class="sr-select" aria-label="目标开发板"></select>
-        </div>
+        <div class="cmd-strip">
+          <div class="csel" id="boardPicker">
+            <select id="boardSelect" class="sr-select" aria-label="目标开发板"></select>
+          </div>
 
-        <div class="popover-anchor" id="optsAnchor">
-          <button type="button" class="btn btn-ghost" id="toggleOptsBtn" title="配置 Flash、分区表、PSRAM、USB-CDC 等板卡参数">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-            <span>配置</span>
-            <span class="count-badge hidden" id="optsCountBadge">0</span>
-          </button>
+          <span class="strip-sep"></span>
 
-          <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡参数配置">
-            <div class="fp-head">
-              <strong>板卡参数配置</strong>
-              <div class="fp-head-actions">
-                <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
-                <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
+          <div class="popover-anchor" id="optsAnchor">
+            <button type="button" class="btn btn-ghost strip-btn" id="toggleOptsBtn" title="配置 Flash、分区表、PSRAM、USB-CDC 等板卡参数">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+              <span>配置</span>
+              <span class="count-badge hidden" id="optsCountBadge">0</span>
+            </button>
+
+            <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡参数配置">
+              <div class="fp-head">
+                <strong>板卡参数配置</strong>
+                <div class="fp-head-actions">
+                  <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
+                  <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
+                </div>
               </div>
-            </div>
-            <div class="preset-row" id="presetRow"></div>
-            <div class="options-list" id="optionsGrid"></div>
-            <div class="options-foot" id="stdLinkWrap">
-              <label class="switch-wrap switch-sm" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
-                <input type="checkbox" id="standardLinkChk" />
-                <span>标准链接模式</span>
-              </label>
-              <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
-            </div>
-          </section>
-        </div>
+              <div class="preset-row" id="presetRow"></div>
+              <div class="options-list" id="optionsGrid"></div>
+              <div class="options-foot" id="stdLinkWrap">
+                <label class="switch-wrap switch-sm" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
+                  <input type="checkbox" id="standardLinkChk" />
+                  <span>标准链接模式</span>
+                </label>
+                <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
+              </div>
+            </section>
+          </div>
 
-        <span class="top-sep"></span>
+          <span class="strip-sep"></span>
 
-        <div class="csel" id="templatePicker">
-          <select id="templateSelect" class="sr-select" aria-label="示例模板">
-            <option value="">示例模板</option>
-          </select>
+          <div class="csel" id="templatePicker">
+            <select id="templateSelect" class="sr-select" aria-label="示例模板">
+              <option value="">示例模板</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -143,7 +149,7 @@
           <div class="editor-tabs-bar">
             <div class="editor-tabs" id="editorTabs"></div>
             <div class="editor-tab-actions">
-              <span class="stage-label" id="stagePill">就绪</span>
+              <span class="pill" id="stagePill">就绪</span>
             </div>
           </div>
 
@@ -161,8 +167,14 @@
         <section class="console-pane" id="consolePane">
           <div class="console-header">
             <div class="tab-group">
-              <button type="button" class="tab-btn active" id="tabBuildBtn">输出</button>
-              <button type="button" class="tab-btn" id="tabSerialBtn">串口监视器</button>
+              <button type="button" class="tab-btn active" id="tabBuildBtn">
+                <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>输出</span>
+              </button>
+              <button type="button" class="tab-btn" id="tabSerialBtn">
+                <svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>
+                <span>串口监视器</span>
+              </button>
             </div>
 
             <div class="pipeline" id="pipeline">
@@ -221,7 +233,7 @@
               </div>
               <div class="qc-meta" id="qcMeta"></div>
             </div>
-            <div class="log-output" id="buildLog"><div class="log-line log-line-info">就绪 — 按 Ctrl+Enter 云端编译，或 Ctrl+Shift+Enter 编译并烧录。</div><div class="log-line">快捷键：Tab / Shift+Tab 缩进 · Ctrl+/ 注释切换 · 点击报错行直跳对应行号。</div></div>
+            <div class="log-output" id="buildLog"><div class="log-line log-line-info">CK Arduino Studio (Alpha 测试版) 就绪 — 按 Ctrl+Enter 云端编译，或 Ctrl+Shift+Enter 编译并烧录。</div><div class="log-line">快捷键：Tab / Shift+Tab 缩进 · Ctrl+/ 注释切换 · 点击报错行直跳对应行号。</div></div>
           </div>
 
           <!-- Serial Monitor Tab -->
@@ -252,7 +264,10 @@
 
     <footer class="statusbar">
       <div class="sb-left">
-        <span class="fqbn-chip" id="fqbnPreview" title="点击复制完整 FQBN"></span>
+        <span class="fqbn-wrap">
+          <svg class="fqbn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
+          <span class="fqbn-chip" id="fqbnPreview" title="点击复制完整 FQBN"></span>
+        </span>
         <div class="metrics-row">
           <span class="sb-metric hidden" id="timePill"></span>
           <span class="sb-metric hidden" id="sizePill"></span>
@@ -273,6 +288,7 @@
         <span class="sb-tag">Spaces: 2</span>
         <span class="sb-tag">UTF-8</span>
         <span class="sb-tag">Arduino C++</span>
+        <span class="sb-tag sb-alpha" title="Alpha 测试版 · 欢迎在 GitHub 反馈问题">Alpha</span>
       </div>
     </footer>
   </div>
