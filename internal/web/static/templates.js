@@ -3,7 +3,7 @@
 export const TEMPLATES = [
   {
     id: 'esp32_wifi_webserver',
-    name: 'ESP32 WiFi + WebServer（1s Split-Link 极速）',
+    name: 'ESP32 WiFi + WebServer',
     fqbn: 'esp32:esp32:esp32s3',
     options: {},
     files: {
@@ -46,7 +46,7 @@ void loop() {
   },
   {
     id: 'uno_blink_serial',
-    name: 'Arduino Uno 闪灯 + 串口监控（0.5s 极速）',
+    name: 'Arduino Uno 闪灯 + 串口监控',
     fqbn: 'arduino:avr:uno',
     options: {},
     files: {
@@ -205,7 +205,7 @@ void loop() {
   },
   {
     id: 'esp32_iram_neopixel_isr',
-    name: 'ESP32-S3 IRAM_ATTR 硬件中断 + NeoPixel 彩灯（Split-Link 秒编）',
+    name: 'ESP32-S3 硬件中断 + NeoPixel 彩灯',
     fqbn: 'esp32:esp32:esp32s3',
     options: {},
     files: {

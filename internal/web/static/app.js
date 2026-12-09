@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
-import { TEMPLATES } from '/static/templates.js?v=4';
+import { TEMPLATES } from '/static/templates.js?v=5';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
@@ -63,6 +63,195 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+/* ================= Reusable Custom Floating Dropdowns ================= */
+const openDropdowns = new Set();
+const dropdownRegistry = new Map(); // id -> controller
+const optionMenus = []; // cleaned up on options re-render
+
+const CARET_SVG = '<svg class="csel-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+const CHECK_SVG = '<svg class="csel-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
+function closeAllDropdowns(except = null) {
+  for (const ctrl of Array.from(openDropdowns)) {
+    if (ctrl !== except) ctrl.close();
+  }
+}
+
+function closeTopPopovers(except = null) {
+  if (except !== 'queue') $('queuePopover')?.classList.add('hidden');
+  if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
+}
+
+function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null } = {}) {
+  let items = [];
+  let currentValue = selectEl ? selectEl.value : '';
+
+  // Remove any previous trigger inside container
+  container.querySelector('.csel-trigger')?.remove();
+
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'csel-trigger';
+  const labelSpan = document.createElement('span');
+  labelSpan.className = 'csel-label';
+  trigger.appendChild(labelSpan);
+  trigger.insertAdjacentHTML('beforeend', CARET_SVG);
+  container.appendChild(trigger);
+
+  const menu = document.createElement('div');
+  menu.className = 'csel-menu';
+  menu.setAttribute('role', 'listbox');
+  document.body.appendChild(menu);
+
+  const positionMenu = () => {
+    const r = trigger.getBoundingClientRect();
+    const minW = Math.max(menuMinWidth, r.width);
+    menu.style.minWidth = `${minW}px`;
+    const menuH = Math.min(320, menu.scrollHeight || 220);
+    const spaceBelow = window.innerHeight - r.bottom - 10;
+    const spaceAbove = r.top - 10;
+    const showAbove = openUp ? (spaceAbove >= 100 || spaceAbove > spaceBelow) : (spaceBelow < menuH && spaceAbove > spaceBelow);
+    if (showAbove) {
+      menu.style.top = `${Math.max(8, r.top - menuH - 5)}px`;
+    } else {
+      menu.style.top = `${Math.min(window.innerHeight - 40, r.bottom + 5)}px`;
+    }
+    const menuW = Math.max(minW, menu.offsetWidth || minW);
+    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, r.left));
+    menu.style.left = `${left}px`;
+  };
+
+  const renderLabel = () => {
+    const active = items.find((it) => it.value === currentValue);
+    if (active && (!placeholder || currentValue !== '')) {
+      labelSpan.textContent = active.shortLabel || active.label;
+      labelSpan.classList.remove('is-placeholder');
+    } else {
+      labelSpan.textContent = placeholder || (items[0]?.label ?? '');
+      labelSpan.classList.toggle('is-placeholder', Boolean(placeholder));
+    }
+  };
+
+  const renderMenu = () => {
+    menu.innerHTML = '';
+    let lastGroup = null;
+    for (const it of items) {
+      if (it.group && it.group !== lastGroup) {
+        lastGroup = it.group;
+        const grp = document.createElement('div');
+        grp.className = 'csel-group';
+        grp.textContent = it.group;
+        menu.appendChild(grp);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'csel-opt' + (it.value === currentValue && (!placeholder || currentValue !== '') ? ' selected' : '');
+      const main = document.createElement('span');
+      main.className = 'csel-opt-main';
+      main.textContent = it.label;
+      btn.appendChild(main);
+
+      const right = document.createElement('span');
+      right.className = 'csel-opt-right';
+      if (it.sub) {
+        const sub = document.createElement('span');
+        sub.className = 'csel-opt-sub';
+        sub.textContent = it.sub;
+        right.appendChild(sub);
+      }
+      if (it.value === currentValue && (!placeholder || currentValue !== '')) {
+        right.insertAdjacentHTML('beforeend', CHECK_SVG);
+      }
+      if (right.childNodes.length > 0) btn.appendChild(right);
+
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const prev = currentValue;
+        currentValue = it.value;
+        if (selectEl) selectEl.value = it.value;
+        renderLabel();
+        ctrl.close();
+        if (onChange) {
+          onChange(it.value, prev);
+        } else if (selectEl) {
+          selectEl.dispatchEvent(new Event('change'));
+        }
+      };
+      menu.appendChild(btn);
+    }
+  };
+
+  const ctrl = {
+    open() {
+      closeAllDropdowns(ctrl);
+      if (!keepDrawerOpen) closeTopPopovers();
+      renderMenu();
+      container.classList.add('open');
+      menu.classList.add('open');
+      positionMenu();
+      openDropdowns.add(ctrl);
+    },
+    close() {
+      container.classList.remove('open');
+      menu.classList.remove('open');
+      openDropdowns.delete(ctrl);
+    },
+    setItems(newItems, val) {
+      items = newItems;
+      if (val !== undefined) currentValue = val;
+      else if (selectEl) currentValue = selectEl.value;
+      renderLabel();
+    },
+    setValue(val) {
+      currentValue = val;
+      if (selectEl) selectEl.value = val;
+      renderLabel();
+    },
+    syncFromSelect() {
+      if (!selectEl) return;
+      currentValue = selectEl.value;
+      renderLabel();
+    },
+    destroy() {
+      ctrl.close();
+      menu.remove();
+    },
+    _container: container,
+    _menu: menu,
+  };
+
+  trigger.onclick = (e) => {
+    e.stopPropagation();
+    if (menu.classList.contains('open')) ctrl.close();
+    else ctrl.open();
+  };
+
+  if (selectEl && items.length === 0 && selectEl.options.length > 0) {
+    items = Array.from(selectEl.options)
+      .filter((o) => !(placeholder && o.value === ''))
+      .map((o) => ({ value: o.value, label: o.textContent }));
+    currentValue = selectEl.value;
+    renderLabel();
+  }
+
+  return ctrl;
+}
+
+document.addEventListener('click', (e) => {
+  for (const ctrl of Array.from(openDropdowns)) {
+    if (!ctrl._container.contains(e.target) && !ctrl._menu.contains(e.target)) {
+      ctrl.close();
+    }
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeAllDropdowns();
+    closeTopPopovers();
+  }
+});
+window.addEventListener('resize', () => closeAllDropdowns());
 
 let toastTimer = null;
 function showToast(msg) {
@@ -350,21 +539,28 @@ function updateFqbnPreview() {
   $('eraseAllWrap').classList.toggle('hidden', isAvr);
 }
 
+const ESSENTIAL_OPT_KEYS = new Set([
+  'FlashSize', 'PartitionScheme', 'PSRAM', 'CDCOnBoot', 'FlashMode', 'CPUFreq', 'cpu',
+]);
+let showAdvancedOpts = false;
+
+function shortOptLabel(label) {
+  return String(label || '').replace(/\s*\([^)]*\)\s*$/, '').trim() || label;
+}
+
 function renderOptionsDrawer() {
   const b = currentBoard();
   const grid = $('optionsGrid');
   const presetRow = $('presetRow');
+  while (optionMenus.length) optionMenus.pop().destroy();
   grid.innerHTML = '';
   presetRow.innerHTML = '';
   if (!b || !b.options || b.options.length === 0) return;
 
   if (b.presets && b.presets.length > 0) {
-    const lbl = document.createElement('span');
-    lbl.style.cssText = 'color:var(--text-dim);font-size:11.5px;font-weight:600;';
-    lbl.textContent = '硬件快捷预设：';
-    presetRow.appendChild(lbl);
     for (const p of b.presets) {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'preset-btn';
       btn.textContent = p.label;
       btn.onclick = () => {
@@ -378,44 +574,94 @@ function renderOptionsDrawer() {
     }
   }
 
+  const primaryOpts = [];
+  const advancedOpts = [];
   for (const menu of b.options) {
-    const wrap = document.createElement('div');
+    if (ESSENTIAL_OPT_KEYS.has(menu.key)) primaryOpts.push(menu);
+    else advancedOpts.push(menu);
+  }
+  const hasModifiedAdv = advancedOpts.some((m) => {
+    const cur = state.boardOptions[m.key] ?? m.default;
+    return cur !== m.default;
+  });
+  if (hasModifiedAdv) showAdvancedOpts = true;
+
+  const appendOptionRow = (menu, parent) => {
+    const row = document.createElement('div');
     const curVal = state.boardOptions[menu.key] ?? menu.default;
     const isMod = curVal !== menu.default;
-    wrap.className = 'opt-item' + (isMod ? ' is-modified' : '');
+    row.className = 'opt-row' + (isMod ? ' is-modified' : '');
 
-    const label = document.createElement('label');
+    const label = document.createElement('span');
+    label.className = 'opt-label';
+    const isFast = menu.fast_path === 'zero_cold_start';
+    const dot = document.createElement('span');
+    dot.className = 'opt-dot ' + (isFast ? 'opt-dot-fast' : 'opt-dot-dyn');
+    dot.title = isFast ? '复用预编译底座' : '首次配置后缓存复用';
     const nameSpan = document.createElement('span');
-    nameSpan.textContent = menu.label;
-    const tag = document.createElement('span');
-    tag.className = 'opt-tag ' + (menu.fast_path === 'zero_cold_start' ? 'opt-tag-fast' : 'opt-tag-dyn');
-    tag.textContent = menu.fast_path === 'zero_cold_start' ? '预编' : '动态';
+    nameSpan.textContent = shortOptLabel(menu.label);
+    nameSpan.title = menu.label;
+    label.appendChild(dot);
     label.appendChild(nameSpan);
-    label.appendChild(tag);
 
-    const sel = document.createElement('select');
-    for (const ch of menu.choices) {
-      const opt = document.createElement('option');
-      opt.value = ch.value;
-      opt.textContent = ch.label + (ch.value === menu.default ? ' (默认)' : '');
-      if (ch.value === curVal) opt.selected = true;
-      sel.appendChild(opt);
-    }
-    sel.onchange = () => {
-      if (sel.value === menu.default) {
-        delete state.boardOptions[menu.key];
-        wrap.classList.remove('is-modified');
-      } else {
-        state.boardOptions[menu.key] = sel.value;
-        wrap.classList.add('is-modified');
-      }
-      updateFqbnPreview();
-      savePersisted();
+    const csel = document.createElement('div');
+    csel.className = 'csel';
+    const ctrl = mountDropdown(csel, {
+      keepDrawerOpen: true,
+      menuMinWidth: 214,
+      onChange: (val) => {
+        if (val === menu.default) {
+          delete state.boardOptions[menu.key];
+          row.classList.remove('is-modified');
+        } else {
+          state.boardOptions[menu.key] = val;
+          row.classList.add('is-modified');
+        }
+        updateFqbnPreview();
+        savePersisted();
+      },
+    });
+    ctrl.setItems(
+      menu.choices.map((ch) => ({
+        value: ch.value,
+        label: ch.label,
+        sub: ch.value === menu.default ? '默认' : '',
+      })),
+      curVal,
+    );
+    optionMenus.push(ctrl);
+
+    row.appendChild(label);
+    row.appendChild(csel);
+    parent.appendChild(row);
+  };
+
+  for (const menu of primaryOpts) appendOptionRow(menu, grid);
+
+  if (advancedOpts.length > 0) {
+    const advWrap = document.createElement('div');
+    advWrap.style.display = showAdvancedOpts ? 'flex' : 'none';
+    advWrap.style.flexDirection = 'column';
+    advWrap.style.gap = '2px';
+    for (const menu of advancedOpts) appendOptionRow(menu, advWrap);
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'opt-adv-toggle';
+    const updateToggleText = () => {
+      toggle.textContent = showAdvancedOpts
+        ? `收起高级选项 ▴`
+        : `展开更多高级选项 (${advancedOpts.length}) ▾`;
     };
-
-    wrap.appendChild(label);
-    wrap.appendChild(sel);
-    grid.appendChild(wrap);
+    updateToggleText();
+    toggle.onclick = (e) => {
+      e.stopPropagation();
+      showAdvancedOpts = !showAdvancedOpts;
+      advWrap.style.display = showAdvancedOpts ? 'flex' : 'none';
+      updateToggleText();
+    };
+    grid.appendChild(toggle);
+    grid.appendChild(advWrap);
   }
 }
 
@@ -679,8 +925,14 @@ async function refreshBoards(initial = false) {
       }
     }
     const qPill = $('queuePill');
-    $('queueText').textContent = `集群在线 · 排队 ${totalQueued} / 编译中 ${totalRunning}`;
-    qPill.className = (totalQueued > 20 ? 'pill pill-amber' : 'pill pill-green') + ' queue-pill-btn';
+    if (totalQueued === 0 && totalRunning === 0) {
+      $('queueText').textContent = '在线';
+    } else if (totalQueued === 0) {
+      $('queueText').textContent = `编译中 ${totalRunning}`;
+    } else {
+      $('queueText').textContent = `排队 ${totalQueued} · 编 ${totalRunning}`;
+    }
+    qPill.className = (totalQueued > 20 ? 'status-chip pill-amber' : 'status-chip status-green') + ' queue-pill-btn';
     $('serverDot').style.background = 'var(--green)';
     renderQueuePopover(statsByPool, data.max_queue_depth || 500);
 
@@ -696,14 +948,34 @@ async function refreshBoards(initial = false) {
       }
       if (!state.boards.some((b) => b.base_fqbn === state.fqbn) && state.boards.length > 0) {
         state.fqbn = state.boards[0].base_fqbn;
+        sel.value = state.fqbn;
+      }
+      const poolSub = { avr: 'AVR', esp32_riscv: 'RISC-V', esp32_xtensa: 'Xtensa' };
+      const sortedBoards = [...state.boards].sort((a, b) => {
+        const ga = a.arch_pool === 'avr' ? 1 : 0;
+        const gb = b.arch_pool === 'avr' ? 1 : 0;
+        if (ga !== gb) return ga - gb;
+        return (a.display_name || a.base_fqbn).localeCompare(b.display_name || b.base_fqbn);
+      });
+      const boardCtrl = dropdownRegistry.get('board');
+      if (boardCtrl) {
+        boardCtrl.setItems(
+          sortedBoards.map((b) => ({
+            value: b.base_fqbn,
+            label: b.display_name || b.base_fqbn,
+            group: b.arch_pool === 'avr' ? 'Arduino AVR' : 'ESP32 系列',
+            sub: poolSub[b.arch_pool] || '',
+          })),
+          state.fqbn,
+        );
       }
       sanitizeOptionsForBoard(currentBoard());
       renderOptionsDrawer();
       updateFqbnPreview();
     }
   } catch (_) {
-    $('queueText').textContent = '集群离线';
-    $('queuePill').className = 'pill pill-red queue-pill-btn';
+    $('queueText').textContent = '离线';
+    $('queuePill').className = 'status-chip pill-red queue-pill-btn';
     $('serverDot').style.background = 'var(--red)';
   }
 }
@@ -727,11 +999,12 @@ function populateTemplates() {
     opt.textContent = t.name;
     sel.appendChild(opt);
   }
-  sel.onchange = () => {
-    const tpl = TEMPLATES.find((x) => x.id === sel.value);
+  const applyTemplateById = (tplId) => {
+    const tpl = TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
     state.fqbn = tpl.fqbn;
     $('boardSelect').value = tpl.fqbn;
+    dropdownRegistry.get('board')?.setValue(tpl.fqbn);
     state.boardOptions = { ...(tpl.options || {}) };
     state.files = { ...tpl.files };
     state.activeFile = 'sketch.ino';
@@ -743,7 +1016,24 @@ function populateTemplates() {
     savePersisted();
     showToast(`已加载模板：${tpl.name}`);
     sel.value = '';
+    dropdownRegistry.get('template')?.setValue('');
   };
+  sel.onchange = () => applyTemplateById(sel.value);
+  const tplCtrl = mountDropdown($('templatePicker'), {
+    selectEl: sel,
+    placeholder: '示例模板',
+    menuMinWidth: 344,
+    onChange: (val) => applyTemplateById(val),
+  });
+  tplCtrl.setItems(
+    TEMPLATES.map((t) => ({
+      value: t.id,
+      label: t.name,
+      sub: t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
+    })),
+    '',
+  );
+  dropdownRegistry.set('template', tplCtrl);
 }
 
 async function sha256Hex(uint8) {
@@ -1649,16 +1939,42 @@ function wireEvents() {
     } catch (_) {}
   };
 
+  dropdownRegistry.set('board', mountDropdown($('boardPicker'), {
+    selectEl: $('boardSelect'),
+    menuMinWidth: 236,
+  }));
+  dropdownRegistry.set('flashBaud', mountDropdown($('flashBaudPicker'), {
+    selectEl: $('flashBaudSelect'),
+    openUp: true,
+    menuMinWidth: 104,
+  }));
+  dropdownRegistry.set('serialBaud', mountDropdown($('serialBaudPicker'), {
+    selectEl: $('serialBaudSelect'),
+    openUp: true,
+    menuMinWidth: 132,
+  }));
+
   $('boardSelect').onchange = () => {
     state.fqbn = $('boardSelect').value;
+    dropdownRegistry.get('board')?.setValue(state.fqbn);
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
     updateFqbnPreview();
     savePersisted();
   };
 
-  $('toggleOptsBtn').onclick = () => $('optionsDrawer').classList.toggle('open');
-  $('closeOptsBtn').onclick = () => $('optionsDrawer').classList.remove('open');
+  $('toggleOptsBtn').onclick = (e) => {
+    e.stopPropagation();
+    const drawer = $('optionsDrawer');
+    const opening = !drawer.classList.contains('open');
+    closeAllDropdowns();
+    closeTopPopovers(opening ? 'options' : null);
+    drawer.classList.toggle('open', opening);
+  };
+  $('closeOptsBtn').onclick = () => {
+    closeAllDropdowns();
+    $('optionsDrawer').classList.remove('open');
+  };
 
   $('resetOptsBtn').onclick = () => {
     state.boardOptions = {};
@@ -1694,14 +2010,23 @@ function wireEvents() {
     e.stopPropagation();
     const pop = $('queuePopover');
     const opening = pop.classList.contains('hidden');
-    pop.classList.toggle('hidden');
+    closeAllDropdowns();
+    closeTopPopovers(opening ? 'queue' : null);
+    pop.classList.toggle('hidden', !opening);
     if (opening) refreshBoards(false);
   };
   document.addEventListener('click', (e) => {
-    const wrap = $('queuePillWrap');
-    const pop = $('queuePopover');
-    if (wrap && pop && !pop.classList.contains('hidden') && !wrap.contains(e.target)) {
-      pop.classList.add('hidden');
+    const qWrap = $('queuePillWrap');
+    const qPop = $('queuePopover');
+    if (qWrap && qPop && !qPop.classList.contains('hidden') && !qWrap.contains(e.target)) {
+      qPop.classList.add('hidden');
+    }
+    const oWrap = $('optsAnchor');
+    const oPop = $('optionsDrawer');
+    const inMenu = e.target.closest?.('.csel-menu');
+    if (oWrap && oPop && oPop.classList.contains('open') && !oWrap.contains(e.target) && !inMenu) {
+      closeAllDropdowns();
+      oPop.classList.remove('open');
     }
   });
   $('compileBtn').onclick = () => handleAction(false);

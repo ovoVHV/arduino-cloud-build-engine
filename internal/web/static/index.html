@@ -4,30 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arduino Cloud Studio · 在线编译与 WebSerial 烧录</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <div class="app">
     <header class="topbar">
-      <div class="brand">
+      <div class="top-left">
         <button class="btn btn-icon" id="toggleSidebarBtn" title="显示/隐藏侧边栏">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
         </button>
-        <div class="brand-logo" aria-hidden="true">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
         </div>
-        <div class="brand-title">
-          <strong>Arduino Cloud Studio</strong>
-        </div>
-        <div class="queue-pill-wrap" id="queuePillWrap">
-          <button type="button" class="pill pill-green queue-pill-btn" id="queuePill" title="点击查看实时排队进度表">
-            <span class="pill-dot" id="serverDot"></span>
-            <span id="queueText">连接中...</span>
-            <span class="queue-caret" aria-hidden="true">▾</span>
+        <span class="brand-name">Arduino Cloud Studio</span>
+
+        <div class="popover-anchor" id="queuePillWrap">
+          <button type="button" class="status-chip status-green" id="queuePill" title="点击查看实时排队进度">
+            <span class="status-dot" id="serverDot"></span>
+            <span id="queueText">连接中</span>
+            <svg class="caret-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <div class="queue-popover hidden" id="queuePopover" role="dialog" aria-label="实时排队进度表">
-            <div class="qp-head">
-              <strong>实时排队进度表</strong>
+          <div class="float-panel queue-popover hidden" id="queuePopover" role="dialog" aria-label="实时排队进度表">
+            <div class="fp-head">
+              <strong>实时排队进度</strong>
               <span class="qp-cap" id="qpCapText">0 / 500</span>
             </div>
             <div class="qp-rows" id="qpRows"></div>
@@ -36,96 +35,104 @@
         </div>
       </div>
 
-      <div class="command-center">
-        <div class="command-pill">
-          <select id="boardSelect" class="board-select" title="选择目标开发板"></select>
-          <span class="pill-sep"></span>
-          <button class="btn" id="toggleOptsBtn" title="配置 ESP32 Flash、分区表、PSRAM、USB-CDC 等全部选项">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      <div class="top-center">
+        <div class="csel" id="boardPicker">
+          <select id="boardSelect" class="sr-select" aria-label="目标开发板"></select>
+        </div>
+
+        <div class="popover-anchor" id="optsAnchor">
+          <button type="button" class="btn btn-ghost" id="toggleOptsBtn" title="配置 Flash、分区表、PSRAM、USB-CDC 等板卡参数">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
             <span>配置</span>
-            <span class="pill pill-blue hidden" id="optsCountBadge" style="padding:0 5px;font-size:10px;height:16px;">0</span>
+            <span class="count-badge hidden" id="optsCountBadge">0</span>
           </button>
-          <span class="pill-sep"></span>
-          <select id="templateSelect" class="tpl-select" title="加载教学与传感器示例模板">
-            <option value="">示例模板...</option>
+
+          <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡参数配置">
+            <div class="fp-head">
+              <strong>板卡参数配置</strong>
+              <div class="fp-head-actions">
+                <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
+                <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
+              </div>
+            </div>
+            <div class="preset-row" id="presetRow"></div>
+            <div class="options-list" id="optionsGrid"></div>
+          </section>
+        </div>
+
+        <span class="top-sep"></span>
+
+        <div class="csel" id="templatePicker">
+          <select id="templateSelect" class="sr-select" aria-label="示例模板">
+            <option value="">示例模板</option>
           </select>
         </div>
       </div>
 
-      <div class="actions-right">
+      <div class="top-right">
         <label class="switch-wrap" title="开启后跳过构建结果缓存，强制全新编译">
           <input type="checkbox" id="noCacheChk" />
           <span>重编</span>
         </label>
 
-        <button class="btn btn-primary" id="compileBtn" title="云端编译 (Ctrl+Enter)">
+        <button type="button" class="btn btn-compile" id="compileBtn" title="云端编译 (Ctrl+Enter)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
           <span>编译</span>
         </button>
 
-        <button class="btn btn-flash" id="flashBtn" title="编译并通过 WebSerial 一键烧录到硬件 (Ctrl+Shift+Enter)">
+        <button type="button" class="btn btn-flash" id="flashBtn" title="编译并通过 WebSerial 烧录到开发板 (Ctrl+Shift+Enter)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           <span>烧录</span>
         </button>
 
-        <div class="util-group">
-          <button class="btn" id="resetBoardBtn" title="通过 WebSerial 硬件复位开发板并重启运行固件">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>复位</span>
-          </button>
-          <button class="btn" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>下载</span>
-          </button>
-        </div>
+        <span class="top-sep"></span>
 
-        <button class="btn btn-icon" id="themeBtn" title="切换暗色 / 亮色主题">
-          <svg id="themeIconSun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-          <svg id="themeIconMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <button type="button" class="btn btn-ghost" id="resetBoardBtn" title="通过 WebSerial 硬件复位开发板并重启固件">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>复位</span>
+        </button>
+
+        <button type="button" class="btn btn-ghost" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>下载</span>
+        </button>
+
+        <button type="button" class="btn btn-icon" id="themeBtn" title="切换暗色 / 亮色主题">
+          <svg id="themeIconSun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          <svg id="themeIconMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
       </div>
     </header>
-
-    <section class="options-drawer" id="optionsDrawer">
-      <div class="options-header">
-        <div class="preset-row" id="presetRow"></div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <span class="pill pill-green">预编 = 复用预编译底座</span>
-          <span class="pill pill-amber">动态 = 首次配置后缓存复用</span>
-          <button class="btn btn-sm" id="resetOptsBtn">恢复默认</button>
-          <button class="btn btn-sm" id="closeOptsBtn">收起</button>
-        </div>
-      </div>
-      <div class="options-grid" id="optionsGrid"></div>
-    </section>
 
     <div class="workspace">
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-section">
           <div class="sidebar-title">
             <span>工程文件</span>
-            <button class="btn btn-sm" id="addFileBtn" title="新建 .h / .cpp / .c / .ino 文件">+ 新建</button>
+            <button type="button" class="btn btn-icon btn-xs" id="addFileBtn" title="新建 .h / .cpp / .c / .ino 文件">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
           </div>
           <div class="file-list" id="fileList"></div>
         </div>
 
         <div class="sidebar-section grow">
           <div class="sidebar-title">
-            <span>预装教学库</span>
-            <span class="pill" id="libCount" style="padding:1px 7px;font-size:10px;">0</span>
+            <span>预装库</span>
+            <span class="sidebar-count" id="libCount">0</span>
           </div>
-          <input type="text" id="libSearch" class="lib-search" placeholder="搜索库名、传感器或头文件..." />
+          <input type="text" id="libSearch" class="lib-search" placeholder="搜索库名或头文件..." />
           <div class="lib-cats" id="libCats"></div>
           <div class="lib-list" id="libList"></div>
         </div>
       </aside>
 
       <main class="main-col">
-        <div class="editor-card">
+        <div class="editor-area">
           <div class="editor-tabs-bar">
             <div class="editor-tabs" id="editorTabs"></div>
             <div class="editor-tab-actions">
-              <span class="pill" id="stagePill">就绪</span>
+              <span class="stage-label" id="stagePill">就绪</span>
             </div>
           </div>
 
@@ -143,14 +150,8 @@
         <section class="console-pane" id="consolePane">
           <div class="console-header">
             <div class="tab-group">
-              <button class="tab-btn active" id="tabBuildBtn">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-                <span>输出</span>
-              </button>
-              <button class="tab-btn" id="tabSerialBtn">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/><path d="M12 5l7 7-7 7"/></svg>
-                <span>串口监视器</span>
-              </button>
+              <button type="button" class="tab-btn active" id="tabBuildBtn">输出</button>
+              <button type="button" class="tab-btn" id="tabSerialBtn">串口监视器</button>
             </div>
 
             <div class="pipeline" id="pipeline">
@@ -166,20 +167,22 @@
             </div>
 
             <div class="console-right-ctrls">
-              <label class="switch-wrap" id="espFlashOptsWrap" style="padding:0 2px;">
-                <span style="color:var(--text-muted);font-size:11px;">波特率</span>
-                <select id="flashBaudSelect">
-                  <option value="921600">921600</option>
-                  <option value="460800" selected>460800</option>
-                  <option value="115200">115200</option>
-                </select>
-              </label>
-              <label class="switch-wrap" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash">
+              <div class="baud-ctrl" id="espFlashOptsWrap">
+                <span class="ctrl-lbl">波特率</span>
+                <div class="csel csel-sm csel-up" id="flashBaudPicker">
+                  <select id="flashBaudSelect" class="sr-select" aria-label="烧录波特率">
+                    <option value="921600">921600</option>
+                    <option value="460800" selected>460800</option>
+                    <option value="115200">115200</option>
+                  </select>
+                </div>
+              </div>
+              <label class="switch-wrap switch-sm" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash">
                 <input type="checkbox" id="eraseAllChk" />
                 <span>擦除</span>
               </label>
-              <span class="pill-sep"></span>
-              <button class="btn btn-sm" id="clearLogBtn">清空</button>
+              <span class="top-sep"></span>
+              <button type="button" class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
             </div>
           </div>
 
@@ -188,7 +191,7 @@
           </div>
 
           <!-- Build Tab -->
-          <div id="buildPane" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+          <div id="buildPane" class="console-body">
             <div class="queue-card hidden" id="queueCard">
               <div class="qc-top">
                 <div class="qc-title-wrap">
@@ -199,7 +202,7 @@
                 <div class="qc-right">
                   <span class="qc-eta" id="qcEta"></span>
                   <span class="qc-elapsed" id="qcElapsed">0.0s</span>
-                  <button type="button" class="btn btn-sm qc-cancel hidden" id="cancelJobBtn">取消排队</button>
+                  <button type="button" class="btn btn-xs qc-cancel hidden" id="cancelJobBtn">取消排队</button>
                 </div>
               </div>
               <div class="qc-track">
@@ -207,27 +210,29 @@
               </div>
               <div class="qc-meta" id="qcMeta"></div>
             </div>
-            <div class="log-output" id="buildLog"><div class="log-line log-line-info">就绪 — 选择开发板或示例模板后，按 Ctrl+Enter 云端编译，或 Ctrl+Shift+Enter 编译并烧录。</div><div class="log-line">快捷键：Tab / Shift+Tab 缩进 · Ctrl+/ 注释切换 · 点击编译报错行可直跳对应源码行号。</div></div>
+            <div class="log-output" id="buildLog"><div class="log-line log-line-info">就绪 — 按 Ctrl+Enter 云端编译，或 Ctrl+Shift+Enter 编译并烧录。</div><div class="log-line">快捷键：Tab / Shift+Tab 缩进 · Ctrl+/ 注释切换 · 点击报错行直跳对应行号。</div></div>
           </div>
 
           <!-- Serial Monitor Tab -->
-          <div id="serialPane" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+          <div id="serialPane" class="console-body hidden">
             <div class="serial-bar">
-              <select id="serialBaudSelect">
-                <option value="115200" selected>115200 baud</option>
-                <option value="9600">9600 baud</option>
-                <option value="74880">74880 baud</option>
-                <option value="921600">921600 baud</option>
-              </select>
-              <button class="btn btn-sm btn-primary" id="serialConnectBtn">连接串口</button>
-              <button class="btn btn-sm" id="serialResetBtn" disabled title="硬件复位开发板">硬件复位</button>
-              <button class="btn btn-sm" id="serialClearBtn">清屏</button>
-              <span class="pill" id="serialStatePill">未连接</span>
+              <div class="csel csel-sm csel-up" id="serialBaudPicker">
+                <select id="serialBaudSelect" class="sr-select" aria-label="串口波特率">
+                  <option value="115200" selected>115200 baud</option>
+                  <option value="9600">9600 baud</option>
+                  <option value="74880">74880 baud</option>
+                  <option value="921600">921600 baud</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-compile btn-xs" id="serialConnectBtn">连接串口</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="serialResetBtn" disabled title="硬件复位开发板">硬件复位</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="serialClearBtn">清屏</button>
+              <span class="stage-label" id="serialStatePill">未连接</span>
             </div>
             <div class="log-output" id="serialLog"></div>
             <div class="serial-send-row">
               <input type="text" id="serialInput" placeholder="输入发送到串口的数据，回车发送 (\r\n)..." disabled />
-              <button class="btn btn-sm btn-primary" id="serialSendBtn" disabled>发送</button>
+              <button type="button" class="btn btn-compile btn-xs" id="serialSendBtn" disabled>发送</button>
             </div>
           </div>
         </section>
@@ -238,8 +243,8 @@
       <div class="sb-left">
         <span class="fqbn-chip" id="fqbnPreview" title="点击复制完整 FQBN"></span>
         <div class="metrics-row">
-          <span class="pill hidden" id="timePill"></span>
-          <span class="pill hidden" id="sizePill"></span>
+          <span class="sb-metric hidden" id="timePill"></span>
+          <span class="sb-metric hidden" id="sizePill"></span>
           <span class="gauge hidden" id="flashGauge">
             <span id="flashGaugeText">Flash</span>
             <span class="gauge-bar"><span class="gauge-fill" id="flashGaugeFill"></span></span>
@@ -248,8 +253,8 @@
             <span id="ramGaugeText">RAM</span>
             <span class="gauge-bar"><span class="gauge-fill" id="ramGaugeFill" style="background:var(--purple);"></span></span>
           </span>
-          <span class="pill hidden" id="shaPill"></span>
-          <span class="pill hidden" id="cachePill"></span>
+          <span class="sb-metric hidden" id="shaPill"></span>
+          <span class="sb-metric hidden" id="cachePill"></span>
         </div>
       </div>
       <div class="sb-right">
@@ -262,6 +267,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=14"></script>
+  <script type="module" src="/static/app.js?v=15"></script>
 </body>
 </html>
