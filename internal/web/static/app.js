@@ -1182,6 +1182,79 @@ async function runCompile(withFlash = false) {
   return fwRecord;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Direct hardware reset on raw WebSerial port (bypasses esptool-js HardReset bugs where
+// RTS was never pulled high before releasing and stale _DTR_state could pull IO0 low).
+async function hardResetPort(port, archPool = 'esp32') {
+  if (archPool === 'avr') {
+    // Arduino Uno/Nano auto-reset capacitor is triggered by a DTR low->high pulse.
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    await sleep(60);
+    await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    await sleep(120);
+    return;
+  }
+  // ESP32 / S2 / S3 / C3 / C5 / C6 (CH340, CP2102, CH9102, FT232, and Espressif USB-Serial/JTAG):
+  // Keep DTR=false (IO0=HIGH -> normal boot mode), pulse RTS=true (EN=LOW) -> RTS=false (EN=HIGH).
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  await sleep(30);
+  await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+  await sleep(120);
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  await sleep(80);
+}
+
+async function resetBoardHardware(fromSerialTab = false) {
+  if (state.busy) {
+    showToast('当前正在编译或烧录，请稍候');
+    return;
+  }
+  if (!('serial' in navigator)) {
+    const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）';
+    showToast(msg);
+    appendBuildLog(`[错误] ${msg}`, 'log-line-err');
+    return;
+  }
+  const board = currentBoard();
+  const archPool = board?.arch_pool || 'esp32';
+  const resetBtn = $('resetBoardBtn');
+  if (resetBtn) resetBtn.disabled = true;
+  try {
+    let port = state.serial.port;
+    if (!port) {
+      port = await navigator.serial.requestPort();
+      state.serial.port = port;
+    }
+    if (state.serial.connected) {
+      await hardResetPort(port, archPool);
+      appendSerialText(`\n--- 已硬件复位开发板 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'}) ---\n`);
+      if (!fromSerialTab) appendBuildLog('[复位] 已通过当前串口硬件复位开发板。', 'log-line-ok');
+    } else {
+      let opened = false;
+      try {
+        await port.open({ baudRate: 115200 });
+        opened = true;
+        await hardResetPort(port, archPool);
+      } finally {
+        if (opened) {
+          try { await port.close(); } catch (_) {}
+        }
+      }
+      appendBuildLog(`[复位] 开发板已完成硬件复位 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'})，正在运行固件。`, 'log-line-ok');
+    }
+    showToast('开发板已复位重启！');
+  } catch (err) {
+    if (err?.name === 'NotFoundError') return; // user cancelled port picker
+    const msg = err?.message || String(err);
+    if (fromSerialTab) appendSerialText(`\n[复位失败] ${msg}\n`);
+    else appendBuildLog(`[复位失败] ${msg}`, 'log-line-err');
+    showToast('复位失败，请检查串口连接');
+  } finally {
+    if (resetBtn) resetBtn.disabled = false;
+  }
+}
+
 async function flashFirmwareToHardware(fw) {
   if (!('serial' in navigator)) {
     setPipeline('flash', 'error');
@@ -1257,8 +1330,26 @@ async function flashFirmwareToHardware(fw) {
             setStage(`ESP 烧录 ${pct}% (${formatBytes(written)}/${formatBytes(total)})`, 'pill-amber');
           },
         });
-        await loader.after('hard_reset');
-        appendBuildLog('[ESP] 烧录并硬复位完成！新固件已运行。', 'log-line-ok');
+        // Perform real hardware reset into normal application boot mode!
+        // Note: esptool.bundle.js's built-in HardReset.reset() omits setRTS(true) and its
+        // Transport.setSignals() leaves _DTR_state stuck true, so calling loader.after('hard_reset')
+        // leaves the chip stuck in the flasher stub. Reset directly via WebSerial signals (or RTC WDT for USB-OTG).
+        let usedWdt = false;
+        const isUsbOtg = typeof loader.usesUsbOtg === 'function'
+          ? await loader.usesUsbOtg().catch(() => false)
+          : false;
+        if (isUsbOtg && typeof loader.chip?.watchdogReset === 'function') {
+          try {
+            appendBuildLog('[ESP] 检测到原生 USB-OTG，正在通过硬件看门狗复位芯片...', 'log-line-info');
+            await loader.chip.watchdogReset(loader);
+            usedWdt = true;
+          } catch (_) {}
+        }
+        if (!usedWdt) {
+          appendBuildLog('[ESP] 正在拉低 EN/RTS 硬件复位芯片进入运行模式...', 'log-line-info');
+          await hardResetPort(port, 'esp32');
+        }
+        appendBuildLog(`[ESP] 烧录并${usedWdt ? '看门狗' : '硬件'}复位完成！新固件已运行。`, 'log-line-ok');
       } finally {
         try { await transport.disconnect(); } catch (_) {}
       }
@@ -1283,6 +1374,7 @@ async function handleAction(withFlash) {
   state.busy = true;
   $('compileBtn').disabled = true;
   $('flashBtn').disabled = true;
+  if ($('resetBoardBtn')) $('resetBoardBtn').disabled = true;
   try {
     const fw = await runCompile(withFlash);
     if (withFlash) {
@@ -1296,6 +1388,7 @@ async function handleAction(withFlash) {
     state.busy = false;
     $('compileBtn').disabled = false;
     $('flashBtn').disabled = false;
+    if ($('resetBoardBtn')) $('resetBoardBtn').disabled = false;
   }
 }
 
@@ -1364,6 +1457,10 @@ async function connectSerial(existingPort = null) {
     const port = existingPort || await navigator.serial.requestPort();
     const baud = parseInt($('serialBaudSelect').value, 10) || 115200;
     await port.open({ baudRate: baud });
+    if (currentBoard()?.arch_pool !== 'avr') {
+      // Ensure EN=HIGH & IO0=HIGH so opening Serial Monitor never holds ESP32 in reset/bootloader.
+      try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
+    }
     state.serial.port = port;
     state.serial.baud = baud;
     state.serial.connected = true;
@@ -1604,6 +1701,7 @@ function wireEvents() {
   });
   $('compileBtn').onclick = () => handleAction(false);
   $('flashBtn').onclick = () => handleAction(true);
+  if ($('resetBoardBtn')) $('resetBoardBtn').onclick = () => resetBoardHardware(false);
   $('downloadBtn').onclick = downloadLastFirmware;
   $('clearLogBtn').onclick = () => { clearBuildLog(); clearErrors(); };
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
@@ -1613,17 +1711,7 @@ function wireEvents() {
     if (state.serial.connected) disconnectSerial(true);
     else connectSerial();
   };
-  $('serialResetBtn').onclick = async () => {
-    if (!state.serial.port) return;
-    try {
-      await state.serial.port.setSignals({ dataTerminalReady: false, requestToSend: true });
-      await new Promise((r) => setTimeout(r, 120));
-      await state.serial.port.setSignals({ dataTerminalReady: false, requestToSend: false });
-      appendSerialText('\n--- 已发送硬件复位信号 (RTS) ---\n');
-    } catch (err) {
-      appendSerialText(`\n[复位失败] ${err.message}\n`);
-    }
-  };
+  $('serialResetBtn').onclick = () => resetBoardHardware(true);
   $('serialClearBtn').onclick = () => { $('serialLog').textContent = ''; };
   $('serialSendBtn').onclick = sendSerialLine;
   $('serialInput').addEventListener('keydown', (e) => {

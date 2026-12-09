@@ -66,6 +66,11 @@
           <span>编译并烧录</span>
         </button>
 
+        <button class="btn" id="resetBoardBtn" title="通过 WebSerial 硬件复位开发板并重启运行固件">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          <span>复位</span>
+        </button>
+
         <button class="btn" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span>下载</span>
@@ -243,6 +248,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=10"></script>
+  <script type="module" src="/static/app.js?v=11"></script>
 </body>
 </html>
