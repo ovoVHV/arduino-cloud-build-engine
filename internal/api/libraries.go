@@ -125,68 +125,170 @@ func parseLibraryProperties(path string) map[string]string {
 }
 
 func detectPrimaryHeader(libDir, dirName, propName, includesProp string) string {
-	if includesProp != "" {
-		for _, part := range strings.Split(includesProp, ",") {
-			h := strings.TrimSpace(part)
-			if strings.HasSuffix(strings.ToLower(h), ".h") || strings.HasSuffix(strings.ToLower(h), ".hpp") {
-				return h
-			}
-		}
-	}
-
 	searchDir := filepath.Join(libDir, "src")
 	if info, err := os.Stat(searchDir); err != nil || !info.IsDir() {
 		searchDir = libDir
 	}
-	entries, err := os.ReadDir(searchDir)
-	if err != nil {
-		return ""
-	}
 	var headers []string
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
+	headerSet := map[string]string{} // lowercase -> actual filename in searchDir
+	if entries, err := os.ReadDir(searchDir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			n := ent.Name()
+			lower := strings.ToLower(n)
+			if strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".hpp") {
+				headers = append(headers, n)
+				headerSet[lower] = n
+			}
 		}
-		n := ent.Name()
-		lower := strings.ToLower(n)
-		if strings.HasSuffix(lower, ".h") || strings.HasSuffix(lower, ".hpp") {
-			headers = append(headers, n)
-		}
-	}
-	if len(headers) == 0 {
-		return ""
 	}
 	sort.Strings(headers)
 
-	// 1. Exact match to directory name or normalized property name (including stripping "_Library" suffix)
-	dirTrim := strings.TrimSuffix(strings.ToLower(dirName), "_library")
+	// Build normalized base names and exact candidate header filenames (including *lib.h like U8g2lib.h / TimeLib.h).
+	dirLow := strings.ToLower(dirName)
+	dirTrim := strings.TrimSuffix(dirLow, "_library")
 	propUnder := strings.ToLower(strings.ReplaceAll(propName, " ", "_"))
 	propTrim := strings.TrimSuffix(propUnder, "_library")
-	candidates := []string{
-		strings.ToLower(dirName) + ".h",
-		dirTrim + ".h",
-		propUnder + ".h",
-		propTrim + ".h",
-		strings.ToLower(strings.ReplaceAll(propName, " ", "")) + ".h",
-	}
-	for _, cand := range candidates {
-		for _, h := range headers {
-			if strings.ToLower(h) == cand {
-				return h
+	propCompact := strings.ToLower(strings.ReplaceAll(propName, " ", ""))
+	bases := []string{dirLow, dirTrim, propUnder, propTrim, propCompact}
+	candidates := make([]string, 0, len(bases)*4)
+	candSet := make(map[string]bool, len(bases)*4)
+	for _, b := range bases {
+		if b == "" {
+			continue
+		}
+		for _, suf := range []string{".h", ".hpp", "lib.h", "lib.hpp"} {
+			c := b + suf
+			if !candSet[c] {
+				candSet[c] = true
+				candidates = append(candidates, c)
 			}
 		}
 	}
 
-	// 2. Prefer shortest public-looking header (e.g. "DHT.h" over "DHT_U.h")
-	best := headers[0]
+	// 1. Respect library.properties `includes=` when present, preferring headers that actually exist
+	// in this library (so dependency headers listed first, e.g. ModbusADU.h in ModbusRTUComm, are skipped).
+	if includesProp != "" {
+		var incHeaders []string
+		for _, part := range strings.Split(includesProp, ",") {
+			h := strings.TrimSpace(part)
+			low := strings.ToLower(h)
+			if strings.HasSuffix(low, ".h") || strings.HasSuffix(low, ".hpp") {
+				incHeaders = append(incHeaders, h)
+			}
+		}
+		if len(incHeaders) > 0 {
+			for _, h := range incHeaders {
+				low := strings.ToLower(h)
+				if actual, ok := headerSet[low]; ok && candSet[low] {
+					return actual
+				}
+			}
+			for _, h := range incHeaders {
+				if actual, ok := headerSet[strings.ToLower(h)]; ok {
+					return actual
+				}
+			}
+			return incHeaders[0]
+		}
+	}
+
+	if len(headers) == 0 {
+		return ""
+	}
+
+	// 2. Exact match to directory/property name (including .hpp and *lib.h such as U8g2 -> U8g2lib.h).
+	for _, cand := range candidates {
+		if actual, ok := headerSet[cand]; ok {
+			return actual
+		}
+	}
+
+	// 3. Prefer public headers that start with a library base/token (e.g. U8g2* over MUIU8g2.h),
+	// breaking ties by matching model-number suffixes from the library name (e.g. MCP23017 -> MCP23X17.h),
+	// then shortest filename (e.g. DHT.h over DHT_U.h).
+	modelSuffixes := extractNumericSuffixes(propName)
+	var publicHeaders []string
 	for _, h := range headers {
 		low := strings.ToLower(h)
 		if strings.Contains(low, "internal") || strings.Contains(low, "private") || strings.Contains(low, "config") {
 			continue
 		}
-		if len(h) < len(best) {
+		publicHeaders = append(publicHeaders, h)
+	}
+	if len(publicHeaders) == 0 {
+		return headers[0]
+	}
+
+	hasBasePrefix := func(h string) bool {
+		low := strings.ToLower(h)
+		stem := strings.TrimSuffix(strings.TrimSuffix(low, ".hpp"), ".h")
+		for _, b := range bases {
+			if len(b) >= 3 && strings.HasPrefix(stem, b) {
+				return true
+			}
+		}
+		return false
+	}
+	hasModelMatch := func(h string) bool {
+		low := strings.ToLower(h)
+		stem := strings.TrimSuffix(strings.TrimSuffix(low, ".hpp"), ".h")
+		for _, num := range modelSuffixes {
+			if strings.Contains(stem, num) {
+				return true
+			}
+		}
+		return false
+	}
+
+	best := publicHeaders[0]
+	bestPref := hasBasePrefix(best)
+	bestModel := hasModelMatch(best)
+	for _, h := range publicHeaders[1:] {
+		pref := hasBasePrefix(h)
+		model := hasModelMatch(h)
+		better := false
+		if pref != bestPref {
+			better = pref
+		} else if len(h) != len(best) {
+			better = len(h) < len(best)
+		} else if model != bestModel {
+			better = model
+		}
+		if better {
 			best = h
+			bestPref = pref
+			bestModel = model
 		}
 	}
 	return best
+}
+
+// extractNumericSuffixes extracts significant digit runs (and their last 2 digits for chip families
+// like "MCP23017" -> "23017", "17") so family libraries prefer the matching device header.
+func extractNumericSuffixes(name string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 2 {
+			s := cur.String()
+			out = append(out, s)
+			if len(s) >= 4 {
+				out = append(out, s[len(s)-2:])
+			}
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= '0' && c <= '9' {
+			cur.WriteByte(c)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
 }

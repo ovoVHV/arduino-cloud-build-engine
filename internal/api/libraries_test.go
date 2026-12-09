@@ -111,3 +111,62 @@ func TestBoardsSchemaAndLibrariesEndpoint(t *testing.T) {
 	}
 	respWeb.Body.Close()
 }
+
+func TestDetectPrimaryHeaderPrefersCanonicalEntrypoints(t *testing.T) {
+	libRoot := t.TempDir()
+
+	// 1. U8g2: must pick U8g2lib.h instead of alphabetically earlier MUIU8g2.h
+	u8Src := filepath.Join(libRoot, "U8g2", "src")
+	if err := os.MkdirAll(u8Src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(libRoot, "U8g2", "library.properties"), []byte("name=U8g2\nversion=2.36.19\n"), 0o644)
+	for _, h := range []string{"MUIU8g2.h", "U8g2lib.h", "U8x8lib.h"} {
+		_ = os.WriteFile(filepath.Join(u8Src, h), []byte("#pragma once\n"), 0o644)
+	}
+
+	// 2. ModbusRTUComm: includes lists dependency ModbusADU.h first, must prefer own ModbusRTUComm.h
+	mSrc := filepath.Join(libRoot, "ModbusRTUComm", "src")
+	if err := os.MkdirAll(mSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(libRoot, "ModbusRTUComm", "library.properties"), []byte("name=ModbusRTUComm\nincludes=ModbusADU.h, ModbusRTUComm.h\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(mSrc, "ModbusRTUComm.h"), []byte("#pragma once\n"), 0o644)
+
+	// 3. Adafruit MCP23017 Arduino Library: must prefer Adafruit_MCP23X17.h over Adafruit_MCP23X08.h
+	mcpSrc := filepath.Join(libRoot, "Adafruit_MCP23017_Arduino_Library", "src")
+	if err := os.MkdirAll(mcpSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(libRoot, "Adafruit_MCP23017_Arduino_Library", "library.properties"), []byte("name=Adafruit MCP23017 Arduino Library\n"), 0o644)
+	for _, h := range []string{"Adafruit_MCP23X08.h", "Adafruit_MCP23X17.h", "Adafruit_MCP23XXX.h"} {
+		_ = os.WriteFile(filepath.Join(mcpSrc, h), []byte("#pragma once\n"), 0o644)
+	}
+
+	// 4. modbus-esp8266: must keep concise Modbus.h instead of platform-specific ModbusIP_ESP8266.h
+	mbSrc := filepath.Join(libRoot, "modbus-esp8266", "src")
+	if err := os.MkdirAll(mbSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(libRoot, "modbus-esp8266", "library.properties"), []byte("name=modbus-esp8266\n"), 0o644)
+	for _, h := range []string{"Modbus.h", "ModbusIP_ESP8266.h", "ModbusRTU.h"} {
+		_ = os.WriteFile(filepath.Join(mbSrc, h), []byte("#pragma once\n"), 0o644)
+	}
+
+	libs := scanLibrariesDir(libRoot)
+	got := map[string]string{}
+	for _, l := range libs {
+		got[l.Name] = l.Header
+	}
+	want := map[string]string{
+		"U8g2":                              "U8g2lib.h",
+		"ModbusRTUComm":                     "ModbusRTUComm.h",
+		"Adafruit MCP23017 Arduino Library": "Adafruit_MCP23X17.h",
+		"modbus-esp8266":                    "Modbus.h",
+	}
+	for name, wantHdr := range want {
+		if got[name] != wantHdr {
+			t.Errorf("library %q: got header %q, want %q", name, got[name], wantHdr)
+		}
+	}
+}
