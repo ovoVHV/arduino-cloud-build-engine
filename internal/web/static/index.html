@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Arduino Cloud Studio · 极速云编译与 WebSerial 一键烧录</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <div class="app">
@@ -38,43 +38,45 @@
       </div>
 
       <div class="controls">
-        <select id="boardSelect" class="board-select" title="选择目标开发板"></select>
+        <div class="ctrl-group">
+          <select id="boardSelect" class="board-select" title="选择目标开发板"></select>
 
-        <button class="btn" id="toggleOptsBtn" title="配置 ESP32 Flash、分区表、PSRAM、USB-CDC 等全部选项">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          <span>板卡配置</span>
-          <span class="pill pill-blue hidden" id="optsCountBadge" style="padding:1px 6px;font-size:10.5px;">0</span>
+          <button class="btn" id="toggleOptsBtn" title="配置 ESP32 Flash、分区表、PSRAM、USB-CDC 等全部选项">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span>配置</span>
+            <span class="pill pill-blue hidden" id="optsCountBadge" style="padding:0 5px;font-size:10px;height:16px;">0</span>
+          </button>
+
+          <select id="templateSelect" class="tpl-select" title="加载教学与传感器示例模板">
+            <option value="">示例模板...</option>
+          </select>
+
+          <label class="check-chip" title="勾选后跳过构建结果缓存，强制全新编译">
+            <input type="checkbox" id="noCacheChk" /> <span>重编</span>
+          </label>
+        </div>
+
+        <button class="btn btn-primary" id="compileBtn" title="云端编译 (Ctrl+Enter)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>编译</span>
         </button>
 
-        <select id="templateSelect" title="加载教学与传感器示例模板">
-          <option value="">示例模板...</option>
-        </select>
-
-        <span class="ctrl-divider"></span>
-
-        <label class="check-label" title="勾选后跳过构建结果缓存，强制全新编译">
-          <input type="checkbox" id="noCacheChk" /> 强制重编
-        </label>
-
-        <button class="btn btn-primary" id="compileBtn" title="快捷键 Ctrl+Enter">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-          <span>云端编译</span>
-        </button>
-
-        <button class="btn btn-flash" id="flashBtn" title="编译完成后通过 WebSerial 一键烧录到硬件 (Ctrl+Shift+Enter)">
+        <button class="btn btn-flash" id="flashBtn" title="编译并通过 WebSerial 一键烧录到硬件 (Ctrl+Shift+Enter)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span>编译并烧录</span>
+          <span>烧录</span>
         </button>
 
-        <button class="btn" id="resetBoardBtn" title="通过 WebSerial 硬件复位开发板并重启运行固件">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-          <span>复位</span>
-        </button>
+        <div class="ctrl-group">
+          <button class="btn" id="resetBoardBtn" title="通过 WebSerial 硬件复位开发板并重启运行固件">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>复位</span>
+          </button>
 
-        <button class="btn" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>下载</span>
-        </button>
+          <button class="btn" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>下载</span>
+          </button>
+        </div>
 
         <button class="btn btn-icon" id="themeBtn" title="切换暗色 / 亮色主题">
           <svg id="themeIconSun" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
