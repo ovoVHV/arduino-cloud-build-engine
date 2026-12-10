@@ -1006,7 +1006,6 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <Wire.h>
 #include <SPI.h>
 #include <FS.h>
-#include <SPIFFS.h>
 #include <Preferences.h>
 #include <EEPROM.h>
 #include <driver/spi_master.h>
@@ -1136,7 +1135,6 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 #include <Wire.h>
 #include <SPI.h>
 #include <FS.h>
-#include <SPIFFS.h>
 #include <Preferences.h>
 #include <esp_timer.h>
 #include <esp_netif.h>
@@ -1175,7 +1173,6 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     String s("x"); s += String(123); s.toInt();
     Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.endTransaction(); SPI.end();
-    if (SPIFFS.begin(false)) { (void)SPIFFS.exists("/a"); fs::File f = SPIFFS.open("/a", "r"); if (f) { (void)f.size(); f.close(); } SPIFFS.end(); }
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
     WiFi.softAP("ap", "12345678"); (void)WiFi.softAPIP(); (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
@@ -1183,7 +1180,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     WiFiServer ws(80); ws.begin(); ws.end();
     WiFiUDP udp; udp.begin(1234); udp.beginPacket("127.0.0.1", 1234); udp.write((uint8_t)1); udp.endPacket(); udp.parsePacket(); udp.read(); udp.stop();
     HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
-    WebServer srv(80); srv.on("/", [](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); srv.begin(); srv.handleClient();
+    WebServer srv(80); srv.on("/", [](){}); srv.onNotFound([](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); (void)srv.uri(); srv.begin(); srv.handleClient();
     ip_addr_t __acbe_ip = {}; (void)dns_gethostbyname("a", &__acbe_ip, nullptr, nullptr);
     (void)tcp_listen_with_backlog((struct tcp_pcb *)nullptr, 1);
     (void)esp_netif_get_netif_impl_index(nullptr);
@@ -1357,7 +1354,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 
         SPLIT_TIERS = [
             ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM", "Hash"], [], ["Preferences", "FS", "Wire", "SPI", "EEPROM", "Hash"], ("HMAC", "PBKDF2", "SHA2", "SHA3")),
-            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "SPIFFS", "Wire", "SPI", "Preferences", "Hash"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences", "FS", "Wire", "SPI", "Hash", "WebServer", "Network"], ("HMAC", "PBKDF2", "SHA2", "SHA3", "Authentication", "NetworkManager")),
+            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "SPI", "Preferences", "Hash"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences", "FS", "Wire", "SPI", "Hash", "Network"], ("HMAC", "PBKDF2", "SHA2", "SHA3", "NetworkManager")),
         ]
         if chip_has_ble_support():
             SPLIT_TIERS.append(
