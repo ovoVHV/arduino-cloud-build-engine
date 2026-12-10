@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
 )
 
@@ -43,6 +45,23 @@ func TestGoldenFixtureCoversAllFrozenBoardsAndEnforcesParity(t *testing.T) {
 		badName.FirmwareName = "firmware.bin"
 		if err := verifyGoldenMatch(tc, &badName); err == nil {
 			t.Fatalf("expected firmware name mismatch to fail for %s", tc.Name)
+		}
+	}
+}
+
+func TestEnvironmentGoldenCoversAllSupportedBoards(t *testing.T) {
+	path := filepath.Join("..", "..", "testdata", "worker_environment_golden.json")
+	fx, targets, err := loadEnvironmentGolden(path)
+	if err != nil {
+		t.Fatalf("loadEnvironmentGolden: %v", err)
+	}
+	if fx.EnvironmentID != "single-node-production-4c4g" || len(targets) != len(boards.SupportedFQBNs()) {
+		t.Fatalf("unexpected environment golden metadata: id=%q targets=%d", fx.EnvironmentID, len(targets))
+	}
+	for _, fqbn := range boards.SupportedFQBNs() {
+		target := targets[fqbn]
+		if target.FQBN != fqbn {
+			t.Fatalf("missing target %s", fqbn)
 		}
 	}
 }

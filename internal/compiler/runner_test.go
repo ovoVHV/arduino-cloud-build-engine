@@ -62,6 +62,16 @@ func TestLocateFirmwareArtifactPrefersMergedAndSkipsBootloaderHex(t *testing.T) 
 	}
 }
 
+func TestLocateFirmwareArtifactRejectsUnmergedBinaryForMergedTarget(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "sketch.ino.bin"), []byte("app-only"), 0o644); err != nil {
+		t.Fatalf("write app-only binary: %v", err)
+	}
+	if _, _, err := locateFirmwareArtifact(tmp, ".merged.bin"); err == nil {
+		t.Fatal("expected missing merged firmware artifact to fail")
+	}
+}
+
 func TestRunnerRejectsUnsafeJobIDAndPreservesSiblingDirs(t *testing.T) {
 	root := t.TempDir()
 	tmpBase := filepath.Join(root, "jobs")

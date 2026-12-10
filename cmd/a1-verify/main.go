@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -24,6 +25,62 @@ type goldenFixture struct {
 	BaselineRef   string       `json:"baseline_ref"`
 	CapturedOn    string       `json:"captured_on"`
 	Cases         []goldenCase `json:"cases"`
+}
+
+type environmentGoldenFixture struct {
+	SchemaVersion int                       `json:"schema_version"`
+	CapturedOn    string                    `json:"captured_on"`
+	EnvironmentID string                    `json:"environment_id"`
+	Targets       []environmentGoldenTarget `json:"targets"`
+}
+
+type environmentGoldenTarget struct {
+	FQBN              string          `json:"fqbn"`
+	ArchPool          boards.ArchPool `json:"arch_pool"`
+	CoreVersion       string          `json:"core_version"`
+	EnvironmentDigest string          `json:"environment_digest"`
+}
+
+func loadEnvironmentGolden(path string) (*environmentGoldenFixture, map[string]environmentGoldenTarget, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read environment golden %s: %w", path, err)
+	}
+	var fx environmentGoldenFixture
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		return nil, nil, fmt.Errorf("parse environment golden %s: %w", path, err)
+	}
+	if fx.SchemaVersion != 1 || strings.TrimSpace(fx.CapturedOn) == "" || strings.TrimSpace(fx.EnvironmentID) == "" {
+		return nil, nil, fmt.Errorf("environment golden %s has invalid metadata", path)
+	}
+	targets := make(map[string]environmentGoldenTarget, len(fx.Targets))
+	for _, target := range fx.Targets {
+		sum, decodeErr := hex.DecodeString(target.EnvironmentDigest)
+		spec, supported := boards.Lookup(target.FQBN)
+		if decodeErr != nil || !supported || len(sum) != 32 || string(spec.ArchPool) != string(target.ArchPool) || target.CoreVersion == "" {
+			return nil, nil, fmt.Errorf("environment golden %s has invalid target %q", path, target.FQBN)
+		}
+		if _, duplicate := targets[target.FQBN]; duplicate {
+			return nil, nil, fmt.Errorf("environment golden %s repeats target %s", path, target.FQBN)
+		}
+		targets[target.FQBN] = target
+	}
+	for _, fqbn := range boards.SupportedFQBNs() {
+		if _, ok := targets[fqbn]; !ok {
+			return nil, nil, fmt.Errorf("environment golden %s is missing supported target %s", path, fqbn)
+		}
+	}
+	return &fx, targets, nil
+}
+
+func verifyEnvironmentGoldenMatch(expected environmentGoldenTarget, actual *bom.EnvironmentManifest) error {
+	if actual == nil {
+		return errors.New("nil EnvironmentManifest")
+	}
+	if actual.BaseFQBN != expected.FQBN || actual.ArchPool != expected.ArchPool || actual.CoreVersion != expected.CoreVersion || actual.EnvironmentDigest != expected.EnvironmentDigest {
+		return fmt.Errorf("environment golden mismatch for %s: pool=%s core=%s digest=%s", actual.BaseFQBN, actual.ArchPool, actual.CoreVersion, actual.EnvironmentDigest)
+	}
+	return nil
 }
 
 type goldenCase struct {
@@ -100,6 +157,7 @@ func main() {
 	tmpDir := flag.String("tmp", "/dev/shm/arduino-jobs-a1", "tmpfs work dir")
 	manifestDir := flag.String("manifests", "/tmp/bom-v3-manifests", "bom store dir")
 	goldenPath := flag.String("golden", "testdata/phase2_regression_golden.json", "path to frozen Phase-2 golden parity JSON")
+	environmentGoldenPath := flag.String("environment-golden", "", "optional full supported-board environment digest golden JSON")
 	enableCgroup := flag.Bool("cgroup", true, "enable cgroup v2 systemd-run --scope")
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap sandbox")
 	enableFastPath := flag.Bool("fastpath", true, "enable direct sandboxed fast-path with automatic arduino-cli fallback")
@@ -108,6 +166,15 @@ func main() {
 	fqbnFlag := flag.String("fqbn", "esp32:esp32:esp32", "target fqbn for hpp-test")
 	addr := flag.String("addr", "127.0.0.1:18081", "listen addr for serve mode")
 	flag.Parse()
+	var environmentGoldenTargets map[string]environmentGoldenTarget
+	if *environmentGoldenPath != "" {
+		_, targets, err := loadEnvironmentGolden(*environmentGoldenPath)
+		if err != nil {
+			log.Fatalf("load environment golden: %v", err)
+		}
+		environmentGoldenTargets = targets
+		fmt.Printf("Environment golden: %s (%d targets)\n", *environmentGoldenPath, len(targets))
+	}
 
 	store, err := bom.NewStore(*manifestDir)
 	if err != nil {
@@ -115,7 +182,7 @@ func main() {
 	}
 
 	if *mode == "audit" || *mode == "all" {
-		fmt.Println("=== [1] A1.1 BoM v3 Fail-Closed Audit across all 4 frozen boards ===")
+		fmt.Println("=== [1] A1.1 BoM v3 Fail-Closed Audit across all supported boards ===")
 		for _, fqbn := range boards.SupportedFQBNs() {
 			spec, _ := boards.Lookup(fqbn)
 			t0 := time.Now()
@@ -125,6 +192,12 @@ func main() {
 			}, spec)
 			if err != nil {
 				log.Fatalf("FAIL-CLOSED BoM collection failed for %s: %v", fqbn, err)
+			}
+			if environmentGoldenTargets != nil {
+				expected := environmentGoldenTargets[fqbn]
+				if err := verifyEnvironmentGoldenMatch(expected, env); err != nil {
+					log.Fatalf("%v", err)
+				}
 			}
 			if err := store.SaveEnvironment(env); err != nil {
 				log.Fatalf("save env manifest %s: %v", fqbn, err)
@@ -144,6 +217,10 @@ func main() {
 				len(env.SDKFlags), len(env.LinkerScripts), len(env.SDKArchives),
 				len(env.Libraries), libFileCount, len(env.PrecompiledHeaders), len(env.Bootloaders))
 		}
+	}
+
+	if *mode == "audit" {
+		return
 	}
 
 	runner, err := compiler.NewRunner(compiler.RunnerConfig{

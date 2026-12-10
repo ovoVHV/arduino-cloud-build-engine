@@ -149,6 +149,26 @@ func TestThirdPartyHPPModificationInvalidatesBuildHash(t *testing.T) {
 	}
 }
 
+func TestVerifyEnvironmentFilesDetectsMutationAfterAudit(t *testing.T) {
+	base := buildMockESP32BaseDir(t)
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	env, err := CollectEnvironment(CollectorOptions{BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true}, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment: %v", err)
+	}
+	if err := VerifyEnvironmentFiles(base, env); err != nil {
+		t.Fatalf("VerifyEnvironmentFiles before mutation: %v", err)
+	}
+	writeMockFile(t, base, "user/libraries/ArduinoJson/src/ArduinoJson.hpp", "#define ARDUINOJSON_INTERNAL_VER 2\n")
+	if err := VerifyEnvironmentFiles(base, env); err == nil {
+		t.Fatal("expected changed audited input to fail verification")
+	}
+	env.EnvironmentDigest = strings.Repeat("0", 64)
+	if err := VerifyEnvironmentFiles(base, env); err == nil {
+		t.Fatal("expected modified manifest digest to fail verification")
+	}
+}
+
 func TestFailClosedOnMissingRequiredFiles(t *testing.T) {
 	spec, _ := boards.Lookup("esp32:esp32:esp32")
 	cases := []struct {

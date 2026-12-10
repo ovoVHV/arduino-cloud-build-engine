@@ -394,15 +394,14 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, opts PutOpti
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusNoContent {
-		return &ObjectMeta{
-			Key:         key,
-			Size:        written,
-			SHA256:      computedSHA,
-			ContentType: req.Header.Get("Content-Type"),
-			ETag:        strings.Trim(resp.Header.Get("ETag"), `"`),
-			CreatedAt:   time.Now().UTC(),
-			UserMeta:    cloneMap(opts.UserMeta),
-		}, nil
+		meta, verifyErr := s.verifyExistingObject(ctx, key, computedSHA, written)
+		if verifyErr != nil {
+			return nil, fmt.Errorf("storage: verify newly published object %s: %w", key, verifyErr)
+		}
+		if meta == nil {
+			return nil, fmt.Errorf("storage: verify newly published object %s returned no metadata", key)
+		}
+		return meta, nil
 	}
 
 	// Concurrent create-only race: S3/MinIO returns 412 Precondition Failed, OSS returns 409 Conflict (FileAlreadyExists).

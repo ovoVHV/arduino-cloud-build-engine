@@ -151,8 +151,11 @@ func NewAgent(cfg Config) (*Agent, error) {
 		return nil, errors.New("worker: startup BoM v3 Envs map cannot be empty (fail-closed)")
 	}
 	for fqbn, env := range cfg.Envs {
-		if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool {
+		if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool || env.BaseFQBN != fqbn {
 			return nil, fmt.Errorf("worker: invalid EnvironmentManifest for %s in pool %s", fqbn, cfg.ArchPool)
+		}
+		if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
+			return nil, fmt.Errorf("worker: environment manifest for %s failed digest verification: %w", fqbn, err)
 		}
 	}
 	if cfg.Metrics == nil {
@@ -363,6 +366,16 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		stopHeartbeat()
 		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
 			ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s", a.cfg.WorkerID, job.BaseFQBN),
+			Retryable:    false,
+		})
+		_ = del.Ack()
+		return nil
+	}
+
+	if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
+		stopHeartbeat()
+		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			ErrorMessage: "worker environment manifest verification failed: " + err.Error(),
 			Retryable:    false,
 		})
 		_ = del.Ack()

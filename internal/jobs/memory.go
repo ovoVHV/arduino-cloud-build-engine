@@ -13,6 +13,8 @@ import (
 
 // MemoryRepository is a concurrency-safe in-memory implementation of Repository
 // matching exact PostgreSQL state-machine, lease-fencing, event-seq, and recovery semantics.
+const maxRetainedMemoryTerminalJobs = 128
+
 type memOutboxRow struct {
 	entry       OutboxEntry
 	nextRetryAt time.Time
@@ -102,6 +104,46 @@ func (m *MemoryRepository) deleteOutboxByJobLocked(jobID string) {
 		if row.entry.JobID == jobID {
 			delete(m.outbox, id)
 		}
+	}
+}
+
+func (m *MemoryRepository) pruneTerminalJobsLocked() {
+	terminalCount := 0
+	for _, j := range m.jobs {
+		if j.Status.IsTerminal() {
+			terminalCount++
+		}
+	}
+	for terminalCount > maxRetainedMemoryTerminalJobs {
+		oldestID := ""
+		var oldestAt time.Time
+		for id, j := range m.jobs {
+			if !j.Status.IsTerminal() || len(m.watchers[id]) != 0 {
+				continue
+			}
+			finishedAt := j.UpdatedAt
+			if j.FinishedAt != nil {
+				finishedAt = *j.FinishedAt
+			}
+			if oldestID == "" || finishedAt.Before(oldestAt) {
+				oldestID, oldestAt = id, finishedAt
+			}
+		}
+		if oldestID == "" {
+			return
+		}
+		j := m.jobs[oldestID]
+		delete(m.jobs, oldestID)
+		delete(m.events, oldestID)
+		delete(m.reconcile, oldestID)
+		m.deleteOutboxByJobLocked(oldestID)
+		if j.IdempotencyKey != "" {
+			key := scopedIdempKey(j.OwnerID, j.IdempotencyKey)
+			if m.idempIndex[key] == oldestID {
+				delete(m.idempIndex, key)
+			}
+		}
+		terminalCount--
 	}
 }
 
@@ -458,6 +500,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 		"compile_ms":         j.CompileMS,
 		"link_mode":          j.LinkMode,
 	}, ts)
+	m.pruneTerminalJobsLocked()
 	return j.Clone(), nil
 }
 
@@ -506,6 +549,7 @@ func (m *MemoryRepository) FailJob(ctx context.Context, jobID, workerID, leaseTo
 		"attempt":       j.Attempt,
 		"error_message": j.ErrorMessage,
 	}, ts)
+	m.pruneTerminalJobsLocked()
 	return j.Clone(), nil
 }
 
@@ -538,6 +582,7 @@ func (m *MemoryRepository) CancelJob(ctx context.Context, jobID, reason string) 
 		"status": j.Status,
 		"reason": reason,
 	}, ts)
+	m.pruneTerminalJobsLocked()
 	return j.Clone(), nil
 }
 
@@ -599,6 +644,7 @@ func (m *MemoryRepository) RecoverExpiredLeases(ctx context.Context, now time.Ti
 			})
 		}
 	}
+	m.pruneTerminalJobsLocked()
 	return actions, nil
 }
 

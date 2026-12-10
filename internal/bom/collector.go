@@ -120,6 +120,83 @@ func ComputeEnvironmentDigest(m *EnvironmentManifest) (string, error) {
 }
 
 // ComputeSourceDigest deterministically hashes a slice of source FileEntry records.
+func VerifyEnvironmentManifestDigest(m *EnvironmentManifest) error {
+	digest, err := ComputeEnvironmentDigest(m)
+	if err != nil {
+		return err
+	}
+	if digest != m.EnvironmentDigest {
+		return fmt.Errorf("bom: environment manifest digest changed: got %s, want %s", digest, m.EnvironmentDigest)
+	}
+	return nil
+}
+
+func VerifyEnvironmentFiles(baseDir string, m *EnvironmentManifest) error {
+	if m == nil {
+		return errors.New("bom: nil EnvironmentManifest")
+	}
+	if strings.TrimSpace(baseDir) == "" {
+		return errors.New("bom: BaseDir is required to verify environment files")
+	}
+	baseDir, err := filepath.Abs(baseDir)
+	if err != nil {
+		return fmt.Errorf("bom: resolve BaseDir: %w", err)
+	}
+	if err := VerifyEnvironmentManifestDigest(m); err != nil {
+		return err
+	}
+	verifyFile := func(fe FileEntry) error {
+		if strings.TrimSpace(fe.Path) == "" {
+			return errors.New("bom: environment manifest contains an empty file path")
+		}
+		rel := filepath.Clean(filepath.FromSlash(fe.Path))
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("bom: environment manifest path escapes BaseDir: %q", fe.Path)
+		}
+		actual, err := hashFileStrict(baseDir, filepath.Join(baseDir, rel), fe.Role, false)
+		if err != nil {
+			return fmt.Errorf("bom: verify %s: %w", fe.Path, err)
+		}
+		if actual.Size != fe.Size || !strings.EqualFold(actual.SHA256, fe.SHA256) {
+			return fmt.Errorf("bom: environment file changed: %s", fe.Path)
+		}
+		return nil
+	}
+	verifyTool := func(tool ToolEntry) error {
+		if strings.TrimSpace(tool.Path) == "" {
+			return errors.New("bom: environment manifest contains an empty tool path")
+		}
+		return verifyFile(FileEntry{Path: tool.Path, Size: tool.Size, SHA256: tool.SHA256, Role: "tool_binary"})
+	}
+	for _, tool := range []ToolEntry{m.ArduinoCLI, m.Compiler, m.Linker} {
+		if err := verifyTool(tool); err != nil {
+			return err
+		}
+	}
+	for _, tool := range []*ToolEntry{m.Esptool, m.Objcopy} {
+		if tool != nil {
+			if err := verifyTool(*tool); err != nil {
+				return err
+			}
+		}
+	}
+	for _, files := range [][]FileEntry{m.PlatformConfigs, m.CoreSources, m.Variants, m.SDKFlags, m.LinkerScripts, m.SDKArchives, m.ToolScripts, m.PrecompiledCores, m.PrecompiledHeaders, m.Bootloaders, m.FastPathAssets} {
+		for _, fe := range files {
+			if err := verifyFile(fe); err != nil {
+				return err
+			}
+		}
+	}
+	for _, lib := range m.Libraries {
+		for _, fe := range lib.Files {
+			if err := verifyFile(fe); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func ComputeSourceDigest(sources []FileEntry) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("bom: empty sources list")

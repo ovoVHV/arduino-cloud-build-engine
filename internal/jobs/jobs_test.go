@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -851,5 +852,51 @@ func TestCompleteJobArtifactHealedEventAtomicWithTransaction(t *testing.T) {
 	evs4, _ := repo.ListEvents(ctx, j4.JobID, 0)
 	if len(evs4) < 2 || evs4[len(evs4)-2].EventType != "artifact_healed" || evs4[len(evs4)-1].EventType != "succeeded" {
 		t.Fatalf("expected [..., artifact_healed, succeeded], got %+v", evs4)
+	}
+}
+
+func TestMemoryRepositoryBoundsRetainedTerminalJobs(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	firstID := ""
+	for i := 0; i < maxRetainedMemoryTerminalJobs+1; i++ {
+		id := fmt.Sprintf("memory-%03d", i)
+		key := fmt.Sprintf("key-%03d", i)
+		if i == 0 {
+			firstID = id
+		}
+		job, _, err := repo.CreateJob(ctx, &Job{
+			JobID:          id,
+			OwnerID:        "memory-test",
+			IdempotencyKey: key,
+			BaseFQBN:       "arduino:avr:uno",
+			FullFQBN:       "arduino:avr:uno",
+			ArchPool:       boards.PoolAVR,
+		})
+		if err != nil {
+			t.Fatalf("create job %d: %v", i, err)
+		}
+		claim, err := repo.ClaimJob(ctx, job.JobID, "worker", time.Minute)
+		if err != nil {
+			t.Fatalf("claim job %d: %v", i, err)
+		}
+		if _, err := repo.CompleteJob(ctx, job.JobID, "worker", claim.LeaseToken, CompletionResult{}); err != nil {
+			t.Fatalf("complete job %d: %v", i, err)
+		}
+	}
+	if got := len(repo.jobs); got != maxRetainedMemoryTerminalJobs {
+		t.Fatalf("retained jobs=%d, want %d", got, maxRetainedMemoryTerminalJobs)
+	}
+	if got := len(repo.events); got != maxRetainedMemoryTerminalJobs {
+		t.Fatalf("retained event histories=%d, want %d", got, maxRetainedMemoryTerminalJobs)
+	}
+	if got := len(repo.idempIndex); got != maxRetainedMemoryTerminalJobs {
+		t.Fatalf("retained idempotency keys=%d, want %d", got, maxRetainedMemoryTerminalJobs)
+	}
+	if _, err := repo.GetJob(ctx, firstID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("oldest terminal job should be evicted, got err=%v", err)
+	}
+	if _, err := repo.LookupByIdempotencyKey(ctx, "memory-test", "key-000"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("evicted idempotency index should be removed, got err=%v", err)
 	}
 }

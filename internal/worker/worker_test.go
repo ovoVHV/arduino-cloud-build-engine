@@ -786,3 +786,52 @@ func TestWorkerS3BodyCorruptionSelfHealingWithNoCache(t *testing.T) {
 	cancel()
 	<-agentDone
 }
+
+func TestNewAgentRejectsEnvironmentManifestDigestMismatch(t *testing.T) {
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	env := &bom.EnvironmentManifest{
+		SchemaVersion: bom.SchemaVersion,
+		BaseFQBN:      "arduino:avr:uno",
+		ArchPool:      boards.PoolAVR,
+	}
+	env.EnvironmentDigest, err = bom.ComputeEnvironmentDigest(env)
+	if err != nil {
+		t.Fatalf("ComputeEnvironmentDigest: %v", err)
+	}
+	env.CoreVersion = "tampered"
+	_, err = NewAgent(Config{
+		WorkerID: "digest-check",
+		ArchPool: boards.PoolAVR,
+		Repo:     jobs.NewMemoryRepository(),
+		Broker:   broker,
+		Storage:  store,
+		Compiler: &fakeCompiler{},
+		Envs:     map[string]*bom.EnvironmentManifest{"arduino:avr:uno": env},
+	})
+	if err == nil {
+		t.Fatal("expected mutated environment manifest to be rejected")
+	}
+}
+
+func TestWorkerEnvPreparationCoversSupportedESP32PoolTargets(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "scripts", "prepare-worker-env.sh")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read worker preparation script: %v", err)
+	}
+	script := string(raw)
+	for _, spec := range []string{
+		"esp32:esp32:esp32s2|esp32s2|$AR_X32|$STRIP_X32",
+		"esp32:esp32:esp32c5|esp32c5|$AR_RV32|$STRIP_RV32",
+		"esp32:esp32:esp32c6|esp32c6|$AR_RV32|$STRIP_RV32",
+	} {
+		if !strings.Contains(script, spec) {
+			t.Fatalf("worker environment script does not build supported target %s", spec)
+		}
+	}
+}

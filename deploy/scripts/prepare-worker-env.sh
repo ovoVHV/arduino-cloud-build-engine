@@ -61,14 +61,17 @@ case "$POOL" in
     if [ "$POOL" = "esp32_xtensa" ]; then
       SPECS=(
         "esp32:esp32:esp32|esp32|$AR_X32|$STRIP_X32"
+        "esp32:esp32:esp32s2|esp32s2|$AR_X32|$STRIP_X32"
         "esp32:esp32:esp32s3|esp32s3|$AR_X32|$STRIP_X32"
       )
-      PRUNE_TOOLS=(esp-rv32 esp32c2-libs esp32c3-libs esp32c5-libs esp32c6-libs esp32h2-libs esp32p4-libs esp32s2-libs xtensa-esp-elf-gdb riscv32-esp-elf-gdb openocd-esp32)
+      PRUNE_TOOLS=(esp-rv32 esp32c2-libs esp32c3-libs esp32c5-libs esp32c6-libs esp32h2-libs esp32p4-libs xtensa-esp-elf-gdb riscv32-esp-elf-gdb openocd-esp32)
     else
       SPECS=(
         "esp32:esp32:esp32c3|esp32c3|$AR_RV32|$STRIP_RV32"
+        "esp32:esp32:esp32c5|esp32c5|$AR_RV32|$STRIP_RV32"
+        "esp32:esp32:esp32c6|esp32c6|$AR_RV32|$STRIP_RV32"
       )
-      PRUNE_TOOLS=(esp-x32 esp32-libs esp32s2-libs esp32s3-libs esp32c2-libs esp32c5-libs esp32c6-libs esp32h2-libs esp32p4-libs xtensa-esp-elf-gdb riscv32-esp-elf-gdb openocd-esp32)
+      PRUNE_TOOLS=(esp-x32 esp32-libs esp32s2-libs esp32s3-libs esp32c2-libs esp32h2-libs esp32p4-libs xtensa-esp-elf-gdb riscv32-esp-elf-gdb openocd-esp32)
     fi
 
     for spec in "${SPECS[@]}"; do

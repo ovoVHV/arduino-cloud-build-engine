@@ -122,21 +122,44 @@ func TestS3OSSVirtualHostedAndMinIOPathStyleAddressing(t *testing.T) {
 	key := "artifacts/v3/aa/test/firmware.bin"
 
 	var captured []*http.Request
+	lastPut := func() *http.Request {
+		t.Helper()
+		for i := len(captured) - 1; i >= 0; i-- {
+			if captured[i].Method == http.MethodPut {
+				return captured[i]
+			}
+		}
+		t.Fatal("no PUT request captured")
+		return nil
+	}
+	objects := make(map[string][]byte)
 	fakeClient := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			captured = append(captured, r.Clone(r.Context()))
-			if r.Method == http.MethodHead {
-				return &http.Response{
-					StatusCode: http.StatusNotFound,
-					Header:     make(http.Header),
-					Body:       http.NoBody,
-				}, nil
+			objectKey := r.URL.Host + r.URL.Path
+			switch r.Method {
+			case http.MethodHead:
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody}, nil
+			case http.MethodPut:
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				objects[objectKey] = body
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Etag": []string{`"etag123"`}}, Body: http.NoBody}, nil
+			case http.MethodGet:
+				body, ok := objects[objectKey]
+				if !ok {
+					return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody}, nil
+				}
+				headers := make(http.Header)
+				headers.Set(metaHeaderSHA256, r.Header.Get(metaHeaderSHA256))
+				headers.Set(metaHeaderSize, strconv.Itoa(len(body)))
+				headers.Set("Content-Length", strconv.Itoa(len(body)))
+				return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
 			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Etag": []string{`"etag123"`}},
-				Body:       http.NoBody,
-			}, nil
 		}),
 	}
 
@@ -156,7 +179,7 @@ func TestS3OSSVirtualHostedAndMinIOPathStyleAddressing(t *testing.T) {
 	if _, err := s3Store.Put(ctx, key, bytes.NewReader(nil), PutOptions{}); err != nil {
 		t.Fatalf("S3 0-byte Put: %v", err)
 	}
-	putReq := captured[len(captured)-1]
+	putReq := lastPut()
 	if putReq.URL.Host != "acbe-prod.s3.us-east-1.amazonaws.com" || putReq.URL.Path != "/"+key {
 		t.Fatalf("expected virtual-hosted S3 URL, got host=%s path=%s", putReq.URL.Host, putReq.URL.Path)
 	}
@@ -180,7 +203,7 @@ func TestS3OSSVirtualHostedAndMinIOPathStyleAddressing(t *testing.T) {
 	if _, err := ossStore.Put(ctx, key, bytes.NewReader([]byte("oss-fw")), PutOptions{}); err != nil {
 		t.Fatalf("OSS Put: %v", err)
 	}
-	ossPut := captured[len(captured)-1]
+	ossPut := lastPut()
 	if ossPut.URL.Host != "acbe-oss.oss-cn-hangzhou.aliyuncs.com" || ossPut.URL.Path != "/"+key {
 		t.Fatalf("expected virtual-hosted OSS URL, got host=%s path=%s", ossPut.URL.Host, ossPut.URL.Path)
 	}
@@ -204,7 +227,7 @@ func TestS3OSSVirtualHostedAndMinIOPathStyleAddressing(t *testing.T) {
 	if _, err := minioStore.Put(ctx, key, bytes.NewReader([]byte("minio-fw")), PutOptions{}); err != nil {
 		t.Fatalf("MinIO Put: %v", err)
 	}
-	minioPut := captured[len(captured)-1]
+	minioPut := lastPut()
 	if minioPut.URL.Host != "minio.internal:9000" || minioPut.URL.Path != "/acbe-minio/"+key {
 		t.Fatalf("expected path-style MinIO URL, got host=%s path=%s", minioPut.URL.Host, minioPut.URL.Path)
 	}
@@ -690,6 +713,16 @@ func TestS3MinIOOSSAdaptersFullSuite(t *testing.T) {
 			if putMeta.SHA256 != wantSHA || putMeta.Size != int64(len(payload)) {
 				t.Fatalf("unexpected putMeta: %+v", putMeta)
 			}
+
+			publishKey := "artifacts/v3/11/publish-readback/firmware.bin"
+			mock.setFault("phase3a/"+publishKey, faultBitFlipBody)
+			if _, err := store.Put(ctx, publishKey, bytes.NewReader(payload), PutOptions{
+				ExpectedSHA256: wantSHA,
+				ExpectedSize:   int64(len(payload)),
+			}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("expected read-back corruption to fail closed, got %v", err)
+			}
+			mock.setFault("phase3a/"+publishKey, faultNone)
 
 			headMeta, err := store.Head(ctx, key)
 			if err != nil || headMeta.SHA256 != wantSHA || headMeta.Size != int64(len(payload)) || headMeta.UserMeta["board"] != "esp32s3" {

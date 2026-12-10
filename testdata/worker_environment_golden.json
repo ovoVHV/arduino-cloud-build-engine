@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "captured_on": "2026-12-09",
+  "environment_id": "single-node-production-4c4g",
+  "targets": [
+    {
+      "fqbn": "arduino:avr:mega",
+      "arch_pool": "avr",
+      "core_version": "1.8.8",
+      "environment_digest": "9d8ca97b9151accfe66a93055f82230abfa30b8f6fa110311a3e5373cc61f733"
+    },
+    {
+      "fqbn": "arduino:avr:nano",
+      "arch_pool": "avr",
+      "core_version": "1.8.8",
+      "environment_digest": "816ee818159dd516d36a5519c306827e54af2e80c39395334e82b18c36bad119"
+    },
+    {
+      "fqbn": "arduino:avr:uno",
+      "arch_pool": "avr",
+      "core_version": "1.8.8",
+      "environment_digest": "8973c454b25587f2ef4e86b5697963981219740d105d82dd6624241d4558be34"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32",
+      "arch_pool": "esp32_xtensa",
+      "core_version": "4.0.0",
+      "environment_digest": "85505b6102768568af33411deca4b2f2f7fb31491dde1e819d4e0add96311889"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32c3",
+      "arch_pool": "esp32_riscv",
+      "core_version": "4.0.0",
+      "environment_digest": "2f7eecd1654edde0454dc377db24f998f3012d5f2a9ee405b39286938c510385"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32c5",
+      "arch_pool": "esp32_riscv",
+      "core_version": "4.0.0",
+      "environment_digest": "39386645bfc6cf92cbd2d5bc57e0be40583467b0f877d7ebb95948bec56e5ba5"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32c6",
+      "arch_pool": "esp32_riscv",
+      "core_version": "4.0.0",
+      "environment_digest": "5f629560d38c11cb3401d9fd27f36fc7cd9a6dadc98c73b8b6cf0001c30444db"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32s2",
+      "arch_pool": "esp32_xtensa",
+      "core_version": "4.0.0",
+      "environment_digest": "924c9f5e2a5950389ff9e6cf1e5f2452c408f5a4010da1a3349f076a51efd0b3"
+    },
+    {
+      "fqbn": "esp32:esp32:esp32s3",
+      "arch_pool": "esp32_xtensa",
+      "core_version": "4.0.0",
+      "environment_digest": "339718343c20ae91f66e045c85d21f5434f1f48f254678d701bdb0d09b9a9ce0"
+    }
+  ]
+}

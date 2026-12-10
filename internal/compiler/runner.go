@@ -427,13 +427,6 @@ func locateFirmwareArtifact(outDir, preferredExt string) (string, string, error)
 			return filepath.Join(outDir, name), preferredExt, nil
 		}
 	}
-	if preferredExt == ".merged.bin" {
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".ino.bin") {
-				return filepath.Join(outDir, e.Name()), ".bin", nil
-			}
-		}
-	}
 	return "", "", fmt.Errorf("firmware artifact (%s) not found in %s", preferredExt, outDir)
 }
 
