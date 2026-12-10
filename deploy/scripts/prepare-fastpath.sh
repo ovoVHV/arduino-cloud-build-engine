@@ -1201,7 +1201,13 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                 p = line.split()
                 if len(p) >= 2 and p[1] in ("T", "W", "V"):
                     sym = p[0]
-                    if sym and not sym.startswith(".") and not sym.startswith("_GLOBAL__sub_I_"):
+                    if (
+                        sym
+                        and not sym.startswith(".")
+                        and not sym.startswith("_GLOBAL__sub_I_")
+                        and "WhiteList" not in sym
+                        and "whiteList" not in sym
+                    ):
                         syms.add(sym)
             return sorted(syms)
 
