@@ -408,3 +408,49 @@ func TestEnsureDynamicHeavyPCHAsyncMissIsNonBlockingAndBounded(t *testing.T) {
 		t.Fatalf("expected warm dynamic PCH hit %q, got %q", comboH, hdr2)
 	}
 }
+
+func TestPlanDynamicHeavyPCH_IncludesHeavyCoreLibraryLikeBLE(t *testing.T) {
+	base := t.TempDir()
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+
+	// Core BLE library with >= 64 KiB headers (mirrors ESP32 3.3.13 classic BLE)
+	bleSrc := filepath.Join(base, "data", "packages", "esp32", "hardware", "esp32", "3.3.13", "libraries", "BLE", "src")
+	if err := os.MkdirAll(bleSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(filepath.Dir(bleSrc), "library.properties"), []byte("name=BLE\narchitectures=esp32\n"), 0o644)
+	pad := strings.Repeat("// pad\n", 10000)
+	_ = os.WriteFile(filepath.Join(bleSrc, "BLEDevice.h"), []byte("#ifndef BLE_DEVICE_H\n#define BLE_DEVICE_H\n"+pad+"#endif\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(bleSrc, "BLEServer.h"), []byte("#pragma once\nclass BLEServer{};\n"), 0o644)
+
+	// User heavy GFX library
+	gfxDir := filepath.Join(base, "user", "libraries", "FakeGFX")
+	if err := os.MkdirAll(gfxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(gfxDir, "library.properties"), []byte("name=FakeGFX\narchitectures=*\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(gfxDir, "FakeGFX.h"), []byte("#pragma once\n"+pad), 0o644)
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{Chip: "esp32"}
+	files := map[string]string{
+		"sketch.ino": "#include <BLEDevice.h>\n#include <BLEServer.h>\n#include <FakeGFX.h>\nvoid setup(){}\nvoid loop(){}\n",
+	}
+	res, err := ResolveSketchLibraries(files, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := planDynamicHeavyPCH(prof, spec, files, reg, res, false)
+	if plan == nil {
+		t.Fatal("expected dynamic PCH plan covering heavy core:BLE + user:FakeGFX, got nil")
+	}
+	joined := strings.Join(plan.Headers, ",")
+	for _, want := range []string{"BLEDevice.h", "BLEServer.h", "FakeGFX.h"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s in dynamic PCH headers, got %v", want, plan.Headers)
+		}
+	}
+}

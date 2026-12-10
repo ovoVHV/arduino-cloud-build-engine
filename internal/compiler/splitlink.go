@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -68,7 +69,157 @@ type cachedSplitBase struct {
 var (
 	splitBaseCacheMu sync.RWMutex
 	splitBaseCache   = make(map[string]*cachedSplitBase)
+
+	splitTierListCacheMu sync.RWMutex
+	splitTierListCache   = make(map[string][]string)
 )
+
+const splitLinkHeavyCoreLibBytes int64 = 96 * 1024
+
+// discoverSplitLinkTiers returns all pre-linked Split-Link bases present under
+// <baseDir>/precompiled-cores/fastpath/<chip>/split/*/meta.json (e.g. core, wifi, ble).
+func discoverSplitLinkTiers(baseDir, chip string) []*cachedSplitBase {
+	splitRoot := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split")
+	splitTierListCacheMu.RLock()
+	tiers, ok := splitTierListCache[splitRoot]
+	splitTierListCacheMu.RUnlock()
+	if !ok {
+		entries, err := os.ReadDir(splitRoot)
+		if err != nil {
+			return nil
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			if _, statErr := os.Stat(filepath.Join(splitRoot, e.Name(), "meta.json")); statErr == nil {
+				tiers = append(tiers, e.Name())
+			}
+		}
+		sort.Strings(tiers)
+		if len(tiers) > 0 {
+			splitTierListCacheMu.Lock()
+			splitTierListCache[splitRoot] = tiers
+			splitTierListCacheMu.Unlock()
+		}
+	}
+	out := make([]*cachedSplitBase, 0, len(tiers))
+	for _, tier := range tiers {
+		if m, b, err := loadSplitLinkBase(baseDir, chip, tier); err == nil && m != nil {
+			out = append(out, &cachedSplitBase{meta: m, blob: b})
+		}
+	}
+	return out
+}
+
+func compiledLibTotalBytes(art *CompiledLibraryArtifact) int64 {
+	if art == nil {
+		return 0
+	}
+	var total int64
+	if art.ArchivePath != "" {
+		if st, err := os.Stat(art.ArchivePath); err == nil {
+			total += st.Size()
+		}
+	}
+	for _, p := range art.ObjFiles {
+		if st, err := os.Stat(p); err == nil {
+			total += st.Size()
+		}
+	}
+	return total
+}
+
+// selectBestSplitLinkBase picks the smallest pre-linked Split-Link base whose BakedLibs
+// covers every heavy SDK-backed core library required by the sketch (general set-cover over
+// discovered split/<tier>/meta.json files, with zero hardcoded library names).
+// When no tier covers all heavy core libraries (e.g. WiFi+BLE combined, Matter, Zigbee),
+// returns nil with a diagnostic skip reason so Fast-Path goes straight to standard link at 0ms cost.
+func selectBestSplitLinkBase(
+	baseDir, chip string,
+	resolved *ResolvedLibraries,
+	libArts map[string]*CompiledLibraryArtifact,
+) (*SplitLinkBaseMeta, []byte, string) {
+	candidates := discoverSplitLinkTiers(baseDir, chip)
+	if len(candidates) == 0 {
+		return nil, nil, "skip:no_base"
+	}
+
+	var heavyCoreLibs []string
+	allCoreLibs := make(map[string]bool)
+	if resolved != nil {
+		for _, lib := range resolved.Libs {
+			if lib == nil || lib.Scope != "core" {
+				continue
+			}
+			allCoreLibs[lib.DirName] = true
+			art := libArts[lib.Key]
+			if lib.PrecompiledFull || compiledLibTotalBytes(art) >= splitLinkHeavyCoreLibBytes {
+				heavyCoreLibs = append(heavyCoreLibs, lib.DirName)
+			}
+		}
+	}
+	sort.Strings(heavyCoreLibs)
+
+	var best *cachedSplitBase
+	bestCoveredCore := -1
+	for _, cand := range candidates {
+		baked := make(map[string]bool, len(cand.meta.BakedLibs))
+		for _, b := range cand.meta.BakedLibs {
+			baked[b] = true
+		}
+		coversAllHeavy := true
+		for _, h := range heavyCoreLibs {
+			if !baked[h] {
+				coversAllHeavy = false
+				break
+			}
+		}
+		if !coversAllHeavy {
+			continue
+		}
+		coveredCore := 0
+		for cn := range allCoreLibs {
+			if baked[cn] {
+				coveredCore++
+			}
+		}
+		if best == nil ||
+			cand.meta.BaseFlashB < best.meta.BaseFlashB ||
+			(cand.meta.BaseFlashB == best.meta.BaseFlashB && coveredCore > bestCoveredCore) ||
+			(cand.meta.BaseFlashB == best.meta.BaseFlashB && coveredCore == bestCoveredCore && cand.meta.Tier < best.meta.Tier) {
+			best = cand
+			bestCoveredCore = coveredCore
+		}
+	}
+	if best != nil {
+		return best.meta, best.blob, ""
+	}
+
+	// Report uncovered heavy core libraries deterministically.
+	var missing []string
+	for _, h := range heavyCoreLibs {
+		coveredByAny := false
+		for _, cand := range candidates {
+			for _, b := range cand.meta.BakedLibs {
+				if b == h {
+					coveredByAny = true
+					break
+				}
+			}
+			if coveredByAny {
+				break
+			}
+		}
+		if !coveredByAny {
+			missing = append(missing, h)
+		}
+	}
+	if len(missing) == 0 {
+		missing = heavyCoreLibs
+	}
+	return nil, nil, "skip:uncovered(" + strings.Join(missing, "+") + ")"
+}
 
 func loadSplitLinkBase(baseDir, chip, tier string) (*SplitLinkBaseMeta, []byte, error) {
 	metaPath := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split", tier, "meta.json")

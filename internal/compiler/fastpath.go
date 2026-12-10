@@ -971,15 +971,12 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
 	}
 
-	// Check if A10 Split-Link Base+Overlay is enabled and available for this ESP32 chip (zero compileOpts).
+	// Check if A10 Split-Link Base+Overlay is enabled and covers all heavy core libs (zero compileOpts).
 	var splitMeta *SplitLinkBaseMeta
 	var splitBlob []byte
+	splitSkipReason := ""
 	if allowSplitLink && !boards.IsAVRChip(validated.Spec.Chip) && len(compileOpts) == 0 {
-		tier := selectSplitLinkTier(resolved)
-		if m, b, serr := loadSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, tier); serr == nil {
-			splitMeta = m
-			splitBlob = b
-		}
+		splitMeta, splitBlob, splitSkipReason = selectBestSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, resolved, libArts)
 	}
 
 	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
@@ -1354,7 +1351,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		case !allowSplitLink:
 			splitDiag = "fallback:post_link_check"
 		case splitMeta == nil:
-			splitDiag = "skip:no_base"
+			if splitSkipReason != "" {
+				splitDiag = splitSkipReason
+			} else {
+				splitDiag = "skip:no_base"
+			}
 		default:
 			splitDiag = summarizeSplitFallbackReason(filepath.Join(jobDir, ".fp_split_err"))
 		}

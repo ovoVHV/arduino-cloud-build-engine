@@ -25,6 +25,103 @@ func TestSelectSplitLinkTier(t *testing.T) {
 	}
 }
 
+func TestSelectBestSplitLinkBaseSetCoverAndSkipUncovered(t *testing.T) {
+	base := t.TempDir()
+	writeTier := func(tier string, baseFlash int64, baked []string) {
+		t.Helper()
+		dir := filepath.Join(base, "precompiled-cores", "fastpath", "esp32", "split", tier)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(dir, "base.sym.elf")
+		ld := filepath.Join(dir, "overlay.ld")
+		obj := filepath.Join(dir, "overlay_entry.o")
+		segs := filepath.Join(dir, "base_segments.bin")
+		for _, p := range []string{sym, ld, obj, segs} {
+			if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		quoted := make([]string, len(baked))
+		for i, b := range baked {
+			quoted[i] = `"` + b + `"`
+		}
+		meta := `{
+  "schema_version": 1,
+  "chip": "esp32",
+  "tier": "` + tier + `",
+  "sym_elf_path": ` + `"` + filepath.ToSlash(sym) + `"` + `,
+  "overlay_ld_path": ` + `"` + filepath.ToSlash(ld) + `"` + `,
+  "overlay_entry_obj": ` + `"` + filepath.ToSlash(obj) + `"` + `,
+  "base_segments_path": ` + `"` + filepath.ToSlash(segs) + `"` + `,
+  "base_flash_bytes": ` + strings.TrimSpace(string([]byte{byte('0' + baseFlash/100000)})) + `00000,
+  "drom_seg_idx": 0,
+  "irom_seg_idx": 1,
+  "baked_libs": [` + strings.Join(quoted, ",") + `],
+  "segments": [{"addr": 1, "offset": 0, "length": 1}, {"addr": 2, "offset": 1, "length": 1}]
+}`
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeTier("core", 400000, []string{"Wire", "SPI", "Preferences"})
+	writeTier("wifi", 900000, []string{"WiFi", "Network", "WebServer", "Wire", "Preferences"})
+	writeTier("ble", 800000, []string{"BLE", "Wire", "SPI", "Preferences"})
+
+	mkObj := func(name string, sz int) string {
+		p := filepath.Join(base, name+".o")
+		if err := os.WriteFile(p, make([]byte, sz), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	smallObj := mkObj("small", 12*1024)
+	heavyBLE := mkObj("ble", 300*1024)
+	heavyWiFi := mkObj("wifi", 250*1024)
+	heavyMatter := mkObj("matter", 500*1024)
+
+	wireLib := &LibraryInfo{Key: "core:Wire", Scope: "core", DirName: "Wire"}
+	bleLib := &LibraryInfo{Key: "core:BLE", Scope: "core", DirName: "BLE"}
+	wifiLib := &LibraryInfo{Key: "core:WiFi", Scope: "core", DirName: "WiFi"}
+	matterLib := &LibraryInfo{Key: "core:Matter", Scope: "core", DirName: "Matter"}
+	gfxLib := &LibraryInfo{Key: "user:Adafruit_GFX", Scope: "user", DirName: "Adafruit_GFX"}
+
+	arts := map[string]*CompiledLibraryArtifact{
+		"core:Wire":         {ObjFiles: []string{smallObj}},
+		"core:BLE":          {ObjFiles: []string{heavyBLE}},
+		"core:WiFi":         {ObjFiles: []string{heavyWiFi}},
+		"core:Matter":       {ObjFiles: []string{heavyMatter}},
+		"user:Adafruit_GFX": {ObjFiles: []string{heavyBLE}}, // user libs are allowed in overlay
+	}
+
+	// 1. Wire + heavy user lib -> smallest covering tier = core
+	m, _, reason := selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{wireLib, gfxLib}}, arts)
+	if m == nil || m.Tier != "core" || reason != "" {
+		t.Fatalf("Wire+UserLib -> tier=%v reason=%q, want core", m, reason)
+	}
+	// 2. BLE + user GFX -> picks ble tier
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{wireLib, bleLib, gfxLib}}, arts)
+	if m == nil || m.Tier != "ble" || reason != "" {
+		t.Fatalf("BLE+GFX -> tier=%v reason=%q, want ble", m, reason)
+	}
+	// 3. WiFi -> picks wifi tier
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{wifiLib}}, arts)
+	if m == nil || m.Tier != "wifi" || reason != "" {
+		t.Fatalf("WiFi -> tier=%v reason=%q, want wifi", m, reason)
+	}
+	// 4. WiFi + BLE combined -> no single tier covers both -> skip:uncovered at 0ms
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{wifiLib, bleLib}}, arts)
+	if m != nil || !strings.HasPrefix(reason, "skip:uncovered(") {
+		t.Fatalf("WiFi+BLE -> tier=%v reason=%q, want nil skip:uncovered", m, reason)
+	}
+	// 5. Matter -> uncovered -> skip:uncovered(Matter)
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{matterLib}}, arts)
+	if m != nil || reason != "skip:uncovered(Matter)" {
+		t.Fatalf("Matter -> tier=%v reason=%q, want nil skip:uncovered(Matter)", m, reason)
+	}
+}
+
 // TestLiveA10SplitLinkAll6ESP32BootIntegrity verifies on live Linux hardware (ACBE_LIVE_BASE + ACBE_LIVE_A10=1):
 //  1. All 6 ESP32 chips (esp32, esp32s2, esp32s3, esp32c3, esp32c5, esp32c6) compile BOTH non-WiFi (split/core)
 //     and WiFi+HTTP+WebServer+Wire+Preferences (split/wifi) sketches in sub-second Split-Link mode (SplitLink=true)!

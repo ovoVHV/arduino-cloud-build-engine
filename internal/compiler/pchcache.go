@@ -30,10 +30,34 @@ const (
 	// to 3 GiB by default (override via ACBE_MAX_PCH_CACHE_MB; set 0 to disable dynamic PCH).
 	defaultMaxPCHCacheBytes int64 = 3 * 1024 * 1024 * 1024
 
-	maxDynamicPCHHeaders = 6
+	maxDynamicPCHHeaders = 10
 	minPCHEvictAge       = 5 * time.Minute
 	pchTouchInterval     = 60 * time.Second
 )
+
+// staticBasePCHCoreDirs are lightweight/networking platform libraries already covered by
+// the offline static PCH tiers (core.h.gch, wifi_http.h.gch, iot_full.h.gch).
+var staticBasePCHCoreDirs = map[string]bool{
+	"Wire":                true,
+	"SPI":                 true,
+	"Preferences":         true,
+	"WiFi":                true,
+	"Network":             true,
+	"HTTPClient":          true,
+	"NetworkClientSecure": true,
+	"WebServer":           true,
+	"FS":                  true,
+}
+
+func isDynamicHeavyPCHCandidateLib(lib *LibraryInfo) bool {
+	if lib == nil {
+		return false
+	}
+	if lib.Scope == "user" {
+		return true
+	}
+	return lib.Scope == "core" && !staticBasePCHCoreDirs[lib.DirName]
+}
 
 type dynamicPCHMeta struct {
 	SchemaVersion int      `json:"schema_version"`
@@ -311,14 +335,14 @@ func planDynamicHeavyPCH(
 	}
 
 	resolvedSet := make(map[string]*LibraryInfo, len(resolved.Libs))
-	hasHeavyUserLib := false
+	hasHeavyCandidate := false
 	for _, lib := range resolved.Libs {
 		resolvedSet[lib.Key] = lib
-		if lib.Scope == "user" && libraryNonFontHeaderBytes(lib) >= heavyPCHHeaderThreshold {
-			hasHeavyUserLib = true
+		if isDynamicHeavyPCHCandidateLib(lib) && libraryNonFontHeaderBytes(lib) >= heavyPCHHeaderThreshold {
+			hasHeavyCandidate = true
 		}
 	}
-	if !hasHeavyUserLib {
+	if !hasHeavyCandidate {
 		return nil
 	}
 
@@ -341,9 +365,9 @@ func planDynamicHeavyPCH(
 		}
 	}
 
-	lookupResolvedUserLib := func(hdr string) (*LibraryInfo, string) {
+	lookupResolvedCandidateLib := func(hdr string) (*LibraryInfo, string) {
 		for _, cand := range reg.ByHeader[hdr] {
-			if cand.Scope != "user" {
+			if !isDynamicHeavyPCHCandidateLib(cand) {
 				continue
 			}
 			if _, ok := resolvedSet[cand.Key]; !ok {
@@ -366,7 +390,7 @@ func planDynamicHeavyPCH(
 		if heavyHeaderSet[hdr] {
 			return true
 		}
-		lib, fullPath := lookupResolvedUserLib(hdr)
+		lib, fullPath := lookupResolvedCandidateLib(hdr)
 		if lib == nil || libraryNonFontHeaderBytes(lib) < heavyPCHHeaderThreshold {
 			return false
 		}
@@ -382,8 +406,8 @@ func planDynamicHeavyPCH(
 		if tryAddHeavy(hdr) {
 			continue
 		}
-		// 1-hop promotion: inspect direct lightweight user header for unconditional heavy deps.
-		lib, fullPath := lookupResolvedUserLib(hdr)
+		// 1-hop promotion: inspect direct lightweight header for unconditional heavy deps.
+		lib, fullPath := lookupResolvedCandidateLib(hdr)
 		if lib == nil {
 			continue
 		}

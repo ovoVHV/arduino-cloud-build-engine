@@ -482,10 +482,7 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     def build_pch(hdr_name, hdr_body, extra_inc):
         hdr_path = os.path.join(chip_dir, hdr_name)
         gch_path = hdr_path + ".gch"
-        if os.path.isfile(hdr_path) and os.path.isfile(gch_path) and open(hdr_path, "r").read() == hdr_body:
-            print(f"  reused {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
-            return hdr_path
-        open(hdr_path, "w").write(hdr_body)
+        sig_path = hdr_path + ".sig"
         pch_cmd = [cpp_cmd[0]]
         skip = False
         for a in norm_cpp:
@@ -506,9 +503,20 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                 continue
             pch_cmd.append(a)
         pch_cmd.extend(extra_inc)
+        want_sig = hashlib.sha256(json.dumps([hdr_body, pch_cmd]).encode()).hexdigest()
+        if (
+            os.path.isfile(hdr_path)
+            and os.path.isfile(gch_path)
+            and os.path.isfile(sig_path)
+            and open(sig_path, "r").read().strip() == want_sig
+        ):
+            print(f"  reused {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
+            return hdr_path
+        open(hdr_path, "w").write(hdr_body)
         rp = subprocess.run(pch_cmd, capture_output=True, text=True)
         if rp.returncode != 0:
             sys.exit(f"PCH build failed for {chip}/{hdr_name}:\n{rp.stderr}")
+        open(sig_path, "w").write(want_sig + "\n")
         print(f"  built {hdr_name}.gch ({os.path.getsize(gch_path)/1048576:.1f} MB)")
         return hdr_path
 
@@ -918,56 +926,53 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
             stock_sections_ld = os.path.join(sdk_dir, "qio_qspi", "sections.ld")
         assert os.path.isfile(stock_sections_ld), f"missing sections.ld for {chip}"
         raw_sec_ld = open(stock_sections_ld, errors="ignore").read()
-        patched_sec_ld = raw_sec_ld.replace(
-            "_instruction_reserved_end = ABSOLUTE(.);",
-            "_instruction_reserved_end = ABSOLUTE(. + 0x30000);",
-            1,
-        )
-        patched_sec_ld = patched_sec_ld.replace(
-            ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text);",
-            ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text) + 0x30000;",
-            1,
-        )
-        if "_rodata_reserved_end = ABSOLUTE(.);" in patched_sec_ld:
-            patched_sec_ld = patched_sec_ld.replace(
-                "_rodata_reserved_end = ABSOLUTE(.);",
-                "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+        def make_split_sections_ld(iram_bytes, dest_dir):
+            p_sec = raw_sec_ld.replace(
+                "_instruction_reserved_end = ABSOLUTE(.);",
+                "_instruction_reserved_end = ABSOLUTE(. + 0x30000);",
                 1,
             )
-        else:
-            patched_sec_ld = patched_sec_ld.replace(
-                "_rodata_reserved_end = .;",
-                "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+            p_sec = p_sec.replace(
+                ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text);",
+                ". = ALIGN(ALIGNOF(.flash.text)) + SIZEOF(.flash.text) + 0x30000;",
                 1,
             )
-        # A13: Reserve 8 KiB NOLOAD executable USER_IRAM window strictly inside [_iram_start .. _iram_text_end)
-        # so hardware PMP/PMS grants execute permission AND _iram_end / .dram0_reserved_for_iram / heap
-        # automatically stay 100% disjoint from user IRAM_ATTR functions (0 wasted bytes in base image!).
-        iram_reserve_snippet = (
-            "\n    . = ALIGN(16);\n"
-            "    __acbe_user_iram_start = ABSOLUTE(.);\n"
-            "    . += 0x2000;\n"
-            "    __acbe_user_iram_end = ABSOLUTE(.);\n"
-        )
-        if chip == "esp32s2":
-            s2_anchor = "    /* Padding for possible CPU prefetch + alignment for PMS split lines */"
-            assert s2_anchor in patched_sec_ld, "esp32s2 sections.ld missing PMS padding anchor"
-            patched_sec_ld = patched_sec_ld.replace(
-                s2_anchor,
-                "  } > iram0_0_seg\n  .acbe.user_iram (NOLOAD) :\n  {" + iram_reserve_snippet + s2_anchor,
-                1,
+            if "_rodata_reserved_end = ABSOLUTE(.);" in p_sec:
+                p_sec = p_sec.replace(
+                    "_rodata_reserved_end = ABSOLUTE(.);",
+                    "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+                    1,
+                )
+            else:
+                p_sec = p_sec.replace(
+                    "_rodata_reserved_end = .;",
+                    "_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+                    1,
+                )
+            # A13: Reserve NOLOAD executable USER_IRAM window strictly inside [_iram_start .. _iram_text_end)
+            # so hardware PMP/PMS grants execute permission AND _iram_end / .dram0_reserved_for_iram / heap
+            # automatically stay 100% disjoint from user IRAM_ATTR functions (0 wasted bytes in base image!).
+            iram_snippet = (
+                "\n    . = ALIGN(16);\n"
+                "    __acbe_user_iram_start = ABSOLUTE(.);\n"
+                f"    . += 0x{iram_bytes:x};\n"
+                "    __acbe_user_iram_end = ABSOLUTE(.);\n"
             )
-        else:
-            m_iram_end = re.search(r"\.iram0\.text_end\s*\(NOLOAD\)\s*:\s*\{", patched_sec_ld)
-            assert m_iram_end, f"{chip} sections.ld missing .iram0.text_end (NOLOAD)"
-            patched_sec_ld = (
-                patched_sec_ld[:m_iram_end.end()]
-                + iram_reserve_snippet
-                + patched_sec_ld[m_iram_end.end():]
-            )
-        split_ld_tmp_dir = os.path.join(d, "split_ld_override")
-        os.makedirs(split_ld_tmp_dir, exist_ok=True)
-        open(os.path.join(split_ld_tmp_dir, "sections.ld"), "w").write(patched_sec_ld)
+            if chip == "esp32s2":
+                s2_anchor = "    /* Padding for possible CPU prefetch + alignment for PMS split lines */"
+                assert s2_anchor in p_sec, "esp32s2 sections.ld missing PMS padding anchor"
+                p_sec = p_sec.replace(
+                    s2_anchor,
+                    "  } > iram0_0_seg\n  .acbe.user_iram (NOLOAD) :\n  {" + iram_snippet + s2_anchor,
+                    1,
+                )
+            else:
+                m_iram_end = re.search(r"\.iram0\.text_end\s*\(NOLOAD\)\s*:\s*\{", p_sec)
+                assert m_iram_end, f"{chip} sections.ld missing .iram0.text_end (NOLOAD)"
+                p_sec = p_sec[:m_iram_end.end()] + iram_snippet + p_sec[m_iram_end.end():]
+            os.makedirs(dest_dir, exist_ok=True)
+            open(os.path.join(dest_dir, "sections.ld"), "w").write(p_sec)
+            return dest_dir
 
         OVERLAY_ENTRY_SRC = """#include <stdint.h>
 extern void setup();
@@ -1156,11 +1161,141 @@ void setup() {
 void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 """
 
+        def chip_has_ble_support():
+            ent_ble = precompiled_libs.get("core:BLE")
+            if not ent_ble or ent_ble.get("incompatible"):
+                return False
+            if not os.path.isdir(os.path.join(plat_libs_root, "BLE", "src")):
+                return False
+            has_soc_ble = False
+            has_cfg_bt = False
+            for idir in sys_inc_dirs:
+                p_soc = os.path.join(idir, "soc", "soc_caps.h")
+                if not has_soc_ble and os.path.isfile(p_soc):
+                    if re.search(r"^\s*#\s*define\s+SOC_BLE_SUPPORTED\b", open(p_soc, errors="ignore").read(), re.M):
+                        has_soc_ble = True
+                p_cfg = os.path.join(idir, "sdkconfig.h")
+                if not has_cfg_bt and os.path.isfile(p_cfg):
+                    if re.search(r"^\s*#\s*define\s+CONFIG_BT_ENABLED\b", open(p_cfg, errors="ignore").read(), re.M):
+                        has_cfg_bt = True
+            return has_soc_ble and has_cfg_bt
+
+        def collect_keep_symbols(lib_names, exclude_substrs=()):
+            objs = []
+            for ln in lib_names:
+                ent = precompiled_libs.get("core:" + ln)
+                if not ent or ent.get("incompatible"):
+                    continue
+                if ent.get("archive_path"):
+                    objs.append(ent["archive_path"])
+                for of in ent.get("obj_files", []):
+                    bn = os.path.basename(of)
+                    if exclude_substrs and any(sub in bn for sub in exclude_substrs):
+                        continue
+                    objs.append(of)
+            if not objs:
+                return []
+            r_nm = subprocess.run([nm_bin, "--defined-only", "-g", "-f", "posix"] + objs, capture_output=True, text=True, check=True)
+            syms = set()
+            for line in r_nm.stdout.splitlines():
+                p = line.split()
+                if len(p) >= 2 and p[1] in ("T", "W", "V"):
+                    sym = p[0]
+                    if sym and not sym.startswith(".") and not sym.startswith("_GLOBAL__sub_I_"):
+                        syms.add(sym)
+            return sorted(syms)
+
+        BLE_LEAN_STUB_BODY = """#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <Preferences.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <stdint.h>
+#include <ctype.h>
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
+alignas(16) uint8_t __acbe_user_ram[32768];
+extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
+static volatile int __acbe_never_true = 0;
+extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
+  if (__acbe_never_true == 1234567) {
+    __acbe_user_ram[0] = 1;
+    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; uint8_t tb[2] = {0, 0};
+    sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si);
+    (void)atoi(sp); (void)atol(sp); (void)atof(sp); (void)strtol(sp, nullptr, 10); (void)strtoul(sp, nullptr, 10);
+    (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
+    Serial.begin(115200); Serial.print("a"); Serial.print(si); Serial.print((long)si, 10); Serial.print(1.5, 2);
+    Serial.println("a"); Serial.println(si); Serial.println(); Serial.printf("%d %s\\n", si, sb);
+    Serial.available(); Serial.read(); Serial.write((uint8_t)1); Serial.write((const uint8_t*)sb, 1);
+    String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
+    Wire.begin(); Wire.setClock(400000); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.write((const uint8_t*)tb, 1);
+    Wire.endTransmission(); Wire.endTransmission(false); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read(); Wire.flush();
+    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2);
+    SPI.transfer16(0); SPI.write(0); SPI.write16(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.endTransaction(); SPI.end();
+    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.end();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128);
+    attachInterrupt(0, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128);
+    delay(1); delayMicroseconds(1); millis(); micros();
+    randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
+    void *m = operator new(16); operator delete(m);
+    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
+    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
+  }
+}
+static const AcbeUserHeader *g_acbe_hdr = nullptr;
+static bool g_acbe_user_inited = false;
+static void __acbe_init_user_once() {
+  if (g_acbe_user_inited) return;
+  g_acbe_user_inited = true;
+  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
+  g_acbe_hdr = hdr;
+  if (hdr && hdr->magic == 0x41434245u) {
+    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
+    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
+    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
+  }
+}
+__attribute__((constructor(65535))) static void __acbe_early_user_init() {
+  __acbe_init_user_once();
+}
+void setup() {
+  __acbe_keep_refs();
+  __acbe_init_user_once();
+  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
+    g_acbe_hdr->setup_fn();
+  }
+}
+void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
+"""
+
         SPLIT_TIERS = [
-            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM"], []),
-            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "Preferences"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"]),
+            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM"], [], ["Preferences"], ()),
+            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "Preferences"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences"], ()),
         ]
-        for tier, stub_body, obj_libs, pre_libs in SPLIT_TIERS:
+        if chip_has_ble_support():
+            SPLIT_TIERS.append(
+                (
+                    "ble",
+                    BLE_LEAN_STUB_BODY,
+                    ["Wire", "SPI", "Preferences", "BLE"],
+                    [],
+                    ["Preferences", "BLE"],
+                    ("BLEClient", "BLERemote", "BLEScan", "BLEAdvertisedDevice", "BLEHIDDevice", "BLEBeacon", "BLEEddystone"),
+                )
+            )
+        for tier, stub_body, obj_libs, pre_libs, keep_sym_libs, keep_exclude in SPLIT_TIERS:
             t_sp = time.monotonic()
             tier_dir = os.path.join(chip_dir, "split", tier)
             os.makedirs(tier_dir, exist_ok=True)
@@ -1199,6 +1334,9 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                             tier_lib_objs.append(ent["archive_path"])
                         tier_lib_objs.extend(ent.get("obj_files", []))
 
+            tier_iram_max = 0x1000 if tier == "ble" else 0x2000
+            split_ld_tmp_dir = make_split_sections_ld(tier_iram_max, os.path.join(tier_tmp, "split_ld_override"))
+
             base_elf = os.path.join(tier_tmp, "base.elf")
             # Insert -L<split_ld_tmp_dir> FIRST so GNU ld picks up our private virtual-offset sections.ld!
             b_link = [f"-L{split_ld_tmp_dir}"]
@@ -1212,6 +1350,13 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                 else:
                     b_link.append(a.replace("{{ELF}}", base_elf).replace("{{OUT_DIR}}", tier_tmp))
             b_link.extend(["-Wl,-u,__acbe_user_ram", "-Wl,-u,__acbe_user_hdr_addr"])
+            keep_syms = collect_keep_symbols(keep_sym_libs, keep_exclude)
+            if keep_syms:
+                keep_rsp = os.path.join(tier_tmp, "keep_syms.rsp")
+                with open(keep_rsp, "w") as kf:
+                    for sym in keep_syms:
+                        kf.write(f"-u\n{sym}\n")
+                b_link.append(f"-Wl,@{keep_rsp}")
             subprocess.run([link_cmd[0]] + b_link, check=True)
 
             entry_pt, segs, ram_total = parse_elf32_segments(base_elf, chip)
@@ -1249,7 +1394,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
             hdr_ptr_vma = syms["__acbe_user_hdr_addr"]
             user_iram_addr = syms["__acbe_user_iram_start"]
             user_iram_max = syms["__acbe_user_iram_end"] - user_iram_addr
-            assert user_iram_max == 0x2000, f"{chip}/{tier}: unexpected user_iram_max=0x{user_iram_max:x}"
+            assert user_iram_max == tier_iram_max, f"{chip}/{tier}: unexpected user_iram_max=0x{user_iram_max:x} != 0x{tier_iram_max:x}"
             assert syms["__acbe_user_iram_end"] <= syms["_iram_text_end"], (
                 f"{chip}/{tier}: user_iram_end 0x{syms['__acbe_user_iram_end']:x} > _iram_text_end 0x{syms['_iram_text_end']:x}"
             )

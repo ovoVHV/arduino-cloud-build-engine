@@ -9,20 +9,23 @@ unless `--force` is passed).
 import argparse
 import concurrent.futures
 import glob
+import http.cookiejar
 import json
 import os
 import re
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 
 SOURCE_EXTS = {".c", ".cpp", ".cc", ".cxx", ".s"}
 
 # Libraries known to require legacy AVR headers or incompatible with ESP-IDF v6.1 (ESP32 4.0.0).
 SKIP_ON_ESP32 = {
-    "fastled",       # FastLED@3.7.8 targets AVR; IDF v6.1 RMT API changed
-    "ledcontrol",    # Legacy AVR library (incompatible with ESP32 4.0.0)
-    "esp32encoder",  # Older PCNT API incompatible with ESP-IDF v6.1
+    "fastled",       # FastLED@3.7.8 requires ESP-IDF 5.x RMT (works on 3.3.13, fails on 4.0.0)
+    "ledcontrol",    # Legacy AVR library
+    "esp32encoder",  # Older PCNT API (works on 3.3.13, fails on 4.0.0)
     "mstimer2",      # AVR-only timer registers
     "pinchangeinterrupt",  # AVR-only avr/io.h
     "softpwm",       # AVR-only avr/io.h
@@ -31,6 +34,12 @@ SKIP_ON_ESP32 = {
     "timerone",      # AVR-only timer1 registers
     "firmata",       # Boards.h lacks ESP32-S3/C3/C5/C6 board abstraction
     "blinker",       # Legacy BlinkerUpdater.cpp includes removed esp_spi_flash.h on IDF v6.1
+}
+
+# Subset of SKIP_ON_ESP32 that compiles cleanly on ESP32 Core 3.x (ESP-IDF 5.x).
+ALLOW_ON_ESP32_CORE3 = {
+    "fastled",
+    "esp32encoder",
 }
 
 # Libraries requiring user-defined compile-time macros or >100-file slow fallbacks;
@@ -325,7 +334,7 @@ def is_avr_chip(chip: str) -> bool:
     return chip == "avr" or chip.startswith("avr_")
 
 
-def is_compatible(lib: dict, chip: str) -> bool:
+def is_compatible(lib: dict, chip: str, core_version: str = "") -> bool:
     low = lib["dir"].lower()
     low_name = lib["name"].lower()
     archs = lib["archs"]
@@ -340,7 +349,8 @@ def is_compatible(lib: dict, chip: str) -> bool:
         return False
     # ESP32 family
     if low in SKIP_ON_ESP32:
-        return False
+        if not (core_version.startswith("3.") and low in ALLOW_ON_ESP32_CORE3):
+            return False
     if "*" in archs or "esp32" in archs:
         return True
     if low in ALLOW_AVR_LEGACY_ON_ESP32 or low_name in ALLOW_AVR_LEGACY_ON_ESP32:
@@ -348,7 +358,38 @@ def is_compatible(lib: dict, chip: str) -> bool:
     return False
 
 
-def submit_and_wait(api: str, fqbn: str, code: str, timeout_s: int = 210, board_options: dict = None) -> tuple:
+_OPENER_LOCK = threading.Lock()
+_SHARED_OPENER = None
+
+
+def get_http_opener(api: str, api_key: str = ""):
+    global _SHARED_OPENER
+    with _OPENER_LOCK:
+        if _SHARED_OPENER is None:
+            cj = http.cookiejar.CookieJar()
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            hdrs = {"User-Agent": "acbe-prewarm/2.0"}
+            if api_key:
+                hdrs["X-API-Key"] = api_key
+            try:
+                with op.open(urllib.request.Request(f"{api}/v1/boards", headers=hdrs), timeout=15):
+                    pass
+            except Exception:
+                pass
+            _SHARED_OPENER = op
+        return _SHARED_OPENER
+
+
+def submit_and_wait(
+    api: str,
+    fqbn: str,
+    code: str,
+    timeout_s: int = 210,
+    board_options: dict = None,
+    core_version: str = "",
+    api_key: str = "",
+) -> tuple:
+    opener = get_http_opener(api, api_key)
     body = {
         "fqbn": fqbn,
         "files": {"sketch.ino": code},
@@ -356,20 +397,46 @@ def submit_and_wait(api: str, fqbn: str, code: str, timeout_s: int = 210, board_
     }
     if board_options:
         body["board_options"] = board_options
+    if core_version:
+        body["core_version"] = core_version
     payload = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(
-        f"{api}/v1/jobs",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    hdrs = {"Content-Type": "application/json", "User-Agent": "acbe-prewarm/2.0"}
+    if api_key:
+        hdrs["X-API-Key"] = api_key
+
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        jid = json.loads(resp.read().decode("utf-8"))["job_id"]
+    jid = ""
+    for attempt in range(12):
+        req = urllib.request.Request(
+            f"{api}/v1/jobs",
+            data=payload,
+            headers=hdrs,
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=30) as resp:
+                jid = json.loads(resp.read().decode("utf-8"))["job_id"]
+                break
+        except urllib.error.HTTPError as he:
+            if he.code in (429, 503) and attempt + 1 < 12:
+                ra = he.headers.get("Retry-After")
+                delay = float(ra) if ra and ra.isdigit() else 2.5
+                time.sleep(min(max(delay, 1.0), 15.0))
+                continue
+            return False, int((time.monotonic() - t0) * 1000), f"HTTP {he.code}: {he.read().decode('utf-8', 'ignore')[:80]}"
+        except Exception as exc:
+            if attempt + 1 < 4:
+                time.sleep(1.5)
+                continue
+            return False, int((time.monotonic() - t0) * 1000), str(exc)
+
     deadline = t0 + timeout_s
     while time.monotonic() < deadline:
-        time.sleep(0.35)
-        with urllib.request.urlopen(f"{api}/v1/jobs/{jid}", timeout=30) as resp:
+        time.sleep(0.45)
+        get_hdrs = {"User-Agent": "acbe-prewarm/2.0"}
+        if api_key:
+            get_hdrs["X-API-Key"] = api_key
+        with opener.open(urllib.request.Request(f"{api}/v1/jobs/{jid}", headers=get_hdrs), timeout=30) as resp:
             st = json.loads(resp.read().decode("utf-8"))
         status = st["status"]
         if status in ("succeeded", "failed", "cancelled"):
@@ -415,6 +482,8 @@ def main():
     ap.add_argument("--force", action="store_true", help="Re-submit even if library cache dir exists")
     ap.add_argument("--include-slow", action="store_true", help="Also attempt slow fallback libs (RF24, MD_MAX72XX, MD_Parola, Blynk)")
     ap.add_argument("--boards", default="", help="Comma-separated chip filter (e.g. esp32,esp32s3,esp32c3)")
+    ap.add_argument("--core-version", default="", help="Optional ESP32 core_version (e.g. 3.3.13 or 4.0.0)")
+    ap.add_argument("--api-key", default=os.environ.get("ACBE_PREWARM_API_KEY", ""), help="Optional API key for authenticated/high-concurrency prewarm")
     args = ap.parse_args()
 
     libs_root = os.path.join(args.base_dir, "user", "libraries")
@@ -441,7 +510,7 @@ def main():
             already = 0
             skipped_arch = 0
             for lib in compiled_libs:
-                if not is_compatible(lib, chip):
+                if not is_compatible(lib, chip, args.core_version):
                     skipped_arch += 1
                     continue
                 if not args.include_slow and lib["dir"].lower() in SKIP_SLOW_DEFAULT:
@@ -472,7 +541,7 @@ def main():
                 elif low == "adafruit_ili9341":
                     extra_pre = "#include <SPI.h>\n#include <Adafruit_GFX.h>\n"
                 code = f"#define _ACBE_WARM_LIB_ONLY 1\n{extra_pre}#include <{lib['header']}>\nvoid setup() {{ Serial.begin(115200); }}\nvoid loop() {{}}\n"
-                ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240)
+                ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240, core_version=args.core_version, api_key=args.api_key)
                 cached_now = lib_already_cached(rt_libs, chip, lib["token"])
                 return lib["dir"], ok, cached_now, ms, err
 
@@ -515,7 +584,7 @@ def main():
 
         def warm_pch(item):
             chip, fqbn, label, code = item
-            ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240)
+            ok, ms, err = submit_and_wait(args.api, fqbn, code, timeout_s=240, core_version=args.core_version, api_key=args.api_key)
             return chip, label, ok, ms, err
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.pch_concurrency)) as ex:
@@ -542,7 +611,7 @@ def main():
 
         def warm_prof(item):
             chip, fqbn, opts, full = item
-            ok, ms, err = submit_and_wait(args.api, fqbn, minimal_code, timeout_s=240, board_options=opts)
+            ok, ms, err = submit_and_wait(args.api, fqbn, minimal_code, timeout_s=240, board_options=opts, core_version=args.core_version, api_key=args.api_key)
             return chip, full, ok, ms, err
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.profile_concurrency)) as ex:
