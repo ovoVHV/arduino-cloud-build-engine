@@ -1356,8 +1356,8 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 """
 
         SPLIT_TIERS = [
-            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM", "Hash"], [], ["Preferences", "FS", "Wire", "SPI", "EEPROM", "Hash"], ()),
-            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "SPIFFS", "Wire", "SPI", "Preferences", "Hash"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences", "FS", "Wire", "SPI", "Hash", "WebServer", "Network"], ()),
+            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM", "Hash"], [], ["Preferences", "FS", "Wire", "SPI", "EEPROM", "Hash"], ("HMAC", "PBKDF2", "SHA2", "SHA3")),
+            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "SPIFFS", "Wire", "SPI", "Preferences", "Hash"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences", "FS", "Wire", "SPI", "Hash", "WebServer", "Network"], ("HMAC", "PBKDF2", "SHA2", "SHA3", "Authentication", "NetworkManager")),
         ]
         if chip_has_ble_support():
             SPLIT_TIERS.append(
@@ -1367,7 +1367,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                     ["Wire", "SPI", "Preferences", "BLE"],
                     [],
                     ["Preferences", "BLE"],
-                    ("BLEClient", "BLERemote", "BLEScan", "BLEAdvertisedDevice", "BLEHIDDevice", "BLEBeacon", "BLEEddystone"),
+                    ("BLEClient", "BLERemote", "BLEScan", "BLEAdvertisedDevice", "BLEHID", "BLEBeacon", "BLEEddystone", "BLEIso", "BLEL2CAP", "BLEStream", "BLESecurity", "BLE2904"),
                 )
             )
         for tier, stub_body, obj_libs, pre_libs, keep_sym_libs, keep_exclude in SPLIT_TIERS:
