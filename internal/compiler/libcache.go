@@ -314,7 +314,16 @@ var (
 
 	fileSHACacheMu sync.RWMutex
 	fileSHACache   = make(map[string]cachedFileSHAEntry)
+
+	sdkMacroCacheMu sync.RWMutex
+	sdkMacroCache   = make(map[string]cachedSDKMacrosEntry)
 )
+
+type cachedSDKMacrosEntry struct {
+	size      int64
+	modTimeNS int64
+	macros    []string
+}
 
 const fileStatCacheMinAge = 2 * time.Second
 
@@ -685,7 +694,102 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 			addDefineToken(defs, a[2:])
 		}
 	}
+	// Load real ESP-IDF / platform capability headers from prof.SystemIncludeDirs so
+	// libraries gating transitive #includes on CONFIG_* / SOC_* / ESP_ARDUINO_VERSION_*
+	// (e.g. BLE2902.cpp -> #if defined(SOC_BLE_SUPPORTED) && defined(CONFIG_BLUEDROID_ENABLED) -> <Preferences.h>)
+	// resolve identically to the real compiler preprocessor across all chips and core versions.
+	if spec.ArchPool != boards.PoolAVR && len(prof.SystemIncludeDirs) > 0 {
+		for _, hdr := range []string{"sdkconfig.h", "soc/soc_caps.h", "esp_arduino_version.h"} {
+			for _, m := range loadSDKHeaderMacros(prof.SystemIncludeDirs, hdr) {
+				defs[m] = true
+			}
+		}
+	}
 	return defs
+}
+
+// loadSDKHeaderMacros resolves relHeader across sysDirs (matching C preprocessor search order)
+// and returns all non-function, non-include-guard #define names, cached by (path, size, mtime).
+func loadSDKHeaderMacros(sysDirs []string, relHeader string) []string {
+	relFS := filepath.FromSlash(relHeader)
+	for _, dir := range sysDirs {
+		if dir == "" {
+			continue
+		}
+		p := filepath.Join(dir, relFS)
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		cacheable := time.Since(fi.ModTime()) > fileStatCacheMinAge
+		if cacheable {
+			sdkMacroCacheMu.RLock()
+			if ent, ok := sdkMacroCache[p]; ok && ent.size == fi.Size() && ent.modTimeNS == fi.ModTime().UnixNano() {
+				sdkMacroCacheMu.RUnlock()
+				return ent.macros
+			}
+			sdkMacroCacheMu.RUnlock()
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		cleaned := stripCComments(string(raw))
+		seen := make(map[string]bool, 256)
+		macros := make([]string, 0, 256)
+		pos := 0
+		for pos < len(cleaned) {
+			nl := strings.IndexByte(cleaned[pos:], '\n')
+			var line string
+			if nl < 0 {
+				line = cleaned[pos:]
+				pos = len(cleaned)
+			} else {
+				line = cleaned[pos : pos+nl]
+				pos += nl + 1
+			}
+			s := strings.TrimSpace(line)
+			if len(s) < 8 || s[0] != '#' {
+				continue
+			}
+			s = strings.TrimSpace(s[1:])
+			if !strings.HasPrefix(s, "define") {
+				continue
+			}
+			if len(s) == 6 || (s[6] != ' ' && s[6] != '\t') {
+				continue
+			}
+			rest := strings.TrimSpace(s[6:])
+			if rest == "" {
+				continue
+			}
+			// Extract token up to whitespace or '('; skip function-like macros FOO(...)
+			end := 0
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '(' {
+				end++
+			}
+			if end == 0 || (end < len(rest) && rest[end] == '(') {
+				continue
+			}
+			name := rest[:end]
+			if !identRe.MatchString(name) || looksLikeIncludeGuardMacro(name) || seen[name] {
+				continue
+			}
+			seen[name] = true
+			macros = append(macros, name)
+		}
+		if cacheable {
+			sdkMacroCacheMu.Lock()
+			sdkMacroCache[p] = cachedSDKMacrosEntry{
+				size:      fi.Size(),
+				modTimeNS: fi.ModTime().UnixNano(),
+				macros:    macros,
+			}
+			sdkMacroCacheMu.Unlock()
+		}
+		return macros
+	}
+	return nil
 }
 
 func addDefineToken(defs map[string]bool, tok string) {
