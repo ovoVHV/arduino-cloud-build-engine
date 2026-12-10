@@ -574,7 +574,9 @@ def main():
     if not args.skip_pch:
         print("\n=== PHASE B: Pre-warming heavy Screen / WiFi / JSON / IR dynamic PCHs ===", flush=True)
         pch_jobs = []
-        for chip, fqbn in selected_boards:
+        # Warm secondary boards first and flagship boards (esp32, esp32s3) last so LRU always
+        # retains the highest-traffic classroom boards hottest under tight disk caps.
+        for chip, fqbn in reversed(selected_boards):
             if is_avr_chip(chip):
                 continue
             recipes = list(PCH_ALL_ESP32_RECIPES)
