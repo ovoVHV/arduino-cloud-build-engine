@@ -1015,6 +1015,8 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
 #include <soc/soc_caps.h>
+#include <time.h>
+#include <unistd.h>
 #if __has_include(<driver/rmt.h>) && defined(SOC_RMT_SUPPORTED) && (!defined(ESP_IDF_VERSION_MAJOR) || ESP_IDF_VERSION_MAJOR < 6)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -1091,9 +1093,15 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
     (void)esp_sleep_enable_timer_wakeup(1000);
     (void)esp_light_sleep_start();
+    esp_deep_sleep(1000);
     (void)esp_task_wdt_delete(nullptr);
+    (void)esp_task_wdt_status(nullptr);
     (void)esp_task_wdt_deinit();
     (void)esp_task_wdt_reconfigure((const esp_task_wdt_config_t *)nullptr);
+    (void)analogReadMilliVolts(0);
+    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
+    hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
+    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
     BaseType_t __acbe_hpw = 0; xEventGroupSetBitsFromISR((EventGroupHandle_t)nullptr, (EventBits_t)1, &__acbe_hpw);
     static volatile uint8_t __acbe_ab = 0; (void)__atomic_exchange_n(&__acbe_ab, (uint8_t)si, __ATOMIC_SEQ_CST);
     static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
@@ -1138,9 +1146,13 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 #include <FS.h>
 #include <Preferences.h>
 #include <esp_timer.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
 #include <esp_netif.h>
 #include <lwip/dns.h>
 #include <lwip/tcp.h>
+#include <time.h>
+#include <unistd.h>
 #if __has_include(<sha/sha_dma.h>)
 #include <sha/sha_dma.h>
 #define __ACBE_HAS_ESP_SHA 1
@@ -1192,7 +1204,12 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     esp_sha(SHA1, tb, 1, __acbe_sha_out);
 #endif
     static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); delay(1); delayMicroseconds(1); millis(); micros();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogReadMilliVolts(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+    (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
+    (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
+    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
+    hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
+    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
     int si = __acbe_never_true; char sb[8] = "1"; sb[0] = (char)si; const char * volatile sp = "1"; randomSeed((unsigned long)si); (void)random(10); srand((unsigned int)si); (void)rand(); (void)atoi(sp); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
     void *m = operator new(16); operator delete(m);
     char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
@@ -1246,6 +1263,14 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 
         def collect_keep_symbols(lib_names, exclude_substrs=()):
             objs = []
+            # Always include ESP-IDF libpthread.a (~7 KiB total!) across every Split-Link tier
+            # so C++11/17/20 STL threading/sync (std::mutex, std::condition_variable, std::call_once,
+            # std::thread, std::shared_ptr, std::function, ESPAsyncWebServer, BLE C++ wrappers)
+            # NEVER falls back with undef(pthread_cond_init / pthread_mutex_*)!
+            if sdk_dir:
+                pthr_arc = os.path.join(sdk_dir, "lib", "libpthread.a")
+                if os.path.isfile(pthr_arc):
+                    objs.append(pthr_arc)
             for ln in lib_names:
                 vendor_arc = os.path.join(plat_libs_root, ln, "src", chip, f"lib{ln}.a")
                 ent = precompiled_libs.get("core:" + ln)
@@ -1281,6 +1306,11 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 #include <Wire.h>
 #include <SPI.h>
 #include <Preferences.h>
+#include <esp_timer.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
+#include <time.h>
+#include <unistd.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1317,11 +1347,16 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2);
     SPI.transfer16(0); SPI.write(0); SPI.write16(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.endTransaction(); SPI.end();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.end();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128);
-    attachInterrupt(0, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128);
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogReadMilliVolts(0); analogWrite(2, 128);
+    attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2);
     delay(1); delayMicroseconds(1); millis(); micros();
+    (void)esp_timer_is_active((esp_timer_handle_t)nullptr); (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
+    (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
+    (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
+    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
+    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
     randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
-    static volatile uint32_t __acbe_au32 = 0; (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
+    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
     void *m = operator new(16); operator delete(m);
     char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
     char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
