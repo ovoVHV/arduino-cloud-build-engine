@@ -50,21 +50,25 @@ type Config struct {
 	RateLimitPerOwnerBurst int           // per-owner submit burst
 	RateLimitPerIPRPM      int           // per-IP submit flood ceiling (requests/min; <=0 disables)
 	RateLimitPerIPBurst    int           // per-IP submit burst
-	MaxActivePerOwner      int           // max concurrent queued+running jobs per guest session (<=0 disables)
-	MaxActivePerTenant     int           // max concurrent queued+running jobs per API-key tenant (<=0 disables)
+	MaxActivePerOwner      int                 // max concurrent queued+running jobs per guest session (<=0 disables)
+	MaxActivePerTenant     int                 // max concurrent queued+running jobs per API-key tenant (<=0 disables)
+	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
 type Server struct {
-	cfg          Config
-	mux          *http.ServeMux
-	libs         *libraryCatalog
-	sessionKey   []byte
-	sessionTTL   time.Duration
-	nowFunc      func() time.Time
-	apiKeys      []APIKeyEntry
-	ownerLimiter *rateLimiter
-	ipLimiter    *rateLimiter
+	cfg               Config
+	mux               *http.ServeMux
+	libs              *libraryCatalog
+	sessionKey        []byte
+	sessionTTL        time.Duration
+	nowFunc           func() time.Time
+	apiKeys           []APIKeyEntry
+	ownerLimiter      *rateLimiter
+	ipLimiter         *rateLimiter
+	esp32Cores        []boards.CoreOption
+	esp32CoreAllow    map[string]bool
+	defaultESP32Core  string
 
 	firmwareSmallBuffers firmwareBufferPool
 	firmwareLargeBuffers firmwareBufferPool
@@ -189,16 +193,38 @@ func NewServer(cfg Config) (*Server, error) {
 	if sessionTTL <= 0 {
 		sessionTTL = defaultSessionTTL
 	}
+	esp32Cores := append([]boards.CoreOption(nil), cfg.ESP32CoreVersions...)
+	esp32CoreAllow := make(map[string]bool, len(esp32Cores))
+	defaultESP32Core := ""
+	for i := range esp32Cores {
+		v := strings.TrimSpace(esp32Cores[i].Version)
+		if !boards.IsValidCoreVersion(v) {
+			return nil, fmt.Errorf("api: invalid ESP32 core version %q", esp32Cores[i].Version)
+		}
+		esp32Cores[i].Version = v
+		esp32CoreAllow[v] = true
+		if esp32Cores[i].IsDefault && defaultESP32Core == "" {
+			defaultESP32Core = v
+		}
+	}
+	if len(esp32Cores) > 0 && defaultESP32Core == "" {
+		defaultESP32Core = esp32Cores[0].Version
+		esp32Cores[0].IsDefault = true
+	}
+
 	s := &Server{
-		cfg:          cfg,
-		mux:          http.NewServeMux(),
-		libs:         newLibraryCatalog(cfg.LibrariesDir),
-		sessionKey:   sessionKey,
-		sessionTTL:   sessionTTL,
-		nowFunc:      time.Now,
-		apiKeys:      append([]APIKeyEntry(nil), cfg.APIKeys...),
-		ownerLimiter: newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
-		ipLimiter:    newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
+		cfg:              cfg,
+		mux:              http.NewServeMux(),
+		libs:             newLibraryCatalog(cfg.LibrariesDir),
+		sessionKey:       sessionKey,
+		sessionTTL:       sessionTTL,
+		nowFunc:          time.Now,
+		apiKeys:          append([]APIKeyEntry(nil), cfg.APIKeys...),
+		ownerLimiter:     newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
+		ipLimiter:        newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
+		esp32Cores:       esp32Cores,
+		esp32CoreAllow:   esp32CoreAllow,
+		defaultESP32Core: defaultESP32Core,
 	}
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
@@ -231,7 +257,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, Last-Event-ID, Authorization, X-API-Key")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Firmware-SHA256, X-Build-Hash, X-Environment-Digest, X-Core-Version, X-Cache-Hit, X-Flash-Offset, X-Firmware-Ext, X-Uncompressed-Length, X-BoM-Schema-Version, X-BoM-Manifest-SHA256, Content-Disposition, Content-Length")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -267,15 +293,17 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		poolStats, _ = obs.QueueStats(r.Context())
 	}
 	type boardEntry struct {
-		BaseFQBN    string                  `json:"base_fqbn"`
-		DisplayName string                  `json:"display_name"`
-		ArchPool    boards.ArchPool         `json:"arch_pool"`
-		Chip        string                  `json:"chip"`
-		FirmwareExt string                  `json:"firmware_ext"`
-		FlashOffset string                  `json:"flash_offset,omitempty"`
-		Queue       jobs.PoolQueueStats     `json:"queue"`
-		Options     []boards.OptionMenuSpec `json:"options,omitempty"`
-		Presets     []boards.OptionPreset   `json:"presets,omitempty"`
+		BaseFQBN           string                  `json:"base_fqbn"`
+		DisplayName        string                  `json:"display_name"`
+		ArchPool           boards.ArchPool         `json:"arch_pool"`
+		Chip               string                  `json:"chip"`
+		FirmwareExt        string                  `json:"firmware_ext"`
+		FlashOffset        string                  `json:"flash_offset,omitempty"`
+		DefaultCoreVersion string                  `json:"default_core_version,omitempty"`
+		CoreVersions       []boards.CoreOption     `json:"core_versions,omitempty"`
+		Queue              jobs.PoolQueueStats     `json:"queue"`
+		Options            []boards.OptionMenuSpec `json:"options,omitempty"`
+		Presets            []boards.OptionPreset   `json:"presets,omitempty"`
 	}
 	fqbns := boards.SupportedFQBNs()
 	out := make([]boardEntry, 0, len(fqbns))
@@ -286,16 +314,24 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 			offset = "0x0"
 		}
 		menus, presets := boards.OptionsSchema(spec.BaseFQBN)
+		var coreOpts []boards.CoreOption
+		defaultCore := ""
+		if spec.ArchPool != boards.PoolAVR && len(s.esp32Cores) > 0 {
+			coreOpts = s.esp32Cores
+			defaultCore = s.defaultESP32Core
+		}
 		out = append(out, boardEntry{
-			BaseFQBN:    spec.BaseFQBN,
-			DisplayName: boards.DisplayName(spec.BaseFQBN),
-			ArchPool:    spec.ArchPool,
-			Chip:        spec.Chip,
-			FirmwareExt: spec.Ext,
-			FlashOffset: offset,
-			Queue:       poolStats[spec.ArchPool],
-			Options:     menus,
-			Presets:     presets,
+			BaseFQBN:           spec.BaseFQBN,
+			DisplayName:        boards.DisplayName(spec.BaseFQBN),
+			ArchPool:           spec.ArchPool,
+			Chip:               spec.Chip,
+			FirmwareExt:        spec.Ext,
+			FlashOffset:        offset,
+			DefaultCoreVersion: defaultCore,
+			CoreVersions:       coreOpts,
+			Queue:              poolStats[spec.ArchPool],
+			Options:            menus,
+			Presets:            presets,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -358,6 +394,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 
 type submitJobRequest struct {
 	FQBN           string            `json:"fqbn"`
+	CoreVersion    string            `json:"core_version,omitempty"`
 	BoardOptions   map[string]string `json:"board_options,omitempty"`
 	Code           string            `json:"code,omitempty"`
 	Files          map[string]string `json:"files,omitempty"`
@@ -365,6 +402,33 @@ type submitJobRequest struct {
 	StandardLink   bool              `json:"standard_link,omitempty"`
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
 	MaxAttempts    int               `json:"max_attempts,omitempty"`
+}
+
+func (s *Server) resolveRequestedCoreVersion(spec boards.Spec, raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if spec.ArchPool == boards.PoolAVR {
+		if v == "" || v == "1.8.8" {
+			return "", nil
+		}
+		return "", fmt.Errorf("unsupported AVR core_version %q (supported: 1.8.8)", v)
+	}
+	if len(s.esp32CoreAllow) == 0 {
+		if v != "" && !boards.IsValidCoreVersion(v) {
+			return "", fmt.Errorf("invalid core_version %q", v)
+		}
+		return v, nil
+	}
+	if v == "" {
+		return s.defaultESP32Core, nil
+	}
+	if !s.esp32CoreAllow[v] {
+		allowed := make([]string, 0, len(s.esp32Cores))
+		for _, opt := range s.esp32Cores {
+			allowed = append(allowed, opt.Version)
+		}
+		return "", fmt.Errorf("unsupported ESP32 core_version %q (supported: %s)", v, strings.Join(allowed, ", "))
+	}
+	return v, nil
 }
 
 type jobResponse struct {
@@ -438,7 +502,13 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reqHash := computeSubmitRequestHash(norm, req.NoCache, req.StandardLink)
+	resolvedCore, err := s.resolveRequestedCoreVersion(norm.Spec, req.CoreVersion)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	reqHash := computeSubmitRequestHash(norm, req.NoCache, req.StandardLink, resolvedCore)
 	ownerStore, hasOwnerStore := s.cfg.Repo.(jobs.OwnerStore)
 
 	// Step 1: Fast-path lookup of existing scoped idempotency entry BEFORE consuming rate-limit
@@ -502,6 +572,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		BaseFQBN:       norm.Spec.BaseFQBN,
 		FullFQBN:       norm.FullFQBN,
 		ArchPool:       norm.Spec.ArchPool,
+		CoreVersion:    resolvedCore,
 		BoardOptions:   norm.BoardOptions,
 		SourceFiles:    norm.Files,
 		NoCache:        req.NoCache,
@@ -1103,6 +1174,9 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("X-Firmware-SHA256", j.FirmwareSHA256)
 	w.Header().Set("X-Build-Hash", j.BuildHash)
 	w.Header().Set("X-Environment-Digest", j.EnvironmentDigest)
+	if j.CoreVersion != "" {
+		w.Header().Set("X-Core-Version", j.CoreVersion)
+	}
 	w.Header().Set("X-Cache-Hit", strconv.FormatBool(j.CacheHit))
 	w.Header().Set("X-Uncompressed-Length", strconv.FormatInt(j.FirmwareSize, 10))
 	if strings.HasSuffix(fwName, ".merged.bin") {

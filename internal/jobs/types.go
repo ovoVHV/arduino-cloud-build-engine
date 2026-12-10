@@ -49,6 +49,7 @@ type Job struct {
 	BaseFQBN          string            `json:"base_fqbn"`
 	FullFQBN          string            `json:"full_fqbn"`
 	ArchPool          boards.ArchPool   `json:"arch_pool"`
+	CoreVersion       string            `json:"core_version,omitempty"`
 	BoardOptions      map[string]string `json:"board_options,omitempty"`
 	SourceFiles       map[string]string `json:"-"` // persisted in DB; omitted from public status JSON by default
 	NoCache           bool              `json:"no_cache"`

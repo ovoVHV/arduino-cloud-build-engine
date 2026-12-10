@@ -228,9 +228,9 @@ func (s *Server) canAccessJob(p Principal, j *jobs.Job) bool {
 
 // computeSubmitRequestHash returns a canonical SHA-256 fingerprint of a build submission
 // so reusing an Idempotency-Key with a different payload is rejected with 409 Conflict.
-func computeSubmitRequestHash(norm *boards.NormalizedInput, noCache, standardLink bool) string {
+func computeSubmitRequestHash(norm *boards.NormalizedInput, noCache, standardLink bool, coreVersion string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v1\nfqbn:%s\nno_cache:%t\nstandard_link:%t\n", norm.Spec.BaseFQBN, noCache, standardLink)
+	fmt.Fprintf(h, "v2\nfqbn:%s\ncore_version:%s\nno_cache:%t\nstandard_link:%t\n", norm.Spec.BaseFQBN, strings.TrimSpace(coreVersion), noCache, standardLink)
 	optKeys := make([]string, 0, len(norm.BoardOptions))
 	for k := range norm.BoardOptions {
 		optKeys = append(optKeys, k)

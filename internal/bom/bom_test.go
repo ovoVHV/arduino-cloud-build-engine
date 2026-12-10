@@ -406,3 +406,31 @@ func TestStoreImmutabilityTamperingAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 404 for unknown digest, got %d", rec404.Code)
 	}
 }
+
+func TestCollectEnvironmentSupportsESP32Core3xWithoutConfigureLinkLibs(t *testing.T) {
+	base := buildMockESP32BaseDir(t)
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	opts := CollectorOptions{BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true}
+
+	envWithScript, err := CollectEnvironment(opts, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment (with configure_link_libs.sh): %v", err)
+	}
+
+	// Remove configure_link_libs.sh to mirror esp32:esp32@3.3.13 layout.
+	scriptPath := filepath.Join(base, filepath.FromSlash("data/packages/esp32/hardware/esp32/4.0.0/tools/configure_link_libs.sh"))
+	if err := os.Remove(scriptPath); err != nil {
+		t.Fatalf("remove configure_link_libs.sh: %v", err)
+	}
+
+	envWithoutScript, err := CollectEnvironment(opts, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment (3.x layout without configure_link_libs.sh): %v", err)
+	}
+	if envWithoutScript.EnvironmentDigest == envWithScript.EnvironmentDigest {
+		t.Fatal("expected removing configure_link_libs.sh to change environment_digest")
+	}
+	if err := VerifyEnvironmentFiles(base, envWithoutScript); err != nil {
+		t.Fatalf("VerifyEnvironmentFiles without configure_link_libs.sh: %v", err)
+	}
+}

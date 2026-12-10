@@ -969,3 +969,170 @@ func TestWorkerRejectsCacheAndCompileWhenToolchainDriftsOnDisk(t *testing.T) {
 		t.Fatalf("expected 0 compiler invocations after toolchain drift, got %d", fc.calls.Load())
 	}
 }
+
+func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing.T) {
+	ctx := context.Background()
+	makeMockESP32Base := func(ver string) (string, *bom.EnvironmentManifest) {
+		t.Helper()
+		base := t.TempDir()
+		wf := func(rel, body string) {
+			full := filepath.Join(base, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wf("bin/arduino-cli", "cli-"+ver)
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/boards.txt", "esp32.name=ESP32\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/platform.txt", "version="+ver+"\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/cores/esp32/Arduino.h", "#define CORE_VER \""+ver+"\"\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/variants/esp32/pins_arduino.h", "#pragma once\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/gen_esp32part.py", "# part\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/configure_link_libs.sh", "#!/bin/sh\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/boot_app0.bin", "boot_app0")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/default.csv", "nvs,data,nvs,0x9000,0x5000\n")
+		wf("data/packages/esp32/hardware/esp32/"+ver+"/libraries/BLE/src/BLE.h", "// ble-"+ver+"\n")
+		wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-g++", "g++-"+ver)
+		wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-ld", "ld-"+ver)
+		wf("data/packages/esp32/tools/esptool_py/5.3.1/esptool", "esptool-"+ver)
+		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/sdkconfig", "CONFIG_IDF_TARGET_ESP32=y\n")
+		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/flags/defines", "-DESP32\n")
+		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/ld/esp32.ld", "/* ld */\n")
+		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/lib/libcore.a", "archive-"+ver)
+		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/bin/bootloader_qio_80m.elf", "bl-"+ver)
+		wf("precompiled-cores/cores/esp32_esp32_esp32_abc/core.a", "corea-"+ver)
+
+		spec, _ := boards.Lookup("esp32:esp32:esp32")
+		env, err := bom.CollectEnvironment(bom.CollectorOptions{
+			BaseDir:                base,
+			RequirePrecompiledCore: true,
+			SkipVersionExec:        true,
+		}, spec)
+		if err != nil {
+			t.Fatalf("CollectEnvironment(%s): %v", ver, err)
+		}
+		return base, env
+	}
+
+	base3, env3 := makeMockESP32Base("3.3.13")
+	base4, env4 := makeMockESP32Base("4.0.0")
+	if env3.EnvironmentDigest == env4.EnvironmentDigest {
+		t.Fatal("expected distinct environment digests for 3.3.13 vs 4.0.0")
+	}
+
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(16)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeCompiler := func(tag string) *fakeCompiler {
+		return &fakeCompiler{
+			fn: func(_ context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error) {
+				payload := []byte("FW-" + tag + ":" + in.Input.Files["sketch.ino"])
+				sum := sha256.Sum256(payload)
+				return &compiler.CompileOutput{
+					JobID:         in.JobID,
+					FQBN:          in.Input.FullFQBN,
+					FirmwareName:  "firmware.merged.bin",
+					FirmwareExt:   ".merged.bin",
+					FirmwareBytes: payload,
+					FirmwareSize:  int64(len(payload)),
+					SHA256:        hex.EncodeToString(sum[:]),
+					CompileTime:   50 * time.Millisecond,
+				}, nil
+			},
+		}
+	}
+	c3 := makeCompiler("3.3.13")
+	c4 := makeCompiler("4.0.0")
+
+	agent, err := NewAgent(Config{
+		WorkerID:           "multi-core-worker",
+		ArchPool:           boards.PoolESP32Xtensa,
+		Slots:              1,
+		Repo:               repo,
+		Broker:             broker,
+		Storage:            store,
+		DefaultCoreVersion: "3.3.13",
+		RuntimeTargets: map[string]RuntimeTarget{
+			"3.3.13": {CoreVersion: "3.3.13", BaseDir: base3, Compiler: c3, Envs: map[string]*bom.EnvironmentManifest{"esp32:esp32:esp32": env3}},
+			"4.0.0":  {CoreVersion: "4.0.0", BaseDir: base4, Compiler: c4, Envs: map[string]*bom.EnvironmentManifest{"esp32:esp32:esp32": env4}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- agent.Run(runCtx) }()
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	runOne := func(id, coreVer string) *jobs.Job {
+		t.Helper()
+		j, _, err := repo.CreateJob(ctx, &jobs.Job{
+			JobID:       id,
+			OwnerID:     "sess:mc",
+			BaseFQBN:    "esp32:esp32:esp32",
+			FullFQBN:    "esp32:esp32:esp32",
+			ArchPool:    boards.PoolESP32Xtensa,
+			CoreVersion: coreVer,
+			SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := broker.PublishJob(ctx, queue.JobMessage{JobID: j.JobID, ArchPool: boards.PoolESP32Xtensa, EnqueuedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			got, _ := repo.GetJob(ctx, j.JobID)
+			if got != nil && got.Status.IsTerminal() {
+				return got
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for %s", id)
+		return nil
+	}
+
+	// 1. Default (empty core_version) routes to 3.3.13.
+	j3a := runOne("job_mc_3a", "")
+	if j3a.Status != jobs.StatusSucceeded || j3a.EnvironmentDigest != env3.EnvironmentDigest || c3.calls.Load() != 1 || c4.calls.Load() != 0 {
+		t.Fatalf("default core routing failed: j=%+v c3=%d c4=%d", j3a, c3.calls.Load(), c4.calls.Load())
+	}
+
+	// 2. Explicit 4.0.0 with IDENTICAL sketch routes to 4.0.0 (MUST NOT hit 3.3.13 cache!).
+	j4a := runOne("job_mc_4a", "4.0.0")
+	if j4a.Status != jobs.StatusSucceeded || j4a.CacheHit || j4a.EnvironmentDigest != env4.EnvironmentDigest || j4a.BuildHash == j3a.BuildHash || c4.calls.Load() != 1 {
+		t.Fatalf("4.0.0 routing/isolation failed: j4=%+v j3=%+v c4=%d", j4a, j3a, c4.calls.Load())
+	}
+
+	// 3. Second 3.3.13 submit hits 3.3.13 cache cleanly without recompiling.
+	j3b := runOne("job_mc_3b", "3.3.13")
+	if j3b.Status != jobs.StatusSucceeded || !j3b.CacheHit || j3b.FirmwareSHA256 != j3a.FirmwareSHA256 || c3.calls.Load() != 1 {
+		t.Fatalf("3.3.13 cache hit failed: %+v c3=%d", j3b, c3.calls.Load())
+	}
+
+	// 4. Mutate an audited file in 3.3.13 ONLY -> 3.3.13 fails closed on drift, while 4.0.0 stays healthy!
+	if err := os.WriteFile(filepath.Join(base3, "data/packages/esp32/hardware/esp32/3.3.13/libraries/BLE/src/BLE.h"), []byte("// tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j3Drift := runOne("job_mc_3drift", "3.3.13")
+	if j3Drift.Status != jobs.StatusFailed || !strings.Contains(j3Drift.ErrorMessage, "drift") {
+		t.Fatalf("expected 3.3.13 drift failure, got %+v", j3Drift)
+	}
+	j4StillOK := runOne("job_mc_4ok", "4.0.0")
+	if j4StillOK.Status != jobs.StatusSucceeded || !j4StillOK.CacheHit {
+		t.Fatalf("expected 4.0.0 to remain unaffected by 3.3.13 drift, got %+v", j4StillOK)
+	}
+}

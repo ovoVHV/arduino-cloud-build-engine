@@ -447,6 +447,10 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
             continue
         if ".." in a and os.path.exists(a):
             a = os.path.realpath(a)
+        if a.startswith("@") and a.endswith("/flags/ld_flags"):
+            nocref = a[1:] + "_nocref"
+            if os.path.isfile(nocref):
+                a = "@" + nocref
         norm_link.append(a)
     if not inserted_prelibs:
         norm_link.append("{{PRECOMPILED_LIB_FLAGS}}")
@@ -1185,7 +1189,15 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                     tier_lib_objs.extend(ent.get("obj_files", []))
             tier_pre_flags = []
             for ln in pre_libs:
-                tier_pre_flags.extend([f"-L{os.path.join(plat_libs_root, ln, 'src', chip)}", f"-l{ln}", f"-l{ln}"])
+                vendor_arc = os.path.join(plat_libs_root, ln, "src", chip, f"lib{ln}.a")
+                if os.path.isfile(vendor_arc):
+                    tier_pre_flags.extend([f"-L{os.path.join(plat_libs_root, ln, 'src', chip)}", f"-l{ln}", f"-l{ln}"])
+                else:
+                    ent = precompiled_libs.get("core:" + ln)
+                    if ent and not ent.get("incompatible"):
+                        if ent.get("archive_path"):
+                            tier_lib_objs.append(ent["archive_path"])
+                        tier_lib_objs.extend(ent.get("obj_files", []))
 
             base_elf = os.path.join(tier_tmp, "base.elf")
             # Insert -L<split_ld_tmp_dir> FIRST so GNU ld picks up our private virtual-offset sections.ld!

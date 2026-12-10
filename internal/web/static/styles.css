@@ -544,6 +544,42 @@ input[type="text"]:focus {
   border-color: var(--border);
   box-shadow: var(--shadow-ctrl);
 }
+#corePicker .csel-trigger {
+  height: 26px;
+  padding: 0 8px;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+}
+#corePicker[data-core-tier="v4"] .csel-trigger {
+  color: var(--blue);
+}
+#corePicker .csel-trigger::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+  flex-shrink: 0;
+}
+#corePicker[data-core-tier="v4"] .csel-trigger::before {
+  background: var(--blue);
+  box-shadow: 0 0 0 2px var(--blue-dim);
+}
+#corePicker .csel-trigger:hover,
+#corePicker.open .csel-trigger {
+  background: var(--surface-hover);
+  border-color: transparent;
+}
+:root[data-theme="light"] #corePicker .csel-trigger:hover,
+:root[data-theme="light"] #corePicker.open .csel-trigger {
+  background: rgba(255, 255, 255, 0.88);
+}
 #templatePicker .csel-trigger {
   min-width: 96px;
   max-width: 136px;
@@ -777,6 +813,136 @@ input[type="text"]:focus {
 }
 
 .options-popover.open { display: flex; }
+
+/* Segmented Core Version Switcher inside Board Config Popover */
+.core-seg-section {
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--chrome-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.core-seg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.core-seg-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  letter-spacing: 0.02em;
+}
+
+.core-seg-note {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.core-seg-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.core-seg-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--menu-bg);
+  color: var(--text-dim);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s var(--ease), background 0.14s var(--ease), box-shadow 0.14s var(--ease), color 0.14s var(--ease);
+}
+
+.core-seg-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.core-seg-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text);
+  box-shadow: 0 0 0 1px var(--accent-ring);
+}
+
+.core-seg-btn.active.is-v4 {
+  border-color: var(--blue);
+  background: var(--blue-dim);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.25);
+}
+
+.core-seg-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 6px;
+}
+
+.core-seg-ver {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.core-seg-btn.active .core-seg-ver { color: var(--accent); }
+.core-seg-btn.active.is-v4 .core-seg-ver { color: var(--blue); }
+
+.core-seg-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-active);
+  color: var(--text-muted);
+}
+
+.core-seg-btn.active .core-seg-tag {
+  background: rgba(45, 212, 191, 0.2);
+  color: var(--accent);
+}
+
+.core-seg-btn.active.is-v4 .core-seg-tag {
+  background: rgba(59, 130, 246, 0.2);
+  color: var(--blue);
+}
+
+:root[data-theme="light"] .core-seg-btn {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+:root[data-theme="light"] .core-seg-btn.active {
+  background: #f0fdfa;
+  border-color: #0d9488;
+}
+:root[data-theme="light"] .core-seg-btn.active.is-v4 {
+  background: #eff6ff;
+  border-color: #2563eb;
+}
+
+.core-seg-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+
+.core-seg-btn.active .core-seg-desc { color: var(--text-dim); }
 
 .preset-row {
   display: flex;
@@ -1642,6 +1808,37 @@ input[type="text"]:focus {
 }
 
 .fqbn-chip:hover { color: var(--accent); }
+
+.core-sb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(45, 212, 191, 0.28);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s;
+}
+.core-sb-pill:hover {
+  border-color: var(--accent);
+  background: rgba(45, 212, 191, 0.2);
+}
+.core-sb-pill.is-v4 {
+  border-color: rgba(96, 165, 250, 0.34);
+  background: var(--blue-dim);
+  color: var(--blue);
+}
+.core-sb-pill.is-v4:hover {
+  border-color: var(--blue);
+  background: rgba(59, 130, 246, 0.22);
+}
 
 .sb-alpha {
   color: var(--amber-bright) !important;

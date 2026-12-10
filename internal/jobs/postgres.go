@@ -219,7 +219,7 @@ func scanJob(row pgx.Row) (*Job, error) {
 		&j.FlashBytes, &j.FlashMaxBytes, &j.RAMBytes, &j.RAMMaxBytes,
 		&j.CompileMS, &j.LogTail, &j.LogTruncated, &j.ErrorMessage,
 		&j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.UpdatedAt,
-		&j.OwnerID, &j.RequestHash, &j.StandardLink, &j.LinkMode,
+		&j.OwnerID, &j.RequestHash, &j.StandardLink, &j.LinkMode, &j.CoreVersion,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -251,7 +251,7 @@ const jobSelectCols = `
 	flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes,
 	compile_ms, log_tail, log_truncated, error_message,
 	created_at, started_at, finished_at, updated_at,
-	owner_id, request_hash, standard_link, link_mode`
+	owner_id, request_hash, standard_link, link_mode, core_version`
 
 const (
 	pgLockQueueAdmission int32 = 728391001
@@ -347,12 +347,12 @@ func (p *PostgresRepository) CreateJobWithLimits(ctx context.Context, in *Job, l
 
 	created, err := scanJob(tx.QueryRow(ctx, `
 		INSERT INTO build_jobs (
-			job_id, idempotency_key, owner_id, request_hash, base_fqbn, full_fqbn, arch_pool,
+			job_id, idempotency_key, owner_id, request_hash, base_fqbn, full_fqbn, arch_pool, core_version,
 			board_options, source_files, no_cache, standard_link, status, attempt, max_attempts
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'queued', 0, $12)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'queued', 0, $13)
 		ON CONFLICT (owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING `+jobSelectCols,
-		in.JobID, idempPtr, in.OwnerID, in.RequestHash, in.BaseFQBN, in.FullFQBN, string(in.ArchPool),
+		in.JobID, idempPtr, in.OwnerID, in.RequestHash, in.BaseFQBN, in.FullFQBN, string(in.ArchPool), in.CoreVersion,
 		optsJSON, filesJSON, in.NoCache, in.StandardLink, maxAtt,
 	))
 	if err != nil {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
 </head>
 <body>
   <div class="app">
@@ -43,6 +43,12 @@
             <select id="boardSelect" class="sr-select" aria-label="目标开发板"></select>
           </div>
 
+          <span class="strip-sep hidden" id="coreSep"></span>
+
+          <div class="csel csel-core hidden" id="corePicker" title="热切 ESP32 Arduino 内核版本（独立缓存 · 无需重启）">
+            <select id="coreSelect" class="sr-select" aria-label="ESP32 内核版本"></select>
+          </div>
+
           <span class="strip-sep"></span>
 
           <div class="popover-anchor" id="optsAnchor">
@@ -60,6 +66,7 @@
                   <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
                 </div>
               </div>
+              <div class="core-seg-section hidden" id="coreSegSection"></div>
               <div class="preset-row" id="presetRow"></div>
               <div class="options-list" id="optionsGrid"></div>
               <div class="options-foot" id="stdLinkWrap">
@@ -268,6 +275,7 @@
           <svg class="fqbn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
           <span class="fqbn-chip" id="fqbnPreview" title="点击复制完整 FQBN"></span>
         </span>
+        <button type="button" class="core-sb-pill hidden" id="coreStatusPill" title="点击切换 ESP32 内核版本"></button>
         <div class="metrics-row">
           <span class="sb-metric hidden" id="timePill"></span>
           <span class="sb-metric hidden" id="sizePill"></span>
@@ -294,6 +302,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=17"></script>
+  <script type="module" src="/static/app.js?v=18"></script>
 </body>
 </html>

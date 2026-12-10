@@ -20,6 +20,7 @@
 | `bubblewrap` + `cgroup v2` + `tmpfs` 编译沙箱 | **默认开启** | 限制网络、文件系统、内存与 CPU；单机与容器均有约束 |
 | 身份隔离、作用域幂等、限流与队列背压 | **默认开启** | 详见下方「安全、权限与限流边界」 |
 | 预编译核心库 + 第三方库缓存 + 纯打包参数免重编 | **默认开启** | 仅 `FlashSize`/`FlashFreq`/`PartitionScheme` 复用已编译 `.o` |
+| **ESP32 双内核热切换 (`3.3.13` / `4.0.0`)** | **按需配置** (`ACBE_ESP32_CORES` / `ACBE_ESP32_CORE_DIRS`) | 两套独立工具链目录零污染共存，共享只读绑定 `user/libraries`；BoM v3 清单与产物缓存完全隔离 |
 | 内嵌 Web IDE + WebSerial 烧录 / 硬件复位 / 串口监视器 | **默认开启** | 支持 ESP32 全系 `.merged.bin` 与 AVR `.hex` |
 | **ESP32 Split-Link 分体链接** | **默认关闭** (`ACBE_SPLIT_LINK_MODE=off`) | 实验性加速路径，改变链接与启动布局；仅在验证范围内按需开启，支持按任务 `standard_link: true` 强制标准链接 |
 | **跨编译参数启发式库继承** | **默认关闭** (`ACBE_HEURISTIC_LIB_INHERIT=false`) | 改用按编译选项哈希隔离的独立缓存，降低手工符号扫描规则维护风险 |
@@ -33,12 +34,14 @@
 | `arduino:avr:uno` | `avr` | `arduino:avr@1.8.8` | `firmware.hex` | WebSerial STK500v1 |
 | `arduino:avr:nano` | `avr` | `arduino:avr@1.8.8` | `firmware.hex` | WebSerial STK500v1 |
 | `arduino:avr:mega` | `avr` | `arduino:avr@1.8.8` | `firmware.hex` | WebSerial STK500v1 |
-| `esp32:esp32:esp32` | `esp32_xtensa` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
-| `esp32:esp32:esp32s2` | `esp32_xtensa` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
-| `esp32:esp32:esp32s3` | `esp32_xtensa` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
-| `esp32:esp32:esp32c3` | `esp32_riscv` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
-| `esp32:esp32:esp32c5` | `esp32_riscv` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
-| `esp32:esp32:esp32c6` | `esp32_riscv` | `esp32:esp32@4.0.0` | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32` | `esp32_xtensa` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32s2` | `esp32_xtensa` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32s3` | `esp32_xtensa` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32c3` | `esp32_riscv` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32c5` | `esp32_riscv` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+| `esp32:esp32:esp32c6` | `esp32_riscv` | `esp32:esp32@3.3.13` (默认) / `4.0.0` (热切) | `firmware.merged.bin` (`0x0`) | WebSerial `esptool-js` |
+
+> **ESP32 双内核说明**：`esp32:esp32@3.3.13`（ESP-IDF 5.5）保留经典 `BLEDevice.h` / `BLEServer.h` / `BLEUtils.h` / `BLE2902.h` 及 `FastLED` 等生态库兼容性；`esp32:esp32@4.0.0`（ESP-IDF 6）提供新版 `BLE.h` 与 Matter 能力。用户可在 Web IDE 顶栏、板卡配置抽屉、状态栏或 `POST /v1/jobs` 的 `core_version` 字段一键热切换，缓存与 BoM 摘要严格按内核隔离。
 
 ---
 
@@ -110,9 +113,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 | 路由 | 说明 |
 | --- | --- |
 | `GET /` | 内嵌 CK Arduino Studio Web IDE |
-| `GET /v1/boards` | 支持板型、配置菜单 Schema、预设与实时队列水位 |
+| `GET /v1/boards` | 支持板型、ESP32 可选内核列表 (`core_versions`)、配置菜单 Schema、预设与实时队列水位 |
 | `GET /v1/libraries` | 预装第三方库目录 |
-| `POST /v1/jobs` | 提交编译任务（支持 `Idempotency-Key`、`no_cache`、`standard_link`、`?wait_ms=`） |
+| `POST /v1/jobs` | 提交编译任务（支持 `core_version`、`Idempotency-Key`、`no_cache`、`standard_link`、`?wait_ms=`） |
 | `GET /v1/jobs/{id}` | 查询任务状态（需归属匹配） |
 | `GET /v1/jobs/{id}/events` | SSE 实时事件流，支持 `Last-Event-ID` 断线重放（需归属匹配） |
 | `GET /v1/jobs/{id}/firmware` | 流式 SHA-256 验签后下载固件，支持 `gzip`（需归属匹配） |

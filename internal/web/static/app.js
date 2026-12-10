@@ -44,6 +44,7 @@ const state = {
   libraries: [],
   libCategory: 'all',
   fqbn: 'esp32:esp32:esp32s3',
+  coreVersion: '',
   boardOptions: {},
   files: { 'sketch.ino': TEMPLATES[0].files['sketch.ino'] },
   activeFile: 'sketch.ino',
@@ -282,6 +283,7 @@ function loadPersisted() {
     if (!raw) return;
     const saved = JSON.parse(raw);
     if (saved.fqbn) state.fqbn = saved.fqbn;
+    if (typeof saved.coreVersion === 'string') state.coreVersion = saved.coreVersion;
     if (saved.boardOptions && typeof saved.boardOptions === 'object') state.boardOptions = saved.boardOptions;
     if (saved.files && saved.files['sketch.ino']) {
       state.files = saved.files;
@@ -294,6 +296,7 @@ function savePersisted() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       fqbn: state.fqbn,
+      coreVersion: state.coreVersion,
       boardOptions: state.boardOptions,
       files: state.files,
       activeFile: state.activeFile,
@@ -303,6 +306,122 @@ function savePersisted() {
 
 function currentBoard() {
   return state.boards.find((b) => b.base_fqbn === state.fqbn) || state.boards[0] || null;
+}
+
+function activeCoreVersionForBoard(b) {
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
+  if (state.coreVersion && b.core_versions.some((c) => c.version === state.coreVersion)) {
+    return state.coreVersion;
+  }
+  return b.default_core_version || b.core_versions[0].version || '';
+}
+
+function setActiveCoreVersion(ver, silent = false) {
+  const b = currentBoard();
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return;
+  const opt = b.core_versions.find((c) => c.version === ver);
+  if (!opt) return;
+  const changed = state.coreVersion !== opt.version;
+  state.coreVersion = opt.version;
+  syncCoreControls();
+  renderCoreSegmentedSection();
+  savePersisted();
+  if (!silent && changed) {
+    showToast(`已热切内核：${opt.label}${opt.summary ? `（${opt.summary}）` : ''}`);
+  }
+}
+
+function syncCoreControls() {
+  const b = currentBoard();
+  const cores = (b && Array.isArray(b.core_versions)) ? b.core_versions : [];
+  const hasMulti = cores.length > 0;
+  const ver = activeCoreVersionForBoard(b);
+  if (ver && !state.coreVersion) state.coreVersion = ver;
+
+  const picker = $('corePicker');
+  const sep = $('coreSep');
+  const pill = $('coreStatusPill');
+  const isV4 = ver.startsWith('4.');
+
+  picker?.classList.toggle('hidden', !hasMulti);
+  sep?.classList.toggle('hidden', !hasMulti);
+  if (picker) picker.dataset.coreTier = isV4 ? 'v4' : 'v3';
+
+  if (hasMulti) {
+    const sel = $('coreSelect');
+    if (sel) {
+      sel.innerHTML = '';
+      for (const c of cores) {
+        const o = document.createElement('option');
+        o.value = c.version;
+        o.textContent = c.label;
+        if (c.version === ver) o.selected = true;
+        sel.appendChild(o);
+      }
+    }
+    const coreCtrl = dropdownRegistry.get('core');
+    if (coreCtrl) {
+      coreCtrl.setItems(
+        cores.map((c) => ({
+          value: c.version,
+          label: c.label,
+          shortLabel: `v${c.version}`,
+          sub: c.summary || (c.is_default ? '默认' : ''),
+          group: 'ESP32 Arduino 内核（热切换 · 缓存隔离）',
+        })),
+        ver,
+      );
+    }
+  }
+
+  if (pill) {
+    pill.classList.toggle('hidden', !hasMulti);
+    pill.classList.toggle('is-v4', isV4);
+    if (hasMulti) {
+      pill.textContent = `Core ${ver}`;
+    }
+  }
+}
+
+function renderCoreSegmentedSection() {
+  const wrap = $('coreSegSection');
+  if (!wrap) return;
+  const b = currentBoard();
+  const cores = (b && Array.isArray(b.core_versions)) ? b.core_versions : [];
+  if (cores.length === 0) {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+  const activeVer = activeCoreVersionForBoard(b);
+  wrap.classList.remove('hidden');
+  wrap.innerHTML = '';
+
+  const head = document.createElement('div');
+  head.className = 'core-seg-head';
+  head.innerHTML = '<span class="core-seg-title">ESP32 内核版本</span><span class="core-seg-note">独立缓存 · 即切即用</span>';
+  wrap.appendChild(head);
+
+  const grid = document.createElement('div');
+  grid.className = 'core-seg-grid';
+  for (const c of cores) {
+    const isActive = c.version === activeVer;
+    const isV4 = c.version.startsWith('4.');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'core-seg-btn' + (isActive ? ' active' : '') + (isV4 ? ' is-v4' : '');
+    const badgeText = c.is_default ? '默认推荐' : (isV4 ? 'IDF 6' : '可选');
+    btn.innerHTML = `
+      <span class="core-seg-top">
+        <span class="core-seg-ver">v${c.version}</span>
+        <span class="core-seg-tag">${badgeText}</span>
+      </span>
+      <span class="core-seg-desc">${c.summary || c.label}</span>
+    `;
+    btn.onclick = () => setActiveCoreVersion(c.version);
+    grid.appendChild(btn);
+  }
+  wrap.appendChild(grid);
 }
 
 function fileDotClass(name) {
@@ -538,6 +657,7 @@ function updateFqbnPreview() {
   $('espFlashOptsWrap').classList.toggle('hidden', isAvr);
   $('eraseAllWrap').classList.toggle('hidden', isAvr);
   $('stdLinkWrap')?.classList.toggle('hidden', isAvr);
+  syncCoreControls();
 }
 
 const ESSENTIAL_OPT_KEYS = new Set([
@@ -556,6 +676,7 @@ function renderOptionsDrawer() {
   while (optionMenus.length) optionMenus.pop().destroy();
   grid.innerHTML = '';
   presetRow.innerHTML = '';
+  renderCoreSegmentedSection();
   if (!b || !b.options || b.options.length === 0) return;
 
   if (b.presets && b.presets.length > 0) {
@@ -1074,11 +1195,13 @@ async function runCompile(withFlash = false) {
   setPipeline('submit', 'active');
   setStage('提交中...', 'pill-blue');
   setProgress(12, true);
-  appendBuildLog(`[提交] ${board.display_name} · ${$('fqbnPreview').textContent}`, 'log-line-info');
+  const coreVer = activeCoreVersionForBoard(board);
+  appendBuildLog(`[提交] ${board.display_name}${coreVer ? ` · Core ${coreVer}` : ''} · ${$('fqbnPreview').textContent}`, 'log-line-info');
 
   const stdLink = board.arch_pool !== 'avr' && Boolean($('standardLinkChk')?.checked);
   const payload = {
     fqbn: board.base_fqbn,
+    core_version: coreVer || undefined,
     board_options: Object.keys(state.boardOptions).length ? state.boardOptions : undefined,
     files: state.files,
     no_cache: $('noCacheChk').checked,
@@ -1947,6 +2070,16 @@ function wireEvents() {
     selectEl: $('boardSelect'),
     menuMinWidth: 236,
   }));
+  dropdownRegistry.set('core', mountDropdown($('corePicker'), {
+    selectEl: $('coreSelect'),
+    menuMinWidth: 278,
+    onChange: (val) => setActiveCoreVersion(val),
+  }));
+  $('coreStatusPill')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const ctrl = dropdownRegistry.get('core');
+    if (ctrl) ctrl.open();
+  });
   dropdownRegistry.set('flashBaud', mountDropdown($('flashBaudPicker'), {
     selectEl: $('flashBaudSelect'),
     openUp: true,
@@ -1982,6 +2115,10 @@ function wireEvents() {
 
   $('resetOptsBtn').onclick = () => {
     state.boardOptions = {};
+    const b = currentBoard();
+    if (b && b.default_core_version) {
+      state.coreVersion = b.default_core_version;
+    }
     renderOptionsDrawer();
     updateFqbnPreview();
     savePersisted();

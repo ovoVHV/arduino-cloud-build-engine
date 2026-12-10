@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS build_jobs (
     base_fqbn           TEXT NOT NULL,
     full_fqbn           TEXT NOT NULL,
     arch_pool           TEXT NOT NULL,
+    core_version        TEXT NOT NULL DEFAULT '',
     board_options       JSONB NOT NULL DEFAULT '{}'::jsonb,
     source_files        JSONB NOT NULL,
     no_cache            BOOLEAN NOT NULL DEFAULT FALSE,
@@ -104,6 +105,7 @@ ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT '
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS request_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS standard_link BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS link_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS core_version TEXT NOT NULL DEFAULT '';
 
 -- Replace legacy global idempotency constraint with per-owner scoped uniqueness.
 ALTER TABLE build_jobs DROP CONSTRAINT IF EXISTS build_jobs_idempotency_key_key;

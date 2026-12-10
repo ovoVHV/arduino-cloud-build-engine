@@ -82,6 +82,7 @@ func main() {
 	slots := flag.Int("slots", envIntOrDefault("ACBE_SLOTS", 2), "concurrent consumer slots per pool")
 	maxCompiles := flag.Int("max-compiles", envIntOrDefault("ACBE_MAX_COMPILES", 0), "host-wide simultaneous compile cap across all pools (0 -> slots)")
 	baseDir := flag.String("base", envOrDefault("ACBE_BASE_DIR", "/opt/arduino-cloud-bench"), "read-only arduino-cli/core/SDK base dir")
+	esp32CoreDirsRaw := flag.String("esp32-core-dirs", envOrDefault("ACBE_ESP32_CORE_DIRS", ""), "optional comma-separated ESP32 core version base dirs (first is default, e.g. 3.3.13=/opt/arduino-cloud-bench-esp32-3.3.13,4.0.0=/opt/arduino-cloud-bench)")
 	tmpBase := flag.String("tmp", envOrDefault("ACBE_TMP_BASE", "/dev/shm/arduino-jobs"), "tmpfs ephemeral job workspace root")
 	requireTmpfs := flag.Bool("require-tmpfs", true, "enforce that -tmp resides on a Linux tmpfs mount")
 	enableBwrap := flag.Bool("bwrap", true, "enable bubblewrap filesystem/network sandbox")
@@ -151,8 +152,127 @@ func main() {
 		log.Fatalf("invalid pool config: %v", err)
 	}
 
+	type esp32CoreDirSpec struct {
+		Version string
+		BaseDir string
+	}
+	var esp32CoreSpecs []esp32CoreDirSpec
+	if raw := strings.TrimSpace(*esp32CoreDirsRaw); raw != "" {
+		seenVer := make(map[string]bool)
+		for _, part := range strings.Split(raw, ",") {
+			item := strings.TrimSpace(part)
+			if item == "" {
+				continue
+			}
+			eq := strings.IndexByte(item, '=')
+			if eq <= 0 || eq == len(item)-1 {
+				log.Fatalf("invalid -esp32-core-dirs entry %q (expected version=/path/to/base)", item)
+			}
+			ver := strings.TrimSpace(item[:eq])
+			dir := strings.TrimSpace(item[eq+1:])
+			if !boards.IsValidCoreVersion(ver) || dir == "" {
+				log.Fatalf("invalid -esp32-core-dirs entry %q", item)
+			}
+			if seenVer[ver] {
+				continue
+			}
+			seenVer[ver] = true
+			esp32CoreSpecs = append(esp32CoreSpecs, esp32CoreDirSpec{Version: ver, BaseDir: dir})
+		}
+	}
+
+	// Scope this worker's ephemeral job workspaces to a PID-isolated subdirectory under -tmp
+	// so co-located workers (e.g. rolling blue-green upgrades) never delete each other's active builds.
+	procTmpBase := filepath.Join(*tmpBase, fmt.Sprintf("w-%d", os.Getpid()))
+	if err := os.MkdirAll(procTmpBase, 0o755); err != nil {
+		log.Fatalf("create worker tmpfs subdir %s: %v", procTmpBase, err)
+	}
+
+	newPoolRunner := func(runnerBaseDir, tmpSub string) *compiler.Runner {
+		tDir := procTmpBase
+		if tmpSub != "" {
+			tDir = filepath.Join(procTmpBase, tmpSub)
+			if err := os.MkdirAll(tDir, 0o755); err != nil {
+				_ = os.RemoveAll(procTmpBase)
+				log.Fatalf("create runner tmpfs subdir %s: %v", tDir, err)
+			}
+		}
+		r, err := compiler.NewRunner(compiler.RunnerConfig{
+			BaseDir:                   runnerBaseDir,
+			TmpBase:                   tDir,
+			RequireTmpfs:              *requireTmpfs,
+			EnableFastPath:            *enableFastPath,
+			EnableSplitLink:           splitEnabled,
+			SplitLinkBoards:           splitAllowlist,
+			EnableHeuristicLibInherit: *enableHeuristicLibInherit,
+			CompileJobs:               1, // Phase-2 verified optimal per-slot parallelism
+			Sandbox: sandbox.Config{
+				BaseDir:        runnerBaseDir,
+				EnableBwrap:    *enableBwrap,
+				EnableCgroupV2: *enableCgroup,
+				UseCCache:      false,
+			},
+		})
+		if err != nil {
+			_ = os.RemoveAll(procTmpBase)
+			log.Fatalf("init compiler runner (%s): %v", runnerBaseDir, err)
+		}
+		return r
+	}
+
+	var allRunners []*compiler.Runner
+	baseRunner := newPoolRunner(*baseDir, "")
+	allRunners = append(allRunners, baseRunner)
+
+	esp32RunnersByVer := make(map[string]*compiler.Runner, len(esp32CoreSpecs))
+	for _, cs := range esp32CoreSpecs {
+		if filepath.Clean(cs.BaseDir) == filepath.Clean(*baseDir) {
+			esp32RunnersByVer[cs.Version] = baseRunner
+		} else {
+			r := newPoolRunner(cs.BaseDir, "esp32-"+strings.ReplaceAll(cs.Version, ".", "_"))
+			esp32RunnersByVer[cs.Version] = r
+			allRunners = append(allRunners, r)
+		}
+	}
+	defer func() {
+		for _, r := range allRunners {
+			r.WaitPendingMaterializations()
+		}
+		_ = os.RemoveAll(procTmpBase)
+	}()
+
 	poolEnvs := make(map[boards.ArchPool]map[string]*bom.EnvironmentManifest, len(pools))
+	poolTargets := make(map[boards.ArchPool]map[string]worker.RuntimeTarget, len(pools))
+	defaultESP32Core := ""
+	if len(esp32CoreSpecs) > 0 {
+		defaultESP32Core = esp32CoreSpecs[0].Version
+	}
+
 	for _, archPool := range pools {
+		if archPool != boards.PoolAVR && len(esp32CoreSpecs) > 0 {
+			targets := make(map[string]worker.RuntimeTarget, len(esp32CoreSpecs))
+			for _, cs := range esp32CoreSpecs {
+				log.Printf("auditing BoM v3 environment for arch_pool=%s core=%s base=%s...", archPool, cs.Version, cs.BaseDir)
+				envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
+					BaseDir:                cs.BaseDir,
+					RequirePrecompiledCore: *requirePrecompiled,
+				}, archPool)
+				if err != nil {
+					log.Fatalf("FAIL-CLOSED startup BoM v3 audit failed (%s core=%s): %v", archPool, cs.Version, err)
+				}
+				for fqbn, env := range envs {
+					log.Printf("  audited %-20s pool=%-12s core=%s env_digest=%s", fqbn, archPool, env.CoreVersion, env.EnvironmentDigest[:16])
+				}
+				targets[cs.Version] = worker.RuntimeTarget{
+					CoreVersion: cs.Version,
+					BaseDir:     cs.BaseDir,
+					Compiler:    esp32RunnersByVer[cs.Version],
+					Envs:        envs,
+				}
+			}
+			poolTargets[archPool] = targets
+			continue
+		}
 		log.Printf("auditing BoM v3 environment for arch_pool=%s base=%s...", archPool, *baseDir)
 		envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
 			BaseDir:                *baseDir,
@@ -167,38 +287,6 @@ func main() {
 		poolEnvs[archPool] = envs
 	}
 
-	// Scope this worker's ephemeral job workspaces to a PID-isolated subdirectory under -tmp
-	// so co-located workers (e.g. rolling blue-green upgrades) never delete each other's active builds.
-	procTmpBase := filepath.Join(*tmpBase, fmt.Sprintf("w-%d", os.Getpid()))
-	if err := os.MkdirAll(procTmpBase, 0o755); err != nil {
-		log.Fatalf("create worker tmpfs subdir %s: %v", procTmpBase, err)
-	}
-
-	runner, err := compiler.NewRunner(compiler.RunnerConfig{
-		BaseDir:                   *baseDir,
-		TmpBase:                   procTmpBase,
-		RequireTmpfs:              *requireTmpfs,
-		EnableFastPath:            *enableFastPath,
-		EnableSplitLink:           splitEnabled,
-		SplitLinkBoards:           splitAllowlist,
-		EnableHeuristicLibInherit: *enableHeuristicLibInherit,
-		CompileJobs:               1, // Phase-2 verified optimal per-slot parallelism
-		Sandbox: sandbox.Config{
-			BaseDir:        *baseDir,
-			EnableBwrap:    *enableBwrap,
-			EnableCgroupV2: *enableCgroup,
-			UseCCache:      false,
-		},
-	})
-	if err != nil {
-		_ = os.RemoveAll(procTmpBase)
-		log.Fatalf("init compiler runner: %v", err)
-	}
-	defer func() {
-		runner.WaitPendingMaterializations()
-		_ = os.RemoveAll(procTmpBase)
-	}()
-
 	// Reap orphaned tmpfs dirs left behind ONLY by dead worker PIDs (never live sibling workers).
 	if cleaned := compiler.CleanupDeadWorkerDirs(*tmpBase, 10*time.Minute); cleaned > 0 {
 		log.Printf("cleaned %d orphaned dead-worker tmpfs dir(s) in %s at startup", cleaned, *tmpBase)
@@ -212,7 +300,10 @@ func main() {
 				return
 			case <-ticker.C:
 				deadCleaned := compiler.CleanupDeadWorkerDirs(*tmpBase, 10*time.Minute)
-				staleCleaned := runner.CleanupStaleWorkDirs(10 * time.Minute)
+				staleCleaned := 0
+				for _, r := range allRunners {
+					staleCleaned += r.CleanupStaleWorkDirs(10 * time.Minute)
+				}
 				if total := deadCleaned + staleCleaned; total > 0 {
 					log.Printf("reaped %d stale tmpfs work dir(s) in %s", total, *tmpBase)
 				}
@@ -281,7 +372,7 @@ func main() {
 		if wid != "" && len(pools) > 1 {
 			wid = fmt.Sprintf("%s-%s", wid, archPool)
 		}
-		agent, err := worker.NewAgent(worker.Config{
+		agCfg := worker.Config{
 			WorkerID:      wid,
 			ArchPool:      archPool,
 			Slots:         *slots,
@@ -291,11 +382,17 @@ func main() {
 			Broker:        nb,
 			Storage:       store,
 			BoMStore:      bomStore,
-			Compiler:      runner,
 			Metrics:       reg,
-			BaseDir:       *baseDir,
-			Envs:          poolEnvs[archPool],
-		})
+		}
+		if targets := poolTargets[archPool]; len(targets) > 0 {
+			agCfg.RuntimeTargets = targets
+			agCfg.DefaultCoreVersion = defaultESP32Core
+		} else {
+			agCfg.Compiler = baseRunner
+			agCfg.BaseDir = *baseDir
+			agCfg.Envs = poolEnvs[archPool]
+		}
+		agent, err := worker.NewAgent(agCfg)
 		if err != nil {
 			log.Fatalf("init worker agent (%s): %v", archPool, err)
 		}

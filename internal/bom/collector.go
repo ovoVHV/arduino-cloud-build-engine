@@ -686,13 +686,24 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 
 		reqTools := []string{
 			filepath.Join(platVerDir, "tools", "gen_esp32part.py"),
-			filepath.Join(platVerDir, "tools", "configure_link_libs.sh"),
 			filepath.Join(platVerDir, "tools", "partitions", "boot_app0.bin"),
 		}
 		for _, tp := range reqTools {
 			fe, err := hashFileStrict(baseDir, tp, "tool_script", true)
 			if err != nil {
 				return nil, fmt.Errorf("bom: required tool script %s: %w", tp, err)
+			}
+			m.ToolScripts = append(m.ToolScripts, fe)
+		}
+		// configure_link_libs.sh ships in esp32 4.x+ (absent in 3.x such as 3.3.13);
+		// audit it strictly whenever present so 4.x manifests remain bit-for-bit identical.
+		cfgLinkLibs := filepath.Join(platVerDir, "tools", "configure_link_libs.sh")
+		if exists, statErr := fileExistsStrict(cfgLinkLibs); statErr != nil {
+			return nil, fmt.Errorf("bom: stat configure_link_libs.sh: %w", statErr)
+		} else if exists {
+			fe, err := hashFileStrict(baseDir, cfgLinkLibs, "tool_script", true)
+			if err != nil {
+				return nil, fmt.Errorf("bom: configure_link_libs.sh: %w", err)
 			}
 			m.ToolScripts = append(m.ToolScripts, fe)
 		}

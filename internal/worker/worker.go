@@ -30,6 +30,15 @@ type CompileRunner interface {
 	Compile(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error)
 }
 
+// RuntimeTarget pairs one audited toolchain BaseDir, CompileRunner, and per-board
+// EnvironmentManifests for a specific platform core version (e.g. "3.3.13" or "4.0.0").
+type RuntimeTarget struct {
+	CoreVersion string
+	BaseDir     string
+	Compiler    CompileRunner
+	Envs        map[string]*bom.EnvironmentManifest
+}
+
 // Config configures a decoupled, single-architecture-pool Worker Agent.
 type Config struct {
 	WorkerID          string
@@ -63,6 +72,12 @@ type Config struct {
 	// Envs maps BaseFQBN -> startup-audited EnvironmentManifest for all boards in ArchPool.
 	// Use CollectPoolEnvironments to populate fail-closed at startup.
 	Envs map[string]*bom.EnvironmentManifest
+
+	// RuntimeTargets optionally configures hot-switchable core versions (keyed by CoreVersion,
+	// e.g. "3.3.13" and "4.0.0") served concurrently by this pool agent. When non-empty,
+	// DefaultCoreVersion selects the target for jobs with empty CoreVersion.
+	RuntimeTargets     map[string]RuntimeTarget
+	DefaultCoreVersion string
 }
 
 // CollectPoolEnvironments performs fail-closed BoM v3 auditing for every frozen board
@@ -91,13 +106,22 @@ type verifiedBoMRef struct {
 	rawSize int64
 }
 
+type resolvedRuntime struct {
+	coreVersion string
+	compiler    CompileRunner
+	envs        map[string]*bom.EnvironmentManifest
+	snapshots   map[string]*bom.EnvironmentSnapshot
+}
+
 // Agent consumes jobs strictly for one ArchPool, renews leases via heartbeats, executes
 // isolated compilations, verifies cache integrity via A5 streaming SHA-256, and uploads
 // immutable firmware artifacts and BoM v3 manifests.
 type Agent struct {
 	cfg Config
 
-	envSnapshots map[string]*bom.EnvironmentSnapshot
+	envSnapshots       map[string]*bom.EnvironmentSnapshot
+	runtimes           map[string]*resolvedRuntime
+	defaultCoreVersion string
 
 	verifiedBoMMu     sync.Mutex
 	verifiedBuildBoMs map[string]verifiedBoMRef
@@ -151,40 +175,114 @@ func NewAgent(cfg Config) (*Agent, error) {
 	if cfg.LogLineLimit <= 0 {
 		cfg.LogLineLimit = 200
 	}
-	if cfg.Repo == nil || cfg.Broker == nil || cfg.Storage == nil || cfg.Compiler == nil {
-		return nil, errors.New("worker: Repo, Broker, Storage, and Compiler are required")
+	if cfg.Repo == nil || cfg.Broker == nil || cfg.Storage == nil {
+		return nil, errors.New("worker: Repo, Broker, and Storage are required")
 	}
-	if len(cfg.Envs) == 0 {
-		return nil, errors.New("worker: startup BoM v3 Envs map cannot be empty (fail-closed)")
-	}
-	var envSnapshots map[string]*bom.EnvironmentSnapshot
-	if strings.TrimSpace(cfg.BaseDir) != "" {
-		envSnapshots = make(map[string]*bom.EnvironmentSnapshot, len(cfg.Envs))
-	}
-	for fqbn, env := range cfg.Envs {
-		if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool || env.BaseFQBN != fqbn {
-			return nil, fmt.Errorf("worker: invalid EnvironmentManifest for %s in pool %s", fqbn, cfg.ArchPool)
+
+	validateEnvs := func(baseDir, expectCoreVer string, envs map[string]*bom.EnvironmentManifest) (map[string]*bom.EnvironmentSnapshot, error) {
+		if len(envs) == 0 {
+			return nil, errors.New("worker: startup BoM v3 Envs map cannot be empty (fail-closed)")
 		}
-		if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
-			return nil, fmt.Errorf("worker: environment manifest for %s failed digest verification: %w", fqbn, err)
+		var snaps map[string]*bom.EnvironmentSnapshot
+		if strings.TrimSpace(baseDir) != "" {
+			snaps = make(map[string]*bom.EnvironmentSnapshot, len(envs))
 		}
-		if envSnapshots != nil {
-			snap, err := bom.CaptureEnvironmentSnapshot(cfg.BaseDir, env)
-			if err != nil {
-				return nil, fmt.Errorf("worker: capture toolchain snapshot for %s: %w", fqbn, err)
+		for fqbn, env := range envs {
+			if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool || env.BaseFQBN != fqbn {
+				return nil, fmt.Errorf("worker: invalid EnvironmentManifest for %s in pool %s", fqbn, cfg.ArchPool)
 			}
-			envSnapshots[fqbn] = snap
+			if expectCoreVer != "" && env.CoreVersion != "" && env.CoreVersion != expectCoreVer {
+				return nil, fmt.Errorf("worker: EnvironmentManifest core_version=%q does not match target %q for %s", env.CoreVersion, expectCoreVer, fqbn)
+			}
+			if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
+				return nil, fmt.Errorf("worker: environment manifest for %s failed digest verification: %w", fqbn, err)
+			}
+			if snaps != nil {
+				snap, err := bom.CaptureEnvironmentSnapshot(baseDir, env)
+				if err != nil {
+					return nil, fmt.Errorf("worker: capture toolchain snapshot for %s: %w", fqbn, err)
+				}
+				snaps[fqbn] = snap
+			}
+		}
+		return snaps, nil
+	}
+
+	var (
+		envSnapshots       map[string]*bom.EnvironmentSnapshot
+		runtimes           map[string]*resolvedRuntime
+		defaultCoreVersion string
+	)
+	if len(cfg.RuntimeTargets) > 0 {
+		runtimes = make(map[string]*resolvedRuntime, len(cfg.RuntimeTargets))
+		for key, rt := range cfg.RuntimeTargets {
+			ver := strings.TrimSpace(rt.CoreVersion)
+			if ver == "" {
+				ver = strings.TrimSpace(key)
+			}
+			if ver == "" {
+				return nil, errors.New("worker: RuntimeTarget CoreVersion cannot be empty")
+			}
+			if rt.Compiler == nil {
+				return nil, fmt.Errorf("worker: RuntimeTarget %q missing Compiler", ver)
+			}
+			snaps, err := validateEnvs(rt.BaseDir, ver, rt.Envs)
+			if err != nil {
+				return nil, fmt.Errorf("worker: runtime %s: %w", ver, err)
+			}
+			runtimes[ver] = &resolvedRuntime{
+				coreVersion: ver,
+				compiler:    rt.Compiler,
+				envs:        rt.Envs,
+				snapshots:   snaps,
+			}
+		}
+		defaultCoreVersion = strings.TrimSpace(cfg.DefaultCoreVersion)
+		if defaultCoreVersion != "" {
+			if _, ok := runtimes[defaultCoreVersion]; !ok {
+				return nil, fmt.Errorf("worker: DefaultCoreVersion %q not present in RuntimeTargets", defaultCoreVersion)
+			}
+		} else if len(runtimes) == 1 {
+			for k := range runtimes {
+				defaultCoreVersion = k
+			}
+		} else {
+			return nil, errors.New("worker: DefaultCoreVersion is required when multiple RuntimeTargets are configured")
+		}
+	} else {
+		if cfg.Compiler == nil {
+			return nil, errors.New("worker: Compiler is required")
+		}
+		var err error
+		envSnapshots, err = validateEnvs(cfg.BaseDir, "", cfg.Envs)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.NewRegistry()
 	}
-	return &Agent{cfg: cfg, envSnapshots: envSnapshots}, nil
+	return &Agent{
+		cfg:                cfg,
+		envSnapshots:       envSnapshots,
+		runtimes:           runtimes,
+		defaultCoreVersion: defaultCoreVersion,
+	}, nil
 }
 
 // PublishEnvironments persists all startup EnvironmentManifests immutably to A5 Object Storage
 // (and optional local BoM store) so GET /v1/bom/{environment_digest} is immediately auditable.
 func (a *Agent) PublishEnvironments(ctx context.Context) error {
+	if len(a.runtimes) > 0 {
+		for _, rt := range a.runtimes {
+			for _, env := range rt.envs {
+				if err := a.persistEnvironmentBoM(ctx, env); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	for _, env := range a.cfg.Envs {
 		if err := a.persistEnvironmentBoM(ctx, env); err != nil {
 			return err
@@ -379,18 +477,65 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		<-hbDone
 	}
 
-	env, ok := a.cfg.Envs[job.BaseFQBN]
-	if !ok {
-		stopHeartbeat()
-		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
-			ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s", a.cfg.WorkerID, job.BaseFQBN),
-			Retryable:    false,
-		})
-		_ = del.Ack()
-		return nil
+	var (
+		env            *bom.EnvironmentManifest
+		snap           *bom.EnvironmentSnapshot
+		targetCompiler CompileRunner
+	)
+	if len(a.runtimes) > 0 {
+		wantVer := strings.TrimSpace(job.CoreVersion)
+		if wantVer == "" {
+			wantVer = a.defaultCoreVersion
+		}
+		rt, ok := a.runtimes[wantVer]
+		if !ok {
+			stopHeartbeat()
+			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+				ErrorMessage: fmt.Sprintf("worker %s does not have core_version %q configured for pool %s", a.cfg.WorkerID, wantVer, a.cfg.ArchPool),
+				Retryable:    false,
+			})
+			_ = del.Ack()
+			return nil
+		}
+		var hasEnv bool
+		env, hasEnv = rt.envs[job.BaseFQBN]
+		if !hasEnv {
+			stopHeartbeat()
+			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+				ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s (core %s)", a.cfg.WorkerID, job.BaseFQBN, wantVer),
+				Retryable:    false,
+			})
+			_ = del.Ack()
+			return nil
+		}
+		snap = rt.snapshots[job.BaseFQBN]
+		targetCompiler = rt.compiler
+	} else {
+		var hasEnv bool
+		env, hasEnv = a.cfg.Envs[job.BaseFQBN]
+		if !hasEnv {
+			stopHeartbeat()
+			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+				ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s", a.cfg.WorkerID, job.BaseFQBN),
+				Retryable:    false,
+			})
+			_ = del.Ack()
+			return nil
+		}
+		if wantVer := strings.TrimSpace(job.CoreVersion); wantVer != "" && env.CoreVersion != "" && wantVer != env.CoreVersion {
+			stopHeartbeat()
+			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+				ErrorMessage: fmt.Sprintf("worker %s only has core_version %q installed, cannot build requested %q", a.cfg.WorkerID, env.CoreVersion, wantVer),
+				Retryable:    false,
+			})
+			_ = del.Ack()
+			return nil
+		}
+		snap = a.envSnapshots[job.BaseFQBN]
+		targetCompiler = a.cfg.Compiler
 	}
 
-	if snap := a.envSnapshots[job.BaseFQBN]; snap != nil {
+	if snap != nil {
 		if err := bom.VerifyEnvironmentDrift(snap, env); err != nil {
 			stopHeartbeat()
 			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
@@ -588,7 +733,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 
 	var logEventsSent atomic.Int32
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
-	out, compileErr := a.cfg.Compiler.Compile(jobCtx, compiler.CompileInput{
+	out, compileErr := targetCompiler.Compile(jobCtx, compiler.CompileInput{
 		JobID:        runnerJobID,
 		Input:        normIn,
 		StandardLink: job.StandardLink,

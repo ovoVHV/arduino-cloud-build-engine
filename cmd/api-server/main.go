@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/api"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
@@ -81,6 +82,7 @@ func main() {
 	rateIPBurst := flag.Int("rate-limit-ip-burst", envIntOrDefault("ACBE_RATE_LIMIT_IP_BURST", 120), "per-IP job submit burst")
 	maxActiveOwner := flag.Int("max-active-per-owner", envIntOrDefault("ACBE_MAX_ACTIVE_PER_OWNER", 3), "max concurrent queued+running builds per browser session (0 disables)")
 	maxActiveTenant := flag.Int("max-active-per-tenant", envIntOrDefault("ACBE_MAX_ACTIVE_PER_TENANT", 50), "max concurrent queued+running builds per API-key tenant (0 disables)")
+	esp32CoresRaw := flag.String("esp32-cores", envOrDefault("ACBE_ESP32_CORES", ""), "optional comma-separated selectable ESP32 core versions (first is default, e.g. 3.3.13,4.0.0)")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
 	defaultStaleQueued := 60 * time.Second
 	if raw := os.Getenv("ACBE_STALE_QUEUED_AGE"); raw != "" {
@@ -170,6 +172,11 @@ func main() {
 		log.Fatalf("ACBE_REQUIRE_AUTH=true requires at least one entry in -api-keys / ACBE_API_KEYS")
 	}
 
+	esp32Cores, err := boards.ParseESP32CoreVersions(*esp32CoresRaw)
+	if err != nil {
+		log.Fatalf("invalid -esp32-cores / ACBE_ESP32_CORES: %v", err)
+	}
+
 	srv, err := api.NewServer(api.Config{
 		Repo:                   repo,
 		Broker:                 broker,
@@ -191,6 +198,7 @@ func main() {
 		RateLimitPerIPBurst:    *rateIPBurst,
 		MaxActivePerOwner:      *maxActiveOwner,
 		MaxActivePerTenant:     *maxActiveTenant,
+		ESP32CoreVersions:      esp32Cores,
 	})
 	if err != nil {
 		log.Fatalf("init API server: %v", err)
