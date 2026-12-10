@@ -1176,7 +1176,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.endTransaction(); SPI.end();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
-    (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
+    WiFi.softAP("ap", "12345678"); (void)WiFi.softAPIP(); (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
     WiFiClient wc; (void)wc.remoteIP(); wc.setNoDelay(true); (void)wc.connect("127.0.0.1", 80); wc.stop();
     WiFiServer ws(80); ws.begin(); ws.end();
     WiFiUDP udp; udp.begin(1234); udp.beginPacket("127.0.0.1", 1234); udp.write((uint8_t)1); udp.endPacket(); udp.parsePacket(); udp.read(); udp.stop();
