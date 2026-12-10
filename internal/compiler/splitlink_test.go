@@ -1,8 +1,11 @@
 package compiler
 
 import (
+	"bytes"
 	"context"
+	"debug/elf"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,6 +122,258 @@ func TestSelectBestSplitLinkBaseSetCoverAndSkipUncovered(t *testing.T) {
 	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{matterLib}}, arts)
 	if m != nil || reason != "skip:uncovered(Matter)" {
 		t.Fatalf("Matter -> tier=%v reason=%q, want nil skip:uncovered(Matter)", m, reason)
+	}
+}
+
+// buildMinimalELF32 constructs a valid little-endian ELF32 relocatable object in memory
+// with the requested global defined, strong undefined, and weak undefined symbols.
+func buildMinimalELF32(definedSyms, undefStrong, undefWeak []string) []byte {
+	var shstrtab bytes.Buffer
+	shstrtab.WriteByte(0)
+	offText := uint32(shstrtab.Len())
+	shstrtab.WriteString(".text\x00")
+	offSymtab := uint32(shstrtab.Len())
+	shstrtab.WriteString(".symtab\x00")
+	offStrtab := uint32(shstrtab.Len())
+	shstrtab.WriteString(".strtab\x00")
+	offShstrtab := uint32(shstrtab.Len())
+	shstrtab.WriteString(".shstrtab\x00")
+
+	var strtab bytes.Buffer
+	strtab.WriteByte(0)
+	addStr := func(s string) uint32 {
+		off := uint32(strtab.Len())
+		strtab.WriteString(s)
+		strtab.WriteByte(0)
+		return off
+	}
+
+	var symtab bytes.Buffer
+	writeSym := func(nameOff uint32, bind elf.SymBind, typ elf.SymType, shndx elf.SectionIndex) {
+		var s elf.Sym32
+		s.Name = nameOff
+		s.Info = elf.ST_INFO(bind, typ)
+		s.Shndx = uint16(shndx)
+		_ = binary.Write(&symtab, binary.LittleEndian, s)
+	}
+	// Index 0: mandatory STN_UNDEF null symbol
+	writeSym(0, elf.STB_LOCAL, elf.STT_NOTYPE, elf.SHN_UNDEF)
+	for _, name := range definedSyms {
+		writeSym(addStr(name), elf.STB_GLOBAL, elf.STT_FUNC, 1) // section 1 = .text
+	}
+	for _, name := range undefStrong {
+		writeSym(addStr(name), elf.STB_GLOBAL, elf.STT_NOTYPE, elf.SHN_UNDEF)
+	}
+	for _, name := range undefWeak {
+		writeSym(addStr(name), elf.STB_WEAK, elf.STT_NOTYPE, elf.SHN_UNDEF)
+	}
+
+	textData := []byte{0x90, 0x90, 0x90, 0x90}
+	hdrSize := uint32(52) // sizeof(elf.Header32)
+	textOff := hdrSize
+	symtabOff := textOff + uint32(len(textData))
+	strtabOff := symtabOff + uint32(symtab.Len())
+	shstrtabOff := strtabOff + uint32(strtab.Len())
+	shdrOff := (shstrtabOff + uint32(shstrtab.Len()) + 3) &^ 3
+
+	ehdr := elf.Header32{
+		Ident:     [16]byte{0x7f, 'E', 'L', 'F', byte(elf.ELFCLASS32), byte(elf.ELFDATA2LSB), byte(elf.EV_CURRENT)},
+		Type:      uint16(elf.ET_REL),
+		Machine:   uint16(elf.EM_RISCV),
+		Version:   uint32(elf.EV_CURRENT),
+		Shoff:     shdrOff,
+		Ehsize:    52,
+		Shentsize: 40,
+		Shnum:     5,
+		Shstrndx:  4,
+	}
+
+	shdrs := []elf.Section32{
+		{}, // 0: SHT_NULL
+		{Name: offText, Type: uint32(elf.SHT_PROGBITS), Flags: uint32(elf.SHF_ALLOC | elf.SHF_EXECINSTR), Off: textOff, Size: uint32(len(textData)), Addralign: 4},
+		{Name: offSymtab, Type: uint32(elf.SHT_SYMTAB), Off: symtabOff, Size: uint32(symtab.Len()), Link: 3, Info: 1, Addralign: 4, Entsize: 16},
+		{Name: offStrtab, Type: uint32(elf.SHT_STRTAB), Off: strtabOff, Size: uint32(strtab.Len()), Addralign: 1},
+		{Name: offShstrtab, Type: uint32(elf.SHT_STRTAB), Off: shstrtabOff, Size: uint32(shstrtab.Len()), Addralign: 1},
+	}
+
+	var out bytes.Buffer
+	_ = binary.Write(&out, binary.LittleEndian, ehdr)
+	out.Write(textData)
+	out.Write(symtab.Bytes())
+	out.Write(strtab.Bytes())
+	out.Write(shstrtab.Bytes())
+	for uint32(out.Len()) < shdrOff {
+		out.WriteByte(0)
+	}
+	for _, sh := range shdrs {
+		_ = binary.Write(&out, binary.LittleEndian, sh)
+	}
+	return out.Bytes()
+}
+
+func buildGNUArArchive(symtabNames []string, members []struct {
+	name string
+	data []byte
+}) []byte {
+	var out bytes.Buffer
+	out.WriteString("!<arch>\n")
+	writeMember := func(name string, payload []byte) {
+		hdr := fmt.Sprintf("%-16s%-12d%-6d%-6d%-8o%-10d`\n", name, 0, 0, 0, 0644, len(payload))
+		out.WriteString(hdr)
+		out.Write(payload)
+		if len(payload)%2 == 1 {
+			out.WriteByte('\n')
+		}
+	}
+	if len(symtabNames) > 0 {
+		var symBuf bytes.Buffer
+		_ = binary.Write(&symBuf, binary.BigEndian, uint32(len(symtabNames)))
+		for range symtabNames {
+			_ = binary.Write(&symBuf, binary.BigEndian, uint32(0))
+		}
+		for _, s := range symtabNames {
+			symBuf.WriteString(s)
+			symBuf.WriteByte(0)
+		}
+		writeMember("/", symBuf.Bytes())
+	}
+	for _, m := range members {
+		writeMember(m.name+"/", m.data)
+	}
+	return out.Bytes()
+}
+
+func TestSelectBestSplitLinkBase_ELFSymbolClosureAutoPromoteAndZeroMsSkip(t *testing.T) {
+	base := t.TempDir()
+
+	coreAPath := filepath.Join(base, "core.a")
+	coreAData := buildGNUArArchive([]string{"arduino_delay", "pinMode", "esp_timer_is_active"}, nil)
+	if err := os.WriteFile(coreAPath, coreAData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeRealTier := func(tier string, baseFlash int64, baked, symDefs []string) {
+		t.Helper()
+		dir := filepath.Join(base, "precompiled-cores", "fastpath", "esp32", "split", tier)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sym := filepath.Join(dir, "base.sym.elf")
+		ld := filepath.Join(dir, "overlay.ld")
+		obj := filepath.Join(dir, "overlay_entry.o")
+		segs := filepath.Join(dir, "base_segments.bin")
+		if err := os.WriteFile(sym, buildMinimalELF32(symDefs, nil, nil), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{ld, obj, segs} {
+			if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		quoted := make([]string, len(baked))
+		for i, b := range baked {
+			quoted[i] = `"` + b + `"`
+		}
+		meta := fmt.Sprintf(`{
+  "schema_version": 1,
+  "chip": "esp32",
+  "tier": %q,
+  "core_a_path": %q,
+  "sym_elf_path": %q,
+  "overlay_ld_path": %q,
+  "overlay_entry_obj": %q,
+  "base_segments_path": %q,
+  "base_flash_bytes": %d,
+  "drom_seg_idx": 0,
+  "irom_seg_idx": 1,
+  "baked_libs": [%s],
+  "segments": [{"addr": 1, "offset": 0, "length": 1}, {"addr": 2, "offset": 1, "length": 1}]
+}`, tier, filepath.ToSlash(coreAPath), filepath.ToSlash(sym), filepath.ToSlash(ld), filepath.ToSlash(obj), filepath.ToSlash(segs), baseFlash, strings.Join(quoted, ","))
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeRealTier("core", 400000, []string{"Wire", "SPI", "FS", "Preferences"}, []string{
+		"Wire_begin", "SPI_begin", "rmt_config", "_ZTV7VFSImpl",
+	})
+	writeRealTier("wifi", 900000, []string{"WiFi", "Network", "WebServer", "Wire", "SPI", "FS", "Preferences"}, []string{
+		"Wire_begin", "SPI_begin", "_ZTV7VFSImpl", "netif_list", "dns_gethostbyname", "tcp_listen_with_backlog",
+	})
+	writeRealTier("ble", 800000, []string{"BLE", "Wire", "SPI", "Preferences"}, []string{
+		"Wire_begin", "SPI_begin", "ble_gatts_init",
+	})
+
+	writeObj := func(name string, defs, undefS, undefW []string) string {
+		p := filepath.Join(base, name+".o")
+		if err := os.WriteFile(p, buildMinimalELF32(defs, undefS, undefW), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeArc := func(name string, defs, undefS []string) string {
+		p := filepath.Join(base, name+".a")
+		mObj := buildMinimalELF32(defs, undefS, nil)
+		if err := os.WriteFile(p, buildGNUArArchive(defs, []struct {
+			name string
+			data []byte
+		}{{name: name + ".o", data: mObj}}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	asyncTCPObj := writeObj("asynctcp", []string{"AsyncClient_connect"}, []string{"netif_list", "dns_gethostbyname", "arduino_delay"}, nil)
+	ethObj := writeObj("ethernet", []string{"ETH_begin"}, []string{"esp_eth_ioctl", "arduino_delay"}, nil) // tiny 400B core lib!
+	tickerObj := writeObj("ticker", []string{"Ticker_attach"}, []string{"esp_timer_is_active"}, []string{"optional_weak_hook"})
+	fastledArc := writeArc("libFastLED", []string{"FastLED_show"}, []string{"rmt_config", "_Z2XYhh"})
+	gfxObj := writeObj("gfx", []string{"Adafruit_GFX_draw"}, []string{"arduino_delay"}, nil)
+	ssdObj := writeObj("ssd1306", []string{"SSD1306_display"}, []string{"Adafruit_GFX_draw", "SPI_begin"}, nil)
+
+	asyncLib := &LibraryInfo{Key: "user:Async_TCP", Scope: "user", DirName: "Async_TCP"}
+	ethLib := &LibraryInfo{Key: "core:Ethernet", Scope: "core", DirName: "Ethernet"}
+	tickerLib := &LibraryInfo{Key: "core:Ticker", Scope: "core", DirName: "Ticker"}
+	fastledLib := &LibraryInfo{Key: "user:FastLED", Scope: "user", DirName: "FastLED"}
+	gfxLib := &LibraryInfo{Key: "user:Adafruit_GFX", Scope: "user", DirName: "Adafruit_GFX"}
+	ssdLib := &LibraryInfo{Key: "user:Adafruit_SSD1306", Scope: "user", DirName: "Adafruit_SSD1306"}
+
+	arts := map[string]*CompiledLibraryArtifact{
+		asyncLib.Key:   {ObjFiles: []string{asyncTCPObj}},
+		ethLib.Key:     {ObjFiles: []string{ethObj}},
+		tickerLib.Key:  {ObjFiles: []string{tickerObj}},
+		fastledLib.Key: {ArchivePath: fastledArc},
+		gfxLib.Key:     {ObjFiles: []string{gfxObj}},
+		ssdLib.Key:     {ObjFiles: []string{ssdObj}},
+	}
+
+	// 1. user:Async_TCP without core:WiFi auto-promotes from core -> wifi via ELF symbol closure!
+	m, _, reason := selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{asyncLib}}, arts)
+	if m == nil || m.Tier != "wifi" || reason != "" {
+		t.Fatalf("Async_TCP -> tier=%v reason=%q, want wifi (auto-promoted by netif_list/dns_gethostbyname)", m, reason)
+	}
+
+	// 2. Small core:Ethernet (< 96 KiB) with missing esp_eth_ioctl skips at 0ms!
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{ethLib}}, arts)
+	if m != nil || reason != "skip:undef(esp_eth_ioctl)" {
+		t.Fatalf("Ethernet -> tier=%v reason=%q, want nil skip:undef(esp_eth_ioctl)", m, reason)
+	}
+
+	// 3. core:Ticker calling core.a symbol + weak undefined hook -> hits core cleanly!
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{tickerLib}}, arts)
+	if m == nil || m.Tier != "core" || reason != "" {
+		t.Fatalf("Ticker -> tier=%v reason=%q, want core", m, reason)
+	}
+
+	// 4. user:FastLED (.a archive) with rmt_config in core + 1 dead user symbol -> picks core (fewer missing than wifi)!
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{fastledLib}}, arts)
+	if m == nil || m.Tier != "core" || reason != "" {
+		t.Fatalf("FastLED -> tier=%v reason=%q, want core", m, reason)
+	}
+
+	// 5. Cross-library overlay resolution: SSD1306 calls Adafruit_GFX_draw -> resolves cleanly on core!
+	m, _, reason = selectBestSplitLinkBase(base, "esp32", &ResolvedLibraries{Libs: []*LibraryInfo{gfxLib, ssdLib}}, arts)
+	if m == nil || m.Tier != "core" || reason != "" {
+		t.Fatalf("GFX+SSD1306 -> tier=%v reason=%q, want core", m, reason)
 	}
 }
 

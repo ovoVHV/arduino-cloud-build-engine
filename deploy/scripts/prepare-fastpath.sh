@@ -1010,6 +1010,18 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <Preferences.h>
 #include <EEPROM.h>
 #include <driver/spi_master.h>
+#include <esp_timer.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
+#include <esp_idf_version.h>
+#include <soc/soc_caps.h>
+#if __has_include(<driver/rmt.h>) && defined(SOC_RMT_SUPPORTED) && (!defined(ESP_IDF_VERSION_MAJOR) || ESP_IDF_VERSION_MAJOR < 6)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#include <driver/rmt.h>
+#pragma GCC diagnostic pop
+#define __ACBE_HAS_LEGACY_RMT 1
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1062,8 +1074,29 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
     (void)tolower(si); (void)toupper(si); randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
     rmtInit(2, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000); rmtWrite(2, nullptr, 0, 0); rmtDeinit(2);
+#ifdef __ACBE_HAS_LEGACY_RMT
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    rmt_config_t __acbe_rmt_cfg = {};
+    (void)rmt_config(&__acbe_rmt_cfg);
+    (void)rmt_driver_install(RMT_CHANNEL_0, 0, 0);
+    (void)rmt_set_gpio(RMT_CHANNEL_0, RMT_MODE_TX, (gpio_num_t)2, false);
+    (void)rmt_set_tx_intr_en(RMT_CHANNEL_0, true);
+    (void)rmt_set_tx_thr_intr_en(RMT_CHANNEL_0, true, 1);
+    (void)rmt_register_tx_end_callback(nullptr, nullptr);
+    (void)rmt_write_items(RMT_CHANNEL_0, nullptr, 0, false);
+#pragma GCC diagnostic pop
+#endif
+    (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
+    (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
+    (void)esp_sleep_enable_timer_wakeup(1000);
+    (void)esp_light_sleep_start();
+    (void)esp_task_wdt_delete(nullptr);
+    (void)esp_task_wdt_deinit();
+    (void)esp_task_wdt_reconfigure((const esp_task_wdt_config_t *)nullptr);
     BaseType_t __acbe_hpw = 0; xEventGroupSetBitsFromISR((EventGroupHandle_t)nullptr, (EventBits_t)1, &__acbe_hpw);
     static volatile uint8_t __acbe_ab = 0; (void)__atomic_exchange_n(&__acbe_ab, (uint8_t)si, __ATOMIC_SEQ_CST);
+    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
     void *m = operator new(16); operator delete(m);
     char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
     char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
@@ -1097,10 +1130,25 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 
         WIFI_STUB_BODY = """#include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <Wire.h>
+#include <SPI.h>
+#include <FS.h>
+#include <SPIFFS.h>
 #include <Preferences.h>
+#include <esp_timer.h>
+#include <esp_netif.h>
+#include <lwip/dns.h>
+#include <lwip/tcp.h>
+#if __has_include(<sha/sha_dma.h>)
+#include <sha/sha_dma.h>
+#define __ACBE_HAS_ESP_SHA 1
+#elif __has_include(<sha/sha_parallel_engine.h>)
+#include <sha/sha_parallel_engine.h>
+#define __ACBE_HAS_ESP_SHA 1
+#endif
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -1122,17 +1170,35 @@ static volatile int __acbe_never_true = 0;
 extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
   if (__acbe_never_true == 1234567) {
     __acbe_user_ram[0] = 1;
+    uint8_t tb[2] = {0, 0};
     Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.printf("%d %s\\n", 1, "a"); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
     String s("x"); s += String(123); s.toInt();
     Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
+    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.endTransaction(); SPI.end();
+    if (SPIFFS.begin(false)) { (void)SPIFFS.exists("/a"); fs::File f = SPIFFS.open("/a", "r"); if (f) { (void)f.size(); f.close(); } SPIFFS.end(); }
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
-    WiFiClient wc; (void)wc.remoteIP();
+    WiFi.softAP("ap", "12345678"); (void)WiFi.softAPIP(); (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
+    WiFiClient wc; (void)wc.remoteIP(); wc.setNoDelay(true); (void)wc.connect("127.0.0.1", 80); wc.stop();
+    WiFiServer ws(80); ws.begin(); ws.end();
+    WiFiUDP udp; udp.begin(1234); udp.beginPacket("127.0.0.1", 1234); udp.write((uint8_t)1); udp.endPacket(); udp.parsePacket(); udp.read(); udp.stop();
     HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
     WebServer srv(80); srv.on("/", [](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); srv.begin(); srv.handleClient();
+    ip_addr_t __acbe_ip = {}; (void)dns_gethostbyname("a", &__acbe_ip, nullptr, nullptr);
+    (void)tcp_listen_with_backlog((struct tcp_pcb *)nullptr, 1);
+    (void)esp_netif_get_netif_impl_index(nullptr);
+    (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
+    (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
+#ifdef __ACBE_HAS_ESP_SHA
+    unsigned char __acbe_sha_out[32];
+    esp_sha(SHA1, tb, 1, __acbe_sha_out);
+#endif
+    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); delay(1); delayMicroseconds(1); millis(); micros();
     int si = __acbe_never_true; char sb[8] = "1"; sb[0] = (char)si; const char * volatile sp = "1"; randomSeed((unsigned long)si); (void)random(10); srand((unsigned int)si); (void)rand(); (void)atoi(sp); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
     void *m = operator new(16); operator delete(m);
+    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
+    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
   }
 }
 static const AcbeUserHeader *g_acbe_hdr = nullptr;
@@ -1183,23 +1249,25 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
         def collect_keep_symbols(lib_names, exclude_substrs=()):
             objs = []
             for ln in lib_names:
+                vendor_arc = os.path.join(plat_libs_root, ln, "src", chip, f"lib{ln}.a")
                 ent = precompiled_libs.get("core:" + ln)
-                if not ent or ent.get("incompatible"):
-                    continue
-                if ent.get("archive_path"):
-                    objs.append(ent["archive_path"])
-                for of in ent.get("obj_files", []):
-                    bn = os.path.basename(of)
-                    if exclude_substrs and any(sub in bn for sub in exclude_substrs):
-                        continue
-                    objs.append(of)
+                if ent and not ent.get("incompatible") and (ent.get("archive_path") or ent.get("obj_files")):
+                    if ent.get("archive_path"):
+                        objs.append(ent["archive_path"])
+                    for of in ent.get("obj_files", []):
+                        bn = os.path.basename(of)
+                        if exclude_substrs and any(sub in bn for sub in exclude_substrs):
+                            continue
+                        objs.append(of)
+                elif os.path.isfile(vendor_arc):
+                    objs.append(vendor_arc)
             if not objs:
                 return []
             r_nm = subprocess.run([nm_bin, "--defined-only", "-g", "-f", "posix"] + objs, capture_output=True, text=True, check=True)
             syms = set()
             for line in r_nm.stdout.splitlines():
                 p = line.split()
-                if len(p) >= 2 and p[1] in ("T", "W", "V"):
+                if len(p) >= 2 and p[1] in ("T", "W", "V", "D", "R", "B"):
                     sym = p[0]
                     if (
                         sym
@@ -1255,6 +1323,7 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     attachInterrupt(0, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128);
     delay(1); delayMicroseconds(1); millis(); micros();
     randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
+    static volatile uint32_t __acbe_au32 = 0; (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
     void *m = operator new(16); operator delete(m);
     char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
     char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
@@ -1287,8 +1356,8 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
 """
 
         SPLIT_TIERS = [
-            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM"], [], ["Preferences"], ()),
-            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "Wire", "Preferences"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences"], ()),
+            ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM", "Hash"], [], ["Preferences", "FS", "Wire", "SPI", "EEPROM", "Hash"], ()),
+            ("wifi", WIFI_STUB_BODY, ["WebServer", "FS", "SPIFFS", "Wire", "SPI", "Preferences", "Hash"], ["WiFi", "Network", "HTTPClient", "NetworkClientSecure"], ["Preferences", "FS", "Wire", "SPI", "Hash", "WebServer", "Network"], ()),
         ]
         if chip_has_ble_support():
             SPLIT_TIERS.append(

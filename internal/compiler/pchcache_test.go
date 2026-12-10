@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,30 +354,80 @@ func TestEnsureDynamicHeavyPCHAsyncMissIsNonBlockingAndBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Hold the single background warmup slot -> asyncOnMiss must return immediately without spawning work.
-	pchWarmupSem <- struct{}{}
+	// 1. Enqueue 3 distinct heavy PCH warmups + 1 duplicate concurrently while the 1st task blocks:
+	//    all callers must return immediately (<200ms), execute strictly serially (maxConcurrent==1),
+	//    NEVER drop queued items, deduplicate identical CacheKeys, and drain via WaitPendingMaterializations().
+	wf("user/libraries/FakeHeavy2/library.properties", "name=FakeHeavy2\narchitectures=*\n")
+	wf("user/libraries/FakeHeavy2/src/FakeHeavy2.h", "#pragma once\n"+bigPad)
+	wf("user/libraries/FakeHeavy3/library.properties", "name=FakeHeavy3\narchitectures=*\n")
+	wf("user/libraries/FakeHeavy3/src/FakeHeavy3.h", "#pragma once\n"+bigPad)
+	reg, err = DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files2 := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeHeavy2.h>\nvoid setup(){}\n"}
+	files3 := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeHeavy3.h>\nvoid setup(){}\n"}
+	res, _ = ResolveSketchLibraries(files, prof, spec, reg)
+	res2, _ := ResolveSketchLibraries(files2, prof, spec, reg)
+	res3, _ := ResolveSketchLibraries(files3, prof, spec, reg)
+	plan = planDynamicHeavyPCH(prof, spec, files, reg, res, false)
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var mu sync.Mutex
+	var executed []string
+	var once sync.Once
+
+	pchQueueMu.Lock()
+	pchWarmupExecFunc = func(task *pchWarmupTask) {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		once.Do(func() {
+			close(firstStarted)
+			<-releaseFirst
+		})
+		mu.Lock()
+		executed = append(executed, task.plan.CacheKey)
+		mu.Unlock()
+		active.Add(-1)
+	}
+	pchQueueMu.Unlock()
+	defer func() {
+		pchQueueMu.Lock()
+		pchWarmupExecFunc = nil
+		pchQueueMu.Unlock()
+	}()
+
 	t0 := time.Now()
-	hdr, bind := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
+	hdr1, bind1 := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
+	<-firstStarted
+	// Enqueue 2nd, 3rd, and duplicate of 2nd while 1st is running!
+	hdrDup, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files2, reg, res2, false, true)
+	_, _ = runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files2, reg, res2, false, true)
+	_, _ = runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files3, reg, res3, false, true)
 	elapsed := time.Since(t0)
-	<-pchWarmupSem
-	if hdr != "" || bind != "" {
-		t.Fatalf("expected immediate miss while warmup busy, got hdr=%q bind=%q", hdr, bind)
+	if hdr1 != "" || bind1 != "" || hdrDup != "" {
+		t.Fatalf("expected immediate miss while warming, got hdr1=%q bind1=%q hdrDup=%q", hdr1, bind1, hdrDup)
 	}
 	if elapsed > 200*time.Millisecond {
-		t.Fatalf("async miss blocked for %v", elapsed)
+		t.Fatalf("async misses blocked for %v", elapsed)
 	}
+	close(releaseFirst)
 	runner.WaitPendingMaterializations()
 
-	// 1b. With warmup slot free, asyncOnMiss still returns immediately while running tracked bgWG warmup.
-	t1 := time.Now()
-	hdrAsync, bindAsync := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
-	if hdrAsync != "" || bindAsync != "" {
-		t.Fatalf("expected immediate miss while async warmup starts, got hdr=%q bind=%q", hdrAsync, bindAsync)
+	if maxActive.Load() != 1 {
+		t.Fatalf("expected strictly serial PCH warmup (maxActive=1), got %d", maxActive.Load())
 	}
-	if time.Since(t1) > 200*time.Millisecond {
-		t.Fatalf("async warmup launch blocked caller")
+	if len(executed) != 3 {
+		t.Fatalf("expected all 3 distinct PCH warmups to execute without drops (deduped duplicate), got %d: %v", len(executed), executed)
 	}
-	runner.WaitPendingMaterializations()
 
 	// 2. Once a valid cached dynamic PCH exists on disk, EnsureDynamicHeavyPCH returns it immediately.
 	cacheRoot, _ := runner.resolveRuntimeCacheRoot()
@@ -388,11 +440,13 @@ func TestEnsureDynamicHeavyPCHAsyncMissIsNonBlockingAndBounded(t *testing.T) {
 	_ = os.WriteFile(comboH, []byte("#include <FakeHeavy.h>\n"), 0o644)
 	_ = os.WriteFile(comboGCH, []byte("gch-bytes"), 0o644)
 	metaBytes, _ := json.Marshal(dynamicPCHMeta{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Chip:          prof.Chip,
 		Tier:          plan.Tier,
+		ProfileSig:    plan.ProfileSig,
 		Headers:       plan.Headers,
 		DepDigest:     plan.DepDigest,
+		LibHashes:     plan.DepMap,
 		HeaderPath:    comboH,
 		GCHPath:       comboGCH,
 		SizeBytes:     9,
@@ -406,6 +460,177 @@ func TestEnsureDynamicHeavyPCHAsyncMissIsNonBlockingAndBounded(t *testing.T) {
 	hdr2, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
 	if hdr2 != comboH {
 		t.Fatalf("expected warm dynamic PCH hit %q, got %q", comboH, hdr2)
+	}
+}
+
+func TestEnsureDynamicHeavyPCH_StrictSubsetFallbackAndInvalidation(t *testing.T) {
+	base := t.TempDir()
+	tmp := t.TempDir()
+	spec, ok := boards.Lookup("esp32:esp32:esp32s3")
+	if !ok {
+		t.Fatal("missing esp32s3 spec")
+	}
+	wf := func(rel, content string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	coreRoot := filepath.Join(spec.PlatSubdir, "3.3.13", "libraries")
+	for _, cl := range []struct{ dir, hdr string }{
+		{"Wire", "Wire.h"},
+		{"SPI", "SPI.h"},
+		{"Preferences", "Preferences.h"},
+		{"WiFi", "WiFi.h"},
+		{"HTTPClient", "HTTPClient.h"},
+		{"WebServer", "WebServer.h"},
+		{"FS", "FS.h"},
+		{"Network", "Network.h"},
+	} {
+		wf(filepath.Join(coreRoot, cl.dir, "src", cl.hdr), "#pragma once\n")
+	}
+
+	hugePad := strings.Repeat("extern int u8g2_sym_placeholder;\n", 7500) // ~247 KiB (>= 192 KiB cross-tier threshold)
+	medPad := strings.Repeat("extern int gfx_sym_placeholder;\n", 2600)   // ~83 KiB (>= 64 KiB, < 192 KiB)
+	wf("user/libraries/FakeU8g2/library.properties", "name=FakeU8g2\narchitectures=*\n")
+	wf("user/libraries/FakeU8g2/src/FakeU8g2.h", "#pragma once\n"+hugePad)
+	wf("user/libraries/FakeGFX/library.properties", "name=FakeGFX\narchitectures=*\n")
+	wf("user/libraries/FakeGFX/src/FakeGFX.h", "#pragma once\n"+medPad)
+	wf("user/libraries/FakeJSON/library.properties", "name=FakeJSON\narchitectures=*\n")
+	wf("user/libraries/FakeJSON/src/FakeJSON.h", "#pragma once\n"+medPad)
+
+	// Static iot_full.h.gch exists so cross-tier threshold (<192 KiB) is active.
+	iotStaticH := filepath.Join(base, "iot_full.h")
+	_ = os.WriteFile(iotStaticH, []byte("#include <WiFi.h>\n"), 0o644)
+	_ = os.WriteFile(iotStaticH+".gch", []byte("static-iot-gch"), 0o644)
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{
+		Chip:             "esp32s3",
+		CompilerBin:      "/nonexistent/g++",
+		CompileArgs:      []string{"-Os", "-DARDUINO_ESP32S3_DEV"},
+		IOTFullPCHHeader: iotStaticH,
+	}
+
+	runner, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Intercept background exact-combo warmups so they don't spawn a nonexistent compiler.
+	pchQueueMu.Lock()
+	pchWarmupExecFunc = func(task *pchWarmupTask) {}
+	pchQueueMu.Unlock()
+	defer func() {
+		pchQueueMu.Lock()
+		pchWarmupExecFunc = nil
+		pchQueueMu.Unlock()
+	}()
+
+	cacheRoot, _ := runner.resolveRuntimeCacheRoot()
+	pchParent := filepath.Join(cacheRoot, "pch")
+	seedPCH := func(src string, gchSize int64) (string, *dynamicPCHPlan) {
+		files := map[string]string{"sketch.ino": src}
+		res, rerr := ResolveSketchLibraries(files, prof, spec, reg)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		p := planDynamicHeavyPCH(prof, spec, files, reg, res, false)
+		if p == nil {
+			t.Fatalf("expected plan for %q", src)
+		}
+		dir := filepath.Join(pchParent, p.CacheKey)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		hp := filepath.Join(dir, "combo.h")
+		gp := filepath.Join(dir, "combo.h.gch")
+		_ = os.WriteFile(hp, []byte("// combo\n"), 0o644)
+		_ = os.WriteFile(gp, []byte("gch"), 0o644)
+		mb, _ := json.Marshal(dynamicPCHMeta{
+			SchemaVersion: 2,
+			Chip:          prof.Chip,
+			Tier:          p.Tier,
+			ProfileSig:    p.ProfileSig,
+			Headers:       p.Headers,
+			DepDigest:     p.DepDigest,
+			LibHashes:     p.DepMap,
+			HeaderPath:    hp,
+			GCHPath:       gp,
+			SizeBytes:     gchSize,
+		})
+		_ = os.WriteFile(filepath.Join(dir, "meta.json"), mb, 0o644)
+		invalidatePCHMetaIndex(pchParent)
+		return hp, p
+	}
+
+	coreU8Hdr, _ := seedPCH("#include <FakeU8g2.h>\nvoid setup(){}\n", 55_000_000)
+	coreGFXHdr, _ := seedPCH("#include <FakeGFX.h>\nvoid setup(){}\n", 42_000_000)
+	_ = coreGFXHdr
+
+	// 1. Unseen combo WiFi + FakeU8g2 + FakeJSON immediately hits core_FakeU8g2 subset PCH on Request #1!
+	comboFiles := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeU8g2.h>\n#include <FakeJSON.h>\nvoid setup(){}\n"}
+	comboRes, _ := ResolveSketchLibraries(comboFiles, prof, spec, reg)
+	gotHdr, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, comboFiles, reg, comboRes, false, true)
+	runner.WaitPendingMaterializations()
+	if gotHdr != coreU8Hdr {
+		t.Fatalf("expected unseen WiFi+U8g2+JSON to reuse subset core_FakeU8g2 (%q), got %q", coreU8Hdr, gotHdr)
+	}
+
+	// 2. Unseen WiFi + FakeGFX (< 192 KiB) must NOT downgrade from static iot_full.h.gch to core_FakeGFX!
+	wifiGFXFiles := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeGFX.h>\nvoid setup(){}\n"}
+	wifiGFXRes, _ := ResolveSketchLibraries(wifiGFXFiles, prof, spec, reg)
+	gotWiFiGFX, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, wifiGFXFiles, reg, wifiGFXRes, false, true)
+	runner.WaitPendingMaterializations()
+	if gotWiFiGFX != "" {
+		t.Fatalf("expected light <192KiB core_FakeGFX NOT to override static iot_full for WiFi+GFX, got %q", gotWiFiGFX)
+	}
+
+	// 2b. Once wifi_FakeGFX exists, unseen WiFi + FakeGFX + FakeJSON immediately hits same-tier wifi_FakeGFX!
+	wifiGFXSeedHdr, _ := seedPCH("#include <WiFi.h>\n#include <FakeGFX.h>\nvoid setup(){}\n", 65_000_000)
+	wifiGFXJSONFiles := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeGFX.h>\n#include <FakeJSON.h>\nvoid setup(){}\n"}
+	wifiGFXJSONRes, _ := ResolveSketchLibraries(wifiGFXJSONFiles, prof, spec, reg)
+	gotSameTier, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, wifiGFXJSONFiles, reg, wifiGFXJSONRes, false, true)
+	runner.WaitPendingMaterializations()
+	if gotSameTier != wifiGFXSeedHdr {
+		t.Fatalf("expected WiFi+GFX+JSON to reuse same-tier wifi_FakeGFX (%q), got %q", wifiGFXSeedHdr, gotSameTier)
+	}
+
+	// 3. Non-WiFi core sketch (FakeGFX + FakeJSON) must NEVER reuse wifi_FakeGFX (superset contains WiFi.h)!
+	coreGFXJSONFiles := map[string]string{"sketch.ino": "#include <FakeGFX.h>\n#include <FakeJSON.h>\nvoid setup(){}\n"}
+	coreGFXJSONRes, _ := ResolveSketchLibraries(coreGFXJSONFiles, prof, spec, reg)
+	gotCoreSubset, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, coreGFXJSONFiles, reg, coreGFXJSONRes, false, true)
+	runner.WaitPendingMaterializations()
+	if gotCoreSubset != coreGFXHdr {
+		t.Fatalf("expected core GFX+JSON to reuse core_FakeGFX (%q), never wifi_FakeGFX; got %q", coreGFXHdr, gotCoreSubset)
+	}
+
+	// 4. Different ProfileSig (e.g. PSRAM compile define) must NEVER reuse cached subset PCH!
+	psramProf := *prof
+	psramProf.CompileArgs = []string{"-Os", "-DARDUINO_ESP32S3_DEV", "-DBOARD_HAS_PSRAM"}
+	gotPSRAM, _ := runner.EnsureDynamicHeavyPCH(context.Background(), &psramProf, spec, comboFiles, reg, comboRes, false, true)
+	runner.WaitPendingMaterializations()
+	if gotPSRAM != "" {
+		t.Fatalf("expected mismatched ProfileSig to reject subset PCH, got %q", gotPSRAM)
+	}
+
+	// 5. Mutating FakeU8g2.h content hash must IMMEDIATELY invalidate core_FakeU8g2 subset reuse!
+	wf("user/libraries/FakeU8g2/src/FakeU8g2.h", "#pragma once\nint mutated_v2;\n"+hugePad)
+	regMut, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	comboResMut, _ := ResolveSketchLibraries(comboFiles, prof, spec, regMut)
+	gotAfterMut, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, comboFiles, regMut, comboResMut, false, true)
+	runner.WaitPendingMaterializations()
+	if gotAfterMut != "" {
+		t.Fatalf("expected mutated FakeU8g2.h to invalidate subset PCH reuse, got %q", gotAfterMut)
 	}
 }
 

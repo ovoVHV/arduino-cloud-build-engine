@@ -30,9 +30,11 @@ const (
 	// to 3 GiB by default (override via ACBE_MAX_PCH_CACHE_MB; set 0 to disable dynamic PCH).
 	defaultMaxPCHCacheBytes int64 = 3 * 1024 * 1024 * 1024
 
-	maxDynamicPCHHeaders = 10
-	minPCHEvictAge       = 5 * time.Minute
-	pchTouchInterval     = 60 * time.Second
+	maxDynamicPCHHeaders          = 10
+	maxPCHWarmupQueue             = 64
+	crossTierSubsetMinHeaderBytes = 192 * 1024
+	minPCHEvictAge                = 5 * time.Minute
+	pchTouchInterval              = 60 * time.Second
 )
 
 // staticBasePCHCoreDirs are lightweight/networking platform libraries already covered by
@@ -60,23 +62,29 @@ func isDynamicHeavyPCHCandidateLib(lib *LibraryInfo) bool {
 }
 
 type dynamicPCHMeta struct {
-	SchemaVersion int      `json:"schema_version"`
-	Chip          string   `json:"chip"`
-	Tier          string   `json:"tier"`
-	Headers       []string `json:"headers"`
-	DepDigest     string   `json:"dep_digest"`
-	HeaderPath    string   `json:"header_path"`
-	GCHPath       string   `json:"gch_path"`
-	SizeBytes     int64    `json:"size_bytes"`
+	SchemaVersion int               `json:"schema_version"`
+	Chip          string            `json:"chip"`
+	Tier          string            `json:"tier"`
+	ProfileSig    string            `json:"profile_sig,omitempty"`
+	Headers       []string          `json:"headers"`
+	DepDigest     string            `json:"dep_digest"`
+	LibHashes     map[string]string `json:"lib_hashes,omitempty"`
+	HeaderPath    string            `json:"header_path"`
+	GCHPath       string            `json:"gch_path"`
+	SizeBytes     int64             `json:"size_bytes"`
 }
 
 type dynamicPCHPlan struct {
-	Tier         string
-	CacheKey     string
-	DepDigest    string
-	Headers      []string
-	IncludeFlags []string
-	HeavyLibs    []string
+	Tier             string
+	ProfileSig       string
+	CacheKey         string
+	DepDigest        string
+	Headers          []string
+	HeavyHeaders     []string
+	HeavyHeaderBytes map[string]int64
+	DepMap           map[string]string
+	IncludeFlags     []string
+	HeavyLibs        []string
 }
 
 type pchFlightCall struct {
@@ -85,15 +93,41 @@ type pchFlightCall struct {
 	extraBind  string
 }
 
+type pchWarmupTask struct {
+	runner    *Runner
+	prof      *FastPathProfile
+	spec      boards.Spec
+	plan      *dynamicPCHPlan
+	pchParent string
+	finalDir  string
+	bindDir   string
+}
+
+type pchDirMetaCache struct {
+	entries map[string]*dynamicPCHMeta
+	loaded  bool
+}
+
 var (
 	pchFlightMu    sync.Mutex
 	pchFlightCalls = make(map[string]*pchFlightCall)
 	pchFailedKeys  = make(map[string]bool)
 	pchLastTouchMu sync.Mutex
 	pchLastTouch   = make(map[string]time.Time)
-	// Bound background dynamic PCH warm-ups to 1 concurrent sandbox so cold PCH
-	// compilation never piles onto live user builds or causes 4C4G memory pressure.
-	pchWarmupSem = make(chan struct{}, 1)
+
+	// Bounded deduplicated FIFO background warmup queue drained by strictly ONE goroutine
+	// at a time across the process so concurrent misses are NEVER silently dropped while
+	// keeping 4C4G RAM bounded to a single PCH compiler process.
+	pchQueueMu       sync.Mutex
+	pchQueue         []*pchWarmupTask
+	pchQueuedKeys    = make(map[string]bool)
+	pchWorkerRunning bool
+	// Test hook to inspect/intercept background PCH build execution deterministically.
+	pchWarmupExecFunc func(task *pchWarmupTask)
+
+	// In-memory index of cached dynamicPCHMeta per pchParent directory for <0.1ms subset lookup.
+	pchMetaIndexMu sync.RWMutex
+	pchMetaIndex   = make(map[string]*pchDirMetaCache)
 
 	headerBytesMu    sync.RWMutex
 	headerBytesCache = make(map[string]int64) // key: rootDir + "|" + contentHash
@@ -385,19 +419,22 @@ func planDynamicHeavyPCH(
 	// by a lightweight wrapper header (e.g. Adafruit_SSD1306.h -> Adafruit_GFX.h so
 	// SSD1306, ST7735, ILI9341, and SH110X all share a single GFX .gch!).
 	heavyHeaderSet := make(map[string]bool)
+	heavyHeaderBytes := make(map[string]int64)
 	heavyLibMap := make(map[string]*LibraryInfo)
 	tryAddHeavy := func(hdr string) bool {
 		if heavyHeaderSet[hdr] {
 			return true
 		}
 		lib, fullPath := lookupResolvedCandidateLib(hdr)
-		if lib == nil || libraryNonFontHeaderBytes(lib) < heavyPCHHeaderThreshold {
+		hdrBytes := libraryNonFontHeaderBytes(lib)
+		if lib == nil || hdrBytes < heavyPCHHeaderThreshold {
 			return false
 		}
 		if !hasIncludeGuard(fullPath) {
 			return false
 		}
 		heavyHeaderSet[hdr] = true
+		heavyHeaderBytes[hdr] = hdrBytes
 		heavyLibMap[lib.Key] = lib
 		return true
 	}
@@ -516,7 +553,8 @@ func planDynamicHeavyPCH(
 	}
 	depDigest := hex.EncodeToString(dh.Sum(nil))
 
-	kh := sha256.Sum256([]byte(profileCompileSignature(prof) + "|" + depDigest))
+	profSig := profileCompileSignature(prof)
+	kh := sha256.Sum256([]byte(profSig + "|" + depDigest))
 	tag := strings.Join(heavyDirTokens, "_")
 	if len(tag) > 36 {
 		tag = tag[:36]
@@ -525,20 +563,252 @@ func planDynamicHeavyPCH(
 	cacheKey := fmt.Sprintf("%s_%s_%s_%s", prof.Chip, tier, tag, hex.EncodeToString(kh[:])[:16])
 
 	return &dynamicPCHPlan{
-		Tier:         tier,
-		CacheKey:     cacheKey,
-		DepDigest:    depDigest,
-		Headers:      comboHeaders,
-		IncludeFlags: incFlags,
-		HeavyLibs:    heavyDirTokens,
+		Tier:             tier,
+		ProfileSig:       profSig,
+		CacheKey:         cacheKey,
+		DepDigest:        depDigest,
+		Headers:          comboHeaders,
+		HeavyHeaders:     heavyHeaders,
+		HeavyHeaderBytes: heavyHeaderBytes,
+		DepMap:           depMap,
+		IncludeFlags:     incFlags,
+		HeavyLibs:        heavyDirTokens,
 	}
+}
+
+func enqueueDynamicPCHWarmup(task *pchWarmupTask) bool {
+	if task == nil || task.plan == nil || task.runner == nil {
+		return false
+	}
+	queueKey := task.pchParent + "|" + task.plan.CacheKey
+	pchQueueMu.Lock()
+	if pchQueuedKeys[queueKey] || len(pchQueue) >= maxPCHWarmupQueue {
+		pchQueueMu.Unlock()
+		return false
+	}
+	pchQueuedKeys[queueKey] = true
+	task.runner.bgWG.Add(1)
+	pchQueue = append(pchQueue, task)
+	if !pchWorkerRunning {
+		pchWorkerRunning = true
+		go drainDynamicPCHWarmupQueue()
+	}
+	pchQueueMu.Unlock()
+	return true
+}
+
+func drainDynamicPCHWarmupQueue() {
+	for {
+		pchQueueMu.Lock()
+		if len(pchQueue) == 0 {
+			pchWorkerRunning = false
+			pchQueueMu.Unlock()
+			return
+		}
+		task := pchQueue[0]
+		pchQueue[0] = nil
+		pchQueue = pchQueue[1:]
+		if len(pchQueue) == 0 {
+			pchQueue = nil
+		}
+		execFn := pchWarmupExecFunc
+		pchQueueMu.Unlock()
+
+		func() {
+			defer func() {
+				queueKey := task.pchParent + "|" + task.plan.CacheKey
+				pchQueueMu.Lock()
+				delete(pchQueuedKeys, queueKey)
+				pchQueueMu.Unlock()
+				task.runner.bgWG.Done()
+			}()
+			if execFn != nil {
+				execFn(task)
+				return
+			}
+			task.runner.buildDynamicPCHSingleflight(
+				context.Background(),
+				task.prof,
+				task.spec,
+				task.plan,
+				task.pchParent,
+				task.finalDir,
+				task.bindDir,
+				true,
+			)
+		}()
+	}
+}
+
+func invalidatePCHMetaIndex(pchParent string) {
+	pchMetaIndexMu.Lock()
+	delete(pchMetaIndex, pchParent)
+	pchMetaIndexMu.Unlock()
+}
+
+func putPCHMetaIndexEntry(pchParent, dirName string, meta *dynamicPCHMeta) {
+	if meta == nil {
+		return
+	}
+	pchMetaIndexMu.Lock()
+	idx, ok := pchMetaIndex[pchParent]
+	if ok && idx.loaded {
+		cp := *meta
+		idx.entries[dirName] = &cp
+	}
+	pchMetaIndexMu.Unlock()
+}
+
+func loadPCHMetaIndex(pchParent string) []*dynamicPCHMeta {
+	pchMetaIndexMu.RLock()
+	if idx, ok := pchMetaIndex[pchParent]; ok && idx.loaded {
+		out := make([]*dynamicPCHMeta, 0, len(idx.entries))
+		for _, m := range idx.entries {
+			out = append(out, m)
+		}
+		pchMetaIndexMu.RUnlock()
+		return out
+	}
+	pchMetaIndexMu.RUnlock()
+
+	entries, err := os.ReadDir(pchParent)
+	if err != nil {
+		return nil
+	}
+	loaded := make(map[string]*dynamicPCHMeta, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(pchParent, e.Name(), "meta.json"))
+		if rerr != nil {
+			continue
+		}
+		var meta dynamicPCHMeta
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.SchemaVersion < 2 {
+			continue
+		}
+		if meta.HeaderPath == "" || meta.GCHPath == "" || len(meta.Headers) == 0 || len(meta.LibHashes) == 0 {
+			continue
+		}
+		mCopy := meta
+		loaded[e.Name()] = &mCopy
+	}
+	pchMetaIndexMu.Lock()
+	pchMetaIndex[pchParent] = &pchDirMetaCache{entries: loaded, loaded: true}
+	out := make([]*dynamicPCHMeta, 0, len(loaded))
+	for _, m := range loaded {
+		out = append(out, m)
+	}
+	pchMetaIndexMu.Unlock()
+	return out
+}
+
+// lookupBestSubsetDynamicPCH finds the highest-leverage cached dynamic .gch whose header list
+// is a STRICT SUBSET of plan.Headers with identical compiler profile signature and exact
+// library content-hash matches. For example, an unseen U8g2+WiFi+ArduinoJson sketch immediately
+// reuses a cached U8g2 .gch on Request #1 (~15s saved!) while exact warmup runs in background.
+func lookupBestSubsetDynamicPCH(pchParent string, prof *FastPathProfile, plan *dynamicPCHPlan) (headerPath, dirPath string) {
+	if prof == nil || plan == nil || len(plan.Headers) <= 1 || len(plan.HeavyHeaderBytes) == 0 {
+		return "", ""
+	}
+	candidates := loadPCHMetaIndex(pchParent)
+	if len(candidates) == 0 {
+		return "", ""
+	}
+
+	planHeaderSet := make(map[string]bool, len(plan.Headers))
+	for _, h := range plan.Headers {
+		planHeaderSet[h] = true
+	}
+	hasStaticWiFiPCH := plan.Tier == "wifi" && ((prof.IOTFullPCHHeader != "" && fileNonEmpty(prof.IOTFullPCHHeader+".gch")) ||
+		(prof.PCHHeader != "" && fileNonEmpty(prof.PCHHeader+".gch")))
+
+	var best *dynamicPCHMeta
+	var bestHeavyBytes int64
+	var bestSameTier bool
+
+	for _, cand := range candidates {
+		if cand.SchemaVersion < 2 || cand.Chip != prof.Chip || cand.ProfileSig != plan.ProfileSig {
+			continue
+		}
+		if len(cand.Headers) == 0 || len(cand.Headers) >= len(plan.Headers) || len(cand.LibHashes) == 0 {
+			continue
+		}
+		sameTier := cand.Tier == plan.Tier
+		if !sameTier && !(cand.Tier == "core" && plan.Tier == "wifi") {
+			continue
+		}
+
+		// Every header in candidate MUST be unconditionally included by this sketch.
+		isSubset := true
+		var coveredHeavyBytes int64
+		for _, h := range cand.Headers {
+			if !planHeaderSet[h] {
+				isSubset = false
+				break
+			}
+			if hb, ok := plan.HeavyHeaderBytes[h]; ok {
+				coveredHeavyBytes += hb
+			}
+		}
+		if !isSubset || coveredHeavyBytes == 0 {
+			continue
+		}
+		// When static iot_full/wifi_http PCH already covers WiFi+WebServer (~1.5s parse),
+		// only prefer a cross-tier core dynamic PCH if it avoids parsing a genuinely massive
+		// heavy header tree (>= 192 KiB, e.g. U8g2, ArduinoJson, IRremote, TFT_eSPI, BLE).
+		if !sameTier && hasStaticWiFiPCH && coveredHeavyBytes < crossTierSubsetMinHeaderBytes {
+			continue
+		}
+
+		// Fail-closed content-hash verification for every library baked into candidate.
+		hashesMatch := true
+		for k, wantHash := range cand.LibHashes {
+			if wantHash == "" || plan.DepMap[k] != wantHash {
+				hashesMatch = false
+				break
+			}
+		}
+		if !hashesMatch {
+			continue
+		}
+		if !fileNonEmpty(cand.HeaderPath) || !fileNonEmpty(cand.GCHPath) {
+			continue
+		}
+
+		if best == nil ||
+			coveredHeavyBytes > bestHeavyBytes ||
+			(coveredHeavyBytes == bestHeavyBytes && sameTier && !bestSameTier) ||
+			(coveredHeavyBytes == bestHeavyBytes && sameTier == bestSameTier && cand.SizeBytes > best.SizeBytes) ||
+			(coveredHeavyBytes == bestHeavyBytes && sameTier == bestSameTier && cand.SizeBytes == best.SizeBytes && cand.HeaderPath < best.HeaderPath) {
+			best = cand
+			bestHeavyBytes = coveredHeavyBytes
+			bestSameTier = sameTier
+		}
+	}
+
+	if best == nil {
+		return "", ""
+	}
+	return best.HeaderPath, filepath.Dir(best.HeaderPath)
+}
+
+func fileNonEmpty(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
 // EnsureDynamicHeavyPCH returns a ready-to-use `-include <headerPath>` path (with adjacent
 // `<headerPath>.gch`) plus any extra read-only sandbox bind mount needed, or ("", "") if
 // no heavy third-party headers are present or PCH generation is skipped/fails safely.
-// Concurrent requests sharing the same heavy-header combo coalesce via singleflight so
-// 100 simultaneous unique U8g2/WiFi/ArduinoJson builds generate the .gch exactly ONCE!
+// On exact cache miss under asyncOnMiss:
+//  1. Enqueues the exact combo into the bounded FIFO background warmup queue (zero drops, 1 active build).
+//  2. Immediately returns the best verified strict-subset cached .gch (if any) so unseen combos
+//     like U8g2+WiFi+ArduinoJson get accelerated on Request #1!
 func (r *Runner) EnsureDynamicHeavyPCH(
 	ctx context.Context,
 	prof *FastPathProfile,
@@ -574,29 +844,28 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 		return hp, bindDir
 	}
 
-	// Never stall a user's build for 10-20s synchronously compiling a 50-80 MiB dynamic .gch
-	// when a base static PCH (core/wifi) is already available: return immediately on miss and
-	// run at most ONE bounded, WaitGroup-tracked background warm-up via singleflight.
+	// Never stall a user's build for 10-20s synchronously compiling a 50-80 MiB dynamic .gch:
+	// enqueue exact warmup in the bounded FIFO queue AND immediately reuse any verified
+	// strict-subset dynamic .gch already on disk!
 	if asyncOnMiss {
 		pchFlightMu.Lock()
 		_, alreadyRunning := pchFlightCalls[plan.CacheKey]
 		pchFlightMu.Unlock()
-		if alreadyRunning {
-			return "", ""
+		if !alreadyRunning {
+			enqueueDynamicPCHWarmup(&pchWarmupTask{
+				runner:    r,
+				prof:      prof,
+				spec:      spec,
+				plan:      plan,
+				pchParent: pchParent,
+				finalDir:  finalDir,
+				bindDir:   bindDir,
+			})
 		}
-		select {
-		case pchWarmupSem <- struct{}{}:
-		default:
-			return "", ""
+		if subHdr, subDir := lookupBestSubsetDynamicPCH(pchParent, prof, plan); subHdr != "" {
+			touchDynamicPCHEntry(subDir)
+			return subHdr, bindDir
 		}
-		r.bgWG.Add(1)
-		go func() {
-			defer func() {
-				<-pchWarmupSem
-				r.bgWG.Done()
-			}()
-			r.buildDynamicPCHSingleflight(context.Background(), prof, spec, plan, pchParent, finalDir, bindDir, true)
-		}()
 		return "", ""
 	}
 
@@ -676,7 +945,7 @@ func loadDynamicPCHArtifact(dir, wantDepDigest string) (string, bool) {
 		return "", false
 	}
 	var meta dynamicPCHMeta
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.SchemaVersion != 1 || meta.DepDigest != wantDepDigest {
+	if err := json.Unmarshal(raw, &meta); err != nil || (meta.SchemaVersion != 1 && meta.SchemaVersion != 2) || meta.DepDigest != wantDepDigest {
 		return "", false
 	}
 	if meta.HeaderPath == "" || meta.GCHPath == "" {
@@ -812,11 +1081,13 @@ func (r *Runner) compileDynamicPCHToCache(
 	finalHeader := filepath.Join(finalDir, "combo.h")
 	finalGCH := filepath.Join(finalDir, "combo.h.gch")
 	meta := dynamicPCHMeta{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		Chip:          prof.Chip,
 		Tier:          plan.Tier,
+		ProfileSig:    plan.ProfileSig,
 		Headers:       plan.Headers,
 		DepDigest:     plan.DepDigest,
+		LibHashes:     plan.DepMap,
 		HeaderPath:    finalHeader,
 		GCHPath:       finalGCH,
 		SizeBytes:     st.Size(),
@@ -831,10 +1102,12 @@ func (r *Runner) compileDynamicPCHToCache(
 
 	if err := os.Rename(stageDir, finalDir); err != nil {
 		if hp, ok := loadDynamicPCHArtifact(finalDir, plan.DepDigest); ok {
+			putPCHMetaIndexEntry(pchParent, filepath.Base(finalDir), &meta)
 			return hp, nil
 		}
 		return "", err
 	}
+	putPCHMetaIndexEntry(pchParent, filepath.Base(finalDir), &meta)
 	return finalHeader, nil
 }
 
@@ -882,6 +1155,7 @@ func prunePCHCacheLRU(pchParent string, maxBytes int64, keepDirName string) {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].mtime.Before(items[j].mtime) })
 	cutoff := time.Now().Add(-minPCHEvictAge)
+	evicted := false
 	for _, it := range items {
 		if total <= maxBytes {
 			break
@@ -891,6 +1165,10 @@ func prunePCHCacheLRU(pchParent string, maxBytes int64, keepDirName string) {
 		}
 		if err := os.RemoveAll(it.path); err == nil {
 			total -= it.size
+			evicted = true
 		}
+	}
+	if evicted {
+		invalidatePCHMetaIndex(pchParent)
 	}
 }

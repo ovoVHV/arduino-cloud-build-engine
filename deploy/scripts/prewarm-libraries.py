@@ -204,22 +204,23 @@ DEFAULT_BOARDS = [
     ("avr_mega", "arduino:avr:mega"),
 ]
 
-# Dynamic superset PCH warmup matrix (fits comfortably inside ACBE_MAX_PCH_CACHE_MB=6144).
+# Dynamic superset PCH warmup matrix (42 high-leverage PCHs ≈ 2.0-2.2 GiB/core,
+# fitting comfortably inside ACBE_MAX_PCH_CACHE_MB=2560 with zero LRU eviction thrashing;
+# Strict-Subset Dynamic PCH Fallback automatically reuses these single-lib PCHs to
+# accelerate arbitrary unseen multi-lib combinations like U8g2+WiFi+JSON on Request #1!).
 PCH_ALL_ESP32_RECIPES = [
+    ("core_u8g2", "#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("core_gfx", "#include <Adafruit_GFX.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("wifi_gfx", "#include <WiFi.h>\n#include <WebServer.h>\n#include <Adafruit_GFX.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("wifi_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
-    ("core_u8g2", "#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("core_tft_espi", "#include <TFT_eSPI.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
 ]
 
 PCH_MAIN_ESP32_CHIPS = {"esp32", "esp32s3", "esp32c3", "esp32c6"}
 PCH_MAIN_ESP32_RECIPES = [
     ("core_json", "#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
-    ("wifi_u8g2", "#include <WiFi.h>\n#include <WebServer.h>\n#include <U8g2lib.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
-    ("wifi_u8g2_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <U8g2lib.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
-    ("wifi_gfx_json", "#include <WiFi.h>\n#include <WebServer.h>\n#include <Adafruit_GFX.h>\n#include <ArduinoJson.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
     ("core_irremote", "#include <IRremote.hpp>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
+    ("core_ble", "#include <BLEDevice.h>\n#include <BLEServer.h>\n#include <BLEUtils.h>\n#include <BLE2902.h>\nvoid setup(){Serial.begin(115200);}\nvoid loop(){}\n"),
 ]
 
 # High-frequency compile-affecting dynamic BoardOptions profiles (~0.3-1.1 MiB each).
@@ -618,12 +619,27 @@ def main():
             for chip, full, ok, ms, err in ex.map(warm_prof, prof_tasks):
                 print(f"  [{chip:8s}] profile {full}: {'OK' if ok else 'FAIL'} ({ms/1000:.1f}s){' err='+err[:70] if not ok else ''}", flush=True)
 
-    # Wait briefly if any detached async PCH builder is finishing its .stage_* rename.
-    for _ in range(30):
-        stages = glob.glob(os.path.join(rt_pch, ".stage_*"))
-        if not stages:
-            break
-        time.sleep(2)
+    # Wait cleanly until the worker's background FIFO dynamic-PCH queue drains (detecting both
+    # active /dev/shm/arduino-jobs/**/pch-* builds and .stage_* atomic renames).
+    if not args.skip_pch:
+        idle_ticks = 0
+        last_cnt = len(glob.glob(os.path.join(rt_pch, "*", "combo.h.gch")))
+        print(f"  waiting for background FIFO PCH queue to drain (currently {last_cnt} PCHs on disk)...", flush=True)
+        for _ in range(360):
+            active_tmp = glob.glob("/dev/shm/arduino-jobs/pch-*") + glob.glob("/dev/shm/arduino-jobs/*/pch-*")
+            stages = glob.glob(os.path.join(rt_pch, ".stage_*"))
+            cur_cnt = len(glob.glob(os.path.join(rt_pch, "*", "combo.h.gch")))
+            if cur_cnt != last_cnt:
+                print(f"    ... PCHs landed: {cur_cnt}", flush=True)
+                last_cnt = cur_cnt
+                idle_ticks = 0
+            elif active_tmp or stages:
+                idle_ticks = 0
+            else:
+                idle_ticks += 1
+                if idle_ticks >= 4:
+                    break
+            time.sleep(2)
 
     lib_dirs = len(glob.glob(os.path.join(rt_libs, "*", "meta.json")))
     pch_dirs = len(glob.glob(os.path.join(rt_pch, "*", "combo.h.gch")))
