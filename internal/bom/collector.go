@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
@@ -191,6 +192,237 @@ func VerifyEnvironmentFiles(baseDir string, m *EnvironmentManifest) error {
 		for _, fe := range lib.Files {
 			if err := verifyFile(fe); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+type envFileSnapshot struct {
+	RelPath   string
+	Role      string
+	Size      int64
+	ModTimeNS int64
+	SHA256    string
+}
+
+type envDirSnapshot struct {
+	RelPath   string
+	Exists    bool
+	ModTimeNS int64
+}
+
+// EnvironmentSnapshot records startup filesystem state for every audited file and directory
+// covered by an EnvironmentManifest so workers can detect on-disk toolchain drift in O(stat)
+// before accepting cached artifacts or starting a compilation.
+type EnvironmentSnapshot struct {
+	BaseDir           string
+	EnvironmentDigest string
+	Files             []envFileSnapshot
+	Dirs              []envDirSnapshot
+}
+
+func collectAuditedManifestFiles(m *EnvironmentManifest) ([]FileEntry, error) {
+	if m == nil {
+		return nil, errors.New("bom: nil EnvironmentManifest")
+	}
+	var out []FileEntry
+	addTool := func(tool ToolEntry) error {
+		if strings.TrimSpace(tool.Path) == "" {
+			return errors.New("bom: environment manifest contains an empty tool path")
+		}
+		out = append(out, FileEntry{Path: tool.Path, Size: tool.Size, SHA256: tool.SHA256, Role: "tool_binary"})
+		return nil
+	}
+	for _, tool := range []ToolEntry{m.ArduinoCLI, m.Compiler, m.Linker} {
+		if err := addTool(tool); err != nil {
+			return nil, err
+		}
+	}
+	for _, tool := range []*ToolEntry{m.Esptool, m.Objcopy} {
+		if tool != nil {
+			if err := addTool(*tool); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, files := range [][]FileEntry{
+		m.PlatformConfigs, m.CoreSources, m.Variants, m.SDKFlags, m.LinkerScripts,
+		m.SDKArchives, m.ToolScripts, m.PrecompiledCores, m.PrecompiledHeaders,
+		m.Bootloaders, m.FastPathAssets,
+	} {
+		out = append(out, files...)
+	}
+	for _, lib := range m.Libraries {
+		out = append(out, lib.Files...)
+	}
+	return out, nil
+}
+
+// CaptureEnvironmentSnapshot captures a fail-closed filesystem snapshot of all audited files
+// and parent/root directories for an already-collected EnvironmentManifest.
+func CaptureEnvironmentSnapshot(baseDir string, m *EnvironmentManifest) (*EnvironmentSnapshot, error) {
+	if m == nil {
+		return nil, errors.New("bom: nil EnvironmentManifest")
+	}
+	if strings.TrimSpace(baseDir) == "" {
+		return nil, errors.New("bom: BaseDir is required to capture environment snapshot")
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("bom: resolve BaseDir: %w", err)
+	}
+	if err := VerifyEnvironmentManifestDigest(m); err != nil {
+		return nil, err
+	}
+	auditedFiles, err := collectAuditedManifestFiles(m)
+	if err != nil {
+		return nil, err
+	}
+
+	dirSet := make(map[string]struct{}, 64)
+	snapFiles := make([]envFileSnapshot, 0, len(auditedFiles))
+	for _, fe := range auditedFiles {
+		if strings.TrimSpace(fe.Path) == "" {
+			return nil, errors.New("bom: environment manifest contains an empty file path")
+		}
+		rel := filepath.Clean(filepath.FromSlash(fe.Path))
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return nil, fmt.Errorf("bom: environment manifest path escapes BaseDir: %q", fe.Path)
+		}
+		full := filepath.Join(absBase, rel)
+		fi, statErr := os.Stat(full)
+		if statErr != nil {
+			return nil, fmt.Errorf("bom: stat audited file %s: %w", fe.Path, statErr)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("bom: audited file %s is not a regular file", fe.Path)
+		}
+		if fi.Size() != fe.Size {
+			return nil, fmt.Errorf("bom: audited file size mismatch %s: got %d want %d", fe.Path, fi.Size(), fe.Size)
+		}
+		snapFiles = append(snapFiles, envFileSnapshot{
+			RelPath:   filepath.ToSlash(rel),
+			Role:      fe.Role,
+			Size:      fe.Size,
+			ModTimeNS: fi.ModTime().UnixNano(),
+			SHA256:    fe.SHA256,
+		})
+		parent := filepath.ToSlash(filepath.Dir(rel))
+		if parent != "." && parent != "" {
+			dirSet[parent] = struct{}{}
+		}
+	}
+
+	// Always watch root directories where newly added libraries, cores, bootloaders,
+	// or fast-path assets could alter compilation without modifying an existing file.
+	watchRoots := []string{
+		"user/libraries",
+		"precompiled-cores/cores",
+		"precompiled-cores/bootloaders",
+	}
+	if spec, ok := boards.Lookup(m.BaseFQBN); ok && spec.Chip != "" {
+		watchRoots = append(watchRoots, "precompiled-cores/fastpath/"+spec.Chip)
+	}
+	for _, wr := range watchRoots {
+		dirSet[wr] = struct{}{}
+	}
+
+	sortedDirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		sortedDirs = append(sortedDirs, d)
+	}
+	sort.Strings(sortedDirs)
+
+	snapDirs := make([]envDirSnapshot, 0, len(sortedDirs))
+	for _, d := range sortedDirs {
+		full := filepath.Join(absBase, filepath.FromSlash(d))
+		fi, statErr := os.Stat(full)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				snapDirs = append(snapDirs, envDirSnapshot{RelPath: d, Exists: false})
+				continue
+			}
+			return nil, fmt.Errorf("bom: stat audited directory %s: %w", d, statErr)
+		}
+		if !fi.IsDir() {
+			return nil, fmt.Errorf("bom: audited path %s is not a directory", d)
+		}
+		snapDirs = append(snapDirs, envDirSnapshot{
+			RelPath:   d,
+			Exists:    true,
+			ModTimeNS: fi.ModTime().UnixNano(),
+		})
+	}
+
+	return &EnvironmentSnapshot{
+		BaseDir:           absBase,
+		EnvironmentDigest: m.EnvironmentDigest,
+		Files:             snapFiles,
+		Dirs:              snapDirs,
+	}, nil
+}
+
+// VerifyEnvironmentDrift verifies that neither the in-memory manifest nor any audited file
+// or watched directory on disk has drifted since CaptureEnvironmentSnapshot.
+// Mature unchanged files complete in O(stat); any directory change, size mismatch, mtime
+// change, or recently modified file (<2s) triggers fail-closed content verification.
+func VerifyEnvironmentDrift(snap *EnvironmentSnapshot, m *EnvironmentManifest) error {
+	if snap == nil || m == nil {
+		return errors.New("bom: nil EnvironmentSnapshot or EnvironmentManifest")
+	}
+	if err := VerifyEnvironmentManifestDigest(m); err != nil {
+		return err
+	}
+	if snap.EnvironmentDigest != m.EnvironmentDigest {
+		return fmt.Errorf("bom: environment snapshot digest mismatch: snap=%s manifest=%s", snap.EnvironmentDigest, m.EnvironmentDigest)
+	}
+
+	for _, d := range snap.Dirs {
+		full := filepath.Join(snap.BaseDir, filepath.FromSlash(d.RelPath))
+		fi, err := os.Stat(full)
+		if !d.Exists {
+			if err == nil {
+				return fmt.Errorf("bom: watched directory appeared after audit: %s", d.RelPath)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("bom: stat watched directory %s: %w", d.RelPath, err)
+			}
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("bom: audited directory unavailable (%s): %w", d.RelPath, err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("bom: audited directory replaced by non-directory: %s", d.RelPath)
+		}
+		if fi.ModTime().UnixNano() != d.ModTimeNS {
+			return fmt.Errorf("bom: audited directory modified after audit: %s", d.RelPath)
+		}
+	}
+
+	now := time.Now()
+	for _, f := range snap.Files {
+		full := filepath.Join(snap.BaseDir, filepath.FromSlash(f.RelPath))
+		fi, err := os.Stat(full)
+		if err != nil {
+			return fmt.Errorf("bom: audited file unavailable (%s): %w", f.RelPath, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("bom: audited file replaced by non-regular file: %s", f.RelPath)
+		}
+		if fi.Size() != f.Size {
+			return fmt.Errorf("bom: audited file size drifted (%s): got %d want %d", f.RelPath, fi.Size(), f.Size)
+		}
+		mtimeChanged := fi.ModTime().UnixNano() != f.ModTimeNS
+		freshFile := now.Sub(fi.ModTime()) < 2*time.Second && now.Sub(fi.ModTime()) > -2*time.Second
+		if mtimeChanged || freshFile {
+			actual, herr := hashFileStrict(snap.BaseDir, full, f.Role, false)
+			if herr != nil {
+				return fmt.Errorf("bom: rehash drifted file %s: %w", f.RelPath, herr)
+			}
+			if actual.Size != f.Size || !strings.EqualFold(actual.SHA256, f.SHA256) {
+				return fmt.Errorf("bom: audited file content drifted: %s", f.RelPath)
 			}
 		}
 	}

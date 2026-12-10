@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
@@ -166,6 +167,54 @@ func TestVerifyEnvironmentFilesDetectsMutationAfterAudit(t *testing.T) {
 	env.EnvironmentDigest = strings.Repeat("0", 64)
 	if err := VerifyEnvironmentFiles(base, env); err == nil {
 		t.Fatal("expected modified manifest digest to fail verification")
+	}
+}
+
+func TestEnvironmentSnapshotDetectsContentAndDirectoryDrift(t *testing.T) {
+	base := buildMockESP32BaseDir(t)
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	env, err := CollectEnvironment(CollectorOptions{BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true}, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment: %v", err)
+	}
+	snap, err := CaptureEnvironmentSnapshot(base, env)
+	if err != nil {
+		t.Fatalf("CaptureEnvironmentSnapshot: %v", err)
+	}
+	if err := VerifyEnvironmentDrift(snap, env); err != nil {
+		t.Fatalf("VerifyEnvironmentDrift before mutation: %v", err)
+	}
+
+	// 1. Same-size in-place content mutation of an audited library header MUST fail closed.
+	hdrPath := filepath.Join(base, "user", "libraries", "ArduinoJson", "src", "ArduinoJson.hpp")
+	origHdr, err := os.ReadFile(hdrPath)
+	if err != nil {
+		t.Fatalf("read hdr: %v", err)
+	}
+	mutatedHdr := append([]byte(nil), origHdr...)
+	mutatedHdr[len(mutatedHdr)-1] ^= 0x01
+	if err := os.WriteFile(hdrPath, mutatedHdr, 0o644); err != nil {
+		t.Fatalf("mutate hdr: %v", err)
+	}
+	if err := VerifyEnvironmentDrift(snap, env); err == nil {
+		t.Fatal("expected same-size content mutation to fail drift verification")
+	}
+	// Restore original header and re-snapshot for directory drift check.
+	if err := os.WriteFile(hdrPath, origHdr, 0o644); err != nil {
+		t.Fatalf("restore hdr: %v", err)
+	}
+	snap2, err := CaptureEnvironmentSnapshot(base, env)
+	if err != nil {
+		t.Fatalf("CaptureEnvironmentSnapshot 2: %v", err)
+	}
+
+	// 2. Adding a brand-new library directory under user/libraries MUST fail closed via watched-dir mtime!
+	writeMockFile(t, base, "user/libraries/RogueLib/src/RogueLib.h", "#pragma once\n")
+	// Ensure directory mtime visibly advances even on coarse filesystem clocks.
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(filepath.Join(base, "user", "libraries"), future, future)
+	if err := VerifyEnvironmentDrift(snap2, env); err == nil {
+		t.Fatal("expected newly added library directory to fail drift verification")
 	}
 }
 

@@ -125,7 +125,7 @@ func (m *MemoryRepository) pruneTerminalJobsLocked() {
 			if j.FinishedAt != nil {
 				finishedAt = *j.FinishedAt
 			}
-			if oldestID == "" || finishedAt.Before(oldestAt) {
+			if oldestID == "" || finishedAt.Before(oldestAt) || (finishedAt.Equal(oldestAt) && id < oldestID) {
 				oldestID, oldestAt = id, finishedAt
 			}
 		}

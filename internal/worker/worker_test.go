@@ -835,3 +835,137 @@ func TestWorkerEnvPreparationCoversSupportedESP32PoolTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerRejectsCacheAndCompileWhenToolchainDriftsOnDisk(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("bin/arduino-cli", "cli-bin")
+	mustWrite("data/packages/arduino/hardware/avr/1.8.8/boards.txt", "uno.name=Arduino Uno\n")
+	mustWrite("data/packages/arduino/hardware/avr/1.8.8/platform.txt", "version=1.8.8\n")
+	mustWrite("data/packages/arduino/hardware/avr/1.8.8/cores/arduino/Arduino.h", "#pragma once\n")
+	mustWrite("data/packages/arduino/hardware/avr/1.8.8/variants/standard/pins_arduino.h", "#define LED_BUILTIN 13\n")
+	mustWrite("data/packages/arduino/hardware/avr/1.8.8/libraries/Wire/src/Wire.h", "#pragma once\n")
+	mustWrite("data/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-g++", "g++-bin")
+	mustWrite("data/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-ld", "ld-bin")
+	mustWrite("data/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-objcopy", "objcopy-bin")
+	mustWrite("user/libraries/TestLib/src/TestLib.h", "#define TESTLIB_VER 1\n")
+
+	spec, _ := boards.Lookup("arduino:avr:uno")
+	env, err := bom.CollectEnvironment(bom.CollectorOptions{
+		BaseDir:                base,
+		RequirePrecompiledCore: false,
+		SkipVersionExec:        true,
+	}, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment: %v", err)
+	}
+
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeCompiler{}
+	agent, err := NewAgent(Config{
+		WorkerID: "drift-worker",
+		ArchPool: boards.PoolAVR,
+		BaseDir:  base,
+		Repo:     repo,
+		Broker:   broker,
+		Storage:  store,
+		Compiler: fc,
+		Envs:     map[string]*bom.EnvironmentManifest{"arduino:avr:uno": env},
+	})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	// Pre-populate a valid cache entry for this exact sketch & EnvironmentDigest.
+	norm, err := boards.ValidateAndNormalize("arduino:avr:uno", nil, "void setup(){} void loop(){}", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := bom.ComputeBuildManifest(env, norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwBytes := []byte(":00000001FF\n")
+	fwKey, _ := storage.FirmwareObjectKey(bm.BuildHash, ".hex")
+	meta, err := store.Put(ctx, fwKey, bytes.NewReader(fwBytes), storage.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.PutCacheEntry(ctx, &jobs.ArtifactCacheEntry{
+		BuildHash:         bm.BuildHash,
+		BaseFQBN:          "arduino:avr:uno",
+		FullFQBN:          "arduino:avr:uno",
+		ArchPool:          boards.PoolAVR,
+		EnvironmentDigest: env.EnvironmentDigest,
+		ArtifactKey:       fwKey,
+		FirmwareName:      "firmware.hex",
+		FirmwareSize:      meta.Size,
+		FirmwareSHA256:    meta.SHA256,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate an audited library header on disk AFTER worker startup!
+	mustWrite("user/libraries/TestLib/src/TestLib.h", "#define TESTLIB_VER 999\n")
+
+	job, _, err := repo.CreateJob(ctx, &jobs.Job{
+		JobID:       "job_drift_test",
+		OwnerID:     "sess:test",
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		SourceFiles: norm.Files,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := queue.JobMessage{JobID: job.JobID, ArchPool: boards.PoolAVR, EnqueuedAt: time.Now().UTC()}
+	if err := broker.PublishJob(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- agent.Run(runCtx)
+	}()
+
+	var got *jobs.Job
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		j, gerr := repo.GetJob(ctx, job.JobID)
+		if gerr == nil && j.Status.IsTerminal() {
+			got = j
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-doneCh
+
+	if got == nil {
+		t.Fatal("timed out waiting for job terminal state")
+	}
+	if got.Status != jobs.StatusFailed || !strings.Contains(got.ErrorMessage, "drift") {
+		t.Fatalf("expected job to fail closed on toolchain drift (not serve cache), got status=%s err=%q", got.Status, got.ErrorMessage)
+	}
+	if fc.calls.Load() != 0 {
+		t.Fatalf("expected 0 compiler invocations after toolchain drift, got %d", fc.calls.Load())
+	}
+}

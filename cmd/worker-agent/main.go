@@ -293,6 +293,7 @@ func main() {
 			BoMStore:      bomStore,
 			Compiler:      runner,
 			Metrics:       reg,
+			BaseDir:       *baseDir,
 			Envs:          poolEnvs[archPool],
 		})
 		if err != nil {

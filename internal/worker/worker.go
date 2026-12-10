@@ -55,6 +55,11 @@ type Config struct {
 	// over CompileSem when set, preventing short AVR builds from waiting behind long ESP32 links).
 	CompileGate CompileGate
 
+	// BaseDir is the optional audited toolchain root directory. When non-empty, NewAgent
+	// captures an on-disk EnvironmentSnapshot for each board in Envs and ProcessDelivery
+	// verifies zero toolchain drift before accepting cache hits or starting a build.
+	BaseDir string
+
 	// Envs maps BaseFQBN -> startup-audited EnvironmentManifest for all boards in ArchPool.
 	// Use CollectPoolEnvironments to populate fail-closed at startup.
 	Envs map[string]*bom.EnvironmentManifest
@@ -91,6 +96,8 @@ type verifiedBoMRef struct {
 // immutable firmware artifacts and BoM v3 manifests.
 type Agent struct {
 	cfg Config
+
+	envSnapshots map[string]*bom.EnvironmentSnapshot
 
 	verifiedBoMMu     sync.Mutex
 	verifiedBuildBoMs map[string]verifiedBoMRef
@@ -150,6 +157,10 @@ func NewAgent(cfg Config) (*Agent, error) {
 	if len(cfg.Envs) == 0 {
 		return nil, errors.New("worker: startup BoM v3 Envs map cannot be empty (fail-closed)")
 	}
+	var envSnapshots map[string]*bom.EnvironmentSnapshot
+	if strings.TrimSpace(cfg.BaseDir) != "" {
+		envSnapshots = make(map[string]*bom.EnvironmentSnapshot, len(cfg.Envs))
+	}
 	for fqbn, env := range cfg.Envs {
 		if env == nil || env.EnvironmentDigest == "" || env.ArchPool != cfg.ArchPool || env.BaseFQBN != fqbn {
 			return nil, fmt.Errorf("worker: invalid EnvironmentManifest for %s in pool %s", fqbn, cfg.ArchPool)
@@ -157,11 +168,18 @@ func NewAgent(cfg Config) (*Agent, error) {
 		if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
 			return nil, fmt.Errorf("worker: environment manifest for %s failed digest verification: %w", fqbn, err)
 		}
+		if envSnapshots != nil {
+			snap, err := bom.CaptureEnvironmentSnapshot(cfg.BaseDir, env)
+			if err != nil {
+				return nil, fmt.Errorf("worker: capture toolchain snapshot for %s: %w", fqbn, err)
+			}
+			envSnapshots[fqbn] = snap
+		}
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.NewRegistry()
 	}
-	return &Agent{cfg: cfg}, nil
+	return &Agent{cfg: cfg, envSnapshots: envSnapshots}, nil
 }
 
 // PublishEnvironments persists all startup EnvironmentManifests immutably to A5 Object Storage
@@ -372,7 +390,17 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
+	if snap := a.envSnapshots[job.BaseFQBN]; snap != nil {
+		if err := bom.VerifyEnvironmentDrift(snap, env); err != nil {
+			stopHeartbeat()
+			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+				ErrorMessage: "worker toolchain environment drift detected (restart worker to re-audit BoM): " + err.Error(),
+				Retryable:    false,
+			})
+			_ = del.Ack()
+			return nil
+		}
+	} else if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
 		stopHeartbeat()
 		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
 			ErrorMessage: "worker environment manifest verification failed: " + err.Error(),
