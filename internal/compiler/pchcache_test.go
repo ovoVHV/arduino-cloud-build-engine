@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,5 +307,104 @@ func TestHeaderDefinePropagationToLibrarySources(t *testing.T) {
 	joined := strings.Join(ownInc, " ")
 	if !strings.Contains(joined, "SPI") || !strings.Contains(joined, "Wire") {
 		t.Fatalf("expected ResolveLibraryOwnDeps to include SPI & Wire, got %v", ownInc)
+	}
+}
+
+func TestEnsureDynamicHeavyPCHAsyncMissIsNonBlockingAndBounded(t *testing.T) {
+	base := t.TempDir()
+	tmp := t.TempDir()
+	spec, ok := boards.Lookup("esp32:esp32:esp32")
+	if !ok {
+		t.Fatal("missing esp32 spec")
+	}
+	wf := func(rel, content string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coreRoot := filepath.Join(spec.PlatSubdir, "4.0.0", "libraries")
+	wf(filepath.Join(coreRoot, "WiFi", "src", "WiFi.h"), "#pragma once\n")
+	bigPad := strings.Repeat("extern int sym_placeholder;\n", 3000)
+	wf("user/libraries/FakeHeavy/library.properties", "name=FakeHeavy\narchitectures=*\n")
+	wf("user/libraries/FakeHeavy/src/FakeHeavy.h", "#pragma once\n"+bigPad)
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{Chip: "esp32", CompilerBin: "/nonexistent/g++", CompileArgs: []string{"-Os"}}
+	files := map[string]string{"sketch.ino": "#include <WiFi.h>\n#include <FakeHeavy.h>\nvoid setup(){}\n"}
+	res, err := ResolveSketchLibraries(files, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := planDynamicHeavyPCH(prof, spec, files, reg, res, false)
+	if plan == nil {
+		t.Fatal("expected non-nil dynamic PCH plan")
+	}
+
+	runner, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Hold the single background warmup slot -> asyncOnMiss must return immediately without spawning work.
+	pchWarmupSem <- struct{}{}
+	t0 := time.Now()
+	hdr, bind := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
+	elapsed := time.Since(t0)
+	<-pchWarmupSem
+	if hdr != "" || bind != "" {
+		t.Fatalf("expected immediate miss while warmup busy, got hdr=%q bind=%q", hdr, bind)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("async miss blocked for %v", elapsed)
+	}
+	runner.WaitPendingMaterializations()
+
+	// 1b. With warmup slot free, asyncOnMiss still returns immediately while running tracked bgWG warmup.
+	t1 := time.Now()
+	hdrAsync, bindAsync := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
+	if hdrAsync != "" || bindAsync != "" {
+		t.Fatalf("expected immediate miss while async warmup starts, got hdr=%q bind=%q", hdrAsync, bindAsync)
+	}
+	if time.Since(t1) > 200*time.Millisecond {
+		t.Fatalf("async warmup launch blocked caller")
+	}
+	runner.WaitPendingMaterializations()
+
+	// 2. Once a valid cached dynamic PCH exists on disk, EnsureDynamicHeavyPCH returns it immediately.
+	cacheRoot, _ := runner.resolveRuntimeCacheRoot()
+	finalDir := filepath.Join(cacheRoot, "pch", plan.CacheKey)
+	if err := os.MkdirAll(finalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	comboH := filepath.Join(finalDir, "combo.h")
+	comboGCH := filepath.Join(finalDir, "combo.h.gch")
+	_ = os.WriteFile(comboH, []byte("#include <FakeHeavy.h>\n"), 0o644)
+	_ = os.WriteFile(comboGCH, []byte("gch-bytes"), 0o644)
+	metaBytes, _ := json.Marshal(dynamicPCHMeta{
+		SchemaVersion: 1,
+		Chip:          prof.Chip,
+		Tier:          plan.Tier,
+		Headers:       plan.Headers,
+		DepDigest:     plan.DepDigest,
+		HeaderPath:    comboH,
+		GCHPath:       comboGCH,
+		SizeBytes:     9,
+	})
+	_ = os.WriteFile(filepath.Join(finalDir, "meta.json"), metaBytes, 0o644)
+
+	pchFlightMu.Lock()
+	delete(pchFailedKeys, plan.CacheKey)
+	pchFlightMu.Unlock()
+
+	hdr2, _ := runner.EnsureDynamicHeavyPCH(context.Background(), prof, spec, files, reg, res, false, true)
+	if hdr2 != comboH {
+		t.Fatalf("expected warm dynamic PCH hit %q, got %q", comboH, hdr2)
 	}
 }

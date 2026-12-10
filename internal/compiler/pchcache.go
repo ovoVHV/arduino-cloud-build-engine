@@ -67,6 +67,9 @@ var (
 	pchFailedKeys  = make(map[string]bool)
 	pchLastTouchMu sync.Mutex
 	pchLastTouch   = make(map[string]time.Time)
+	// Bound background dynamic PCH warm-ups to 1 concurrent sandbox so cold PCH
+	// compilation never piles onto live user builds or causes 4C4G memory pressure.
+	pchWarmupSem = make(chan struct{}, 1)
 
 	headerBytesMu    sync.RWMutex
 	headerBytesCache = make(map[string]int64) // key: rootDir + "|" + contentHash
@@ -547,11 +550,29 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 		return hp, bindDir
 	}
 
-	// If this request just spent substantial time cold-compiling a large multi-file library
-	// (e.g. U8g2's 134 C files), don't risk exceeding the per-job timeout on top of it:
-	// warm the .gch once asynchronously via singleflight so build #2..#N hit at ~2.5s!
+	// Never stall a user's build for 10-20s synchronously compiling a 50-80 MiB dynamic .gch
+	// when a base static PCH (core/wifi) is already available: return immediately on miss and
+	// run at most ONE bounded, WaitGroup-tracked background warm-up via singleflight.
 	if asyncOnMiss {
-		go r.buildDynamicPCHSingleflight(context.Background(), prof, spec, plan, pchParent, finalDir, bindDir, true)
+		pchFlightMu.Lock()
+		_, alreadyRunning := pchFlightCalls[plan.CacheKey]
+		pchFlightMu.Unlock()
+		if alreadyRunning {
+			return "", ""
+		}
+		select {
+		case pchWarmupSem <- struct{}{}:
+		default:
+			return "", ""
+		}
+		r.bgWG.Add(1)
+		go func() {
+			defer func() {
+				<-pchWarmupSem
+				r.bgWG.Done()
+			}()
+			r.buildDynamicPCHSingleflight(context.Background(), prof, spec, plan, pchParent, finalDir, bindDir, true)
+		}()
 		return "", ""
 	}
 

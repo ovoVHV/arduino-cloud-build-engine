@@ -893,7 +893,6 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	var pendingOverrideSaves []pendingOverrideCacheSave
 	sketchHdrHash := ""
 	hasAnyOverriddenLib := false
-	builtColdHeavyLib := false
 	libsCached := 0
 	libsInherited := 0
 	libsCold := 0
@@ -962,9 +961,6 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			libsCached++
 		} else {
 			libsCold++
-		}
-		if !art.FromCache && len(lib.SourceFiles) > 4 {
-			builtColdHeavyLib = true
 		}
 		libArts[lib.Key] = art
 		addROBind(art.ExtraROBind)
@@ -1113,7 +1109,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
 	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
 	if !skipPCH && allowDynPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
-		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, builtColdHeavyLib); dynHdr != "" {
+		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, true); dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
 			addROBind(dynBind)
