@@ -1006,6 +1006,7 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <Wire.h>
 #include <SPI.h>
 #include <FS.h>
+#include <SPIFFS.h>
 #include <Preferences.h>
 #include <EEPROM.h>
 #include <driver/spi_master.h>
