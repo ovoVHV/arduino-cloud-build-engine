@@ -1,59 +1,55 @@
-# Architecture & Compatibility Boundaries
+# 架构说明与已知边界
 
-本文档记录 **CK Arduino Studio（Arduino Cloud Build Engine）** 的模块结构、核心机制、实时通信路径，以及各层加速策略的已知边界与验证规划。
+这份文档记录 CK Arduino Studio 内部各个模块怎么配合工作，以及几个编译加速手段的设计边界。
 
-## 1. 仓库模块总览
+## 1. 模块划分
 
-- [`phase2-baseline/`](../phase2-baseline/) — Phase-2 只读冻结基线（黄金固件基准与原始压测配置，严禁修改）。
-- [`internal/boards/`](../internal/boards/) — 9 款板型白名单、ESP32 双内核（`3.3.13` / `4.0.0`）路由与默认版本策略、配置菜单 Schema、文件名与路径穿越校验。
-- [`internal/sandbox/`](../internal/sandbox/) — `bubblewrap` 命名空间隔离（禁网 + 只读挂载工具链）、`systemd-run --scope` cgroup v2 资源硬限、256 KiB 有界日志流。
-- [`internal/compiler/`](../internal/compiler/) — 无状态编译内核、多文件预处理、`arduino-ctags` 原型生成、纯 Go ESP32 `elf2image` + 分区表/合并镜像打包、Schema v2 动态 PCH 缓存与有界 FIFO 预热队列、第三方库缓存以及可选的 ELF 符号闭包 Split-Link 执行器。
-- [`internal/bom/`](../internal/bom/) — Schema v3 环境与单次构建清单采集、不可变存储与读取重算验签。
-- [`internal/storage/`](../internal/storage/) — 不可变对象存储接口（本地 `LocalStore` + S3/OSS/MinIO SigV4 适配器），支持流式 SHA-256 与长度校验、并发幂等及损坏自愈恢复键。
-- [`internal/jobs/`](../internal/jobs/) — PostgreSQL（`pgx/v5`）与内存状态机、事务性 `job_dispatch_outbox`、`lease_token` 围栏、崩溃租约恢复、原子准入硬上限（`pg_advisory_xact_lock`）与归属/作用域幂等约束。
-- [`internal/queue/`](../internal/queue/) — 按架构池隔离的 NATS JetStream 拉取消费与内存测试 Broker。
-- [`internal/api/`](../internal/api/) — 无状态控制面 REST / SSE / 固件 / BoM / Prometheus 服务，含 HMAC-SHA256 `HttpOnly` 会话 Cookie、API Key 鉴权、归属隔离、令牌桶限流、队列背压与共享单轮询全站队列 SSE 广播中心（`/v1/queue/stream`）。
-- [`internal/worker/`](../internal/worker/) — 独立编译 Worker，支持单池或多池共享防饥饿优先级门控（`avr > esp32_riscv > esp32_xtensa`，等待超 15 秒自动提权）以及缓存损坏事务化自愈。
-- [`internal/web/`](../internal/web/) — `embed.FS` 内嵌 CK Arduino Studio Web IDE、WebSerial 烧录器（`esptool-js` + AVR STK500v1）、硬件复位与串口监视器。
-- [`cmd/acbe-gc/`](../cmd/acbe-gc/) — 过期任务与对象存储 Mark-and-Sweep 垃圾回收器（搭配 `acbe-gc.timer`）。
+- [`phase2-baseline/`](../phase2-baseline/) — 早期 Phase-2 只读归档，保留当时的基线代码和脚本。
+- [`internal/boards/`](../internal/boards/) — 9 款开发板白名单、ESP32 双内核（`3.3.13` / `4.0.0`）路径解析、配置菜单定义与文件名校验。
+- [`internal/sandbox/`](../internal/sandbox/) — `bubblewrap` 隔离（断网 + 只读挂载工具链）、`systemd-run --scope` 的 cgroup v2 内存/CPU 限制、256 KiB 日志截断。
+- [`internal/compiler/`](../internal/compiler/) — 核心编译流程、多文件处理、`arduino-ctags` 原型生成、纯 Go 实现的 ESP32 `elf2image` / 分区表 / 合并镜像打包、动态 PCH 缓存、第三方库缓存，以及可选的 Split-Link。
+- [`internal/bom/`](../internal/bom/) — 记录每次构建用的工具链和库版本摘要，读取时重新核对哈希。
+- [`internal/storage/`](../internal/storage/) — 本地目录与 S3 / MinIO / OSS 存储封装，读写都做流式 SHA-256 与长度检查；发现缓存文件损坏时改用新 key 重新写入修复。
+- [`internal/jobs/`](../internal/jobs/) — PostgreSQL（`pgx/v5`）和内存版的任务状态机：用事务 outbox 保证入队不丢消息，用 `lease_token` 防止失租的旧 Worker 覆盖状态，用 `pg_advisory_xact_lock` 在建任务时原子校验并发上限。
+- [`internal/queue/`](../internal/queue/) — 按 `avr`、`esp32_riscv`、`esp32_xtensa` 拆分的 NATS JetStream 队列。
+- [`internal/api/`](../internal/api/) — HTTP / SSE 服务、Cookie 与 API Key 鉴权、限流，以及全站队列状态广播（`/v1/queue/stream`）。
+- [`internal/worker/`](../internal/worker/) — 编译 Worker；单机多池共用时按 `avr > esp32_riscv > esp32_xtensa` 分配槽位，排队超过 15 秒的任务自动提权，避免大项目把小板子堵死或者反过来饿死。
+- [`internal/web/`](../internal/web/) — 通过 `embed.FS` 打进二进制的网页 IDE、WebSerial 烧录（`esptool-js` + AVR STK500v1）、硬件复位和串口监视器。
+- [`cmd/acbe-gc/`](../cmd/acbe-gc/) — 清理过期任务记录和孤儿固件文件（配合 `acbe-gc.timer` 定时跑）。
 
-## 2. 控制面与实时状态广播
+## 2. 实时状态推送（SSE）
 
-1. **单任务事件流（`GET /v1/jobs/{id}/events`）**：按归属隔离，支持 `Last-Event-ID` 断线重放，任务终态（`succeeded` / `failed` / `canceled`）与自愈事件（`artifact_healed`）在同一租约围栏事务内提交，避免事件与终态不一致。
-2. **全站排队进度流（`GET /v1/queue/stream` + `GET /v1/queue/status`）**：
-   - 采用共享扇出 Hub（`queueStreamHub`），所有浏览器标签页复用单条后台监测协程；**0 订阅时 0 DB 查询**，有订阅时每 `400ms` 轮询聚合计数并在 `POST /v1/jobs` / `cancel` 时主动唤醒，状态未变化时不重复推送。
-   - 定期下发 `heartbeat` 事件刷新前端时钟并穿透代理防空闲超时；数据库查询短暂报错时不伪造全 0 覆盖（`/v1/queue/status` 返回 `503`）。
-   - 服务优雅停机时调用 `Server.Close()` 主动关闭活跃 SSE 订阅，确保重启不被长连接阻塞。
+1. **单任务日志流（`GET /v1/jobs/{id}/events`）**：按会话或租户隔离，支持 `Last-Event-ID` 断线重放。缓存自愈事件和任务成功状态在同一个数据库事务里提交，避免前端收到异常事件但任务其实失败了。
+2. **全站队列流（`GET /v1/queue/stream` 与 `GET /v1/queue/status`）**：
+   - 服务端用一个共享的 `queueStreamHub` 扇出给所有打开网页的浏览器。没人打开网页时不查库；有人连着时每 `400ms` 查一次计数，提交或取消任务时会立刻唤醒推送，数字没变就不发空消息。
+   - 定时发 `heartbeat` 刷新页面时间戳，也能避免被代理当空闲连接掐断；如果查库短暂失败，不往前端发假的 0（`/v1/queue/status` 直接返 `503`）。
+   - 服务关闭时主动断开 SSE 订阅，重启不会卡住。
 
-## 3. ESP32 双内核隔离架构
+## 3. ESP32 双内核共存
 
-通过 `ACBE_ESP32_CORES=3.3.13,4.0.0` 与 `ACBE_ESP32_CORE_DIRS` 可同时提供两套完全独立的 ESP32 Arduino 工具链环境：
-- **`esp32:esp32@3.3.13`（ESP-IDF 5.5，推荐默认）**：完整保留经典 `BLEDevice.h` / `BLEServer.h` / `BLEUtils.h` / `BLE2902.h`、`FastLED` 等成熟生态库兼容性。
-- **`esp32:esp32@4.0.0`（ESP-IDF 6）**：提供新版 `BLE.h` 与 Matter 能力。
-- 两套目录共享同一只读 `user/libraries` 目录（132 款预装库），而 `core.a`、第三方库 `.a`、PCH、Split-Link 底座、BoM v3 清单与产物缓存均按 `core_version` 严格隔离，零交叉污染。
+配置 `ACBE_ESP32_CORES=3.3.13,4.0.0` 和 `ACBE_ESP32_CORE_DIRS` 后，两套工具链放在各自独立的目录里：
+- **`3.3.13`（ESP-IDF 5.5，默认）**：保留老的 `BLEDevice.h` / `BLEServer.h` / `BLE2902.h` 和 `FastLED` 等生态库兼容性。
+- **`4.0.0`（ESP-IDF 6）**：提供新版 `BLE.h` 和 Matter 支持。
+- 两边只共享只读的 `user/libraries`（132 个第三方库），`core.a`、编译好的库 `.a`、PCH、Split-Link 底座、构建清单和固件缓存全部按内核版本隔离。
 
-## 4. 编译加速分层与兼容性边界
+## 4. 编译加速与兼容边界
 
-### 第一层：与官方工具链语义等价的优化（默认开启）
-1. **预编译 `core.a` 与板载/第三方库缓存**：在相同芯片、SDK 内核与编译选项下复用预编译归档 `.a` / `.o`。
-2. **纯打包参数分离**（`FlashSize`、`FlashFreq`、`PartitionScheme`）：不改变 C/C++ 编译期代码生成，仅使用纯 Go 镜像工具重新生成 `bootloader.bin`、`partitions.bin` 与 `.merged.bin`。
-3. **动态 PCH 缓存（Schema v2）与有界 FIFO 预热**：
-   - 仅当当前编译所需的头文件集合是预热 PCH 头文件的**严格子集**且宏/选项一致时才命中，否则安全回退（fail-closed）。
-   - 未命中热点组合会进入有界去重 FIFO 队列在后台异步预热，不阻塞前台编译、不无限占满磁盘。
-4. **沙箱内确定性报错直返**：明确的用户源码编译错误不重复回退调用 `arduino-cli`。
+### 默认开启（和官方工具链等价）
+1. **预编译 `core.a` 和第三方库缓存**：芯片、内核和编译选项完全一致时直接复用 `.a` / `.o`。
+2. **纯打包参数分离**：只改 `FlashSize`、`FlashFreq`、`PartitionScheme` 时不需要重新跑编译器，直接用 Go 重新打包 `bootloader.bin`、`partitions.bin` 和 `.merged.bin`。
+3. **动态 PCH（Schema v2）**：只有当本次代码引入的头文件是某个预热 PCH 头文件的严格子集、且宏和选项一致时才命中；热点但还没预热的组合丢进后台有界队列慢慢编译，不阻塞当前请求。
+4. **明确语法错误直接返回**：用户代码写错导致编译失败时直接把报错返回，不再白白重跑一次 `arduino-cli`。
 
-### 第二层：实验性 Split-Link 分体链接（源码默认关闭：`ACBE_SPLIT_LINK_MODE=off`）
-- **工作原理**：
-  - 离线按板型 × 内核预链接三档基础运行时底座：**`split/core`**（基础 Arduino + 常用外设）、**`split/wifi`**（含 WiFi / softAP / HTTPClient / WebServer / mDNS / SPIFFS）、**`split/ble`**（含完整 NimBLE / BLE 协议栈），并保留完整 `libpthread.a`（72 个 `pthread_*`/`sem_*` 符号）与核心硬件 API。
-  - 在线构建时通过 **ELF / GNU `ar` 符号闭包路由器**（`internal/compiler/splitlink.go`）分析用户目标文件与第三方库的真实未定义符号，自动选择能满足符号闭包的最低档底座，用 `ld --just-symbols` 仅链接增量代码并追加到镜像段中。
-- **已知边界与约束**：
-  1. 用户静态数据区受底座预留区上限约束（当前 `32 KiB` 用户静态 RAM、`8 KiB` 用户 IRAM）；超出预算、引用底座外符号或使用不支持段（如 `RTC_DATA_ATTR`）时自动无缝回退标准全量链接。
-  2. 用户 `.data` 搬运与 C++ `.init_array` 全局构造通过底座 `__attribute__((constructor(65535)))` 在 `app_main()` / `initArduino()` 之前执行（并在 `setup()` 保留幂等守卫），但仍属于自定义链接布局，不等同于官方工具链逐字节产物。
-  3. **`esptool image-info` 验签仅证明镜像结构与校验和合法，不等于真机运行时行为等价**。因此源码默认将 `ACBE_SPLIT_LINK_MODE` 设为 `off`，支持通过 `allowlist` 按板型灰度开放，并在 API（`standard_link: true`）与 Web IDE 配置面板提供单次强制标准完整链接的开关。
-- **运行态验证规划**：
-  - 自动化仿真验证：使用 Espressif QEMU（`qemu-system-xtensa` / `qemu-system-riscv32`）引导并比对 Split-Link 与标准构建的串口输出（全局构造顺序、`.data/.bss`、STL、中断与定时）。
-  - 实体板回归清单：对开放到 `allowlist` 的每款板型逐项实机验证 WiFi/HTTP、BLE、I2C/SPI OLED、GPIO 中断、NeoPixel RMT 与深度睡眠，并在升级 ESP32 Core 版本时重新验证。
+### 实验性：ESP32 Split-Link（默认关闭：`ACBE_SPLIT_LINK_MODE=off`）
+- **做法**：提前把每个板型 × 内核的基础运行时链接成三档底座（`split/core`、`split/wifi`、`split/ble`，均保留完整 `libpthread.a`），在线编译时分析用户代码和第三方库的 ELF 符号，选能满足依赖的最小底座，用 `ld --just-symbols` 只链增量部分再拼成镜像。
+- **要注意的限制**：
+  1. 底座给用户代码预留的静态内存空间有限（目前 `32 KiB` 静态 RAM、`8 KiB` IRAM），超出或者用到不支持的段（比如 `RTC_DATA_ATTR`）以及底座里没有的符号时，会自动退回标准全量链接。
+  2. 用户 `.data` 复制和 C++ 全局构造函数是通过底座里的 constructor 钩子手动触发的，启动时序和官方完整链接不完全一致。
+  3. **`esptool image-info` 校验通过只说明镜像格式没坏，不代表所有外设在真机上表现都和标准编译 100% 一样**。所以源码默认把它关掉，建议只对自己实机测过的板型用 `allowlist` 开启；前端和 API 也都留了 `standard_link` 开关可以随时切回标准链接。
+- **后续验证计划**：
+  - 接入 Espressif QEMU 跑启动、全局构造、中断和定时器的串口比对测试；
+  - 对放开到 `allowlist` 的板型做实体板回归（WiFi/HTTP、BLE、I2C/SPI 屏幕、GPIO 中断、NeoPixel、深度睡眠）。
 
-### 第三层：受控的启发式规则边界
-- 跨编译选项的符号扫描库继承（`internal/compiler/compat_accel.go`）默认关闭（`ACBE_HEURISTIC_LIB_INHERIT=false`），以控制随着 Arduino/ESP32 生态升级带来的手工规则维护成本；对于 `CDCOnBoot=cdc`、`PSRAM=opi` 等高频编译级配置，通过独立选项哈希缓存或离线预热解决。
-- 任意未识别宏组合、前置本地配置头文件或库覆盖文件（如 `TFT_eSPI` 自定义 `User_Setup.h`）均按 fail-closed 原则跳过共享 PCH/缓存，必要时透明回退官方 `arduino-cli`。
+### 启发式跨选项库继承（默认关闭：`ACBE_HEURISTIC_LIB_INHERIT=false`）
+- 靠扫源码猜某个库受不受编译选项影响，随着生态升级维护成本会越来越高，所以默认关闭。常用的 `CDCOnBoot=cdc`、`PSRAM=opi` 等组合直接按选项哈希独立缓存。
+- 遇到自定义前置配置头文件（比如 `TFT_eSPI` 自己的 `User_Setup.h`）或无法确认的宏时，直接跳过共享缓存，必要时自动退回官方 `arduino-cli`。
