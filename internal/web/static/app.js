@@ -926,7 +926,98 @@ function estimatePoolEta(pool, queued, statsByPool) {
   return formatEtaText(work / slots);
 }
 
-function renderQueuePopover(statsByPool, maxDepth = 500) {
+let queueStreamES = null;
+let queueStreamReconnectTimer = null;
+let queueFailCount = 0;
+let lastQueueEventAt = 0;
+let queueLastStats = {
+  avr: { queued: 0, running: 0 },
+  esp32_riscv: { queued: 0, running: 0 },
+  esp32_xtensa: { queued: 0, running: 0 },
+};
+let queueLastMaxDepth = 500;
+
+function formatClockHMS(tsMs) {
+  const d = tsMs ? new Date(tsMs) : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function setQueueConnBadge(mode) {
+  const badge = $('qpLiveBadge');
+  const txt = $('qpLiveText');
+  const dot = $('serverDot');
+  if (badge && txt) {
+    badge.classList.remove('is-live', 'is-reconnecting', 'is-offline');
+    if (mode === 'live') {
+      badge.classList.add('is-live');
+      txt.textContent = 'LIVE';
+    } else if (mode === 'reconnecting') {
+      badge.classList.add('is-reconnecting');
+      txt.textContent = '重连中';
+    } else {
+      badge.classList.add('is-offline');
+      txt.textContent = '离线';
+    }
+  }
+  if (dot) {
+    dot.classList.toggle('is-pulse', mode === 'live');
+  }
+}
+
+function applyQueueSnapshot(statsByPool, maxDepth = 500, tsMs = Date.now()) {
+  queueFailCount = 0;
+  lastQueueEventAt = Date.now();
+  queueLastStats = {
+    avr: { queued: statsByPool?.avr?.queued || 0, running: statsByPool?.avr?.running || 0 },
+    esp32_riscv: { queued: statsByPool?.esp32_riscv?.queued || 0, running: statsByPool?.esp32_riscv?.running || 0 },
+    esp32_xtensa: { queued: statsByPool?.esp32_xtensa?.queued || 0, running: statsByPool?.esp32_xtensa?.running || 0 },
+  };
+  queueLastMaxDepth = maxDepth || 500;
+
+  const totalQueued =
+    queueLastStats.avr.queued +
+    queueLastStats.esp32_riscv.queued +
+    queueLastStats.esp32_xtensa.queued;
+  const totalRunning =
+    queueLastStats.avr.running +
+    queueLastStats.esp32_riscv.running +
+    queueLastStats.esp32_xtensa.running;
+
+  const qPill = $('queuePill');
+  if (totalQueued === 0 && totalRunning === 0) {
+    $('queueText').textContent = '在线';
+    qPill.className = 'status-chip status-green queue-pill-btn';
+    $('serverDot').style.background = 'var(--green)';
+  } else if (totalQueued === 0) {
+    $('queueText').textContent = `编译中 ${totalRunning}`;
+    qPill.className = 'status-chip pill-blue queue-pill-btn';
+    $('serverDot').style.background = 'var(--accent)';
+  } else {
+    $('queueText').textContent = `排队 ${totalQueued} · 编 ${totalRunning}`;
+    qPill.className = (totalQueued > 20 ? 'status-chip pill-amber' : 'status-chip status-green') + ' queue-pill-btn';
+    $('serverDot').style.background = totalQueued > 20 ? 'var(--amber)' : 'var(--green)';
+  }
+  setQueueConnBadge('live');
+  renderQueuePopover(queueLastStats, queueLastMaxDepth, tsMs);
+}
+
+function markQueueDisconnected(hardOffline = false) {
+  const qPill = $('queuePill');
+  if (!hardOffline && navigator.onLine !== false) {
+    $('queueText').textContent = '重连中';
+    qPill.className = 'status-chip pill-amber queue-pill-btn';
+    $('serverDot').style.background = 'var(--amber)';
+    setQueueConnBadge('reconnecting');
+    return;
+  }
+  $('queueText').textContent = '离线';
+  qPill.className = 'status-chip pill-red queue-pill-btn';
+  $('serverDot').style.background = 'var(--red)';
+  setQueueConnBadge('offline');
+}
+
+function renderQueuePopover(statsByPool, maxDepth = 500, tsMs = null) {
   const rows = $('qpRows');
   const cap = $('qpCapText');
   if (!rows || !cap) return;
@@ -939,18 +1030,20 @@ function renderQueuePopover(statsByPool, maxDepth = 500) {
     (statsByPool.esp32_riscv?.running || 0) +
     (statsByPool.esp32_xtensa?.running || 0);
   cap.textContent = `总排队 ${totalQueued} / ${maxDepth} · 编译中 ${totalRunning}`;
+  const upd = $('qpUpdatedAt');
+  if (upd && tsMs) upd.textContent = `实时 · ${formatClockHMS(tsMs)}`;
 
   const defs = [
     { key: 'avr', label: 'AVR (Uno / Nano / Mega)', prio: '高优先', cls: 'is-avr' },
     { key: 'esp32_riscv', label: 'ESP32 RISC-V (C3 / C5 / C6)', prio: '中优先', cls: 'is-rv' },
     { key: 'esp32_xtensa', label: 'ESP32 Xtensa (ESP32 / S2 / S3)', prio: '标准', cls: 'is-xt' },
   ];
-  const scaleMax = Math.max(10, totalQueued, ...defs.map((d) => (statsByPool[d.key]?.queued || 0) + (statsByPool[d.key]?.running || 0)));
+  const scaleMax = Math.max(4, totalQueued + totalRunning, ...defs.map((d) => (statsByPool[d.key]?.queued || 0) + (statsByPool[d.key]?.running || 0)));
   rows.innerHTML = '';
   for (const d of defs) {
     const q = statsByPool[d.key]?.queued || 0;
     const r = statsByPool[d.key]?.running || 0;
-    const pct = q + r === 0 ? 0 : Math.max(4, Math.min(100, Math.round(((q + r) / scaleMax) * 100)));
+    const pct = q + r === 0 ? 0 : Math.max(8, Math.min(100, Math.round(((q + r) / scaleMax) * 100)));
 
     const row = document.createElement('div');
     row.className = 'qp-row';
@@ -964,8 +1057,9 @@ function renderQueuePopover(statsByPool, maxDepth = 500) {
     pr.textContent = d.prio;
     left.appendChild(pr);
     const right = document.createElement('span');
-    right.className = 'qp-nums';
-    right.textContent = `排 ${q} · 编 ${r} · ${estimatePoolEta(d.key, q, statsByPool)}`;
+    right.className = 'qp-nums' + (q + r > 0 ? ' is-busy' : '');
+    const etaStr = q > 0 ? estimatePoolEta(d.key, q, statsByPool) : (r > 0 ? '编译中' : '空闲');
+    right.textContent = `排 ${q} · 编 ${r} · ${etaStr}`;
     top.appendChild(left);
     top.appendChild(right);
 
@@ -979,6 +1073,77 @@ function renderQueuePopover(statsByPool, maxDepth = 500) {
     row.appendChild(top);
     row.appendChild(bar);
     rows.appendChild(row);
+  }
+}
+
+async function pollQueueStatusOnce() {
+  try {
+    const resp = await fetch('/v1/queue/status', { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    applyQueueSnapshot(data.pools || {}, data.max_queue_depth || 500, data.ts || Date.now());
+    return true;
+  } catch (_) {
+    queueFailCount++;
+    markQueueDisconnected(queueFailCount >= 2 || navigator.onLine === false);
+    return false;
+  }
+}
+
+function connectQueueStream(forceRestart = false) {
+  if (queueStreamReconnectTimer) {
+    clearTimeout(queueStreamReconnectTimer);
+    queueStreamReconnectTimer = null;
+  }
+  if (queueStreamES && !forceRestart && queueStreamES.readyState === EventSource.OPEN) {
+    return;
+  }
+  if (queueStreamES) {
+    try { queueStreamES.close(); } catch (_) {}
+    queueStreamES = null;
+  }
+  if (typeof EventSource === 'undefined') {
+    pollQueueStatusOnce();
+    return;
+  }
+  try {
+    const es = new EventSource('/v1/queue/stream');
+    queueStreamES = es;
+    es.addEventListener('queue_status', (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        applyQueueSnapshot(data.pools || {}, data.max_queue_depth || 500, data.ts || Date.now());
+      } catch (_) {}
+    });
+    es.addEventListener('heartbeat', (ev) => {
+      queueFailCount = 0;
+      lastQueueEventAt = Date.now();
+      let tsMs = Date.now();
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && data.ts) tsMs = data.ts;
+      } catch (_) {}
+      setQueueConnBadge('live');
+      const upd = $('qpUpdatedAt');
+      if (upd) upd.textContent = `实时 · ${formatClockHMS(tsMs)}`;
+    });
+    es.onerror = () => {
+      if (queueStreamES !== es) return;
+      try { es.close(); } catch (_) {}
+      queueStreamES = null;
+      queueFailCount++;
+      markQueueDisconnected(queueFailCount >= 2 || navigator.onLine === false);
+      // Probe lightweight JSON immediately on first hiccup, then reconnect SSE cleanly.
+      const delayMs = queueFailCount === 1 ? 1200 : Math.min(8000, queueFailCount * 2000);
+      queueStreamReconnectTimer = setTimeout(async () => {
+        const ok = await pollQueueStatusOnce();
+        if (ok || navigator.onLine !== false) {
+          connectQueueStream(true);
+        }
+      }, delayMs);
+    };
+  } catch (_) {
+    pollQueueStatusOnce();
   }
 }
 
@@ -1032,31 +1197,17 @@ async function cancelActiveJob() {
 
 async function refreshBoards(initial = false) {
   try {
-    const resp = await fetch('/v1/boards');
+    const resp = await fetch('/v1/boards', { cache: 'no-store' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.boards = data.boards || [];
-    let totalQueued = 0;
-    let totalRunning = 0;
     const statsByPool = {};
     for (const b of state.boards) {
       if (!statsByPool[b.arch_pool]) {
         statsByPool[b.arch_pool] = { queued: b.queue?.queued || 0, running: b.queue?.running || 0 };
-        totalQueued += b.queue?.queued || 0;
-        totalRunning += b.queue?.running || 0;
       }
     }
-    const qPill = $('queuePill');
-    if (totalQueued === 0 && totalRunning === 0) {
-      $('queueText').textContent = '在线';
-    } else if (totalQueued === 0) {
-      $('queueText').textContent = `编译中 ${totalRunning}`;
-    } else {
-      $('queueText').textContent = `排队 ${totalQueued} · 编 ${totalRunning}`;
-    }
-    qPill.className = (totalQueued > 20 ? 'status-chip pill-amber' : 'status-chip status-green') + ' queue-pill-btn';
-    $('serverDot').style.background = 'var(--green)';
-    renderQueuePopover(statsByPool, data.max_queue_depth || 500);
+    applyQueueSnapshot(statsByPool, data.max_queue_depth || 500, Date.now());
 
     if (initial) {
       const sel = $('boardSelect');
@@ -1096,9 +1247,8 @@ async function refreshBoards(initial = false) {
       updateFqbnPreview();
     }
   } catch (_) {
-    $('queueText').textContent = '离线';
-    $('queuePill').className = 'status-chip pill-red queue-pill-btn';
-    $('serverDot').style.background = 'var(--red)';
+    queueFailCount++;
+    markQueueDisconnected(queueFailCount >= 2 || navigator.onLine === false);
   }
 }
 
@@ -1340,7 +1490,6 @@ async function runCompile(withFlash = false) {
           tracker.currentPos = Math.max(1, snap.position || 1);
           setPipeline('queue', 'active');
           renderLivePhase();
-          $('queueText').textContent = `集群在线 · 排队 ${snap.total_queued} / 编译中 ${snap.total_running}`;
         } catch (_) {}
       });
 
@@ -2154,7 +2303,12 @@ function wireEvents() {
     closeAllDropdowns();
     closeTopPopovers(opening ? 'queue' : null);
     pop.classList.toggle('hidden', !opening);
-    if (opening) refreshBoards(false);
+    if (opening) {
+      pollQueueStatusOnce();
+      if (!queueStreamES || queueStreamES.readyState !== EventSource.OPEN) {
+        connectQueueStream(true);
+      }
+    }
   };
   document.addEventListener('click', (e) => {
     const qWrap = $('queuePillWrap');
@@ -2198,10 +2352,32 @@ async function init() {
   wireEvents();
   syncEditorFromState();
   await Promise.all([refreshBoards(true), fetchLibraries()]);
+  connectQueueStream(true);
+
+  window.addEventListener('online', () => {
+    pollQueueStatusOnce().then(() => connectQueueStream(true));
+  });
+  window.addEventListener('offline', () => {
+    markQueueDisconnected(true);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      pollQueueStatusOnce();
+      if (!queueStreamES || queueStreamES.readyState !== EventSource.OPEN) {
+        connectQueueStream(true);
+      }
+    }
+  });
+  // Safety watchdog: recover if SSE dropped or went silently stale (half-open connection)
   setInterval(() => {
-    const popOpen = !$('queuePopover')?.classList.contains('hidden');
-    if (popOpen || !activeJobTracker) refreshBoards(false);
-  }, 4000);
+    if (document.visibilityState !== 'visible') return;
+    const isStale = lastQueueEventAt > 0 && (Date.now() - lastQueueEventAt > 45000);
+    if (!queueStreamES || queueStreamES.readyState !== EventSource.OPEN || isStale) {
+      pollQueueStatusOnce().then((ok) => {
+        if (ok) connectQueueStream(true);
+      });
+    }
+  }, 8000);
 }
 
 init();

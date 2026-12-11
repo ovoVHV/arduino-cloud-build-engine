@@ -754,6 +754,13 @@ input[type="text"]:focus {
   background: var(--green);
   flex-shrink: 0;
 }
+.status-dot.is-pulse {
+  animation: livePulse 2s ease-in-out infinite;
+}
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.48; transform: scale(0.84); }
+}
 
 .caret-svg { width: 11px; height: 11px; opacity: 0.65; }
 
@@ -779,7 +786,46 @@ input[type="text"]:focus {
 }
 
 /* Queue Popover */
-.queue-popover { width: 392px; max-width: calc(100vw - 24px); }
+.queue-popover { width: 416px; max-width: calc(100vw - 24px); }
+.qp-title-wrap { display: inline-flex; align-items: center; gap: 7px; }
+.qp-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: var(--surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.qp-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.qp-live-badge.is-live {
+  background: var(--green-dim);
+  color: var(--green-bright);
+  border-color: rgba(16, 185, 129, 0.26);
+}
+.qp-live-badge.is-live .qp-live-dot {
+  animation: livePulse 1.8s ease-in-out infinite;
+}
+.qp-live-badge.is-reconnecting {
+  background: var(--amber-dim);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.26);
+}
+.qp-live-badge.is-offline {
+  background: var(--red-dim);
+  color: var(--red);
+  border-color: rgba(251, 113, 133, 0.26);
+}
+:root[data-theme="light"] .qp-live-badge.is-reconnecting { color: #b45309; }
 .qp-cap  { font-family: var(--mono); font-size: 11px; color: var(--text-muted); }
 .qp-rows { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; }
 .qp-row  { display: flex; flex-direction: column; gap: 4px; }
@@ -787,12 +833,28 @@ input[type="text"]:focus {
 .qp-pool-name { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; white-space: nowrap; }
 .qp-prio { font-size: 9.5px; padding: 1px 5px; border-radius: 4px; background: var(--surface); color: var(--text-muted); }
 .qp-nums { font-family: var(--mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.qp-nums.is-busy { color: var(--text); font-weight: 600; }
 .qp-bar  { height: 4px; border-radius: 99px; background: var(--surface-active); overflow: hidden; }
 .qp-bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.25s var(--ease); }
 .qp-bar-fill.is-avr { background: var(--green); }
 .qp-bar-fill.is-rv  { background: var(--accent); }
 .qp-bar-fill.is-xt  { background: var(--amber); }
-.qp-foot { padding: 8px 12px 10px; border-top: 1px solid var(--border); font-size: 10.5px; color: var(--text-muted); }
+.qp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.qp-updated {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
 
 /* Compact Floating Board Options Popover (Never Pushes Editor Down!) */
 .options-popover {

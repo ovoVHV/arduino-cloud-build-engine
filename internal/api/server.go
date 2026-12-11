@@ -78,6 +78,14 @@ type Server struct {
 	qStatsMu sync.Mutex
 	qStatsAt time.Time
 	qStats   map[boards.ArchPool]jobs.PoolQueueStats
+	queueHub *queueStreamHub
+}
+
+// Close stops background broadcast goroutines and closes active SSE stream subscribers cleanly.
+func (s *Server) Close() {
+	if s.queueHub != nil {
+		s.queueHub.Close()
+	}
 }
 
 func (s *Server) cachedQueueStats(ctx context.Context) map[boards.ArchPool]jobs.PoolQueueStats {
@@ -226,10 +234,13 @@ func NewServer(cfg Config) (*Server, error) {
 		esp32CoreAllow:   esp32CoreAllow,
 		defaultESP32Core: defaultESP32Core,
 	}
+	s.queueHub = newQueueStreamHub(s, defaultQueueHubPoll)
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
 	s.mux.Handle("/metrics", cfg.Metrics.Handler())
 	s.mux.HandleFunc("/v1/boards", s.handleListBoards)
+	s.mux.HandleFunc("/v1/queue/status", s.handleQueueStatus)
+	s.mux.HandleFunc("/v1/queue/stream", s.handleQueueStreamSSE)
 	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
@@ -533,7 +544,8 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 					qPos, _ = obs.QueuePosition(r.Context(), existing.JobID)
 				}
 			}
-			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
+			s.notifyQueueChange()
+	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
 			writeJSON(w, http.StatusAccepted, formatJobResponse(existing, true, qPos))
 			return
 		}
@@ -670,7 +682,8 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 				_ = ob.MarkOutboxDispatchedByJob(r.Context(), created.JobID, 0)
 			}
 		}
-		s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+		s.notifyQueueChange()
+	s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
 			"arch_pool": string(created.ArchPool),
 			"board":     created.BaseFQBN,
 			"status":    string(jobs.StatusQueued),
@@ -740,6 +753,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.notifyQueueChange()
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
 	statusCode := http.StatusAccepted
 	if waitDur > 0 && created.Status.IsTerminal() {
@@ -852,6 +866,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID s
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.notifyQueueChange()
 	s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
 		"arch_pool": string(j.ArchPool),
 		"board":     j.BaseFQBN,

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <div class="app">
@@ -28,11 +28,20 @@
           </button>
           <div class="float-panel queue-popover hidden" id="queuePopover" role="dialog" aria-label="实时排队进度表">
             <div class="fp-head">
-              <strong>实时排队进度</strong>
+              <span class="qp-title-wrap">
+                <strong>实时排队进度</strong>
+                <span class="qp-live-badge" id="qpLiveBadge">
+                  <span class="qp-live-dot"></span>
+                  <span id="qpLiveText">连接中</span>
+                </span>
+              </span>
               <span class="qp-cap" id="qpCapText">0 / 500</span>
             </div>
             <div class="qp-rows" id="qpRows"></div>
-            <div class="qp-foot" id="qpFoot">优先级：AVR &gt; RISC-V &gt; Xtensa（等待超 15 秒自动防饥饿提权）</div>
+            <div class="qp-foot" id="qpFoot">
+              <span>优先级：AVR &gt; RISC-V &gt; Xtensa（等待超 15 秒防饥饿提权）</span>
+              <span class="qp-updated" id="qpUpdatedAt">--:--:--</span>
+            </div>
           </div>
         </div>
       </div>
@@ -302,6 +311,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=18"></script>
+  <script type="module" src="/static/app.js?v=19"></script>
 </body>
 </html>
