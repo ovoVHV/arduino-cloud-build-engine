@@ -1768,6 +1768,107 @@ async function runCompile(withFlash = false) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const USB_PORT_LABELS = {
+  '303a:1001': 'ESP32 USB',
+  '303a:0002': 'ESP32-S2',
+  '303a:0009': 'ESP32-S3',
+  '1a86:7523': 'CH340',
+  '1a86:55d4': 'CH9102',
+  '1a86:55d3': 'CH343',
+  '1a86:7522': 'CH340',
+  '10c4:ea60': 'CP2102',
+  '10c4:ea70': 'CP2105',
+  '0403:6001': 'FT232',
+  '0403:6015': 'FT231X',
+  '067b:2303': 'PL2303',
+};
+
+const USB_VENDOR_LABELS = {
+  '303a': 'Espressif',
+  '1a86': 'CH34x',
+  '10c4': 'CP210x',
+  '0403': 'FTDI',
+  '2341': 'Arduino',
+  '2a03': 'Arduino',
+  '2e8a': 'RP2040',
+  '067b': 'PL2303',
+};
+
+function describeSerialPort(port) {
+  if (!port) return { short: '选串口', detail: '未选择串口' };
+  let info = {};
+  try { info = port.getInfo ? (port.getInfo() || {}) : {}; } catch (_) {}
+  const vid = info.usbVendorId ? info.usbVendorId.toString(16).padStart(4, '0') : '';
+  const pid = info.usbProductId ? info.usbProductId.toString(16).padStart(4, '0') : '';
+  const key = vid && pid ? `${vid}:${pid}` : '';
+  const short = (key && USB_PORT_LABELS[key]) || (vid && USB_VENDOR_LABELS[vid]) || 'USB 串口';
+  const detail = key ? `${short} (${vid.toUpperCase()}:${pid.toUpperCase()})` : short;
+  return { short, detail };
+}
+
+function updatePortUI() {
+  const btn = $('selectPortBtn');
+  const txt = $('portBtnText');
+  const switchBtn = $('serialSwitchPortBtn');
+  const port = state.serial.port;
+  const conn = state.serial.connected;
+  if (btn && txt) {
+    btn.classList.toggle('has-port', Boolean(port));
+    btn.classList.toggle('is-open', Boolean(port && conn));
+    if (!port) {
+      txt.textContent = '选串口';
+      btn.title = '点击选择开发板串口（WebSerial）';
+    } else {
+      const { short, detail } = describeSerialPort(port);
+      txt.textContent = short;
+      btn.title = conn
+        ? `串口已连接：${detail} (${state.serial.baud} baud) · 点击切换串口`
+        : `已选串口：${detail} · 点击切换其他串口`;
+    }
+  }
+  if (switchBtn) {
+    switchBtn.textContent = port ? '换串口' : '选串口';
+  }
+}
+
+async function selectSerialPort(reconnectIfConnected = true) {
+  if (state.busy) {
+    showToast('当前正在编译或烧录，请完成后再切换串口');
+    return null;
+  }
+  if (!('serial' in navigator)) {
+    const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）';
+    showToast(msg);
+    appendBuildLog(`[错误] ${msg}`, 'log-line-err');
+    return null;
+  }
+  try {
+    const newPort = await navigator.serial.requestPort();
+    if (newPort === state.serial.port) {
+      updateSerialUI();
+      showToast(`当前串口：${describeSerialPort(newPort).detail}`);
+      return newPort;
+    }
+    const wasConnected = state.serial.connected;
+    if (wasConnected) {
+      await disconnectSerial(false);
+    }
+    state.serial.port = newPort;
+    updateSerialUI();
+    const { detail } = describeSerialPort(newPort);
+    showToast(`已选择串口：${detail}`);
+    appendBuildLog(`[串口] 已选择设备：${detail}`, 'log-line-info');
+    if (wasConnected && reconnectIfConnected) {
+      await connectSerial(newPort);
+    }
+    return newPort;
+  } catch (err) {
+    if (err?.name === 'NotFoundError') return null; // user cancelled picker
+    showToast(`选择串口失败：${err?.message || err}`);
+    return null;
+  }
+}
+
 // Direct hardware reset on raw WebSerial port (bypasses esptool-js HardReset bugs where
 // RTS was never pulled high before releasing and stale _DTR_state could pull IO0 low).
 async function hardResetPort(port, archPool = 'esp32') {
@@ -1809,6 +1910,7 @@ async function resetBoardHardware(fromSerialTab = false) {
     if (!port) {
       port = await navigator.serial.requestPort();
       state.serial.port = port;
+      updateSerialUI();
     }
     if (state.serial.connected) {
       await hardResetPort(port, archPool);
@@ -1857,6 +1959,7 @@ async function flashFirmwareToHardware(fw) {
     setStage('请在弹窗中选择串口...', 'pill-amber');
     port = await navigator.serial.requestPort();
     state.serial.port = port;
+    updateSerialUI();
   }
 
   setStage('WebSerial 烧录中...', 'pill-amber');
@@ -1955,10 +2058,24 @@ async function flashFirmwareToHardware(fw) {
 
 async function handleAction(withFlash) {
   if (state.busy) return;
+  if (withFlash) {
+    if (!('serial' in navigator)) {
+      const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS 环境）';
+      showToast(msg);
+      appendBuildLog(`[错误] ${msg}`, 'log-line-err');
+      return;
+    }
+    // Request serial port BEFORE cloud compile so browser user-gesture token never expires!
+    if (!state.serial.port) {
+      const picked = await selectSerialPort(false);
+      if (!picked) return;
+    }
+  }
   state.busy = true;
   $('compileBtn').disabled = true;
   $('flashBtn').disabled = true;
   if ($('resetBoardBtn')) $('resetBoardBtn').disabled = true;
+  if ($('selectPortBtn')) $('selectPortBtn').disabled = true;
   try {
     const fw = await runCompile(withFlash);
     if (withFlash) {
@@ -1973,6 +2090,7 @@ async function handleAction(withFlash) {
     $('compileBtn').disabled = false;
     $('flashBtn').disabled = false;
     if ($('resetBoardBtn')) $('resetBoardBtn').disabled = false;
+    if ($('selectPortBtn')) $('selectPortBtn').disabled = false;
   }
 }
 
@@ -2023,13 +2141,25 @@ function appendSerialText(text) {
 
 function updateSerialUI() {
   const conn = state.serial.connected;
+  const port = state.serial.port;
   $('serialConnectBtn').textContent = conn ? '断开串口' : '连接串口';
   $('serialConnectBtn').className = conn ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
   $('serialResetBtn').disabled = !conn;
   $('serialInput').disabled = !conn;
   $('serialSendBtn').disabled = !conn;
-  $('serialStatePill').textContent = conn ? `已连接 (${state.serial.baud} baud)` : '未连接';
-  $('serialStatePill').className = conn ? 'pill pill-green' : 'pill';
+  if (conn) {
+    const { short } = describeSerialPort(port);
+    $('serialStatePill').textContent = `已连接 ${short} (${state.serial.baud} baud)`;
+    $('serialStatePill').className = 'pill pill-green';
+  } else if (port) {
+    const { short } = describeSerialPort(port);
+    $('serialStatePill').textContent = `已选 ${short} · 未连接`;
+    $('serialStatePill').className = 'pill';
+  } else {
+    $('serialStatePill').textContent = '未连接';
+    $('serialStatePill').className = 'pill';
+  }
+  updatePortUI();
 }
 
 async function connectSerial(existingPort = null) {
@@ -2470,9 +2600,11 @@ function wireEvents() {
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
   $('tabSerialBtn').onclick = () => switchConsoleTab('serial');
 
+  $('selectPortBtn')?.addEventListener('click', () => selectSerialPort(true));
+  $('serialSwitchPortBtn')?.addEventListener('click', () => selectSerialPort(true));
   $('serialConnectBtn').onclick = () => {
-    if (state.serial.connected) disconnectSerial(true);
-    else connectSerial();
+    if (state.serial.connected) disconnectSerial(false);
+    else connectSerial(state.serial.port);
   };
   $('serialResetBtn').onclick = () => resetBoardHardware(true);
   $('serialClearBtn').onclick = () => { $('serialLog').textContent = ''; };
@@ -2491,6 +2623,22 @@ async function init() {
   syncEditorFromState();
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   connectQueueStream(true);
+  updateSerialUI();
+
+  if ('serial' in navigator) {
+    navigator.serial.getPorts().then((ports) => {
+      if (!state.serial.port && ports.length === 1) {
+        state.serial.port = ports[0];
+        updateSerialUI();
+      }
+    }).catch(() => {});
+    navigator.serial.addEventListener('disconnect', async (ev) => {
+      if (state.serial.port && ev.target === state.serial.port) {
+        await disconnectSerial(true);
+        showToast('串口设备已拔出');
+      }
+    });
+  }
 
   window.addEventListener('online', () => {
     pollQueueStatusOnce().then(() => connectQueueStream(true));

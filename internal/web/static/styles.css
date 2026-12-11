@@ -316,6 +316,47 @@ input[type="text"]:focus {
   color: var(--text);
 }
 
+.port-btn {
+  gap: 5px;
+  padding: 0 8px;
+  height: 26px;
+  font-size: 11.5px;
+}
+
+.port-btn .port-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.5;
+  flex-shrink: 0;
+  transition: background 0.15s, opacity 0.15s, box-shadow 0.15s;
+}
+
+.port-btn.has-port {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.port-btn.has-port .port-dot {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+
+.port-btn.is-open .port-dot {
+  background: var(--green);
+  opacity: 1;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
+}
+
+.port-btn #portBtnText {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .btn-icon {
   width: 28px;
   padding: 0;
