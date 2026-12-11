@@ -2403,15 +2403,11 @@ function wireEvents() {
     clearTimeout(b._tm);
     b._tm = setTimeout(() => { b.textContent = origText; }, 1800);
   };
-  $('openAuthorQQLink')?.addEventListener('click', () => {
-    navigator.clipboard?.writeText('1302600171').catch(() => {});
-    showToast('已跳转 QQ 并复制 QQ 号：1302600171');
-  });
   $('copyAuthorQQBtn')?.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText('1302600171');
       flashChipBadge('copyQQBadge', '已复制 ✓', '复制');
-      showToast('已复制作者 QQ：1302600171');
+      showToast('已复制 QQ：1302600171，打开 QQ 搜索添加即可');
     } catch (_) {
       showToast('作者 QQ：1302600171');
     }
@@ -2419,10 +2415,22 @@ function wireEvents() {
   $('copyAuthorMailBtn')?.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText('1302600171@qq.com');
-      flashChipBadge('copyMailBadge', '已复制 ✓', '复制邮箱');
+      flashChipBadge('copyMailBadge', '已复制 ✓', '复制');
       showToast('已复制邮箱：1302600171@qq.com');
     } catch (_) {
       showToast('作者邮箱：1302600171@qq.com');
+    }
+  });
+  $('openQQMailLink')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText('1302600171@qq.com').catch(() => {});
+    showToast('已顺手复制收件邮箱：1302600171@qq.com');
+  });
+  $('openGithubIssueLink')?.addEventListener('click', () => {
+    const lib = ($('libReqName')?.value || '').trim();
+    const link = $('openGithubIssueLink');
+    if (link) {
+      const title = lib ? `[Library Request] ${lib}` : '[Library Request] ';
+      link.href = `https://github.com/ovoVHV/arduino-cloud-build-engine/issues/new?title=${encodeURIComponent(title)}`;
     }
   });
   $('cancelJobBtn').onclick = cancelActiveJob;
