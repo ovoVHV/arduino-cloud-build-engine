@@ -133,3 +133,21 @@ DROP TRIGGER IF EXISTS trg_notify_build_job_event ON build_job_events;
 CREATE TRIGGER trg_notify_build_job_event
     AFTER INSERT ON build_job_events
     FOR EACH ROW EXECUTE FUNCTION notify_build_job_event();
+
+-- User-submitted third-party library compatibility requests from the Web IDE.
+CREATE TABLE IF NOT EXISTS library_requests (
+    id            BIGSERIAL PRIMARY KEY,
+    owner_id      TEXT NOT NULL DEFAULT '',
+    client_ip     TEXT NOT NULL DEFAULT '',
+    library_name  TEXT NOT NULL,
+    board_fqbn    TEXT NOT NULL DEFAULT '',
+    core_version  TEXT NOT NULL DEFAULT '',
+    repo_url      TEXT NOT NULL DEFAULT '',
+    notes         TEXT NOT NULL DEFAULT '',
+    contact       TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_library_requests_created_at
+    ON library_requests (created_at DESC);

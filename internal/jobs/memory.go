@@ -38,6 +38,8 @@ type MemoryRepository struct {
 	reconcile     map[string]memReconcileState
 	nextOutboxID  int64
 	watchers      map[string]map[chan struct{}]struct{}
+	libRequests   []*LibraryRequest
+	nextLibReqID  int64
 	nowFunc       func() time.Time
 }
 
@@ -883,4 +885,53 @@ func (m *MemoryRepository) ReconcileStaleQueuedJobs(ctx context.Context, staleAg
 		m.enqueueOutboxLocked(c.job.JobID, c.job.ArchPool, c.job.Attempt, now, now)
 	}
 	return len(cands), nil
+}
+
+const maxRetainedMemoryLibRequests = 500
+
+func (m *MemoryRepository) CreateLibraryRequest(_ context.Context, req *LibraryRequest) (*LibraryRequest, error) {
+	if req == nil || strings.TrimSpace(req.LibraryName) == "" {
+		return nil, fmt.Errorf("jobs: library_name is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextLibReqID++
+	cp := *req
+	cp.ID = m.nextLibReqID
+	if cp.Status == "" {
+		cp.Status = "pending"
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = m.nowFunc()
+	}
+	m.libRequests = append(m.libRequests, &cp)
+	if len(m.libRequests) > maxRetainedMemoryLibRequests {
+		m.libRequests = m.libRequests[len(m.libRequests)-maxRetainedMemoryLibRequests:]
+	}
+	out := cp
+	return &out, nil
+}
+
+func (m *MemoryRepository) ListLibraryRequests(_ context.Context, limit int) ([]*LibraryRequest, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := len(m.libRequests)
+	if n == 0 {
+		return []*LibraryRequest{}, nil
+	}
+	if limit > n {
+		limit = n
+	}
+	out := make([]*LibraryRequest, 0, limit)
+	for i := n - 1; i >= n-limit; i-- {
+		cp := *m.libRequests[i]
+		out = append(out, &cp)
+	}
+	return out, nil
 }

@@ -13,7 +13,7 @@
 - **网页编辑器**：多文件编辑（`.ino` / `.h` / `.cpp` / `.c`）、C++ 语法高亮、暗色/亮色主题、常用示例模板，编译报错后点一下错误行可以直接跳到对应源码位置。
 - **浏览器直连硬件**：内置 `esptool-js` 和 AVR STK500v1 烧录器，支持一键烧录、DTR/RTS 硬件复位和串口监视器。
 - **ESP32 双内核切换**：可以同时挂 `3.3.13`（ESP-IDF 5.5，兼容 `BLEDevice`、`FastLED` 等老生态库）和 `4.0.0`（ESP-IDF 6）两套工具链，在页面上直接切，缓存各自独立，不会互相污染。
-- **132 个预装常用库**：覆盖常见传感器、屏幕（`TFT_eSPI`、`U8g2`、`Adafruit_SSD1306`）、灯带（`FastLED`、`NeoPixel`）、网络和通信库（`ArduinoJson`、`PubSubClient`、`ESPAsyncWebServer`、BLE 等），侧边栏搜索后点一下就能插入 `#include`。
+- **132 个预装常用库**：覆盖常见传感器、屏幕（`TFT_eSPI`、`U8g2`、`Adafruit_SSD1306`）、灯带（`FastLED`、`NeoPixel`）、网络和通信库（`ArduinoJson`、`PubSubClient`、`ESPAsyncWebServer`、BLE 等），侧边栏搜索后点一下就能插入 `#include`；没找到想要的库也可以直接在页面里点「没有想要的库？联系作者兼容」提交申请。
 - **板卡参数配置**：支持改 Flash 大小、分区表、PSRAM、USB-CDC、主频等选项，实时拼出对应 FQBN。
 - **实时队列状态**：顶部状态栏通过 SSE（`/v1/queue/stream`）实时显示当前各板型池的排队和编译情况。
 
@@ -100,6 +100,8 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 | `GET /` | 网页 IDE |
 | `GET /v1/boards` | 板型列表、ESP32 可选内核与配置项 |
 | `GET /v1/libraries` | 预装第三方库列表 |
+| `POST /v1/library-requests` | 提交缺失第三方库的兼容申请（带限流与参数校验） |
+| `GET /v1/library-requests` | 查看收到的库兼容申请（仅管理员 API Key） |
 | `GET /v1/queue/status` | 当前排队和编译数快照 |
 | `GET /v1/queue/stream` | 实时队列状态 SSE 推送 |
 | `POST /v1/jobs` | 提交编译（支持 `code`/`files`、`fqbn`、`core_version`、`board_options`、`no_cache`、`standard_link`、`?wait_ms=`） |
@@ -150,12 +152,23 @@ internal/
   web/              # 嵌入的网页 IDE 和 WebSerial 烧录代码
   worker/           # 任务拉取、优先级调度与坏缓存自愈
 deploy/             # systemd、Caddy、Docker Compose、部署脚本和运维手册
-docs/               # 架构边界说明和测试记录
+docs/               # 架构边界说明、测试记录和后续计划（ROADMAP.md）
 phase2-baseline/    # 早期 Phase-2 只读基线存档（不再改动）
 ```
 
-> 注：当前开发代码在 `feat/phase3a` 分支，`phase2-baseline/` 为早期只读存档。
+## 后续计划（待办备忘）
+
+详细清单记在 [docs/ROADMAP.md](./docs/ROADMAP.md)，主要包括：
+
+- 补齐其余开发板的实体板回归测试，有精力时接上 Espressif QEMU 做 Split-Link 自动比对；
+- 持续处理大家通过网页提交的第三方库兼容申请，跟进 `FastLED` 等上游库的新芯片适配；
+- 按需扩更多开发板（如 RP2040 / STM32 / ESP8266）以及云端工程保存/分享；
+- 以后单机撑不住、准备加第二台主机时，再切共享对象存储（S3 / R2 / OSS / MinIO）并把多机断网恢复与多 API 切换验证补齐。
+
+## 联系与反馈
+
+- 缺少常用库或遇到兼容问题：可以直接在网页侧边栏点「没有想要的库？联系作者兼容」在线提交，或者直接联系作者 QQ **`1302600171`**（邮箱 `1302600171@qq.com`），也欢迎在 GitHub 提 Issue / PR。
 
 ## 开源协议
 
-[MIT License](./LICENSE)。欢迎提 Issue 或 PR 反馈 bug、补充开发板实测结果。
+[MIT License](./LICENSE)。

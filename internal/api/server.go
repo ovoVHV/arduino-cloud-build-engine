@@ -64,9 +64,11 @@ type Server struct {
 	sessionTTL        time.Duration
 	nowFunc           func() time.Time
 	apiKeys           []APIKeyEntry
-	ownerLimiter      *rateLimiter
-	ipLimiter         *rateLimiter
-	esp32Cores        []boards.CoreOption
+	ownerLimiter       *rateLimiter
+	ipLimiter          *rateLimiter
+	libReqOwnerLimiter *rateLimiter
+	libReqIPLimiter    *rateLimiter
+	esp32Cores         []boards.CoreOption
 	esp32CoreAllow    map[string]bool
 	defaultESP32Core  string
 
@@ -228,9 +230,11 @@ func NewServer(cfg Config) (*Server, error) {
 		sessionTTL:       sessionTTL,
 		nowFunc:          time.Now,
 		apiKeys:          append([]APIKeyEntry(nil), cfg.APIKeys...),
-		ownerLimiter:     newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
-		ipLimiter:        newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
-		esp32Cores:       esp32Cores,
+		ownerLimiter:       newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
+		ipLimiter:          newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
+		libReqOwnerLimiter: newRateLimiter(2, 5),
+		libReqIPLimiter:    newRateLimiter(6, 15),
+		esp32Cores:         esp32Cores,
 		esp32CoreAllow:   esp32CoreAllow,
 		defaultESP32Core: defaultESP32Core,
 	}
@@ -242,6 +246,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/v1/queue/status", s.handleQueueStatus)
 	s.mux.HandleFunc("/v1/queue/stream", s.handleQueueStreamSSE)
 	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
+	s.mux.HandleFunc("/v1/library-requests", s.handleLibraryRequests)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)

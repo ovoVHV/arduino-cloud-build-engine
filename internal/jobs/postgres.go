@@ -1143,3 +1143,61 @@ func (p *PostgresRepository) ReconcileStaleQueuedJobs(ctx context.Context, stale
 	}
 	return len(stale), nil
 }
+
+func (p *PostgresRepository) CreateLibraryRequest(ctx context.Context, req *LibraryRequest) (*LibraryRequest, error) {
+	if req == nil || strings.TrimSpace(req.LibraryName) == "" {
+		return nil, fmt.Errorf("jobs: library_name is required")
+	}
+	status := req.Status
+	if status == "" {
+		status = "pending"
+	}
+	out := *req
+	out.Status = status
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO library_requests
+			(owner_id, client_ip, library_name, board_fqbn, core_version, repo_url, notes, contact, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, created_at`,
+		out.OwnerID, out.ClientIP, out.LibraryName, out.BoardFQBN, out.CoreVersion,
+		out.RepoURL, out.Notes, out.Contact, out.Status,
+	).Scan(&out.ID, &out.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (p *PostgresRepository) ListLibraryRequests(ctx context.Context, limit int) ([]*LibraryRequest, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, owner_id, client_ip, library_name, board_fqbn, core_version,
+		       repo_url, notes, contact, status, created_at
+		FROM library_requests
+		ORDER BY created_at DESC, id DESC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]*LibraryRequest, 0, limit)
+	for rows.Next() {
+		var r LibraryRequest
+		if err := rows.Scan(
+			&r.ID, &r.OwnerID, &r.ClientIP, &r.LibraryName, &r.BoardFQBN, &r.CoreVersion,
+			&r.RepoURL, &r.Notes, &r.Contact, &r.Status, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, &r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

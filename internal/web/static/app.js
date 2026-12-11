@@ -250,6 +250,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeAllDropdowns();
     closeTopPopovers();
+    closeLibReqModal();
   }
 });
 window.addEventListener('resize', () => closeAllDropdowns());
@@ -848,8 +849,20 @@ function renderLibraries(filter = '') {
   $('libCount').textContent = String(state.libraries.length);
   if (items.length === 0) {
     const empty = document.createElement('div');
-    empty.style.cssText = 'padding:10px;color:var(--text-muted);font-size:12px;';
-    empty.textContent = state.libraries.length === 0 ? '暂无预装第三方库' : '未匹配到相关库';
+    empty.className = 'lib-empty-wrap';
+    const msg = document.createElement('span');
+    msg.textContent = state.libraries.length === 0
+      ? '暂无预装第三方库'
+      : (q ? `暂未收录「${filter.trim()}」` : '当前分类暂无预装库');
+    empty.appendChild(msg);
+    if (q) {
+      const reqBtn = document.createElement('button');
+      reqBtn.type = 'button';
+      reqBtn.className = 'lib-empty-cta';
+      reqBtn.textContent = '申请作者兼容此库 →';
+      reqBtn.onclick = () => openLibReqModal(filter.trim());
+      empty.appendChild(reqBtn);
+    }
     list.appendChild(empty);
     return;
   }
@@ -2126,6 +2139,87 @@ function setupConsoleResizer() {
   });
 }
 
+function openLibReqModal(prefillName = '') {
+  const modal = $('libReqModal');
+  if (!modal) return;
+  closeAllDropdowns();
+  closeTopPopovers();
+  const fb = $('libReqFeedback');
+  if (fb) {
+    fb.className = 'lib-req-feedback hidden';
+    fb.textContent = '';
+  }
+  const tag = $('libReqBoardTag');
+  if (tag) {
+    const coreTxt = state.coreVersion ? ` · Core ${state.coreVersion}` : '';
+    tag.textContent = `当前环境：${state.fqbn}${coreTxt}`;
+  }
+  const nameInput = $('libReqName');
+  if (nameInput && prefillName) {
+    nameInput.value = prefillName;
+  }
+  modal.classList.remove('hidden');
+  setTimeout(() => nameInput?.focus(), 20);
+}
+
+function closeLibReqModal() {
+  $('libReqModal')?.classList.add('hidden');
+}
+
+async function submitLibRequest(e) {
+  e.preventDefault();
+  const btn = $('submitLibReqBtn');
+  const fb = $('libReqFeedback');
+  const libraryName = ($('libReqName')?.value || '').trim();
+  const repoUrl = ($('libReqUrl')?.value || '').trim();
+  const contact = ($('libReqContact')?.value || '').trim();
+  const notes = ($('libReqNotes')?.value || '').trim();
+
+  const showFb = (ok, msg) => {
+    if (!fb) return;
+    fb.className = `lib-req-feedback ${ok ? 'is-ok' : 'is-err'}`;
+    fb.textContent = msg;
+  };
+
+  if (libraryName.length < 2) {
+    showFb(false, '请填写至少 2 个字符的库名称');
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '提交中...';
+  }
+  try {
+    const resp = await fetch('/v1/library-requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        library_name: libraryName,
+        board_fqbn: state.fqbn,
+        core_version: state.coreVersion || '',
+        repo_url: repoUrl,
+        contact,
+        notes,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showFb(false, data.error || `提交失败（HTTP ${resp.status}），也可以直接加作者 QQ 1302600171`);
+      return;
+    }
+    showFb(true, `提交成功（编号 #${data.id || '-'}），作者会尽快处理！`);
+    $('libReqForm')?.reset();
+    showToast('已提交库兼容申请');
+  } catch (_) {
+    showFb(false, '网络异常提交失败，可以直接联系作者 QQ 1302600171');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '提交到服务器';
+    }
+  }
+}
+
 function wireEvents() {
   const editor = $('codeEditor');
   const commitEdit = () => {
@@ -2295,6 +2389,21 @@ function wireEvents() {
   };
 
   $('libSearch').oninput = (e) => renderLibraries(e.target.value);
+  $('openLibReqBtn')?.addEventListener('click', () => openLibReqModal(($('libSearch')?.value || '').trim()));
+  $('closeLibReqBtn')?.addEventListener('click', closeLibReqModal);
+  $('cancelLibReqBtn')?.addEventListener('click', closeLibReqModal);
+  $('libReqModal')?.addEventListener('click', (e) => {
+    if (e.target === $('libReqModal')) closeLibReqModal();
+  });
+  $('libReqForm')?.addEventListener('submit', submitLibRequest);
+  $('copyAuthorQQBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText('1302600171');
+      showToast('已复制作者 QQ：1302600171');
+    } catch (_) {
+      showToast('作者 QQ：1302600171');
+    }
+  });
   $('cancelJobBtn').onclick = cancelActiveJob;
   $('queuePill').onclick = (e) => {
     e.stopPropagation();

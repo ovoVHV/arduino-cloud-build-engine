@@ -1,0 +1,44 @@
+# 后续计划（TODO / 作者备忘）
+
+记录单机版上线后，接下来准备慢慢补齐的功能和验证项。
+
+## 一、短期随手就能做（不花钱 / 单机可完成）
+
+- [ ] **实体板全覆盖回归**：把剩下的几块板子（ESP32-S2 / C3 / C5 / C6、Uno / Nano / Mega）逐个走一遍「网页编译 → WebSerial 烧录 → 硬件复位 → 串口输出」，尤其是开启 Split-Link 时的 WiFi、BLE、I2C/SPI 屏幕、硬件中断和深度睡眠。
+- [ ] **接入 Espressif QEMU 自动化校验**：在 CI 或预热脚本里用 `qemu-system-xtensa` / `qemu-system-riscv32` 跑一组标准用例，自动对比 Split-Link 和标准链接的启动串口输出（全局构造顺序、`.data/.bss`、中断、定时器）。
+- [ ] **跟进第三方库适配与用户提交队列**：
+  - 定期查看网页「没有想要的库？联系作者兼容」提交进数据库的申请（`library_requests` 表或 `journalctl -u acbe-api -g library-request`），补齐高频缺失库并重新预热缓存。
+  - 跟进上游 `FastLED` 新版本对 `ESP32-C5` 的适配情况。
+- [ ] **产品体验小功能**：
+  - 云端工程保存 / 分享链接，或从 GitHub Gist / 仓库直接导入代码；
+  - 常用板卡接线图或示例注释优化。
+
+## 二、中期扩展（按需加板型）
+
+- [ ] **新增芯片平台支持**：按实际教学/创客需求逐步加上 RP2040（`.uf2`）、STM32 或 ESP8266，沿用现有的独立架构池和沙箱隔离机制。
+- [ ] **更细的磁盘与缓存自动管理**：当预装库和双内核缓存继续增加时，完善定期清理低频动态 PCH 与旧选项缓存的策略。
+
+## 三、多机横向扩容（等流量大了、真买第二台主机时再做）
+
+单机 4C4G 目前已够日常个人和小班课堂使用；以后真要上多机集群时，按下面 4 项门槛逐一验过再放量（操作步骤见 [`deploy/PHASE3B_ROLLBACK_AND_RUNBOOK.md`](../deploy/PHASE3B_ROLLBACK_AND_RUNBOOK.md)）：
+
+- [ ] **共享持久化对象存储**：把 API 和所有 Worker 节点从本地目录切到共享的 S3 / Cloudflare R2 / OSS / 独立 MinIO。
+- [ ] **跨主机固件互通校验**：任意一个 API 副本都能正确验签并下载历史固件和新编固件。
+- [ ] **跨主机断网恢复测试**：在真实两台主机之间做断网/丢包注入，确认已接收的任务不丢、不长期卡死在 `queued`，网络恢复后自动完成。
+- [ ] **多 API 切换期间 SSE 续连**：切流量或重启单个 API 副本时，浏览器端通过 `Last-Event-ID` 无感重连且不丢编译结果。
+- [ ] **分架构 Worker 镜像**：把 AVR / ESP32 RISC-V / ESP32 Xtensa 三类 Worker 分别打成瘦身镜像，按需单独扩某一类池子。
+
+---
+
+## 查看用户提交的库兼容申请（作者自用速查）
+
+线上用户通过网页提交的申请会同时存进 PostgreSQL 的 `library_requests` 表和 `acbe-api` 日志里：
+
+```bash
+# 方式 1：查数据库里最近 30 条待处理申请
+sudo -u postgres psql -d acbe -c \
+  "SELECT id, to_char(created_at, 'MM-DD HH24:MI') AS time, library_name, board_fqbn, core_version, contact, repo_url, notes FROM library_requests ORDER BY id DESC LIMIT 30;"
+
+# 方式 2：直接翻服务日志
+journalctl -u acbe-api --no-pager | grep '\[library-request\]' | tail -n 30
+```

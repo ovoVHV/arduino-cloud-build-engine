@@ -260,6 +260,27 @@ type HealthChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// LibraryRequest records a user-submitted request to add or fix compatibility for a third-party library.
+type LibraryRequest struct {
+	ID          int64     `json:"id"`
+	OwnerID     string    `json:"owner_id,omitempty"`
+	ClientIP    string    `json:"client_ip,omitempty"`
+	LibraryName string    `json:"library_name"`
+	BoardFQBN   string    `json:"board_fqbn,omitempty"`
+	CoreVersion string    `json:"core_version,omitempty"`
+	RepoURL     string    `json:"repo_url,omitempty"`
+	Notes       string    `json:"notes,omitempty"`
+	Contact     string    `json:"contact,omitempty"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// LibraryRequestStore persists user library compatibility requests.
+type LibraryRequestStore interface {
+	CreateLibraryRequest(ctx context.Context, req *LibraryRequest) (*LibraryRequest, error)
+	ListLibraryRequests(ctx context.Context, limit int) ([]*LibraryRequest, error)
+}
+
 // EventWatcher is an optional Repository capability enabling sub-millisecond push
 // wakeups for SSE event streams (PostgreSQL LISTEN/NOTIFY in production).
 type EventWatcher interface {
