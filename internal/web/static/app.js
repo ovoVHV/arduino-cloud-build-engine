@@ -2396,12 +2396,33 @@ function wireEvents() {
     if (e.target === $('libReqModal')) closeLibReqModal();
   });
   $('libReqForm')?.addEventListener('submit', submitLibRequest);
+  const flashChipBadge = (badgeId, okText, origText) => {
+    const b = $(badgeId);
+    if (!b) return;
+    b.textContent = okText;
+    clearTimeout(b._tm);
+    b._tm = setTimeout(() => { b.textContent = origText; }, 1800);
+  };
+  $('openAuthorQQLink')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText('1302600171').catch(() => {});
+    showToast('已跳转 QQ 并复制 QQ 号：1302600171');
+  });
   $('copyAuthorQQBtn')?.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText('1302600171');
+      flashChipBadge('copyQQBadge', '已复制 ✓', '复制');
       showToast('已复制作者 QQ：1302600171');
     } catch (_) {
       showToast('作者 QQ：1302600171');
+    }
+  });
+  $('copyAuthorMailBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText('1302600171@qq.com');
+      flashChipBadge('copyMailBadge', '已复制 ✓', '复制邮箱');
+      showToast('已复制邮箱：1302600171@qq.com');
+    } catch (_) {
+      showToast('作者邮箱：1302600171@qq.com');
     }
   });
   $('cancelJobBtn').onclick = cancelActiveJob;

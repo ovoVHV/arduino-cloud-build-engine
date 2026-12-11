@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
 <body>
   <div class="app">
@@ -350,15 +350,23 @@
       </form>
       <div class="modal-contact">
         <div class="contact-row">
-          <span class="contact-lbl">也可以直接联系作者</span>
+          <span class="contact-lbl">也可以直接联系作者（点击自动复制，支持直达 QQ / GitHub）</span>
           <div class="contact-chips">
-            <button type="button" class="contact-chip" id="copyAuthorQQBtn" title="点击复制作者 QQ 号">
+            <a class="contact-chip" id="openAuthorQQLink" href="https://wpa.qq.com/msgrd?v=3&uin=1302600171&site=qq&menu=yes" target="_blank" rel="noopener noreferrer" title="跳转 QQ 联系作者并复制 QQ 号">
               <span>QQ：1302600171</span>
-              <em>复制</em>
+              <em>去 QQ 联系</em>
+            </a>
+            <button type="button" class="contact-chip" id="copyAuthorQQBtn" title="一键复制作者 QQ 号">
+              <span>复制 QQ</span>
+              <em id="copyQQBadge">复制</em>
             </button>
-            <a class="contact-chip" id="authorMailLink" href="mailto:1302600171@qq.com?subject=CK%20Arduino%20Studio%20%E5%BA%93%E5%85%BC%E5%AE%B9%E7%94%B3%E8%AF%B7" title="发邮件给作者">
+            <button type="button" class="contact-chip" id="copyAuthorMailBtn" title="复制作者邮箱并尝试唤起邮箱客户端">
               <span>1302600171@qq.com</span>
-              <em>发邮件</em>
+              <em id="copyMailBadge">复制邮箱</em>
+            </button>
+            <a class="contact-chip" id="openGithubIssueLink" href="https://github.com/ovoVHV/arduino-cloud-build-engine/issues/new" target="_blank" rel="noopener noreferrer" title="在 GitHub 提交库兼容 Issue">
+              <span>GitHub</span>
+              <em>提 Issue ↗</em>
             </a>
           </div>
         </div>
@@ -367,6 +375,6 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=20"></script>
+  <script type="module" src="/static/app.js?v=21"></script>
 </body>
 </html>

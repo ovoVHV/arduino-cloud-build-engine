@@ -1966,7 +1966,7 @@ input[type="text"]:focus {
   font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-pop);
-  z-index: 150;
+  z-index: 260;
   opacity: 0;
   transform: translateY(6px);
   pointer-events: none;
