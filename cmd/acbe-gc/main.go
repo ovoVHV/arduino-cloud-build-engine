@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
 
 type gcConfig struct {
@@ -113,6 +114,13 @@ func main() {
 		log.Fatalf("ping postgres: %v", err)
 	}
 
+	if !cfg.DryRun {
+		unlock, err := storage.BeginSweep(ctx, cfg.StorageDir)
+		if err != nil {
+			log.Fatalf("lock local storage before snapshot: %v", err)
+		}
+		defer unlock()
+	}
 	stats := &gcStats{}
 	now := time.Now()
 	refs, err := prunePostgresAndCollectLiveRefs(ctx, pool, cfg, now, stats)

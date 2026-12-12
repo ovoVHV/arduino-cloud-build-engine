@@ -70,6 +70,7 @@ type EnvironmentManifest struct {
 // BuildManifest is the immutable per-build BoM v3 audit record combining the full
 // EnvironmentManifest with normalized sketch sources and board options.
 type BuildManifest struct {
+	LinkPolicy          string            `json:"link_policy,omitempty"`
 	SchemaVersion       int               `json:"schema_version"`
 	FQBN                string            `json:"fqbn"`
 	BaseFQBN            string            `json:"base_fqbn"`

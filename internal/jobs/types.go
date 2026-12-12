@@ -93,6 +93,7 @@ type JobEvent struct {
 
 // ArtifactCacheEntry indexes an immutable A5 storage artifact keyed by BoM v3 BuildHash.
 type ArtifactCacheEntry struct {
+	LinkMode          string          `json:"link_mode,omitempty"`
 	BuildHash         string          `json:"build_hash"`
 	BaseFQBN          string          `json:"base_fqbn"`
 	FullFQBN          string          `json:"full_fqbn"`

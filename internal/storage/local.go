@@ -11,16 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/keylock"
 )
 
 // LocalStore is a thread-safe, create-only immutable filesystem implementation of Store
 // designed for local development, integration tests, and single-node verification.
 type LocalStore struct {
-	root    string
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	root  string
+	locks keylock.Stripes
 }
 
 // NewLocalStore initializes a LocalStore rooted at rootDir.
@@ -37,21 +37,7 @@ func NewLocalStore(rootDir string) (*LocalStore, error) {
 			return nil, fmt.Errorf("storage: init %s dir: %w", sub, err)
 		}
 	}
-	return &LocalStore{
-		root:  absRoot,
-		locks: make(map[string]*sync.Mutex),
-	}, nil
-}
-
-func (s *LocalStore) keyMutex(key string) *sync.Mutex {
-	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
-	m, ok := s.locks[key]
-	if !ok {
-		m = &sync.Mutex{}
-		s.locks[key] = m
-	}
-	return m
+	return &LocalStore{root: absRoot}, nil
 }
 
 func (s *LocalStore) objectPath(key string) string {
@@ -158,7 +144,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 	// size + SHA-256 are provided and the existing on-disk object + meta already verify byte-exact,
 	// skip creating and fsyncing temporary files while draining r only to verify caller bytes.
 	if wantSHA != "" && opts.ExpectedSize > 0 {
-		mu := s.keyMutex(key)
+		mu := s.locks.For(key)
 		mu.Lock()
 		dstData := filepath.Clean(s.objectPath(key))
 		if existingMeta, mErr := s.readMeta(key); mErr == nil && existingMeta.SHA256 == wantSHA && existingMeta.Size == opts.ExpectedSize {
@@ -251,7 +237,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 		return nil, fmt.Errorf("storage: close temp meta: %w", err)
 	}
 
-	mu := s.keyMutex(key)
+	mu := s.locks.For(key)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -284,29 +270,24 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 			return nil, fmt.Errorf("%w: key=%s existing=%s(%dB) incoming=%s(%dB)",
 				ErrConflict, key, existSHA, existSize, computedSHA, written)
 		}
-		// Idempotent retry: ensure meta exists and matches.
-		existingMeta, metaErr := s.readMeta(key)
-		if metaErr == nil {
-			if existingMeta.SHA256 != existSHA || existingMeta.Size != existSize {
-				return nil, fmt.Errorf("%w: %w: existing meta mismatch for %s", ErrConflict, ErrCorruptObject, key)
-			}
-			return existingMeta, nil
-		}
-		if errors.Is(metaErr, ErrNotFound) {
-			if linkMetaErr := os.Link(tmpMetaPath, dstMeta); linkMetaErr != nil && !errors.Is(linkMetaErr, os.ErrExist) {
-				return nil, fmt.Errorf("storage: link meta for %s: %w", key, linkMetaErr)
-			}
-			return s.readMeta(key)
-		}
-		if errors.Is(metaErr, ErrCorruptObject) {
-			return nil, fmt.Errorf("%w: %w", ErrConflict, metaErr)
-		}
-		return nil, metaErr
 	}
 
-	if err := os.Link(tmpMetaPath, dstMeta); err != nil && !errors.Is(err, os.ErrExist) {
-		_ = os.Remove(dstData)
-		return nil, fmt.Errorf("storage: publish meta %s: %w", key, err)
+	if err := os.Link(tmpMetaPath, dstMeta); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			// A concurrent publisher may already depend on the body. Leave it for retry/GC.
+			return nil, fmt.Errorf("storage: publish meta %s: %w", key, err)
+		}
+		existing, err := s.readMeta(key)
+		if errors.Is(err, ErrCorruptObject) {
+			return nil, fmt.Errorf("%w: %w", ErrConflict, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if existing.SHA256 != computedSHA || existing.Size != written {
+			return nil, fmt.Errorf("%w: %w: existing meta mismatch for %s", ErrConflict, ErrCorruptObject, key)
+		}
+		return existing, nil
 	}
 	return meta, nil
 }

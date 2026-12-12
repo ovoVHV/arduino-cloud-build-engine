@@ -449,13 +449,20 @@ func ComputeSourceDigest(sources []FileEntry) (string, error) {
 
 // ComputeBuildHash deterministically combines schema version, canonical FQBN,
 // environment digest, and source digest into the cacheable build identity.
-func ComputeBuildHash(fullFQBN, envDigest, sourceDigest string) (string, error) {
+func ComputeBuildHash(fullFQBN, envDigest, sourceDigest, linkPolicy string) (string, error) {
 	if strings.TrimSpace(fullFQBN) == "" || len(envDigest) != 64 || len(sourceDigest) != 64 {
 		return "", errors.New("bom: incomplete inputs for BuildHash (fail-closed)")
 	}
 	bh := sha256.New()
 	fmt.Fprintf(bh, "BOM_V%d\nFQBN:%s\nENV:%s\nSRC:%s\n",
 		SchemaVersion, fullFQBN, envDigest, sourceDigest)
+	switch linkPolicy {
+	case "": // Legacy v3 manifests and AVR retain their original digest.
+	case "standard", "split-allowed":
+		fmt.Fprintf(bh, "LINK:%s\n", linkPolicy)
+	default:
+		return "", fmt.Errorf("bom: unknown link policy %q", linkPolicy)
+	}
 	return hex.EncodeToString(bh.Sum(nil)), nil
 }
 
@@ -828,6 +835,11 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 // ComputeBuildManifest combines a validated EnvironmentManifest with normalized sketch sources
 // and board options to produce the complete Schema v3 BuildManifest & BuildHash.
 func ComputeBuildManifest(env *EnvironmentManifest, in *boards.NormalizedInput) (*BuildManifest, error) {
+	return ComputeBuildManifestWithPolicy(env, in, false)
+}
+
+// Both ESP32 policies get new hashes: a legacy cache entry may contain either image layout.
+func ComputeBuildManifestWithPolicy(env *EnvironmentManifest, in *boards.NormalizedInput, allowSplit bool) (*BuildManifest, error) {
 	if env == nil || env.EnvironmentDigest == "" {
 		return nil, errors.New("bom: invalid or incomplete EnvironmentManifest (fail-closed)")
 	}
@@ -859,12 +871,20 @@ func ComputeBuildManifest(env *EnvironmentManifest, in *boards.NormalizedInput) 
 	if err != nil {
 		return nil, err
 	}
-	buildHash, err := ComputeBuildHash(in.FullFQBN, env.EnvironmentDigest, sourceDigest)
+	policy := ""
+	if in.Spec.ArchPool != boards.PoolAVR {
+		policy = "standard"
+		if allowSplit {
+			policy = "split-allowed"
+		}
+	}
+	buildHash, err := ComputeBuildHash(in.FullFQBN, env.EnvironmentDigest, sourceDigest, policy)
 	if err != nil {
 		return nil, err
 	}
 
 	return &BuildManifest{
+		LinkPolicy:          policy,
 		SchemaVersion:       SchemaVersion,
 		FQBN:                in.FullFQBN,
 		BaseFQBN:            env.BaseFQBN,

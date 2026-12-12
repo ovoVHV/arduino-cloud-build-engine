@@ -105,6 +105,7 @@ ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS owner_id TEXT NOT NULL DEFAULT '
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS request_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS standard_link BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS link_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE artifact_cache_index ADD COLUMN IF NOT EXISTS link_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE build_jobs ADD COLUMN IF NOT EXISTS core_version TEXT NOT NULL DEFAULT '';
 
 -- Replace legacy global idempotency constraint with per-owner scoped uniqueness.

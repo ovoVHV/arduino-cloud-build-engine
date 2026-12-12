@@ -273,6 +273,11 @@ func NewAgent(cfg Config) (*Agent, error) {
 // PublishEnvironments persists all startup EnvironmentManifests immutably to A5 Object Storage
 // (and optional local BoM store) so GET /v1/bom/{environment_digest} is immediately auditable.
 func (a *Agent) PublishEnvironments(ctx context.Context) error {
+	unlock, err := a.beginPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if len(a.runtimes) > 0 {
 		for _, rt := range a.runtimes {
 			for _, env := range rt.envs {
@@ -289,6 +294,15 @@ func (a *Agent) PublishEnvironments(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (a *Agent) beginPublication(ctx context.Context) (func(), error) {
+	if local, ok := a.cfg.Storage.(interface {
+		BeginPublication(context.Context) (func(), error)
+	}); ok {
+		return local.BeginPublication(ctx)
+	}
+	return func() {}, nil
 }
 
 func (a *Agent) persistEnvironmentBoM(ctx context.Context, env *bom.EnvironmentManifest) error {
@@ -566,7 +580,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
-	bm, err := bom.ComputeBuildManifest(env, normIn)
+	policy, ok := targetCompiler.(interface{ AllowsSplitLink(string) bool })
+	allowSplit := ok && !job.StandardLink && policy.AllowsSplitLink(job.BaseFQBN)
+	bm, err := bom.ComputeBuildManifestWithPolicy(env, normIn, allowSplit)
 	if err != nil {
 		stopHeartbeat()
 		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
@@ -576,6 +592,17 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		_ = del.Ack()
 		return nil
 	}
+
+	// Hold through both cache-hit and newly compiled terminal transactions.
+	unlock, err := a.beginPublication(jobCtx)
+	if err != nil {
+		stopHeartbeat()
+		a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+			ErrorMessage: "lock local publication: " + err.Error(), Retryable: true,
+		})
+		return nil
+	}
+	defer unlock()
 
 	// Overlap immutable BoM v3 persistence with cache verification / compilation so its ~150ms
 	// disk/storage fsyncs add 0ms to the compile critical path, while still strictly awaiting
@@ -640,6 +667,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					BuildHash:         bm.BuildHash,
 					EnvironmentDigest: env.EnvironmentDigest,
 					CacheHit:          true,
+					LinkMode:          cacheEntry.LinkMode,
 					ArtifactKey:       cacheEntry.ArtifactKey,
 					FirmwareName:      cacheEntry.FirmwareName,
 					FirmwareSize:      cacheEntry.FirmwareSize,

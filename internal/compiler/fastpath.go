@@ -759,16 +759,19 @@ const (
 	fpRetryNoPCH
 )
 
+// AllowsSplitLink is also used before compilation to select the cache namespace.
+func (r *Runner) AllowsSplitLink(fqbn string) bool {
+	return r.cfg.EnableFastPath && r.cfg.EnableSplitLink &&
+		(len(r.cfg.SplitLinkBoards) == 0 || r.cfg.SplitLinkBoards[fqbn])
+}
+
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
 // Returns (output, true, err) when handled by fast-path (success, timeout/cancel, or unambiguous
 // fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
 // standard arduino-cli.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	overallT0 := time.Now()
-	allowSplit := r.cfg.EnableSplitLink && !in.StandardLink
-	if allowSplit && len(r.cfg.SplitLinkBoards) > 0 && !r.cfg.SplitLinkBoards[validated.Spec.BaseFQBN] {
-		allowSplit = false
-	}
+	allowSplit := !in.StandardLink && r.AllowsSplitLink(validated.Spec.BaseFQBN)
 	allowDynPCH := true
 	allowStaticPCH := true
 	for attempt := 0; attempt < 4; attempt++ {

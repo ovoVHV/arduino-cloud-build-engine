@@ -250,6 +250,53 @@ func TestFailClosedOnMissingRequiredFiles(t *testing.T) {
 	}
 }
 
+func TestLinkPolicySeparatesESP32CachesAndVerifiesLegacyManifests(t *testing.T) {
+	base := buildMockESP32BaseDir(t)
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	env, err := CollectEnvironment(CollectorOptions{BaseDir: base, RequirePrecompiledCore: true, SkipVersionExec: true}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := boards.ValidateAndNormalize(spec.BaseFQBN, nil, "void setup(){} void loop(){}", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standard, err := ComputeBuildManifest(env, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	split, err := ComputeBuildManifestWithPolicy(env, in, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := *standard
+	legacy.LinkPolicy = ""
+	old := sha256.Sum256([]byte("BOM_V3\nFQBN:" + legacy.FQBN + "\nENV:" + legacy.EnvironmentDigest + "\nSRC:" + legacy.SourceDigest + "\n"))
+	legacy.BuildHash = hex.EncodeToString(old[:])
+	seen := make(map[string]bool)
+	for _, bm := range []*BuildManifest{&legacy, standard, split} {
+		if seen[bm.BuildHash] {
+			t.Fatal("ESP32 cache namespaces collided")
+		}
+		seen[bm.BuildHash] = true
+		raw, err := json.Marshal(bm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyRawManifest(bm.BuildHash, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	split.LinkPolicy = standard.LinkPolicy
+	raw, err := json.Marshal(split)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(VerifyRawManifest(split.BuildHash, raw), ErrManifestTampered) {
+		t.Fatal("accepted a modified link policy")
+	}
+}
+
 func TestStoreImmutabilityTamperingAndConcurrency(t *testing.T) {
 	base := buildMockESP32BaseDir(t)
 	spec, _ := boards.Lookup("esp32:esp32:esp32")

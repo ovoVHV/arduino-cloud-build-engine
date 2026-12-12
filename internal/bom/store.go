@@ -14,9 +14,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/keylock"
 )
 
 var (
@@ -35,9 +35,8 @@ var (
 //   - Every Get reads directly from disk and recomputes full cryptographic digests
 //     (environment_digest, source_digest, build_hash) to detect on-disk tampering.
 type Store struct {
-	dir     string
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	dir   string
+	locks keylock.Stripes
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -51,21 +50,7 @@ func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(absDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create bom store dir: %w", err)
 	}
-	return &Store{
-		dir:   absDir,
-		locks: make(map[string]*sync.Mutex),
-	}, nil
-}
-
-func (s *Store) digestMutex(digest string) *sync.Mutex {
-	s.locksMu.Lock()
-	defer s.locksMu.Unlock()
-	m, ok := s.locks[digest]
-	if !ok {
-		m = &sync.Mutex{}
-		s.locks[digest] = m
-	}
-	return m
+	return &Store{dir: absDir}, nil
 }
 
 func decodeStrictJSON(raw []byte, dst any) error {
@@ -131,7 +116,7 @@ func VerifyRawManifest(expectedDigest string, raw []byte) error {
 		if recompSrc != bm.SourceDigest {
 			return fmt.Errorf("%w: recomputed source_digest=%s != stored=%s", ErrManifestTampered, recompSrc, bm.SourceDigest)
 		}
-		recompBH, err := ComputeBuildHash(bm.FQBN, recompEnv, recompSrc)
+		recompBH, err := ComputeBuildHash(bm.FQBN, recompEnv, recompSrc, bm.LinkPolicy)
 		if err != nil {
 			return fmt.Errorf("%w: recompute build_hash: %v", ErrManifestTampered, err)
 		}
@@ -226,7 +211,7 @@ func (s *Store) putImmutable(digest string, raw []byte) error {
 	if !hexDigestRe.MatchString(digest) {
 		return ErrInvalidDigest
 	}
-	mu := s.digestMutex(digest)
+	mu := s.locks.For(digest)
 	mu.Lock()
 	defer mu.Unlock()
 

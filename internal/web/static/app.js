@@ -2,42 +2,10 @@ import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
 import { TEMPLATES } from '/static/templates.js?v=6';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
+import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
 const THEME_KEY = 'acbe_cloud_ide_theme';
-const MAX_LOCAL_FW_CACHE = 10;
-const firmwareCacheBySHA = new Map(); // sha256 -> { bytes, flashOffset }
-
-function rememberVerifiedFirmware(sha256, bytes, flashOffset) {
-  if (!sha256 || !bytes) return;
-  if (firmwareCacheBySHA.has(sha256)) firmwareCacheBySHA.delete(sha256);
-  firmwareCacheBySHA.set(sha256, { bytes, flashOffset });
-  while (firmwareCacheBySHA.size > MAX_LOCAL_FW_CACHE) {
-    const oldest = firmwareCacheBySHA.keys().next().value;
-    firmwareCacheBySHA.delete(oldest);
-  }
-}
-
-async function fetchAndVerifyFirmwareBytes(jobId, expectedSha, fallbackOffset) {
-  if (expectedSha && firmwareCacheBySHA.has(expectedSha)) {
-    return { ...firmwareCacheBySHA.get(expectedSha), sha256: expectedSha, fromLocalCache: true };
-  }
-  const dlResp = await fetch(`/v1/jobs/${jobId}/firmware`);
-  if (!dlResp.ok) {
-    throw new Error(`下载固件失败 HTTP ${dlResp.status}`);
-  }
-  const buf = await dlResp.arrayBuffer();
-  const fwBytes = new Uint8Array(buf);
-  const shaHdr = dlResp.headers.get('X-Firmware-SHA256') || expectedSha || '';
-  const gotSha = await sha256Hex(fwBytes);
-  if (gotSha && shaHdr && gotSha !== shaHdr) {
-    throw new Error(`固件 SHA-256 校验不一致！got=${gotSha} want=${shaHdr}`);
-  }
-  const finalSha = shaHdr || gotSha;
-  const flashOffset = dlResp.headers.get('X-Flash-Offset') || fallbackOffset || '0x0';
-  rememberVerifiedFirmware(finalSha, fwBytes, flashOffset);
-  return { bytes: fwBytes, flashOffset, sha256: finalSha, fromLocalCache: false };
-}
 
 const state = {
   boards: [],
@@ -52,7 +20,6 @@ const state = {
   errorLinesByFile: {}, // { filename: Set<number> }
   busy: false,
   lastFirmware: null,
-  pendingFirmwarePromise: null,
   serial: {
     port: null,
     reader: null,
@@ -1321,10 +1288,25 @@ function populateTemplates() {
   dropdownRegistry.set('template', tplCtrl);
 }
 
-async function sha256Hex(uint8) {
-  if (!crypto?.subtle) return '';
-  const hashBuf = await crypto.subtle.digest('SHA-256', uint8);
-  return Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+function verifyDownload(fw) {
+  return ensureFirmware(fw, phase => {
+    if (state.lastFirmware !== fw) return;
+    const done = phase === 'done';
+    const failed = phase === 'error';
+    const title = done ? '固件已就绪' : failed ? '固件下载或校验失败' : '编译完成 · 正在下载和校验固件';
+    const color = done ? 'pill-green' : failed ? 'pill-red' : 'pill-blue';
+    setPipeline('verify', phase);
+    setStage(title, color);
+    setProgress(done ? 100 : failed ? 0 : 95, false);
+    const badge = $('shaPill');
+    badge.textContent = done ? `SHA-256 ✓ ${fw.sha256.slice(0, 10)}` : failed ? '未通过校验' : 'SHA-256 校验中';
+    badge.className = `pill ${color}`;
+    updateQueueCard({
+      ...fw.summary, title,
+      mode: done ? 'done' : failed ? 'err' : 'compile',
+      pct: done ? 100 : failed ? 0 : 95,
+    });
+  });
 }
 
 function formatBytes(n) {
@@ -1345,6 +1327,7 @@ async function runCompile(withFlash = false) {
 
   const board = currentBoard();
   if (!board) throw new Error('尚未加载开发板列表');
+  const target = snapshotTarget(board, state.boardOptions);
 
   switchConsoleTab('build');
   clearBuildLog();
@@ -1352,7 +1335,6 @@ async function runCompile(withFlash = false) {
   hideBuildBadges();
   $('downloadBtn').disabled = true;
   state.lastFirmware = null;
-  state.pendingFirmwarePromise = null;
 
   const t0 = performance.now();
   setPipeline('submit', 'active');
@@ -1363,9 +1345,9 @@ async function runCompile(withFlash = false) {
 
   const stdLink = board.arch_pool !== 'avr' && Boolean($('standardLinkChk')?.checked);
   const payload = {
-    fqbn: board.base_fqbn,
+    fqbn: target.baseFqbn,
     core_version: coreVer || undefined,
-    board_options: Object.keys(state.boardOptions).length ? state.boardOptions : undefined,
+    board_options: Object.keys(target.boardOptions).length ? target.boardOptions : undefined,
     files: state.files,
     no_cache: $('noCacheChk').checked,
     standard_link: stdLink || undefined,
@@ -1625,89 +1607,17 @@ async function runCompile(withFlash = false) {
     throw new Error(job.error_message || `编译失败 (${job.status})`);
   }
 
-  const expectedSha = job.firmware_sha256 || '';
-  const fwName = job.firmware_name || `firmware${board.firmware_ext}`;
-  const fwSize = job.firmware_size || 0;
-  const cachedLocal = expectedSha ? firmwareCacheBySHA.get(expectedSha) : null;
-
-  let fwBytes = cachedLocal ? cachedLocal.bytes : null;
-  let flashOffset = (cachedLocal && cachedLocal.flashOffset) || board.flash_offset || '0x0';
-  let finalSha = expectedSha;
-
-  if (withFlash) {
-    // Flashing requires verified firmware bytes immediately (0ms if already cached in browser memory!).
-    if (!fwBytes) {
-      setPipeline('verify', 'active');
-      setStage('SHA-256 验签下载...', 'pill-blue');
-      setProgress(90, false);
-      updateQueueCard({
-        mode: 'compile',
-        title: '编译完成 · 正在验签并下载固件...',
-        sub: board.display_name,
-        eta: '90%',
-        pct: 95,
-        meta: '正在校验 SHA-256 完整性...',
-        showCancel: false,
-        elapsedText: `${((performance.now() - t0) / 1000).toFixed(1)}s`,
-      });
-    }
-    try {
-      const dl = await fetchAndVerifyFirmwareBytes(jobId, expectedSha, board.flash_offset || '0x0');
-      fwBytes = dl.bytes;
-      flashOffset = dl.flashOffset;
-      finalSha = dl.sha256;
-    } catch (err) {
-      setPipeline('verify', 'error');
-      throw err;
-    }
-  }
-
   const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
-  const compileMs = job.cache_hit ? 0 : (job.compile_ms != null ? job.compile_ms : null);
+  const compileMs = job.cache_hit ? 0 : job.compile_ms;
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
-
   const fwRecord = {
-    jobId,
-    bytes: fwBytes,
-    size: fwBytes ? fwBytes.length : fwSize,
-    name: fwName,
-    sha256: finalSha,
-    fqbn: board.base_fqbn,
-    archPool: board.arch_pool,
-    flashOffset,
-    ext: board.firmware_ext,
-    baseFqbn: board.base_fqbn,
-    displayName: board.display_name || board.base_fqbn,
-    boardOptions: { ...state.boardOptions },
+    ...target, jobId,
+    size: job.firmware_size,
+    name: job.firmware_name || `firmware${target.ext}`,
+    sha256: job.firmware_sha256,
   };
   state.lastFirmware = fwRecord;
-  state.pendingFirmwarePromise = null;
-
-  // For Compile-only builds, report completion IMMEDIATELY on SSE terminal event and prefetch +
-  // SHA-256 verify the firmware silently in the background so subsequent Download/Flash is instant!
-  if (!withFlash && !fwBytes) {
-    state.pendingFirmwarePromise = fetchAndVerifyFirmwareBytes(jobId, expectedSha, board.flash_offset || '0x0')
-      .then((dl) => {
-        fwRecord.bytes = dl.bytes;
-        fwRecord.size = dl.bytes.length;
-        fwRecord.flashOffset = dl.flashOffset;
-        fwRecord.sha256 = dl.sha256;
-        return fwRecord;
-      })
-      .catch((err) => {
-        if (state.lastFirmware === fwRecord) {
-          appendBuildLog(`[提示] 后台预取固件失败（点击下载时将自动重试）：${err.message}`, 'log-line-warn');
-        }
-        return fwRecord;
-      });
-  }
-
-  $('downloadBtn').disabled = false;
-  if (!withFlash) {
-    setPipeline('verify', 'done');
-    setStage('编译完成', 'pill-green');
-    setProgress(100, false);
-  }
+  $('downloadBtn').disabled = withFlash;
 
   const timePill = $('timePill');
   timePill.textContent = job.cache_hit ? `缓存命中 · 总计 ${totalSec}s` : `编译 ${compileSec}s · 总计 ${totalSec}s`;
@@ -1732,10 +1642,6 @@ async function runCompile(withFlash = false) {
     $('ramGauge').classList.remove('hidden');
   }
 
-  const shaPill = $('shaPill');
-  shaPill.textContent = `SHA-256 ✓ ${finalSha.slice(0, 10)}`;
-  shaPill.className = 'pill pill-green';
-  shaPill.classList.remove('hidden');
 
   if (job.cache_hit) {
     const cp = $('cachePill');
@@ -1745,24 +1651,33 @@ async function runCompile(withFlash = false) {
   }
 
   const linkTag = job.link_mode === 'split-link' ? ' · 分体链接' : (job.link_mode === 'standard' ? ' · 标准链接' : '');
-  const cacheNote = cachedLocal ? '（本地复用，0 字节传输）' : (withFlash ? '（端到端 SHA-256 校验通过）' : '（服务端 SHA-256 已验签）');
   appendBuildLog(
-    `[完成] ${fwRecord.name} (${fwRecord.size} B)${cacheNote} 编译 ${compileSec}s / 总计 ${totalSec}s${linkTag}`,
+    `[编译完成] ${fwRecord.name} (${fwRecord.size} B) 编译 ${compileSec}s / 总计 ${totalSec}s${linkTag}`,
     'log-line-ok',
   );
   const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(2);
-  updateQueueCard({
-    mode: 'done',
-    title: job.cache_hit ? '命中缓存 · 固件已就绪' : '固件已就绪（SHA-256 已验签）',
+  fwRecord.summary = {
     sub: `${fwRecord.name} (${formatBytes(fwRecord.size)})`,
     eta: job.cache_hit ? '命中缓存' : `纯编译 ${compileSec}s`,
-    pct: 100,
-    meta: `排队/网络 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  端到端总计 ${totalSec}s`,
-    showCancel: false,
+    meta: `排队/网络 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  任务总计 ${totalSec}s`,
     elapsedText: `${totalSec}s`,
-  });
+  };
   activeJobTracker = null;
   refreshBoards(false);
+  const verification = verifyDownload(fwRecord);
+  if (withFlash) {
+    try {
+      await verification;
+    } finally {
+      $('downloadBtn').disabled = false;
+    }
+  } else {
+    verification.catch(err => {
+      if (state.lastFirmware === fwRecord) {
+        appendBuildLog(`[提示] ${err.message}，点击下载可重试`, 'log-line-warn');
+      }
+    });
+  }
   return fwRecord;
 }
 
@@ -2097,26 +2012,16 @@ async function handleAction(withFlash) {
 async function downloadLastFirmware() {
   const fw = state.lastFirmware;
   if (!fw) return;
-  if (!fw.bytes) {
-    try {
-      showToast('正在校验下载固件...');
-      if (state.pendingFirmwarePromise) {
-        await state.pendingFirmwarePromise;
-      }
-      if (!fw.bytes && fw.jobId) {
-        const dl = await fetchAndVerifyFirmwareBytes(fw.jobId, fw.sha256, fw.flashOffset);
-        fw.bytes = dl.bytes;
-        fw.size = dl.bytes.length;
-        fw.flashOffset = dl.flashOffset;
-        fw.sha256 = dl.sha256;
-      }
-    } catch (err) {
+  try {
+    await verifyDownload(fw);
+  } catch (err) {
+    if (state.lastFirmware === fw) {
       appendBuildLog(`[错误] ${err?.message || err}`, 'log-line-err');
       showToast('下载固件失败');
-      return;
     }
+    return;
   }
-  if (!fw.bytes) return;
+  if (state.lastFirmware !== fw || !fw.bytes) return;
   const blob = new Blob([fw.bytes], { type: 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

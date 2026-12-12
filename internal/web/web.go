@@ -46,6 +46,9 @@ func Handler() http.Handler {
 				http.NotFound(w, r)
 				return
 			}
+			if strings.HasSuffix(rel, ".mjs") {
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			}
 			if strings.HasSuffix(rel, ".bundle.js") {
 				w.Header().Set("Cache-Control", "public, max-age=86400")
 			} else {

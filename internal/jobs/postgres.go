@@ -594,12 +594,12 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 			INSERT INTO artifact_cache_index (
 				build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 				artifact_key, firmware_name, firmware_size, firmware_sha256,
-				flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+				flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			ON CONFLICT (build_hash) DO NOTHING`,
 			res.BuildHash, j.BaseFQBN, j.FullFQBN, string(j.ArchPool), res.EnvironmentDigest,
 			res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
-			res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
+			res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes, res.LinkMode,
 		)
 		if err != nil {
 			return nil, err
@@ -617,8 +617,8 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 			if existKey != res.ArtifactKey {
 				// Same deterministic firmware SHA-256 & size published to a healthy recovery key
 				// after disk/object corruption at the old key: advance cache pointer safely.
-				if _, err := tx.Exec(ctx, `UPDATE artifact_cache_index SET artifact_key = $2 WHERE build_hash = $1`,
-					res.BuildHash, res.ArtifactKey); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE artifact_cache_index SET artifact_key = $2, link_mode = $3 WHERE build_hash = $1`,
+					res.BuildHash, res.ArtifactKey, res.LinkMode); err != nil {
 					return nil, err
 				}
 			}
@@ -888,13 +888,13 @@ func (p *PostgresRepository) LookupCache(ctx context.Context, buildHash string) 
 	err := p.pool.QueryRow(ctx, `
 		SELECT build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 		       artifact_key, firmware_name, firmware_size, firmware_sha256,
-		       flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, created_at
+		       flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, created_at, link_mode
 		FROM artifact_cache_index
 		WHERE build_hash = $1`, buildHash,
 	).Scan(
 		&e.BuildHash, &e.BaseFQBN, &e.FullFQBN, &poolStr, &e.EnvironmentDigest,
 		&e.ArtifactKey, &e.FirmwareName, &e.FirmwareSize, &e.FirmwareSHA256,
-		&e.FlashBytes, &e.FlashMaxBytes, &e.RAMBytes, &e.RAMMaxBytes, &e.CreatedAt,
+		&e.FlashBytes, &e.FlashMaxBytes, &e.RAMBytes, &e.RAMMaxBytes, &e.CreatedAt, &e.LinkMode,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -914,12 +914,12 @@ func (p *PostgresRepository) PutCacheEntry(ctx context.Context, entry *ArtifactC
 		INSERT INTO artifact_cache_index (
 			build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 			artifact_key, firmware_name, firmware_size, firmware_sha256,
-			flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (build_hash) DO NOTHING`,
 		entry.BuildHash, entry.BaseFQBN, entry.FullFQBN, string(entry.ArchPool), entry.EnvironmentDigest,
 		entry.ArtifactKey, entry.FirmwareName, entry.FirmwareSize, entry.FirmwareSHA256,
-		entry.FlashBytes, entry.FlashMaxBytes, entry.RAMBytes, entry.RAMMaxBytes,
+		entry.FlashBytes, entry.FlashMaxBytes, entry.RAMBytes, entry.RAMMaxBytes, entry.LinkMode,
 	)
 	if err != nil {
 		return err

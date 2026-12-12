@@ -21,6 +21,22 @@ import concurrent.futures, glob, hashlib, json, os, re, shlex, shutil, struct, s
 
 pool, base, fp_root, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
+def artifact_digests(entry):
+    files = [entry["archive_path"]] if entry.get("dot_a_linkage") else entry["obj_files"]
+    if not files:
+        raise ValueError("missing precompiled library outputs")
+    result = []
+    for path in files:
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+            size = f.tell()
+        if not size:
+            raise ValueError(f"empty precompiled output {path}")
+        result.append(dict(name=os.path.basename(path), size=size, sha256=digest.hexdigest()))
+    return result
+
 SEED_INO = (
     '#include <Arduino.h>\n'
     'extern "C" int acbe_seed_c(int x);\n'
@@ -737,10 +753,8 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                     entry = dm["entry"]
                     if entry.get("incompatible"):
                         reused = True
-                    elif entry.get("dot_a_linkage") and entry.get("archive_path") and os.path.isfile(entry["archive_path"]):
-                        reused = True
-                    elif entry.get("obj_files") and all(os.path.isfile(p) for p in entry["obj_files"]):
-                        reused = True
+                    elif entry.get("artifacts"):
+                        reused = entry["artifacts"] == artifact_digests(entry)
                     if reused:
                         precompiled_libs["core:" + dir_name] = entry
                         reused_libs += 1
@@ -834,6 +848,7 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
                 entry["archive_path"] = arc_path
             else:
                 entry["obj_files"] = obj_paths
+            entry["artifacts"] = artifact_digests(entry)
         with open(done_meta_path, "w") as f:
             json.dump({"content_hash": item["content_hash"], "compile_sig": compile_sig, "entry": entry}, f)
         precompiled_libs["core:" + dir_name] = entry

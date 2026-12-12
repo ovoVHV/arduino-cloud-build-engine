@@ -32,14 +32,21 @@ import (
 )
 
 type fakeCompiler struct {
-	calls atomic.Int32
-	fn    func(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error)
+	allowSplit atomic.Bool
+	calls      atomic.Int32
+	fn         func(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error)
 }
+
+func (f *fakeCompiler) AllowsSplitLink(string) bool { return f.allowSplit.Load() }
 
 func (f *fakeCompiler) Compile(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error) {
 	f.calls.Add(1)
 	if f.fn != nil {
-		return f.fn(ctx, in)
+		out, err := f.fn(ctx, in)
+		if out != nil && f.allowSplit.Load() && !in.StandardLink {
+			out.SplitLink = true
+		}
+		return out, err
 	}
 	payload := []byte(fmt.Sprintf("FW[%s]:%s", in.Input.FullFQBN, in.Input.Files["sketch.ino"]))
 	sum := sha256.Sum256(payload)
@@ -1122,6 +1129,21 @@ func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing
 	if j3b.Status != jobs.StatusSucceeded || !j3b.CacheHit || j3b.FirmwareSHA256 != j3a.FirmwareSHA256 || c3.calls.Load() != 1 {
 		t.Fatalf("3.3.13 cache hit failed: %+v c3=%d", j3b, c3.calls.Load())
 	}
+
+	t.Run("switch link policy without changing toolchain", func(t *testing.T) {
+		c4.allowSplit.Store(true)
+		split := runOne("job_mc_split", "4.0.0")
+		cached := runOne("job_mc_split_hit", "4.0.0")
+		if split.Status != jobs.StatusSucceeded || split.CacheHit || split.BuildHash == j4a.BuildHash ||
+			!cached.CacheHit || cached.LinkMode != "split-link" || cached.BuildHash != split.BuildHash {
+			t.Fatalf("split miss/hit: %+v %+v", split, cached)
+		}
+		c4.allowSplit.Store(false)
+		standard := runOne("job_mc_back_to_std", "4.0.0")
+		if !standard.CacheHit || standard.LinkMode != "standard" || standard.BuildHash != j4a.BuildHash {
+			t.Fatalf("restored standard policy hit wrong entry: %+v", standard)
+		}
+	})
 
 	// 4. Mutate an audited file in 3.3.13 ONLY -> 3.3.13 fails closed on drift, while 4.0.0 stays healthy!
 	if err := os.WriteFile(filepath.Join(base3, "data/packages/esp32/hardware/esp32/3.3.13/libraries/BLE/src/BLE.h"), []byte("// tampered\n"), 0o644); err != nil {

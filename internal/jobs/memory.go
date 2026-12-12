@@ -435,9 +435,11 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 			}
 			if existing.ArtifactKey != res.ArtifactKey {
 				existing.ArtifactKey = res.ArtifactKey
+				existing.LinkMode = res.LinkMode
 			}
 		} else {
 			m.cache[res.BuildHash] = &ArtifactCacheEntry{
+				LinkMode:          res.LinkMode,
 				BuildHash:         res.BuildHash,
 				BaseFQBN:          j.BaseFQBN,
 				FullFQBN:          j.FullFQBN,

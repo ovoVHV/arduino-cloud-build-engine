@@ -970,6 +970,52 @@ func TestBoMV3CacheInvalidationWithObjectStore(t *testing.T) {
 	}
 }
 
+func TestLocalPutWithOrphanedMetadata(t *testing.T) {
+	ctx := context.Background()
+	const key = "artifacts/v3/aa/old/firmware.hex"
+	for _, tc := range []struct {
+		name, old string
+		conflict  bool
+	}{
+		{"same", "new", false},
+		{"wrong_digest", "old", true},
+		{"wrong_length", "longer", true},
+		{"broken_json", "old", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := NewLocalStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Put(ctx, key, strings.NewReader(tc.old), PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(store.objectPath(key)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "broken_json" {
+				if err := os.WriteFile(store.metaPath(key), []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := sha256Hex([]byte("new"))
+			_, err = store.Put(ctx, key, strings.NewReader("new"), PutOptions{ExpectedSize: 3, ExpectedSHA256: want})
+			if tc.conflict {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("wanted conflict, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DownloadAndVerify(ctx, store, key, io.Discard, GetOptions{ExpectedSize: 3, ExpectedSHA256: want}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestLocalStorePutIdempotentFastPathFailClosed(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

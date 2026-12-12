@@ -740,6 +740,7 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 	}
 	res := CompletionResult{
 		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",
+		LinkMode:     "standard",
 		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
 		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhOK + "/firmware.hex",
 	}
@@ -756,6 +757,9 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 	// 4. Only the current attempt commits artifact_healed immediately before succeeded.
 	if _, err := repo.CompleteJob(ctx, j3, "w1", newClaim.LeaseToken, res); err != nil {
 		t.Fatalf("valid CompleteJob failed: %v", err)
+	}
+	if entry, err := repo.LookupCache(ctx, bhOK); err != nil || entry.LinkMode != res.LinkMode || entry.LinkMode == "" {
+		t.Fatalf("missing cached link mode: entry=%+v err=%v", entry, err)
 	}
 	evs, err := repo.ListEvents(ctx, j3, 0)
 	if err != nil {

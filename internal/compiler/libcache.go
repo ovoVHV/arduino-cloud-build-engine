@@ -64,13 +64,14 @@ type CompiledLibraryArtifact struct {
 
 // PrecompiledLibEntry records an offline-precompiled bundled library inside profile.json.
 type PrecompiledLibEntry struct {
-	Scope        string   `json:"scope"`
-	DirName      string   `json:"dir_name"`
-	ContentHash  string   `json:"content_hash"`
-	DotALinkage  bool     `json:"dot_a_linkage,omitempty"`
-	ObjFiles     []string `json:"obj_files,omitempty"`
-	ArchivePath  string   `json:"archive_path,omitempty"`
-	Incompatible bool     `json:"incompatible,omitempty"`
+	Artifacts    []libraryFileDigest `json:"artifacts,omitempty"`
+	Scope        string              `json:"scope"`
+	DirName      string              `json:"dir_name"`
+	ContentHash  string              `json:"content_hash"`
+	DotALinkage  bool                `json:"dot_a_linkage,omitempty"`
+	ObjFiles     []string            `json:"obj_files,omitempty"`
+	ArchivePath  string              `json:"archive_path,omitempty"`
+	Incompatible bool                `json:"incompatible,omitempty"`
 }
 
 type includeRef struct {
@@ -1741,10 +1742,11 @@ func profileCompileSignature(prof *FastPathProfile) string {
 }
 
 type runtimeLibMeta struct {
-	ContentHash string   `json:"content_hash"`
-	DotALinkage bool     `json:"dot_a_linkage,omitempty"`
-	ObjFiles    []string `json:"obj_files,omitempty"`
-	ArchivePath string   `json:"archive_path,omitempty"`
+	Artifacts   []libraryFileDigest `json:"artifacts"`
+	ContentHash string              `json:"content_hash"`
+	DotALinkage bool                `json:"dot_a_linkage,omitempty"`
+	ObjFiles    []string            `json:"obj_files,omitempty"`
+	ArchivePath string              `json:"archive_path,omitempty"`
 }
 
 // EnsureLibraryCompiled returns precompiled linker artifacts for lib.
@@ -1786,35 +1788,16 @@ func (r *Runner) EnsureLibraryCompiled(
 		}, nil
 	}
 
-	// 3. Offline pre-warmed bundled library in profile.json (strict ContentHash verification!)
-	if prof.PrecompiledLibs != nil {
-		if pre, ok := prof.PrecompiledLibs[lib.Key]; ok && !pre.Incompatible && pre.ContentHash == lib.ContentHash {
-			if pre.DotALinkage && pre.ArchivePath != "" {
-				if st, err := os.Stat(pre.ArchivePath); err == nil && st.Size() > 0 {
-					return &CompiledLibraryArtifact{
-						Library:             lib,
-						ArchivePath:         pre.ArchivePath,
-						PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
-						FromCache:           true,
-					}, nil
-				}
-			} else if len(pre.ObjFiles) > 0 {
-				allExist := true
-				for _, of := range pre.ObjFiles {
-					if st, err := os.Stat(of); err != nil || st.Size() == 0 {
-						allExist = false
-						break
-					}
-				}
-				if allExist {
-					return &CompiledLibraryArtifact{
-						Library:             lib,
-						ObjFiles:            append([]string(nil), pre.ObjFiles...),
-						PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
-						FromCache:           true,
-					}, nil
-				}
-			}
+	// Old profiles without per-output digests are cache misses, not trusted outputs.
+	if pre, ok := prof.PrecompiledLibs[lib.Key]; ok && !pre.Incompatible && pre.ContentHash == lib.ContentHash {
+		if validLibraryOutputs("", pre.DotALinkage, pre.ArchivePath, pre.ObjFiles, pre.Artifacts) {
+			return &CompiledLibraryArtifact{
+				Library:             lib,
+				ArchivePath:         pre.ArchivePath,
+				ObjFiles:            append([]string(nil), pre.ObjFiles...),
+				PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+				FromCache:           true,
+			}, nil
 		}
 	}
 
@@ -1865,40 +1848,15 @@ func (r *Runner) EnsureLibraryCompiled(
 }
 
 func loadRuntimeLibArtifact(dir string, lib *LibraryInfo, extraBind string) (*CompiledLibraryArtifact, bool) {
-	metaPath := filepath.Join(dir, "meta.json")
-	raw, err := os.ReadFile(metaPath)
-	if err != nil {
-		return nil, false
-	}
+	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	var meta runtimeLibMeta
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.ContentHash != lib.ContentHash {
+	if err != nil || json.Unmarshal(raw, &meta) != nil || meta.ContentHash != lib.ContentHash ||
+		!validLibraryOutputs(dir, meta.DotALinkage, meta.ArchivePath, meta.ObjFiles, meta.Artifacts) {
 		return nil, false
-	}
-	if meta.DotALinkage {
-		if meta.ArchivePath == "" {
-			return nil, false
-		}
-		if st, err := os.Stat(meta.ArchivePath); err != nil || st.Size() == 0 {
-			return nil, false
-		}
-		return &CompiledLibraryArtifact{
-			Library:             lib,
-			ArchivePath:         meta.ArchivePath,
-			PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
-			ExtraROBind:         extraBind,
-			FromCache:           true,
-		}, true
-	}
-	if len(meta.ObjFiles) == 0 {
-		return nil, false
-	}
-	for _, of := range meta.ObjFiles {
-		if st, err := os.Stat(of); err != nil || st.Size() == 0 {
-			return nil, false
-		}
 	}
 	return &CompiledLibraryArtifact{
 		Library:             lib,
+		ArchivePath:         meta.ArchivePath,
 		ObjFiles:            meta.ObjFiles,
 		PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
 		ExtraROBind:         extraBind,
@@ -2110,30 +2068,7 @@ func (r *Runner) compileLibraryToCache(
 			meta.ObjFiles = append(meta.ObjFiles, filepath.Join(finalDir, objName))
 		}
 	}
-	metaBytes, err := json.MarshalIndent(&meta, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(stageDir, "meta.json"), metaBytes, 0o644); err != nil {
-		return nil, err
-	}
-
-	if err := os.Rename(stageDir, finalDir); err != nil {
-		// Another worker/process may have raced to populate the identical content-addressed cache key.
-		if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
-			return art, nil
-		}
-		return nil, fmt.Errorf("persist compiled library %s: %w", lib.Name, err)
-	}
-
-	return &CompiledLibraryArtifact{
-		Library:             lib,
-		ObjFiles:            meta.ObjFiles,
-		ArchivePath:         meta.ArchivePath,
-		PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
-		ExtraROBind:         extraBind,
-		FromCache:           false,
-	}, nil
+	return publishRuntimeLibrary(ctx, stageDir, finalDir, lib, meta, extraBind)
 }
 
 func copyFileExact(src, dst string) error {

@@ -1,9 +1,9 @@
 package compiler
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -98,14 +98,9 @@ func saveOverrideLibCache(p pendingOverrideCacheSave) {
 		}
 		meta.ObjFiles = append(meta.ObjFiles, filepath.Join(p.finalDir, relName))
 	}
-	metaBytes, err := json.MarshalIndent(&meta, "", "  ")
-	if err != nil {
-		return
-	}
-	if err := os.WriteFile(filepath.Join(stageDir, "meta.json"), metaBytes, 0o644); err != nil {
-		return
-	}
-	if err := os.Rename(stageDir, p.finalDir); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := publishRuntimeLibrary(ctx, stageDir, p.finalDir, p.lib, meta, ""); err != nil {
 		return
 	}
 	pruneOverrideLibCacheLRU(p.cacheParent, maxOverrideLibCacheBytes, p.cacheKey)
