@@ -47,8 +47,9 @@
   1. 底座给用户代码预留的静态内存空间有限（目前 `32 KiB` 静态 RAM、`8 KiB` IRAM），超出或者用到不支持的段（比如 `RTC_DATA_ATTR`）以及底座里没有的符号时，会自动退回标准全量链接。
   2. 用户 `.data` 复制和 C++ 全局构造函数是通过底座里的 constructor 钩子手动触发的，启动时序和官方完整链接不完全一致。
   3. **`esptool image-info` 校验通过只说明镜像格式没坏，不代表所有外设在真机上表现都和标准编译 100% 一样**。所以源码默认把它关掉，建议只对自己实机测过的板型用 `allowlist` 开启；前端和 API 也都留了 `standard_link` 开关可以随时切回标准链接。
-- **后续验证计划**：
-  - 接入 Espressif QEMU 跑启动、全局构造、中断和定时器的串口比对测试；
+- **回归验证**
+  - [Espressif QEMU 预热后检查](../tools/board-regress/README.md)比对启动、全局构造、内存初值、中断和定时器。3.3.13 底座已移除会触发新旧 RMT 驱动冲突的旧接口强引用，原有环境须重建底座才生效。
+  - [实板包](../tools/board-regress/HARDWARE.md)使用独立工程标签，标准链接回退不计为分体通过。
   - 对放开到 `allowlist` 的板型做实体板回归（WiFi/HTTP、BLE、I2C/SPI 屏幕、GPIO 中断、NeoPixel、深度睡眠）。
 
 ### 启发式跨选项库继承（默认关闭：`ACBE_HEURISTIC_LIB_INHERIT=false`）

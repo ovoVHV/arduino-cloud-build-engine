@@ -1032,13 +1032,6 @@ extern const AcbeUserHeader __acbe_user_hdr = {
 #include <soc/soc_caps.h>
 #include <time.h>
 #include <unistd.h>
-#if __has_include(<driver/rmt.h>) && defined(SOC_RMT_SUPPORTED) && (!defined(ESP_IDF_VERSION_MAJOR) || ESP_IDF_VERSION_MAJOR < 6)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#include <driver/rmt.h>
-#pragma GCC diagnostic pop
-#define __ACBE_HAS_LEGACY_RMT 1
-#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1090,20 +1083,10 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
     pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
     (void)tolower(si); (void)toupper(si); randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
+    // Arduino uses the new RMT driver. Retaining the legacy driver too causes
+    // IDF 5.x to abort before setup(), even for sketches that never use RMT.
+    // Leave legacy symbols unresolved so those sketches take the full linker.
     rmtInit(2, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000); rmtWrite(2, nullptr, 0, 0); rmtDeinit(2);
-#ifdef __ACBE_HAS_LEGACY_RMT
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    rmt_config_t __acbe_rmt_cfg = {};
-    (void)rmt_config(&__acbe_rmt_cfg);
-    (void)rmt_driver_install(RMT_CHANNEL_0, 0, 0);
-    (void)rmt_set_gpio(RMT_CHANNEL_0, RMT_MODE_TX, (gpio_num_t)2, false);
-    (void)rmt_set_tx_intr_en(RMT_CHANNEL_0, true);
-    (void)rmt_set_tx_thr_intr_en(RMT_CHANNEL_0, true, 1);
-    (void)rmt_register_tx_end_callback(nullptr, nullptr);
-    (void)rmt_write_items(RMT_CHANNEL_0, nullptr, 0, false);
-#pragma GCC diagnostic pop
-#endif
     (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
     (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
     (void)esp_sleep_enable_timer_wakeup(1000);
@@ -1505,6 +1488,11 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                 )
 
             nm_out = subprocess.run([nm_bin, base_elf], capture_output=True, text=True, check=True).stdout
+            defined = {fields[2] for line in nm_out.splitlines()
+                       if len(fields := line.split()) >= 3 and fields[1] in ("T", "t", "W")}
+            legacy = {"rmt_config", "rmt_driver_install", "check_rmt_legacy_driver_conflict"}
+            if defined & legacy and defined & {"rmt_new_tx_channel", "rmt_new_rx_channel"}:
+                raise RuntimeError(f"{chip}/{tier}: mixed legacy and modern RMT drivers")
             syms = {}
             for l in nm_out.splitlines():
                 p = l.split()

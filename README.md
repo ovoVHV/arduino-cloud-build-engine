@@ -173,7 +173,7 @@ phase2-baseline/    # 早期 Phase-2 只读基线存档（不再改动）
 
 详细清单记在 [docs/ROADMAP.md](./docs/ROADMAP.md)，主要包括：
 
-- 补齐其余开发板的实体板回归测试，有精力时接上 Espressif QEMU 做 Split-Link 自动比对；
+- 用[实板回归工具](./tools/board-regress/HARDWARE.md)补齐硬件结果，继续排查 [QEMU 标准与分体比对](./tools/board-regress/README.md)发现的 S3、C6 超时；
 - 持续处理大家通过网页提交的第三方库兼容申请，跟进 `FastLED` 等上游库的新芯片适配；
 - 按需扩更多开发板（如 RP2040 / STM32 / ESP8266）以及云端工程保存/分享；
 - 以后单机撑不住、准备加第二台主机时，再切共享对象存储（S3 / R2 / OSS / MinIO）并把多机断网恢复与多 API 切换验证补齐。

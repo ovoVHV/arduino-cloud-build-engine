@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CK · 实板回归</title>
+<style>
+*{box-sizing:border-box}body{font:16px/1.7 system-ui,sans-serif;color:#193536;background:#f2f6f4;margin:0}
+main{max-width:920px;margin:auto;padding:24px}section{background:#fff;border:1px solid #d4ded9;border-radius:14px;margin:18px 0;padding:20px}
+h1,h2,p{margin:0 0 10px}h2{font-size:19px}button,input,select,textarea{font:inherit;max-width:100%;border:1px solid #98aca6;border-radius:7px;padding:7px 11px;color:inherit;background:white}
+button{cursor:pointer;margin:5px 6px 5px 0}button.primary{background:#06685d;color:white;border-color:#06685d}button:disabled{opacity:.45;cursor:default}label{display:block;margin:10px 0}
+#log{width:100%;background:#102d30;color:#d5f7dc;font:14px/1.55 monospace}small{color:#43625d}#status,#guide{color:#884815;font-weight:600}#result{white-space:pre-line;overflow-wrap:anywhere}#summary{font-size:14px}
+</style>
+<main>
+<h1>实板回归 · 串口核验</h1>
+<p>先备份工程。只使用可覆盖程序的备用板，断开外设。此页离线工作，不会自动烧录、连接设备或上传记录。</p>
+<section><h2>1　选择工程</h2>
+<select id="case" aria-label="工程"></select>
+<button id="download" class="primary">下载工程</button>
+<p id="guide"></p>
+<p>在网页 IDE 导入对应的 .ckproj.json，核对板型、内核和 CPU，编译后记录实际链接方式与下载固件的 SHA-256。确认烧录成功再继续。</p>
+<label>实物板型号或编号　<input id="device" maxlength="100" placeholder="例如 C3 SuperMini 01"></label>
+<label>实际链接方式　<select id="mode"><option value="">查看构建结果后选择</option><option value="standard">标准链接 / AVR</option><option value="split-link">分体链接</option></select></label>
+<label>固件 SHA-256　<input id="hash" size="64" maxlength="64" placeholder="填写此次下载文件的 64 位十六进制摘要"></label>
+<label><input type="checkbox" id="flash"> 已核对目标板与固件，完成烧录并手动复位</label>
+</section>
+<section><h2>2　采集一次复位的完整输出</h2>
+<p>先关闭其他串口监视器，选 UART0 对应的端口，连接后按板上 RESET，看到 CK END 后再等一秒并停止。也可以粘贴 IDE 串口监视器的原始输出。波特率为 115200。</p>
+<button id="start">连接串口</button><button id="stop" disabled>停止读取</button>
+<span id="status" role="status"></span>
+<textarea id="log" rows="11" maxlength="262144" aria-label="串口原始输出" spellcheck="false"></textarea>
+<small>仅保留本次复位的日志。请勿粘贴密码等敏感信息。切换工程会清空未核验的输入。</small>
+</section>
+<section><h2>3　核验与导出</h2>
+<label>备注　<input id="note" size="60" maxlength="240" placeholder="可记录接线、异常或失败步骤"></label>
+<button id="check" class="primary">核验并记录</button>
+<button id="export">导出记录 JSON</button>
+<p role="status" id="result"></p>
+<p id="summary"></p>
+<small>每个工程保留最后一次核验，刷新前请导出。核验仅覆盖本次启动、构造顺序、内存、时钟、中断和定时器。WiFi、BLE、外接屏幕和深睡请另填包内清单。</small>
+</section></main>
+<script>
+'use strict';
+const cases = __CASES__;
+const fatal = /__FATAL__/i;
+const $ = id => document.getElementById(id);
+const records = new Map();
+const current = () => cases[Number($('case').value)];
+function verdict(c, data) {
+  if (!data.device || !data.flashed) return '缺少实物板信息或烧录与复位确认';
+  if (data.mode !== c.mode) return '实际链接方式不符，标准回退不能算作分体通过';
+  if (!/^[0-9a-f]{64}$/i.test(data.sha256)) return '请核对固件 SHA-256';
+  const text = data.raw;
+  if (new TextEncoder().encode(text).length > 262144 || fatal.test(text) ||
+      (text.match(/rst:0x/g) || []).length > 1 || /CK BEGIN [\s\S]*rst:0x/.test(text)) return '串口输出过长、出现异常或有多次复位';
+  const got = text.split(/\r\n?|\n/).filter(s => s.startsWith('CK '));
+  if (JSON.stringify(got) !== JSON.stringify(c.expected)) return '标记、次序或数值不符，预期\n' + c.expected.join('\n');
+  return '';
+}
+function save(name, text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type:'application/json'}));
+  a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function change() {
+  const c = current();
+  $('guide').textContent = c.board === 'mega2560' ? 'Mega 2560 请下载 .hex 并使用 avrdude。此项单列为外部烧录。' :
+    c.mode === 'split-link' ? '仅在验证环境允许分体链接时测试。若实际回退，请记录未通过，不要修改线上白名单。' :
+    '使用 IDE 的 WebSerial 烧录。ESP32 请选带 UART0 的开发板或外接串口桥。';
+  for (const id of ['hash','log','mode','note','device']) $(id).value = '';
+  $('flash').checked = false;
+  $('result').textContent = $('status').textContent = '';
+}
+cases.forEach((c,i) => $('case').add(new Option(c.project.name, i)));
+$('case').onchange = change;
+change();
+$('download').onclick = () => save(current().project.name + '.ckproj.json', JSON.stringify(current().project, null, 2));
+$('check').onclick = () => {
+  const c = current();
+  const data = {tag:c.project.name, board:c.board, core:c.project.coreVersion, requested:c.mode,
+    path:c.board === 'mega2560' ? 'external' : 'webserial', device:$('device').value.trim(),
+    mode:$('mode').value, sha256:$('hash').value.trim().toLowerCase(), flashed:$('flash').checked,
+    raw:$('log').value, note:$('note').value, time:new Date().toISOString()};
+  data.error = verdict(c, data);
+  data.status = data.error ? 'FAIL' : 'PROBE_PASS';
+  records.set(data.tag, data);
+  $('result').textContent = data.error || '串口探针通过 · ' + data.tag;
+  const passed = Array.from(records.values()).filter(r => !r.error).length;
+  $('summary').textContent = '探针通过 ' + passed + '　未通过 ' + (records.size - passed) + '　未测 ' + (cases.length - records.size);
+};
+$('export').onclick = () => save('ck-board-results.json', JSON.stringify(
+  cases.map(c => records.get(c.project.name) || {tag:c.project.name, status:'UNTESTED'}), null, 2));
+let reader;
+$('stop').onclick = () => reader?.cancel().catch(() => {});
+$('start').onclick = async () => {
+  if (!navigator.serial) {
+    $('status').textContent = '浏览器不支持 WebSerial，请粘贴串口日志'; return;
+  }
+  let port;
+  $('start').disabled = $('case').disabled = $('check').disabled = $('log').readOnly = true;
+  $('status').textContent = '等待选择串口';
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({baudRate:115200});
+    reader = port.readable.getReader();
+    $('stop').disabled = false;
+    $('log').value = '';
+    $('status').textContent = '读取中，请按 RESET';
+    const decoder = new TextDecoder();
+    let size = 0;
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 262144) { $('log').value = ''; throw new Error('日志超过 256 KiB，已停止'); }
+      $('log').value += decoder.decode(value, {stream:true});
+      $('log').scrollTop = $('log').scrollHeight;
+    }
+    $('log').value += decoder.decode();
+    $('status').textContent = '已停止读取';
+  } catch (e) {
+    $('status').textContent = e.message;
+  } finally {
+    if (reader) { reader.releaseLock(); reader = null; }
+    if (port) await port.close().catch(() => {});
+    $('stop').disabled = true;
+    $('start').disabled = $('case').disabled = $('check').disabled = $('log').readOnly = false;
+  }
+};
+</script>
+</html>

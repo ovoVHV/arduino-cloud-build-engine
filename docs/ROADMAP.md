@@ -5,7 +5,8 @@
 ## 一、短期随手就能做（不花钱 / 单机可完成）
 
 - [ ] **实体板全覆盖回归**：把剩下的几块板子（ESP32-S2 / C3 / C5 / C6、Uno / Nano / Mega）逐个走一遍「网页编译 → WebSerial 烧录 → 硬件复位 → 串口输出」，尤其是开启 Split-Link 时的 WiFi、BLE、I2C/SPI 屏幕、硬件中断和深度睡眠。
-- [ ] **接入 Espressif QEMU 自动化校验**：在 CI 或预热脚本里用 `qemu-system-xtensa` / `qemu-system-riscv32` 跑一组标准用例，自动对比 Split-Link 和标准链接的启动串口输出（全局构造顺序、`.data/.bss`、中断、定时器）。
+- [x] [Espressif QEMU 预热后回归](../tools/board-regress/README.md) 已支持双内核、同源码标准与分体启动比对，覆盖全局构造顺序、`.data/.bss`、中断与定时器。
+- [ ] 排查 S3、C6 分体启动超时及 C5 两种模式下共有的 PSRAM 诊断。S2 暂无对应模拟机。用[实板工具](../tools/board-regress/HARDWARE.md)记录实物结果。
 - [ ] **跟进第三方库适配与用户提交队列**：
   - 定期查看网页「没有想要的库？联系作者兼容」提交进数据库的申请（`library_requests` 表或 `journalctl -u acbe-api -g library-request`），补齐高频缺失库并重新预热缓存。
   - 跟进上游 `FastLED` 新版本对 `ESP32-C5` 的适配情况。
