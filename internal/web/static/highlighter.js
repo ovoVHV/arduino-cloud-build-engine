@@ -41,7 +41,7 @@ function escHtml(s) {
 }
 
 // Tokenize a single line while carrying block-comment state cleanly across lines.
-function highlightLine(line, inBlockComment) {
+function highlightLine(line, inBlockComment, lineOffset = 0, matchBrackets = null) {
   let out = '';
   let i = 0;
   const n = line.length;
@@ -51,6 +51,7 @@ function highlightLine(line, inBlockComment) {
     const ppMatch = line.match(/^(\s*)(#\s*[a-zA-Z_]\w*)(.*)$/);
     if (ppMatch) {
       const [, indent, dir, rest] = ppMatch;
+      const restOffset = lineOffset + indent.length + dir.length;
       out += escHtml(indent);
       out += `<span class="tok-pp">${escHtml(dir)}</span>`;
       if (/^#\s*include\b/.test(dir)) {
@@ -58,11 +59,12 @@ function highlightLine(line, inBlockComment) {
         if (incMatch) {
           out += escHtml(incMatch[1]);
           out += `<span class="tok-hdr">${escHtml(incMatch[2])}</span>`;
-          const tail = highlightLine(incMatch[3], false);
+          const tailOffset = restOffset + incMatch[1].length + incMatch[2].length;
+          const tail = highlightLine(incMatch[3], false, tailOffset, matchBrackets);
           return { html: out + tail.html, inBlockComment: tail.inBlockComment };
         }
       }
-      const tail = highlightLine(rest, false);
+      const tail = highlightLine(rest, false, restOffset, matchBrackets);
       return { html: out + tail.html, inBlockComment: tail.inBlockComment };
     }
   }
@@ -160,7 +162,12 @@ function highlightLine(line, inBlockComment) {
 
     // Operators & punctuation
     if ('{}()[]'.includes(ch)) {
-      out += `<span class="tok-br">${escHtml(ch)}</span>`;
+      const absIdx = lineOffset + i;
+      let cls = 'tok-br';
+      if (matchBrackets && (absIdx === matchBrackets.openIdx || absIdx === matchBrackets.closeIdx)) {
+        cls += matchBrackets.matched ? ' tok-br-match' : ' tok-br-unmatched';
+      }
+      out += `<span class="${cls}">${escHtml(ch)}</span>`;
       i++;
       continue;
     }
@@ -177,14 +184,16 @@ function highlightLine(line, inBlockComment) {
   return { html: out, inBlockComment };
 }
 
-export function highlightCpp(code, { activeLine = -1, errorLines = null } = {}) {
+export function highlightCpp(code, { activeLine = -1, errorLines = null, matchBrackets = null } = {}) {
   const lines = code.split('\n');
   let inBlock = false;
+  let lineOffset = 0;
   const rendered = new Array(lines.length);
   for (let idx = 0; idx < lines.length; idx++) {
     const lineNo = idx + 1;
-    const res = highlightLine(lines[idx], inBlock);
+    const res = highlightLine(lines[idx], inBlock, lineOffset, matchBrackets);
     inBlock = res.inBlockComment;
+    lineOffset += lines[idx].length + 1;
     let cls = 'hl-line';
     if (errorLines && errorLines.has(lineNo)) cls += ' is-err';
     else if (lineNo === activeLine) cls += ' is-active';

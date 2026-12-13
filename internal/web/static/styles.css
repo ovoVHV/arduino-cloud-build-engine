@@ -2155,6 +2155,18 @@ input[type="text"].tab-pop-search:focus {
 .tok-cmt   { color: var(--tok-cmt); font-style: italic; }
 .tok-op    { color: var(--tok-op); }
 .tok-br    { color: var(--tok-br); }
+.tok-br-match {
+  color: var(--accent);
+  background: var(--accent-dim);
+  box-shadow: inset 0 0 0 1px var(--accent-ring);
+  border-radius: 2px;
+}
+.tok-br-unmatched {
+  color: var(--red);
+  background: var(--red-dim);
+  box-shadow: inset 0 0 0 1px var(--red);
+  border-radius: 2px;
+}
 
 /* ================= Hairline Resizer ================= */
 .resizer {

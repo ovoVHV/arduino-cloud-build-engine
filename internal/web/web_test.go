@@ -18,6 +18,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/", http.StatusOK, "CK Arduino Studio"},
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
 		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
+		{"/static/editor-assist.mjs", http.StatusOK, "computeEditorKeyEdit"},
 		{"/static/avr-flasher.js", http.StatusOK, "flashAvrUno"},
 		{"/static/webusb-serial.js", http.StatusOK, "WebUSBSerialPort"},
 		{"/static/templates.js", http.StatusOK, "TEMPLATES"},

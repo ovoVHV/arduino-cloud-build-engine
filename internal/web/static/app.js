@@ -8,7 +8,8 @@ import {
   isSameCompatPort,
 } from '/static/webusb-serial.js?v=2';
 import { TEMPLATES } from '/static/templates.js?v=6';
-import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
+import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
+import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
 
 const STORAGE_KEY = 'acbe_cloud_ide_v1';
@@ -24,6 +25,8 @@ const state = {
   files: { 'sketch.ino': TEMPLATES[0].files['sketch.ino'] },
   activeFile: 'sketch.ino',
   activeLine: 1,
+  cursorOffset: 0,
+  lastBracketSig: '',
   errorLinesByFile: {}, // { filename: Set<number> }
   maxSourceFiles: 20,
   maxSourceBytes: 512 * 1024,
@@ -535,10 +538,14 @@ function renderHighlightAndGutter() {
   const editor = $('codeEditor');
   const code = editor.value;
   const errSet = state.errorLinesByFile[state.activeFile] || null;
+  const hasCollapsedCursor = editor.selectionStart === editor.selectionEnd;
+  const matchBrackets = hasCollapsedCursor ? findMatchingBracket(code, editor.selectionStart || 0) : null;
+  state.lastBracketSig = matchBrackets ? `${matchBrackets.openIdx}:${matchBrackets.closeIdx}:${matchBrackets.matched}` : '';
 
   $('codeHighlight').innerHTML = highlightCpp(code, {
     activeLine: state.activeLine,
     errorLines: errSet,
+    matchBrackets,
   });
 
   const lineCount = code.split('\n').length;
@@ -565,12 +572,17 @@ function syncScroll() {
 function updateCursorInfo() {
   const editor = $('codeEditor');
   const pos = editor.selectionStart || 0;
+  const selEnd = editor.selectionEnd || pos;
+  state.cursorOffset = pos;
   const before = editor.value.slice(0, pos);
   const lines = before.split('\n');
   const ln = lines.length;
   const col = lines[lines.length - 1].length + 1;
   $('cursorPos').textContent = `Ln ${ln}, Col ${col}`;
-  if (ln !== state.activeLine) {
+
+  const mb = pos === selEnd ? findMatchingBracket(editor.value, pos) : null;
+  const nextBracketSig = mb ? `${mb.openIdx}:${mb.closeIdx}:${mb.matched}` : '';
+  if (ln !== state.activeLine || nextBracketSig !== state.lastBracketSig) {
     state.activeLine = ln;
     renderHighlightAndGutter();
   }
@@ -3037,6 +3049,7 @@ async function submitLibRequest(e) {
 
 function wireEvents() {
   const editor = $('codeEditor');
+  let suppressInput = false;
   const commitEdit = () => {
     state.files[state.activeFile] = editor.value;
     renderHighlightAndGutter();
@@ -3044,71 +3057,51 @@ function wireEvents() {
     savePersisted();
   };
 
-  editor.addEventListener('input', commitEdit);
+  editor.addEventListener('input', () => {
+    if (suppressInput) return;
+    commitEdit();
+  });
   editor.addEventListener('scroll', syncScroll);
   editor.addEventListener('click', updateCursorInfo);
   editor.addEventListener('keyup', updateCursorInfo);
+  editor.addEventListener('select', updateCursorInfo);
 
   editor.addEventListener('keydown', (e) => {
-    const val = editor.value;
-    const start = editor.selectionStart;
-    const end = editor.selectionEnd;
-
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       handleAction(e.shiftKey);
       return;
     }
 
-    // Ctrl+/ toggle line comment
-    if ((e.ctrlKey || e.metaKey) && e.key === '/') {
-      e.preventDefault();
-      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-      const lineEndIdx = val.indexOf('\n', end);
-      const lineEnd = lineEndIdx === -1 ? val.length : lineEndIdx;
-      const block = val.slice(lineStart, lineEnd);
-      const lines = block.split('\n');
-      const allCommented = lines.every((l) => /^\s*\/\//.test(l));
-      const updated = lines
-        .map((l) => (allCommented ? l.replace(/^(\s*)\/\/\s?/, '$1') : '// ' + l))
-        .join('\n');
-      editor.value = val.slice(0, lineStart) + updated + val.slice(lineEnd);
-      editor.setSelectionRange(lineStart, lineStart + updated.length);
-      commitEdit();
+    const edit = computeEditorKeyEdit(
+      editor.value,
+      editor.selectionStart,
+      editor.selectionEnd,
+      e.key,
+      {
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+        isComposing: e.isComposing || e.keyCode === 229,
+      },
+    );
+    if (!edit) return;
+
+    e.preventDefault();
+    if (typeof edit.skipTo === 'number') {
+      applyEditorEdit(editor, edit);
+      updateCursorInfo();
       return;
     }
 
-    // Tab / Shift+Tab indent
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      if (e.shiftKey) {
-        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-        if (val.slice(lineStart, lineStart + 2) === '  ') {
-          editor.value = val.slice(0, lineStart) + val.slice(lineStart + 2);
-          editor.setSelectionRange(Math.max(lineStart, start - 2), Math.max(lineStart, end - 2));
-          commitEdit();
-        }
-      } else {
-        editor.value = val.slice(0, start) + '  ' + val.slice(end);
-        editor.setSelectionRange(start + 2, start + 2);
-        commitEdit();
-      }
-      return;
+    suppressInput = true;
+    try {
+      applyEditorEdit(editor, edit);
+    } finally {
+      suppressInput = false;
     }
-
-    // Enter smart auto-indent
-    if (e.key === 'Enter' && start === end) {
-      e.preventDefault();
-      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
-      const curLine = val.slice(lineStart, start);
-      const indentMatch = curLine.match(/^(\s*)/);
-      let indent = indentMatch ? indentMatch[1] : '';
-      if (curLine.trimEnd().endsWith('{')) indent += '  ';
-      const insert = '\n' + indent;
-      editor.value = val.slice(0, start) + insert + val.slice(end);
-      editor.setSelectionRange(start + insert.length, start + insert.length);
-      commitEdit();
-    }
+    commitEdit();
   });
 
   $('toggleSidebarBtn').onclick = () => {
