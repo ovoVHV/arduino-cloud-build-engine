@@ -2951,7 +2951,12 @@ input[type="text"].tab-pop-search:focus {
     max-height: calc(100dvh - 104px);
     overflow-y: auto;
   }
-  .options-popover { width: min(488px, calc(100vw - 20px)); overflow: hidden; }
+  .options-popover {
+    width: min(488px, calc(100vw - 20px));
+    overflow: hidden;
+    transform: none;
+    animation: none;
+  }
   .sidebar { width: 220px; min-width: 196px; }
 }
 
