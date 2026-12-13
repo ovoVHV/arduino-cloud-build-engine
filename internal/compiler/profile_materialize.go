@@ -85,8 +85,15 @@ func inheritSafeBasePrecompiledLibs(baseProf *FastPathProfile, validated *boards
 			}
 			exclude["core:Matter"] = true
 		case "CDCOnBoot", "USBMode", "MSCOnBoot", "DFUOnBoot":
-			exclude["core:ESP32"] = true
-			exclude["core:USB"] = true
+			// Exclude every bundled core library whose .c/.cpp references USB macros or global Serial/HWCDC
+			// (audited across both Arduino-ESP32 3.3.13 and 4.0.0 libraries/).
+			for _, dir := range []string{
+				"ESP32", "USB", "Console", "BLE", "WiFi", "ArduinoOTA",
+				"BluetoothSerial", "DNSServer", "ESP_HostedOTA", "ESP_NOW",
+				"Matter", "OpenThread", "PPP", "RainMaker", "Zigbee",
+			} {
+				exclude["core:"+dir] = true
+			}
 		case "EventsCore":
 			exclude["core:Network"] = true
 		case "CPUFreq", "LoopCore", "FlashMode":

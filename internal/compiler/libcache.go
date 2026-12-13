@@ -2033,12 +2033,17 @@ func (r *Runner) compileLibraryToCache(
 			limits.Timeout = 3 * time.Minute
 		}
 	}
+	var extraBinds []string
+	if extraBind != "" {
+		extraBinds = append(extraBinds, extraBind)
+	}
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
-		JobID:  workJobID,
-		JobDir: workJobDir,
-		Binary: "/bin/sh",
-		Args:   []string{filepath.ToSlash(filepath.Join(workRoot, "buildlib.sh"))},
-		Limits: limits,
+		JobID:        workJobID,
+		JobDir:       workJobDir,
+		Binary:       "/bin/sh",
+		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "buildlib.sh"))},
+		ExtraROBinds: extraBinds,
+		Limits:       limits,
 	})
 	if execRes.Err != nil {
 		return nil, fmt.Errorf("on-demand precompile library %s failed: %w\n%s", lib.Name, execRes.Err, execRes.Logs)

@@ -328,3 +328,118 @@ func TestPlanDynamicBasePCH(t *testing.T) {
 		t.Fatalf("expected nil plan when pre-include macro present, got %+v", p)
 	}
 }
+
+func TestInheritSafeBasePrecompiledLibs_USBExcludesSerialLibs(t *testing.T) {
+	spec, _ := boards.Lookup("esp32:esp32:esp32s3")
+	baseProf := &FastPathProfile{
+		Chip: spec.Chip,
+		PrecompiledLibs: map[string]PrecompiledLibEntry{
+			"core:Wire":     {Scope: "core", DirName: "Wire"},
+			"core:SPI":      {Scope: "core", DirName: "SPI"},
+			"core:LittleFS": {Scope: "core", DirName: "LittleFS"},
+			"core:BLE":      {Scope: "core", DirName: "BLE"},
+			"core:WiFi":     {Scope: "core", DirName: "WiFi"},
+			"core:Console":  {Scope: "core", DirName: "Console"},
+			"core:USB":      {Scope: "core", DirName: "USB"},
+			"core:Network":  {Scope: "core", DirName: "Network"},
+		},
+	}
+
+	// 1. CDCOnBoot=cdc must exclude every Serial/HWCDC-referencing core lib while keeping Wire/SPI/LittleFS.
+	gotUSB := inheritSafeBasePrecompiledLibs(baseProf, &boards.NormalizedInput{
+		Spec:         spec,
+		BoardOptions: map[string]string{"CDCOnBoot": "cdc"},
+	})
+	for _, mustDrop := range []string{"core:BLE", "core:WiFi", "core:Console", "core:USB"} {
+		if _, exists := gotUSB[mustDrop]; exists {
+			t.Fatalf("CDCOnBoot=cdc must exclude %s from inherited base precompiled libs", mustDrop)
+		}
+	}
+	for _, mustKeep := range []string{"core:Wire", "core:SPI", "core:LittleFS", "core:Network"} {
+		if _, exists := gotUSB[mustKeep]; !exists {
+			t.Fatalf("CDCOnBoot=cdc unexpectedly dropped %s", mustKeep)
+		}
+	}
+
+	// 2. CPUFreq + LoopCore safely keep BLE, WiFi, Wire, SPI, Network.
+	gotFreq := inheritSafeBasePrecompiledLibs(baseProf, &boards.NormalizedInput{
+		Spec:         spec,
+		BoardOptions: map[string]string{"CPUFreq": "160", "LoopCore": "0"},
+	})
+	if len(gotFreq) != len(baseProf.PrecompiledLibs) {
+		t.Fatalf("CPUFreq+LoopCore inherited %d libs, want %d", len(gotFreq), len(baseProf.PrecompiledLibs))
+	}
+
+	// 3. EventsCore=0 must exclude core:Network.
+	gotEv := inheritSafeBasePrecompiledLibs(baseProf, &boards.NormalizedInput{
+		Spec:         spec,
+		BoardOptions: map[string]string{"EventsCore": "0"},
+	})
+	if _, exists := gotEv["core:Network"]; exists {
+		t.Fatal("EventsCore=0 must exclude core:Network")
+	}
+}
+
+func TestCanInheritBaseThirdPartyLib_TransitiveCoreDep(t *testing.T) {
+	base := t.TempDir()
+	spec, _ := boards.Lookup("esp32:esp32:esp32s3")
+	write := func(rel, body string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Core lib referencing ARDUINO_EVENT_RUNNING_CORE in its header
+	write(filepath.Join(spec.PlatSubdir, "4.0.0", "libraries", "Network", "src", "Network.h"),
+		"#pragma once\nstatic inline int netCore(){ return ARDUINO_EVENT_RUNNING_CORE; }\n")
+	// User lib clean itself, but depends on core:Network via include flags
+	write("user/libraries/MyNetWrapper/library.properties", "name=MyNetWrapper\narchitectures=*\n")
+	write("user/libraries/MyNetWrapper/src/MyNetWrapper.h", "#pragma once\n#include <Network.h>\nint wrapNet();\n")
+	write("user/libraries/MyNetWrapper/src/MyNetWrapper.cpp", "#include \"MyNetWrapper.h\"\nint wrapNet(){ return netCore(); }\n")
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatalf("DiscoverLibraries: %v", err)
+	}
+	userLib := reg.ByKey["user:MyNetWrapper"]
+	coreNet := reg.ByKey["core:Network"]
+	if userLib == nil || coreNet == nil {
+		t.Fatalf("missing test libs: user=%v core=%v", userLib, coreNet)
+	}
+
+	baseProf := &FastPathProfile{
+		Chip:         spec.Chip,
+		CompilerBin:  "/bin/g++",
+		CCompilerBin: "/bin/gcc",
+		CompileArgs:  []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=1", "-DF_CPU=240000000L"},
+		CCompileArgs: []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=1", "-DF_CPU=240000000L"},
+	}
+	dynEvProf := &FastPathProfile{
+		Chip:         spec.Chip,
+		CompilerBin:  "/bin/g++",
+		CCompilerBin: "/bin/gcc",
+		CompileArgs:  []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=0", "-DF_CPU=240000000L"},
+		CCompileArgs: []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=0", "-DF_CPU=240000000L"},
+	}
+	dynFreqProf := &FastPathProfile{
+		Chip:         spec.Chip,
+		CompilerBin:  "/bin/g++",
+		CCompilerBin: "/bin/gcc",
+		CompileArgs:  []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=1", "-DF_CPU=160000000L"},
+		CCompileArgs: []string{"-Os", "-DARDUINO_EVENT_RUNNING_CORE=1", "-DF_CPU=160000000L"},
+	}
+
+	ownInc := []string{"-I" + userLib.IncludeDir, "-I" + coreNet.IncludeDir}
+	// Under EventsCore=0, transitive core:Network mentions ARDUINO_EVENT_RUNNING_CORE -> MUST NOT inherit!
+	if canInheritBaseThirdPartyLib(baseProf, dynEvProf, spec, map[string]string{"EventsCore": "0"}, userLib, ownInc, reg) {
+		t.Fatal("expected fail-closed false when transitive core dep references ARDUINO_EVENT_RUNNING_CORE")
+	}
+	// Under CPUFreq=160, neither userLib nor core:Network references F_CPU -> safe to inherit!
+	if !canInheritBaseThirdPartyLib(baseProf, dynFreqProf, spec, map[string]string{"CPUFreq": "160"}, userLib, ownInc, reg) {
+		t.Fatal("expected safe true when neither userLib nor its core dep references F_CPU")
+	}
+}

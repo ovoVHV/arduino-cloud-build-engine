@@ -910,6 +910,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	libsCold := 0
 	libsOverridden := 0
 	isDynProfile := len(compileOpts) > 0 && prof != baseProf
+	sdkCompileOpts, _ := splitSDKAndMacroOpts(compileOpts)
+	allowPureMacroLibInherit := isDynProfile && len(sdkCompileOpts) == 0 && !boards.IsAVRChip(validated.Spec.Chip)
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		// Libraries customized via sketch-local config headers (e.g. TFT_eSPI + User_Setup.h /
@@ -942,7 +944,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		inherited := false
 		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
 			targetProf := prof
-			if r.cfg.EnableHeuristicLibInherit && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
+			if (r.cfg.EnableHeuristicLibInherit || allowPureMacroLibInherit) && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
 				targetProf = baseProf
 				inherited = true
 			}

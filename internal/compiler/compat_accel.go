@@ -372,7 +372,7 @@ func sensitiveTokensForCompileOpts(
 		case "CDCOnBoot", "USBMode", "MSCOnBoot", "DFUOnBoot":
 			// CDCOnBoot changes the C++ class behind global `Serial` (HardwareSerial vs HWCDC/USBCDC).
 			addExact("ARDUINO_USB_CDC_ON_BOOT", "ARDUINO_USB_MODE", "ARDUINO_USB_MSC_ON_BOOT",
-				"ARDUINO_USB_DFU_ON_BOOT", "USBCDC", "HWCDC", "Serial", "Serial0", "USBSerial")
+				"ARDUINO_USB_DFU_ON_BOOT", "USBCDC", "HWCDC", "HWCDCSerial", "FirmwareMSC", "Serial", "Serial0", "USBSerial")
 			addPfx("CONFIG_TINYUSB", "CONFIG_ESP_CONSOLE")
 		case "CPUFreq":
 			addExact("F_CPU", "clockCyclesPerMicrosecond", "clockCyclesToMicroseconds",
@@ -440,7 +440,7 @@ func canInheritBaseThirdPartyLib(
 		return false
 	}
 
-	// Collect lib itself plus any user dependency libraries present in ownIncFlags.
+	// Collect lib itself plus any dependency libraries (both user and bundled core) in ownIncFlags.
 	checkLibs := []*LibraryInfo{lib}
 	seenKey := map[string]bool{lib.Key: true}
 	if reg != nil && len(ownIncFlags) > 0 {
@@ -451,7 +451,7 @@ func canInheritBaseThirdPartyLib(
 			}
 		}
 		for _, cand := range reg.Libs {
-			if cand.Scope == "user" && !seenKey[cand.Key] && incSet[cand.IncludeDir] {
+			if !seenKey[cand.Key] && incSet[cand.IncludeDir] {
 				seenKey[cand.Key] = true
 				checkLibs = append(checkLibs, cand)
 			}
