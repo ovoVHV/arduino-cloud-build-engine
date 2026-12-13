@@ -2,7 +2,7 @@
 
 一个跑在浏览器里的 Arduino / ESP32 在线编译和烧录工具，后端用 Go 写，前端直接打包在二进制里。
 
-在线试用：<https://goodicc.shop>（烧录和串口功能需要 WebSerial，建议用 Chrome 或 Edge 打开）
+在线试用：<https://goodicc.shop>（电脑端用 Chrome / Edge 支持 WebSerial 直刷；安卓手机和平板接 OTG 数据线可用 Chrome / Edge 通过 WebUSB 直刷）
 
 ## 为什么做这个
 
@@ -11,7 +11,7 @@
 ## 主要功能
 
 - **网页编辑器**：多文件编辑（`.ino` / `.h` / `.cpp` / `.c`）、C++ 语法高亮、暗色/亮色主题、常用示例模板，编译报错后点一下错误行可以直接跳到对应源码位置。
-- **浏览器直连硬件**：内置 `esptool-js` 和 AVR STK500v1 烧录器，支持一键烧录、DTR/RTS 硬件复位和串口监视器。
+- **浏览器直连硬件（电脑 WebSerial + 安卓 OTG WebUSB）**：内置 `esptool-js` 和 AVR STK500v1 烧录器，支持一键烧录、DTR/RTS 硬件复位和串口监视器；同时内建了纯 JS 的 WebUSB 串口驱动层（适配 CH340/CH341、CP2102/CP210x、CH343/CH9102、FT232 及标准 USB CDC-ACM 如 ESP32 原生 USB / Uno ATmega16U2）以及手机/平板响应式布局，安卓端插上 OTG 线就能在网页里直接烧录和看串口（iOS/iPadOS 受系统限制仅支持编写、编译和下载固件）。
 - **ESP32 双内核切换**：可以同时挂 `3.3.13`（ESP-IDF 5.5，兼容 `BLEDevice`、`FastLED` 等老生态库）和 `4.0.0`（ESP-IDF 6）两套工具链，在页面上直接切，缓存各自独立，不会互相污染。
 - **132 个预装常用库**：覆盖常见传感器、屏幕（`TFT_eSPI`、`U8g2`、`Adafruit_SSD1306`）、灯带（`FastLED`、`NeoPixel`）、网络和通信库（`ArduinoJson`、`PubSubClient`、`ESPAsyncWebServer`、BLE 等），侧边栏搜索后点一下就能插入 `#include`；没找到想要的库也可以直接在页面里点「没有想要的库？联系作者兼容」提交申请。
 - **板卡参数配置**：支持改 Flash 大小、分区表、PSRAM、USB-CDC、主频等选项，实时拼出对应 FQBN。

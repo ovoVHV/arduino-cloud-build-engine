@@ -2,7 +2,7 @@
 # Supports:
 # - Zero-buffering SSE (/v1/jobs/{id}/events) via flush_interval -1
 # - Transparent gzip firmware downloads without double-compression
-# - WebSerial browser permission header (Permissions-Policy: serial=(self))
+# - WebSerial & WebUSB OTG browser permission header (Permissions-Policy: serial=(self), usb=(self))
 # - Seamless compatibility with direct DNS-Only HTTPS (auto Let's Encrypt)
 #   AND Cloudflare Proxied (Flexible / Full / Full Strict) without redirect loops.
 #
@@ -14,7 +14,7 @@
 	}
 	header X-Content-Type-Options nosniff
 	header Referrer-Policy strict-origin-when-cross-origin
-	header Permissions-Policy "serial=(self)"
+	header Permissions-Policy "serial=(self), usb=(self)"
 
 	handle /v1/* {
 		reverse_proxy 127.0.0.1:8088 {

@@ -19,6 +19,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
 		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
 		{"/static/avr-flasher.js", http.StatusOK, "flashAvrUno"},
+		{"/static/webusb-serial.js", http.StatusOK, "WebUSBSerialPort"},
 		{"/static/templates.js", http.StatusOK, "TEMPLATES"},
 		{"/static/styles.css", http.StatusOK, "--tok-kw:"},
 		{"/static/esptool.bundle.js", http.StatusOK, "ESPLoader"},

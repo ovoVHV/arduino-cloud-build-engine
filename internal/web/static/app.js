@@ -1,5 +1,11 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
+import {
+  getSerialTransportCapabilities,
+  requestCompatSerialPort,
+  getGrantedCompatSerialPorts,
+  isSameCompatPort,
+} from '/static/webusb-serial.js?v=1';
 import { TEMPLATES } from '/static/templates.js?v=6';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
@@ -218,6 +224,7 @@ document.addEventListener('keydown', (e) => {
     closeAllDropdowns();
     closeTopPopovers();
     closeLibReqModal();
+    closeMobileSidebar();
   }
 });
 window.addEventListener('resize', () => closeAllDropdowns());
@@ -584,6 +591,7 @@ function renderFileListAndTabs() {
 }
 
 function switchActiveFile(name) {
+  closeMobileSidebar();
   if (name === state.activeFile) return;
   state.files[state.activeFile] = $('codeEditor').value;
   state.activeFile = name;
@@ -871,6 +879,7 @@ function renderLibraries(filter = '') {
       state.activeFile = 'sketch.ino';
       syncEditorFromState();
       savePersisted();
+      closeMobileSidebar();
       showToast(`已插入 #include <${lib.header}>`);
     };
     card.querySelector('.lib-insert-btn').onclick = (e) => {
@@ -1710,15 +1719,22 @@ const USB_VENDOR_LABELS = {
 };
 
 function describeSerialPort(port) {
-  if (!port) return { short: '选串口', detail: '未选择串口' };
+  const caps = getSerialTransportCapabilities();
+  if (!port) {
+    const label = caps.defaultMode === 'webusb' ? '选串口 (OTG)' : '选串口';
+    return { short: label, detail: '未选择串口', viaWebUSB: caps.defaultMode === 'webusb' };
+  }
   let info = {};
   try { info = port.getInfo ? (port.getInfo() || {}) : {}; } catch (_) {}
   const vid = info.usbVendorId ? info.usbVendorId.toString(16).padStart(4, '0') : '';
   const pid = info.usbProductId ? info.usbProductId.toString(16).padStart(4, '0') : '';
   const key = vid && pid ? `${vid}:${pid}` : '';
-  const short = (key && USB_PORT_LABELS[key]) || (vid && USB_VENDOR_LABELS[vid]) || 'USB 串口';
-  const detail = key ? `${short} (${vid.toUpperCase()}:${pid.toUpperCase()})` : short;
-  return { short, detail };
+  const base = (key && USB_PORT_LABELS[key]) || (vid && USB_VENDOR_LABELS[vid]) || 'USB 串口';
+  const viaWebUSB = Boolean(port.isWebUSB);
+  const short = viaWebUSB ? `${base}·OTG` : base;
+  const driverHint = viaWebUSB ? ` [WebUSB OTG${port.driverName ? ' · ' + port.driverName : ''}]` : '';
+  const detail = (key ? `${base} (${vid.toUpperCase()}:${pid.toUpperCase()})` : base) + driverHint;
+  return { short, detail, viaWebUSB };
 }
 
 function updatePortUI() {
@@ -1727,12 +1743,19 @@ function updatePortUI() {
   const switchBtn = $('serialSwitchPortBtn');
   const port = state.serial.port;
   const conn = state.serial.connected;
+  const caps = getSerialTransportCapabilities();
   if (btn && txt) {
     btn.classList.toggle('has-port', Boolean(port));
     btn.classList.toggle('is-open', Boolean(port && conn));
     if (!port) {
-      txt.textContent = '选串口';
-      btn.title = '点击选择开发板串口（WebSerial）';
+      txt.textContent = caps.defaultMode === 'webusb' ? '选串口 (OTG)' : '选串口';
+      if (caps.ios && !caps.supported) {
+        btn.title = 'iOS / iPadOS 浏览器暂未开放 USB / 串口权限；手机 OTG 烧录请使用安卓 Chrome / Edge';
+      } else if (caps.defaultMode === 'webusb') {
+        btn.title = '点击通过安卓 OTG (WebUSB) 选择开发板（支持 CH340 / CP2102 / CH343 / FT232 / ESP32 / Uno）';
+      } else {
+        btn.title = '点击选择开发板串口（WebSerial / WebUSB OTG）';
+      }
     } else {
       const { short, detail } = describeSerialPort(port);
       txt.textContent = short;
@@ -1742,7 +1765,7 @@ function updatePortUI() {
     }
   }
   if (switchBtn) {
-    switchBtn.textContent = port ? '换串口' : '选串口';
+    switchBtn.textContent = port ? '换串口' : (caps.defaultMode === 'webusb' ? '选串口(OTG)' : '选串口');
   }
 }
 
@@ -1751,15 +1774,18 @@ async function selectSerialPort(reconnectIfConnected = true) {
     showToast('当前正在编译或烧录，请完成后再切换串口');
     return null;
   }
-  if (!('serial' in navigator)) {
-    const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）';
+  const caps = getSerialTransportCapabilities();
+  if (!caps.supported) {
+    const msg = caps.ios
+      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；你仍可在线写代码、编译并下载固件。手机 OTG 直刷请使用安卓 + Chrome / Edge。'
+      : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge 浏览器（HTTPS）';
     showToast(msg);
-    appendBuildLog(`[错误] ${msg}`, 'log-line-err');
+    appendBuildLog(`[提示] ${msg}`, 'log-line-err');
     return null;
   }
   try {
-    const newPort = await navigator.serial.requestPort();
-    if (newPort === state.serial.port) {
+    const newPort = await requestCompatSerialPort();
+    if (isSameCompatPort(newPort, state.serial.port)) {
       updateSerialUI();
       showToast(`当前串口：${describeSerialPort(newPort).detail}`);
       return newPort;
@@ -1779,7 +1805,9 @@ async function selectSerialPort(reconnectIfConnected = true) {
     return newPort;
   } catch (err) {
     if (err?.name === 'NotFoundError') return null; // user cancelled picker
-    showToast(`选择串口失败：${err?.message || err}`);
+    const msg = err?.message || String(err);
+    showToast(`选择串口失败：${msg}`);
+    appendBuildLog(`[串口错误] ${msg}`, 'log-line-err');
     return null;
   }
 }
@@ -1810,8 +1838,11 @@ async function resetBoardHardware(fromSerialTab = false) {
     showToast('当前正在编译或烧录，请稍候');
     return;
   }
-  if (!('serial' in navigator)) {
-    const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）';
+  const caps = getSerialTransportCapabilities();
+  if (!caps.supported) {
+    const msg = caps.ios
+      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；请使用安卓 OTG 或电脑 Chrome / Edge'
+      : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS）';
     showToast(msg);
     appendBuildLog(`[错误] ${msg}`, 'log-line-err');
     return;
@@ -1823,7 +1854,7 @@ async function resetBoardHardware(fromSerialTab = false) {
   try {
     let port = state.serial.port;
     if (!port) {
-      port = await navigator.serial.requestPort();
+      port = await requestCompatSerialPort();
       state.serial.port = port;
       updateSerialUI();
     }
@@ -1857,9 +1888,14 @@ async function resetBoardHardware(fromSerialTab = false) {
 }
 
 async function flashFirmwareToHardware(fw) {
-  if (!('serial' in navigator)) {
+  const caps = getSerialTransportCapabilities();
+  if (!caps.supported) {
     setPipeline('flash', 'error');
-    throw new Error('当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS 环境）');
+    throw new Error(
+      caps.ios
+        ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；请使用安卓 OTG 或电脑 Chrome / Edge'
+        : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS 环境）'
+    );
   }
 
   let port = state.serial.port;
@@ -1872,9 +1908,12 @@ async function flashFirmwareToHardware(fw) {
   setPipeline('flash', 'active');
   if (!port) {
     setStage('请在弹窗中选择串口...', 'pill-amber');
-    port = await navigator.serial.requestPort();
+    port = await requestCompatSerialPort();
     state.serial.port = port;
     updateSerialUI();
+  }
+  if (port.isWebUSB) {
+    appendBuildLog(`[OTG] 使用 WebUSB 驱动直连烧录：${describeSerialPort(port).detail}`, 'log-line-info');
   }
 
   setStage('WebSerial 烧录中...', 'pill-amber');
@@ -1974,8 +2013,11 @@ async function flashFirmwareToHardware(fw) {
 async function handleAction(withFlash) {
   if (state.busy) return;
   if (withFlash) {
-    if (!('serial' in navigator)) {
-      const msg = '当前浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS 环境）';
+    const caps = getSerialTransportCapabilities();
+    if (!caps.supported) {
+      const msg = caps.ios
+        ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；你可以点「编译」后下载固件，或换安卓 OTG / 电脑直刷。'
+        : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS 环境）';
       showToast(msg);
       appendBuildLog(`[错误] ${msg}`, 'log-line-err');
       return;
@@ -2068,12 +2110,16 @@ function updateSerialUI() {
 }
 
 async function connectSerial(existingPort = null) {
-  if (!('serial' in navigator)) {
-    appendSerialText('[错误] 浏览器不支持 WebSerial API，请使用桌面版 Chrome / Edge（HTTPS）。\n');
+  const caps = getSerialTransportCapabilities();
+  if (!caps.supported) {
+    const msg = caps.ios
+      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；请使用安卓 OTG 或电脑 Chrome / Edge。'
+      : '浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS）。';
+    appendSerialText(`[错误] ${msg}\n`);
     return;
   }
   try {
-    const port = existingPort || await navigator.serial.requestPort();
+    const port = existingPort || await requestCompatSerialPort();
     const baud = parseInt($('serialBaudSelect').value, 10) || 115200;
     await port.open({ baudRate: baud });
     if (currentBoard()?.arch_pool !== 'avr') {
@@ -2086,7 +2132,7 @@ async function connectSerial(existingPort = null) {
     state.serial.keepReading = true;
     state.serial.writer = port.writable.getWriter();
     updateSerialUI();
-    appendSerialText(`\n--- 串口已连接 (${baud} baud) ---\n`);
+    appendSerialText(`\n--- 串口已连接：${describeSerialPort(port).detail} (${baud} baud) ---\n`);
 
     const decoder = new TextDecoder();
     const reader = port.readable.getReader();
@@ -2153,25 +2199,42 @@ function setupConsoleResizer() {
   let startH = 0;
   let dragging = false;
 
-  resizer.addEventListener('mousedown', (e) => {
+  const beginDrag = (clientY) => {
     dragging = true;
-    startY = e.clientY;
+    startY = clientY;
     startH = pane.getBoundingClientRect().height;
     resizer.classList.add('dragging');
     document.body.style.userSelect = 'none';
-  });
-  window.addEventListener('mousemove', (e) => {
+  };
+  const moveDrag = (clientY) => {
     if (!dragging) return;
-    const delta = startY - e.clientY;
+    const delta = startY - clientY;
     const nextH = Math.max(120, Math.min(window.innerHeight * 0.72, startH + delta));
     pane.style.height = `${nextH}px`;
-  });
-  window.addEventListener('mouseup', () => {
+  };
+  const endDrag = () => {
     if (!dragging) return;
     dragging = false;
     resizer.classList.remove('dragging');
     document.body.style.userSelect = '';
-  });
+  };
+
+  resizer.addEventListener('mousedown', (e) => beginDrag(e.clientY));
+  window.addEventListener('mousemove', (e) => moveDrag(e.clientY));
+  window.addEventListener('mouseup', endDrag);
+
+  resizer.addEventListener('touchstart', (e) => {
+    if (e.touches[0]) beginDrag(e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (dragging && e.touches[0]) moveDrag(e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener('touchend', endDrag);
+}
+
+function closeMobileSidebar() {
+  $('sidebar')?.classList.remove('mobile-open');
+  $('sidebarBackdrop')?.classList.add('hidden');
 }
 
 function openLibReqModal(prefillName = '') {
@@ -2179,6 +2242,7 @@ function openLibReqModal(prefillName = '') {
   if (!modal) return;
   closeAllDropdowns();
   closeTopPopovers();
+  closeMobileSidebar();
   const fb = $('libReqFeedback');
   if (fb) {
     fb.className = 'lib-req-feedback hidden';
@@ -2331,7 +2395,16 @@ function wireEvents() {
     }
   });
 
-  $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
+  $('toggleSidebarBtn').onclick = () => {
+    if (window.innerWidth <= 820) {
+      const opening = !$('sidebar').classList.contains('mobile-open');
+      $('sidebar').classList.toggle('mobile-open', opening);
+      $('sidebarBackdrop')?.classList.toggle('hidden', !opening);
+    } else {
+      $('sidebar').classList.toggle('collapsed');
+    }
+  };
+  $('sidebarBackdrop')?.addEventListener('click', closeMobileSidebar);
   $('themeBtn').onclick = () => {
     const cur = document.documentElement.getAttribute('data-theme');
     applyTheme(cur === 'light' ? 'dark' : 'light');
@@ -2530,17 +2603,26 @@ async function init() {
   connectQueueStream(true);
   updateSerialUI();
 
+  getGrantedCompatSerialPorts().then((ports) => {
+    if (!state.serial.port && ports.length === 1) {
+      state.serial.port = ports[0];
+      updateSerialUI();
+    }
+  }).catch(() => {});
+
   if ('serial' in navigator) {
-    navigator.serial.getPorts().then((ports) => {
-      if (!state.serial.port && ports.length === 1) {
-        state.serial.port = ports[0];
-        updateSerialUI();
-      }
-    }).catch(() => {});
     navigator.serial.addEventListener('disconnect', async (ev) => {
-      if (state.serial.port && ev.target === state.serial.port) {
+      if (state.serial.port && !state.serial.port.isWebUSB && ev.target === state.serial.port) {
         await disconnectSerial(true);
         showToast('串口设备已拔出');
+      }
+    });
+  }
+  if ('usb' in navigator) {
+    navigator.usb.addEventListener('disconnect', async (ev) => {
+      if (state.serial.port && state.serial.port.isWebUSB && ev.device === state.serial.port.usbDevice) {
+        await disconnectSerial(true);
+        showToast('OTG 串口设备已拔出');
       }
     });
   }
