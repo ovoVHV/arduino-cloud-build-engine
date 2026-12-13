@@ -351,8 +351,10 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"boards":          out,
-		"max_queue_depth": s.cfg.MaxQueueDepth,
+		"boards":           out,
+		"max_queue_depth":  s.cfg.MaxQueueDepth,
+		"max_source_files": boards.MaxSourceFiles,
+		"max_source_bytes": boards.MaxTotalSourceSize,
 	})
 }
 

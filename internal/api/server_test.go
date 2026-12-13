@@ -454,3 +454,45 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 		t.Fatalf("expected immediate 202 for no_cache=true, took %v", elapsed)
 	}
 }
+
+func TestBoardsEndpointExposesSourceLimits(t *testing.T) {
+	repo := jobs.NewMemoryRepository()
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	srv, err := NewServer(Config{
+		Repo:     repo,
+		Broker:   broker,
+		Storage:  store,
+		Metrics:  metrics.NewRegistry(),
+		SpoolDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/v1/boards")
+	if err != nil {
+		t.Fatalf("GET /v1/boards: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var body struct {
+		MaxSourceFiles int `json:"max_source_files"`
+		MaxSourceBytes int `json:"max_source_bytes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.MaxSourceFiles != boards.MaxSourceFiles || body.MaxSourceBytes != boards.MaxTotalSourceSize {
+		t.Fatalf("unexpected source limits: got (%d, %d), want (%d, %d)",
+			body.MaxSourceFiles, body.MaxSourceBytes, boards.MaxSourceFiles, boards.MaxTotalSourceSize)
+	}
+}

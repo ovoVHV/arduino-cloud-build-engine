@@ -25,6 +25,14 @@ const state = {
   activeFile: 'sketch.ino',
   activeLine: 1,
   errorLinesByFile: {}, // { filename: Set<number> }
+  maxSourceFiles: 20,
+  maxSourceBytes: 512 * 1024,
+  fileFilter: '',
+  filesCollapsed: false,
+  libsCollapsed: false,
+  filesPaneHeight: null,
+  renamingFile: null,
+  tabPopKbIndex: -1,
   busy: false,
   lastFirmware: null,
   serial: {
@@ -70,6 +78,7 @@ function closeTopPopovers(except = null) {
   if (except !== 'queue') $('queuePopover')?.classList.add('hidden');
   if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
   if (except !== 'port') $('portPopover')?.classList.add('hidden');
+  if (except !== 'tabs') closeTabPopover();
 }
 
 function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null } = {}) {
@@ -238,12 +247,21 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeAllDropdowns();
     closeTopPopovers();
+    closeInlineNewFile();
+    if (state.renamingFile) {
+      state.renamingFile = null;
+      renderFileListAndTabs();
+    }
     closeLibReqModal();
     closeUsbDiagModal();
     closeMobileSidebar();
   }
 });
-window.addEventListener('resize', () => closeAllDropdowns());
+window.addEventListener('resize', () => {
+  closeAllDropdowns();
+  closeTabPopover();
+  updateTabOverflowVisibility();
+});
 
 let toastTimer = null;
 function showToast(msg) {
@@ -423,8 +441,10 @@ function fileDotClass(name) {
 }
 
 function clearErrors() {
+  const hadAny = Object.keys(state.errorLinesByFile).length > 0;
   state.errorLinesByFile = {};
   renderHighlightAndGutter();
+  if (hadAny && !state.renamingFile) renderFileListAndTabs();
 }
 
 function recordErrorLine(file, lineNo) {
@@ -432,8 +452,12 @@ function recordErrorLine(file, lineNo) {
   const target = state.files[file] ? file : (file.startsWith('sketch.ino') ? 'sketch.ino' : null);
   if (!target || !lineNo) return null;
   if (!state.errorLinesByFile[target]) state.errorLinesByFile[target] = new Set();
+  const prevSize = state.errorLinesByFile[target].size;
   state.errorLinesByFile[target].add(lineNo);
   if (target === state.activeFile) renderHighlightAndGutter();
+  if (state.errorLinesByFile[target].size !== prevSize && !state.renamingFile) {
+    renderFileListAndTabs();
+  }
   return target;
 }
 
@@ -552,6 +576,10 @@ function updateCursorInfo() {
   }
 }
 
+const FILE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.(ino|h|hpp|c|cpp)$/i;
+const RENAME_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>';
+const TAB_CHECK_SVG = '<svg class="tab-pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
 function sortedFileNames() {
   return Object.keys(state.files).sort((a, b) => {
     if (a === 'sketch.ino') return -1;
@@ -560,49 +588,539 @@ function sortedFileNames() {
   });
 }
 
+function hasFileCaseInsensitive(name, ignoreName = null) {
+  const low = name.toLowerCase();
+  return Object.keys(state.files).some((k) => k !== ignoreName && k.toLowerCase() === low);
+}
+
+function updateFileQuotaUI() {
+  const count = Object.keys(state.files).length;
+  const max = state.maxSourceFiles || 20;
+  const badge = $('fileCountBadge');
+  if (badge) {
+    badge.textContent = `${count} / ${max}`;
+    badge.classList.toggle('is-full', count >= max);
+    badge.classList.toggle('is-warn', count >= Math.max(1, max - 3) && count < max);
+  }
+  const popQuota = $('tabPopQuota');
+  if (popQuota) popQuota.textContent = `${count} / ${max}`;
+  $('clearExtraFilesBtn')?.classList.toggle('hidden', count <= 1);
+  const addBtn = $('addFileBtn');
+  if (addBtn) {
+    addBtn.title = count >= max
+      ? `已达单次编译上限（${max} 个文件），请先清理多余文件`
+      : '新建 .h / .cpp / .c / .ino 文件';
+  }
+}
+
+function bumpFileQuotaBadge() {
+  const badge = $('fileCountBadge');
+  if (!badge) return;
+  badge.classList.remove('is-bump');
+  void badge.offsetWidth;
+  badge.classList.add('is-bump');
+}
+
+function syncSidebarSectionLayout() {
+  const filesSec = $('filesSection');
+  const libsSec = $('libsSection');
+  const splitter = $('sidebarSplitter');
+  const toggleFiles = $('toggleFilesSecBtn');
+  const toggleLibs = $('toggleLibsSecBtn');
+  if (!filesSec || !libsSec) return;
+
+  filesSec.classList.toggle('is-collapsed', state.filesCollapsed);
+  libsSec.classList.toggle('is-collapsed', state.libsCollapsed);
+  toggleFiles?.setAttribute('aria-expanded', String(!state.filesCollapsed));
+  toggleLibs?.setAttribute('aria-expanded', String(!state.libsCollapsed));
+
+  const filesFullHeight = !state.filesCollapsed && state.libsCollapsed;
+  filesSec.classList.toggle('is-full-height', filesFullHeight);
+
+  const showSplitter = !state.filesCollapsed && !state.libsCollapsed;
+  splitter?.classList.toggle('hidden', !showSplitter);
+
+  if (showSplitter && state.filesPaneHeight) {
+    filesSec.style.height = `${state.filesPaneHeight}px`;
+    filesSec.style.maxHeight = 'none';
+  } else {
+    filesSec.style.height = '';
+    filesSec.style.maxHeight = '';
+  }
+}
+
+function setupSidebarSplitter() {
+  const splitter = $('sidebarSplitter');
+  const filesSec = $('filesSection');
+  const sidebar = $('sidebar');
+  if (!splitter || !filesSec || !sidebar) return;
+
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+
+  const beginDrag = (clientY) => {
+    if (state.filesCollapsed || state.libsCollapsed) return;
+    dragging = true;
+    startY = clientY;
+    startH = filesSec.getBoundingClientRect().height;
+    splitter.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+  };
+
+  const moveDrag = (clientY) => {
+    if (!dragging) return;
+    const sbH = sidebar.getBoundingClientRect().height || window.innerHeight;
+    const maxH = Math.max(120, sbH - 110);
+    const nextH = Math.round(Math.max(84, Math.min(maxH, startH + (clientY - startY))));
+    state.filesPaneHeight = nextH;
+    filesSec.style.height = `${nextH}px`;
+    filesSec.style.maxHeight = 'none';
+  };
+
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    document.body.style.userSelect = '';
+  };
+
+  splitter.addEventListener('mousedown', (e) => beginDrag(e.clientY));
+  window.addEventListener('mousemove', (e) => moveDrag(e.clientY));
+  window.addEventListener('mouseup', endDrag);
+
+  splitter.addEventListener('touchstart', (e) => {
+    if (e.touches[0]) beginDrag(e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (dragging && e.touches[0]) moveDrag(e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener('touchend', endDrag);
+
+  splitter.addEventListener('dblclick', () => {
+    state.filesPaneHeight = null;
+    syncSidebarSectionLayout();
+    showToast('已恢复侧边栏默认高度');
+  });
+}
+
+function openInlineNewFile() {
+  const count = Object.keys(state.files).length;
+  const max = state.maxSourceFiles || 20;
+  if (count >= max) {
+    bumpFileQuotaBadge();
+    showToast(`最多支持 ${max} 个工程文件，请先清理不需要的文件`);
+    return;
+  }
+  if (state.filesCollapsed) {
+    state.filesCollapsed = false;
+    syncSidebarSectionLayout();
+  }
+  state.renamingFile = null;
+  const row = $('inlineNewFileRow');
+  const inp = $('inlineNewFileInput');
+  if (!row || !inp) return;
+  row.classList.remove('hidden');
+  inp.value = '';
+  inp.focus();
+}
+
+function closeInlineNewFile() {
+  const row = $('inlineNewFileRow');
+  const inp = $('inlineNewFileInput');
+  if (row) row.classList.add('hidden');
+  if (inp) inp.value = '';
+}
+
+function confirmInlineNewFile() {
+  const inp = $('inlineNewFileInput');
+  if (!inp) return;
+  const clean = inp.value.trim();
+  if (!clean) {
+    closeInlineNewFile();
+    return;
+  }
+  const count = Object.keys(state.files).length;
+  const max = state.maxSourceFiles || 20;
+  if (count >= max) {
+    bumpFileQuotaBadge();
+    showToast(`最多支持 ${max} 个工程文件，请先清理不需要的文件`);
+    closeInlineNewFile();
+    return;
+  }
+  if (!FILE_NAME_RE.test(clean)) {
+    showToast('文件名不合法：需以字母/数字开头，后缀为 .h / .hpp / .cpp / .c / .ino');
+    inp.focus();
+    inp.select();
+    return;
+  }
+  if (hasFileCaseInsensitive(clean)) {
+    showToast(`文件 ${clean} 已存在`);
+    inp.focus();
+    inp.select();
+    return;
+  }
+  state.files[state.activeFile] = $('codeEditor').value;
+  state.files[clean] = (clean.toLowerCase().endsWith('.h') || clean.toLowerCase().endsWith('.hpp'))
+    ? '#pragma once\n'
+    : '';
+  state.activeFile = clean;
+  state.activeLine = 1;
+  if (state.fileFilter && !clean.toLowerCase().includes(state.fileFilter.toLowerCase())) {
+    state.fileFilter = '';
+    const fs = $('fileSearch');
+    if (fs) fs.value = '';
+  }
+  closeInlineNewFile();
+  syncEditorFromState();
+  savePersisted();
+  showToast(`已新建 ${clean}`);
+}
+
+function commitRenameFile(oldName, rawNewName) {
+  const clean = (rawNewName || '').trim();
+  state.renamingFile = null;
+  if (!clean || clean === oldName) {
+    renderFileListAndTabs();
+    return;
+  }
+  if (!FILE_NAME_RE.test(clean)) {
+    showToast('文件名不合法：需以字母/数字开头，后缀为 .h / .hpp / .cpp / .c / .ino');
+    renderFileListAndTabs();
+    return;
+  }
+  if (hasFileCaseInsensitive(clean, oldName)) {
+    showToast(`文件 ${clean} 已存在`);
+    renderFileListAndTabs();
+    return;
+  }
+  state.files[state.activeFile] = $('codeEditor').value;
+  const content = state.files[oldName];
+  delete state.files[oldName];
+  state.files[clean] = content;
+  if (state.errorLinesByFile[oldName]) {
+    state.errorLinesByFile[clean] = state.errorLinesByFile[oldName];
+    delete state.errorLinesByFile[oldName];
+  }
+  if (state.activeFile === oldName) state.activeFile = clean;
+  syncEditorFromState();
+  savePersisted();
+  showToast(`已重命名为 ${clean}`);
+}
+
+function deleteProjectFile(name) {
+  if (name === 'sketch.ino') return;
+  if (!confirm(`确定删除 ${name} 吗？`)) return;
+  state.files[state.activeFile] = $('codeEditor').value;
+  delete state.files[name];
+  delete state.errorLinesByFile[name];
+  if (state.renamingFile === name) state.renamingFile = null;
+  if (state.activeFile === name) {
+    state.activeFile = 'sketch.ino';
+    state.activeLine = 1;
+  }
+  syncEditorFromState();
+  savePersisted();
+  showToast(`已删除 ${name}`);
+}
+
+function clearExtraFiles() {
+  const extras = Object.keys(state.files).filter((k) => k !== 'sketch.ino');
+  if (extras.length === 0) return;
+  if (!confirm(`确定一键清理全部 ${extras.length} 个多余文件，仅保留 sketch.ino 吗？`)) return;
+  state.files[state.activeFile] = $('codeEditor').value;
+  const mainCode = state.files['sketch.ino'] ?? '';
+  const mainErrs = state.errorLinesByFile['sketch.ino'];
+  state.files = { 'sketch.ino': mainCode };
+  state.errorLinesByFile = mainErrs ? { 'sketch.ino': mainErrs } : {};
+  state.activeFile = 'sketch.ino';
+  state.activeLine = 1;
+  state.renamingFile = null;
+  state.fileFilter = '';
+  state.filesPaneHeight = null;
+  const fs = $('fileSearch');
+  if (fs) fs.value = '';
+  closeInlineNewFile();
+  closeTabPopover();
+  syncSidebarSectionLayout();
+  syncEditorFromState();
+  savePersisted();
+  showToast(`已清理 ${extras.length} 个多余文件`);
+}
+
+function updateTabOverflowVisibility() {
+  const tabs = $('editorTabs');
+  const anchor = $('tabOverflowAnchor');
+  const countEl = $('tabOverflowCount');
+  if (!tabs || !anchor) return;
+  const total = Object.keys(state.files).length;
+  if (countEl) countEl.textContent = String(total);
+  const overflowing = tabs.scrollWidth > tabs.clientWidth + 2;
+  const show = total > 3 || overflowing;
+  anchor.classList.toggle('hidden', !show);
+  if (!show) closeTabPopover();
+}
+
+function positionTabPopover() {
+  const pop = $('tabListPopover');
+  if (!pop) return;
+  if (window.innerWidth <= 820) {
+    const bar = document.querySelector('.editor-tabs-bar');
+    const topPx = bar ? Math.round(bar.getBoundingClientRect().bottom + 6) : 120;
+    pop.style.top = `${topPx}px`;
+    pop.style.maxHeight = `${Math.max(160, window.innerHeight - topPx - 12)}px`;
+  } else {
+    pop.style.top = '';
+    pop.style.maxHeight = '';
+  }
+}
+
+function closeTabPopover() {
+  const pop = $('tabListPopover');
+  if (!pop || pop.classList.contains('hidden')) return;
+  pop.classList.add('hidden');
+  state.tabPopKbIndex = -1;
+}
+
+function renderTabPopoverList() {
+  const listEl = $('tabPopList');
+  if (!listEl) return;
+  const q = ($('tabPopSearch')?.value || '').trim().toLowerCase();
+  const names = sortedFileNames().filter((n) => !q || n.toLowerCase().includes(q));
+  listEl.innerHTML = '';
+
+  if (names.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'file-empty';
+    empty.textContent = `未找到包含“${q}”的文件`;
+    listEl.appendChild(empty);
+    state.tabPopKbIndex = -1;
+    return;
+  }
+
+  if (state.tabPopKbIndex >= names.length) state.tabPopKbIndex = 0;
+
+  names.forEach((name, idx) => {
+    const isActive = name === state.activeFile;
+    const errCount = state.errorLinesByFile[name]?.size || 0;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tab-pop-item'
+      + (isActive ? ' active' : '')
+      + (idx === state.tabPopKbIndex ? ' is-kb' : '');
+    btn.title = name;
+    btn.dataset.filename = name;
+
+    const left = document.createElement('span');
+    left.className = 'tab-pop-item-left';
+    const dot = document.createElement('span');
+    dot.className = `file-dot ${fileDotClass(name)}`;
+    const lbl = document.createElement('span');
+    lbl.className = 'tab-pop-item-name';
+    lbl.textContent = name;
+    left.appendChild(dot);
+    left.appendChild(lbl);
+    btn.appendChild(left);
+
+    if (errCount > 0) {
+      const eb = document.createElement('span');
+      eb.className = 'file-err-badge';
+      eb.textContent = String(errCount);
+      btn.appendChild(eb);
+    } else if (isActive) {
+      btn.insertAdjacentHTML('beforeend', TAB_CHECK_SVG);
+    }
+
+    btn.onclick = () => {
+      closeTabPopover();
+      switchActiveFile(name);
+    };
+    listEl.appendChild(btn);
+  });
+}
+
+function openTabPopover() {
+  const pop = $('tabListPopover');
+  if (!pop) return;
+  closeAllDropdowns();
+  closeTopPopovers('tabs');
+  pop.classList.remove('hidden');
+  positionTabPopover();
+  const search = $('tabPopSearch');
+  if (search) search.value = '';
+  state.tabPopKbIndex = -1;
+  renderTabPopoverList();
+  setTimeout(() => search?.focus(), 10);
+}
+
 function renderFileListAndTabs() {
   const list = $('fileList');
   const tabs = $('editorTabs');
+  const searchEl = $('fileSearch');
   list.innerHTML = '';
   tabs.innerHTML = '';
 
-  for (const name of sortedFileNames()) {
+  const allNames = sortedFileNames();
+  const totalCount = allNames.length;
+  const q = state.fileFilter.trim().toLowerCase();
+
+  if (searchEl) {
+    searchEl.classList.toggle('hidden', totalCount < 5 && q === '');
+  }
+
+  const visibleNames = q
+    ? allNames.filter((n) => n.toLowerCase().includes(q))
+    : allNames;
+
+  let activeRowEl = null;
+  if (visibleNames.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'file-empty';
+    empty.textContent = `未找到匹配“${state.fileFilter.trim()}”的文件`;
+    list.appendChild(empty);
+  } else {
+    for (const name of visibleNames) {
+      const dotCls = fileDotClass(name);
+      const isActive = name === state.activeFile;
+      const errCount = state.errorLinesByFile[name]?.size || 0;
+
+      const row = document.createElement('div');
+      row.className = 'file-item' + (isActive ? ' active' : '');
+      row.title = name;
+
+      if (state.renamingFile === name) {
+        const dot = document.createElement('span');
+        dot.className = `file-dot ${dotCls}`;
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'file-rename-input';
+        inp.value = name;
+        inp.maxLength = 68;
+        inp.autocomplete = 'off';
+        inp.spellcheck = false;
+        let settled = false;
+        const finish = (apply) => {
+          if (settled) return;
+          settled = true;
+          if (apply) commitRenameFile(name, inp.value);
+          else {
+            state.renamingFile = null;
+            renderFileListAndTabs();
+          }
+        };
+        inp.onkeydown = (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+          else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+        };
+        inp.onblur = () => finish(true);
+        inp.onclick = (e) => e.stopPropagation();
+        row.appendChild(dot);
+        row.appendChild(inp);
+        list.appendChild(row);
+        setTimeout(() => {
+          inp.focus();
+          const dotIdx = name.lastIndexOf('.');
+          inp.setSelectionRange(0, dotIdx > 0 ? dotIdx : name.length);
+        }, 0);
+        continue;
+      }
+
+      const left = document.createElement('div');
+      left.className = 'file-item-left';
+      const dot = document.createElement('span');
+      dot.className = `file-dot ${dotCls}`;
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'file-item-name';
+      nameSpan.textContent = name;
+      left.appendChild(dot);
+      left.appendChild(nameSpan);
+      row.appendChild(left);
+      row.onclick = () => switchActiveFile(name);
+
+      if (errCount > 0) {
+        const eb = document.createElement('span');
+        eb.className = 'file-err-badge';
+        eb.textContent = String(errCount);
+        eb.title = `${errCount} 处编译错误`;
+        row.appendChild(eb);
+      }
+
+      if (name !== 'sketch.ino') {
+        const acts = document.createElement('div');
+        acts.className = 'file-item-actions';
+
+        const ren = document.createElement('button');
+        ren.type = 'button';
+        ren.className = 'file-act-btn file-rename';
+        ren.title = `重命名 ${name}`;
+        ren.innerHTML = RENAME_SVG;
+        ren.onclick = (e) => {
+          e.stopPropagation();
+          closeInlineNewFile();
+          state.renamingFile = name;
+          renderFileListAndTabs();
+        };
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'file-act-btn file-del';
+        del.textContent = '×';
+        del.title = `删除 ${name}`;
+        del.onclick = (e) => {
+          e.stopPropagation();
+          deleteProjectFile(name);
+        };
+
+        acts.appendChild(ren);
+        acts.appendChild(del);
+        row.appendChild(acts);
+      }
+      list.appendChild(row);
+      if (isActive) activeRowEl = row;
+    }
+  }
+
+  let activeTabEl = null;
+  for (const name of allNames) {
     const dotCls = fileDotClass(name);
     const isActive = name === state.activeFile;
+    const errCount = state.errorLinesByFile[name]?.size || 0;
 
-    // Sidebar item
-    const row = document.createElement('div');
-    row.className = 'file-item' + (isActive ? ' active' : '');
-    const left = document.createElement('div');
-    left.className = 'file-item-left';
-    left.innerHTML = `<span class="file-dot ${dotCls}"></span><span>${name}</span>`;
-    row.appendChild(left);
-    row.onclick = () => switchActiveFile(name);
-
-    if (name !== 'sketch.ino') {
-      const del = document.createElement('button');
-      del.className = 'file-del';
-      del.textContent = '×';
-      del.title = '删除文件';
-      del.onclick = (e) => {
-        e.stopPropagation();
-        if (!confirm(`确定删除 ${name} 吗？`)) return;
-        delete state.files[name];
-        delete state.errorLinesByFile[name];
-        if (state.activeFile === name) state.activeFile = 'sketch.ino';
-        syncEditorFromState();
-        savePersisted();
-      };
-      row.appendChild(del);
-    }
-    list.appendChild(row);
-
-    // Top VS Code tab
     const tab = document.createElement('button');
+    tab.type = 'button';
     tab.className = 'editor-tab' + (isActive ? ' active' : '');
-    tab.innerHTML = `<span class="file-dot ${dotCls}"></span><span>${name}</span>`;
+    tab.title = name;
+    const dot = document.createElement('span');
+    dot.className = `file-dot ${dotCls}`;
+    const lbl = document.createElement('span');
+    lbl.className = 'editor-tab-name';
+    lbl.textContent = name;
+    tab.appendChild(dot);
+    tab.appendChild(lbl);
+    if (errCount > 0) {
+      const eb = document.createElement('span');
+      eb.className = 'file-err-badge';
+      eb.textContent = String(errCount);
+      tab.appendChild(eb);
+    }
     tab.onclick = () => switchActiveFile(name);
     tabs.appendChild(tab);
+    if (isActive) activeTabEl = tab;
+  }
+
+  updateFileQuotaUI();
+  updateTabOverflowVisibility();
+  if (activeTabEl || activeRowEl) {
+    requestAnimationFrame(() => {
+      activeTabEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+      activeRowEl?.scrollIntoView({ block: 'nearest' });
+      updateTabOverflowVisibility();
+    });
+  }
+  const pop = $('tabListPopover');
+  if (pop && !pop.classList.contains('hidden')) {
+    renderTabPopoverList();
   }
 }
 
@@ -1206,6 +1724,13 @@ async function refreshBoards(initial = false) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.boards = data.boards || [];
+    if (typeof data.max_source_files === 'number' && data.max_source_files > 0) {
+      state.maxSourceFiles = data.max_source_files;
+    }
+    if (typeof data.max_source_bytes === 'number' && data.max_source_bytes > 0) {
+      state.maxSourceBytes = data.max_source_bytes;
+    }
+    updateFileQuotaUI();
     const statsByPool = {};
     for (const b of state.boards) {
       if (!statsByPool[b.arch_pool]) {
@@ -1286,6 +1811,12 @@ function populateTemplates() {
     state.files = { ...tpl.files };
     state.activeFile = 'sketch.ino';
     state.activeLine = 1;
+    state.fileFilter = '';
+    state.renamingFile = null;
+    const fs = $('fileSearch');
+    if (fs) fs.value = '';
+    closeInlineNewFile();
+    closeTabPopover();
     clearErrors();
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
@@ -1349,6 +1880,16 @@ function hideBuildBadges() {
 async function runCompile(withFlash = false) {
   state.files[state.activeFile] = $('codeEditor').value;
   savePersisted();
+
+  const fileNames = Object.keys(state.files);
+  if (fileNames.length > state.maxSourceFiles) {
+    throw new Error(`工程文件数量超限（当前 ${fileNames.length} 个，上限 ${state.maxSourceFiles} 个），请先清理多余文件`);
+  }
+  const enc = new TextEncoder();
+  const totalBytes = fileNames.reduce((acc, k) => acc + enc.encode(state.files[k] || '').length, 0);
+  if (totalBytes > state.maxSourceBytes) {
+    throw new Error(`工程源码总大小超限（当前 ${formatBytes(totalBytes)}，上限 ${formatBytes(state.maxSourceBytes)}）`);
+  }
 
   const board = currentBoard();
   if (!board) throw new Error('尚未加载开发板列表');
@@ -2652,25 +3193,81 @@ function wireEvents() {
     showToast('已恢复默认板卡配置');
   };
 
-  $('addFileBtn').onclick = () => {
-    const name = prompt('输入新文件名（支持 .h / .hpp / .cpp / .c / .ino）：', 'helper.h');
-    if (!name) return;
-    const clean = name.trim();
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.(ino|h|hpp|c|cpp)$/i.test(clean)) {
-      alert('文件名不合法，请使用字母/数字并带 .h/.cpp/.c/.ino 后缀');
-      return;
+  $('addFileBtn').onclick = () => openInlineNewFile();
+  $('clearExtraFilesBtn')?.addEventListener('click', () => clearExtraFiles());
+  $('inlineNewFileOk')?.addEventListener('click', () => confirmInlineNewFile());
+  $('inlineNewFileCancel')?.addEventListener('click', () => closeInlineNewFile());
+  $('inlineNewFileInput')?.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      confirmInlineNewFile();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeInlineNewFile();
     }
-    if (state.files[clean]) {
-      alert('文件已存在');
-      return;
+  });
+  $('fileSearch')?.addEventListener('input', (e) => {
+    state.fileFilter = e.target.value;
+    renderFileListAndTabs();
+  });
+  $('toggleFilesSecBtn')?.addEventListener('click', () => {
+    state.filesCollapsed = !state.filesCollapsed;
+    syncSidebarSectionLayout();
+  });
+  $('toggleLibsSecBtn')?.addEventListener('click', () => {
+    state.libsCollapsed = !state.libsCollapsed;
+    syncSidebarSectionLayout();
+  });
+
+  // Mouse wheel horizontal scrolling for overflowing editor tabs
+  $('editorTabs')?.addEventListener('wheel', (e) => {
+    const tabs = $('editorTabs');
+    if (!tabs || tabs.scrollWidth <= tabs.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      e.preventDefault();
+      tabs.scrollLeft += e.deltaY;
     }
-    state.files[state.activeFile] = editor.value;
-    state.files[clean] = clean.endsWith('.h') || clean.endsWith('.hpp') ? '#pragma once\n' : '';
-    state.activeFile = clean;
-    state.activeLine = 1;
-    syncEditorFromState();
-    savePersisted();
-  };
+  }, { passive: false });
+
+  // Quick file switcher popover
+  $('tabOverflowBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('tabListPopover');
+    if (!pop) return;
+    if (pop.classList.contains('hidden')) openTabPopover();
+    else closeTabPopover();
+  });
+  $('tabPopSearch')?.addEventListener('input', () => {
+    state.tabPopKbIndex = 0;
+    renderTabPopoverList();
+  });
+  $('tabPopSearch')?.addEventListener('keydown', (e) => {
+    const items = Array.from($('tabPopList')?.querySelectorAll('.tab-pop-item') || []);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (items.length === 0) return;
+      state.tabPopKbIndex = (state.tabPopKbIndex + 1) % items.length;
+      renderTabPopoverList();
+      $('tabPopList')?.querySelector('.tab-pop-item.is-kb')?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (items.length === 0) return;
+      state.tabPopKbIndex = (state.tabPopKbIndex - 1 + items.length) % items.length;
+      renderTabPopoverList();
+      $('tabPopList')?.querySelector('.tab-pop-item.is-kb')?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = items[state.tabPopKbIndex >= 0 ? state.tabPopKbIndex : 0];
+      if (target?.dataset.filename) {
+        closeTabPopover();
+        switchActiveFile(target.dataset.filename);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeTabPopover();
+    }
+  });
 
   $('libSearch').oninput = (e) => renderLibraries(e.target.value);
   $('openLibReqBtn')?.addEventListener('click', () => openLibReqModal(($('libSearch')?.value || '').trim()));
@@ -2751,6 +3348,11 @@ function wireEvents() {
     if (pWrap && pPop && !pPop.classList.contains('hidden') && !pWrap.contains(e.target)) {
       pPop.classList.add('hidden');
     }
+    const tWrap = $('tabOverflowAnchor');
+    const tPop = $('tabListPopover');
+    if (tWrap && tPop && !tPop.classList.contains('hidden') && !tWrap.contains(e.target)) {
+      closeTabPopover();
+    }
   });
   $('compileBtn').onclick = () => handleAction(false);
   $('flashBtn').onclick = () => handleAction(true);
@@ -2818,6 +3420,8 @@ function wireEvents() {
   });
 
   setupConsoleResizer();
+  setupSidebarSplitter();
+  syncSidebarSectionLayout();
 }
 
 async function init() {
