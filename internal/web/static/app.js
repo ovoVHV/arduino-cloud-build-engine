@@ -4,8 +4,9 @@ import {
   getSerialTransportCapabilities,
   requestCompatSerialPort,
   getGrantedCompatSerialPorts,
+  inspectUSBDevice,
   isSameCompatPort,
-} from '/static/webusb-serial.js?v=1';
+} from '/static/webusb-serial.js?v=2';
 import { TEMPLATES } from '/static/templates.js?v=6';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js';
 import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
@@ -55,6 +56,7 @@ function closeAllDropdowns(except = null) {
 function closeTopPopovers(except = null) {
   if (except !== 'queue') $('queuePopover')?.classList.add('hidden');
   if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
+  if (except !== 'port') $('portPopover')?.classList.add('hidden');
 }
 
 function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null } = {}) {
@@ -224,6 +226,7 @@ document.addEventListener('keydown', (e) => {
     closeAllDropdowns();
     closeTopPopovers();
     closeLibReqModal();
+    closeUsbDiagModal();
     closeMobileSidebar();
   }
 });
@@ -1767,9 +1770,23 @@ function updatePortUI() {
   if (switchBtn) {
     switchBtn.textContent = port ? '换串口' : (caps.defaultMode === 'webusb' ? '选串口(OTG)' : '选串口');
   }
+  const summary = $('portCurSummary');
+  if (summary) {
+    summary.textContent = port ? describeSerialPort(port).short : '未选择';
+  }
+  const webUsbBtn = $('pickWebUSBBt');
+  const webSerBtn = $('pickWebSerialBt');
+  if (webUsbBtn) {
+    webUsbBtn.disabled = !caps.hasWebUSB;
+    webUsbBtn.classList.toggle('is-recommended', caps.hasWebUSB && caps.defaultMode === 'webusb');
+  }
+  if (webSerBtn) {
+    webSerBtn.disabled = !caps.hasWebSerial;
+    webSerBtn.classList.toggle('is-recommended', caps.hasWebSerial && caps.defaultMode === 'webserial');
+  }
 }
 
-async function selectSerialPort(reconnectIfConnected = true) {
+async function selectSerialPort(reconnectIfConnected = true, preferredMode = null) {
   if (state.busy) {
     showToast('当前正在编译或烧录，请完成后再切换串口');
     return null;
@@ -1777,14 +1794,14 @@ async function selectSerialPort(reconnectIfConnected = true) {
   const caps = getSerialTransportCapabilities();
   if (!caps.supported) {
     const msg = caps.ios
-      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；你仍可在线写代码、编译并下载固件。手机 OTG 直刷请使用安卓 + Chrome / Edge。'
+      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；你仍可在线写代码、编译并下载固件。手机 OTG 直刷请使用安卓/鸿蒙 + Chrome / Edge。'
       : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge 浏览器（HTTPS）';
     showToast(msg);
     appendBuildLog(`[提示] ${msg}`, 'log-line-err');
     return null;
   }
   try {
-    const newPort = await requestCompatSerialPort();
+    const newPort = await requestCompatSerialPort(preferredMode);
     if (isSameCompatPort(newPort, state.serial.port)) {
       updateSerialUI();
       showToast(`当前串口：${describeSerialPort(newPort).detail}`);
@@ -1809,6 +1826,151 @@ async function selectSerialPort(reconnectIfConnected = true) {
     showToast(`选择串口失败：${msg}`);
     appendBuildLog(`[串口错误] ${msg}`, 'log-line-err');
     return null;
+  }
+}
+
+function appendUsbDiagLog(line) {
+  const el = $('usbDiagLog');
+  if (!el) return;
+  const ts = new Date().toTimeString().slice(0, 8);
+  el.textContent += `[${ts}] ${line}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+async function renderUsbDiagCapabilities() {
+  const caps = getSerialTransportCapabilities();
+  const uaEl = $('usbDiagUaLine');
+  if (uaEl) {
+    uaEl.textContent = `${caps.android ? '移动/鸿蒙触控环境' : (caps.ios ? 'iOS/iPadOS' : '桌面环境')} · ${caps.isSecure ? 'HTTPS 安全上下文' : '非 HTTPS'} · 触控点=${navigator.maxTouchPoints || 0}`;
+  }
+  const box = $('usbDiagCaps');
+  if (box) {
+    box.innerHTML = `
+      <div class="diag-cap-card">
+        <span class="diag-cap-lbl">WebUSB（OTG 推荐）</span>
+        <span class="diag-cap-val ${caps.hasWebUSB ? 'is-ok' : 'is-bad'}">${caps.hasWebUSB ? '✓ 可用 (navigator.usb)' : '✕ 浏览器未提供'}</span>
+      </div>
+      <div class="diag-cap-card">
+        <span class="diag-cap-lbl">WebSerial（系统串口）</span>
+        <span class="diag-cap-val ${caps.hasWebSerial ? (caps.android ? 'is-warn' : 'is-ok') : 'is-bad'}">${caps.hasWebSerial ? (caps.android ? '⚠ 可用（多仅蓝牙）' : '✓ 可用 (navigator.serial)') : '✕ 浏览器未提供'}</span>
+      </div>
+      <div class="diag-cap-card">
+        <span class="diag-cap-lbl">默认优先通道</span>
+        <span class="diag-cap-val">${caps.defaultMode === 'webusb' ? 'WebUSB OTG' : (caps.defaultMode === 'webserial' ? 'WebSerial' : '不可用')}</span>
+      </div>
+      <div class="diag-cap-card">
+        <span class="diag-cap-lbl">当前已选设备</span>
+        <span class="diag-cap-val ${state.serial.port ? 'is-ok' : ''}">${state.serial.port ? describeSerialPort(state.serial.port).short : '未选择'}</span>
+      </div>
+    `;
+  }
+  if ($('diagScanWebUsbBtn')) $('diagScanWebUsbBtn').disabled = !caps.hasWebUSB;
+  if ($('diagScanAllUsbBtn')) $('diagScanAllUsbBtn').disabled = !caps.hasWebUSB;
+  if ($('diagScanSerialBtn')) $('diagScanSerialBtn').disabled = !caps.hasWebSerial;
+  if ($('diagProbePortBtn')) $('diagProbePortBtn').disabled = !state.serial.port;
+}
+
+async function openUsbDiagModal() {
+  const modal = $('usbDiagModal');
+  if (!modal) return;
+  closeAllDropdowns();
+  closeTopPopovers();
+  closeMobileSidebar();
+  await renderUsbDiagCapabilities();
+  const logEl = $('usbDiagLog');
+  if (logEl) {
+    const caps = getSerialTransportCapabilities();
+    logEl.textContent = '';
+    appendUsbDiagLog(`UA: ${navigator.userAgent}`);
+    appendUsbDiagLog(`Platform: ${navigator.platform || '-'} | maxTouchPoints=${navigator.maxTouchPoints || 0} | HTTPS=${caps.isSecure}`);
+    appendUsbDiagLog(`API: WebUSB=${caps.hasWebUSB} | WebSerial=${caps.hasWebSerial} | defaultMode=${caps.defaultMode}`);
+    if (caps.hasWebUSB) {
+      try {
+        const devs = await navigator.usb.getDevices();
+        appendUsbDiagLog(`已授权 WebUSB 设备数: ${devs.length}`);
+        for (const d of devs) {
+          const info = inspectUSBDevice(d);
+          appendUsbDiagLog(`  - ${info.vidHex}:${info.pidHex} ${info.manufacturerName} ${info.productName} | driver=${info.matchedDriver || '不支持'} | ifaces=${info.interfaces.join('; ')}`);
+        }
+      } catch (e) {
+        appendUsbDiagLog(`读取已授权 WebUSB 设备失败: ${e?.message || e}`);
+      }
+    }
+    if (caps.hasWebSerial) {
+      try {
+        const ports = await navigator.serial.getPorts();
+        appendUsbDiagLog(`已授权 WebSerial 端口数: ${ports.length}`);
+      } catch (e) {
+        appendUsbDiagLog(`读取已授权 WebSerial 失败: ${e?.message || e}`);
+      }
+    }
+    appendUsbDiagLog('提示：鸿蒙/安卓接 OTG 请先点「扫描 OTG 串口 (WebUSB)」；若仍空白，再点「无过滤扫全部 USB」排查线材或冷门芯片。');
+  }
+  modal.classList.remove('hidden');
+}
+
+function closeUsbDiagModal() {
+  $('usbDiagModal')?.classList.add('hidden');
+}
+
+async function runUsbDiagScan(mode) {
+  appendUsbDiagLog(`>>> 开始扫描 (${mode})...`);
+  try {
+    const port = await requestCompatSerialPort(mode);
+    if (port.isWebUSB) {
+      const info = inspectUSBDevice(port.usbDevice);
+      appendUsbDiagLog(`发现 USB 设备: VID=${info.vidHex} PID=${info.pidHex} 厂商="${info.manufacturerName}" 产品="${info.productName}"`);
+      appendUsbDiagLog(`接口描述符: ${info.interfaces.join(' | ') || '无'}`);
+      if (info.canUse) {
+        appendUsbDiagLog(`✓ 匹配驱动: ${info.matchedDriver}（已自动设为当前烧录/串口设备）`);
+        state.serial.port = port;
+        updateSerialUI();
+      } else {
+        appendUsbDiagLog(`✕ 未匹配串口驱动: ${info.driverError}`);
+      }
+    } else {
+      const { detail } = describeSerialPort(port);
+      appendUsbDiagLog(`✓ WebSerial 选中设备: ${detail}（已自动设为当前串口）`);
+      state.serial.port = port;
+      updateSerialUI();
+    }
+    await renderUsbDiagCapabilities();
+  } catch (err) {
+    if (err?.name === 'NotFoundError') {
+      appendUsbDiagLog('未选择设备（弹窗为空或已取消）。若电源灯亮但无过滤也看不到任何 USB 设备：请检查①数据线是否仅充电线、②OTG 转接头、③手机设置里是否开启 OTG。');
+    } else {
+      appendUsbDiagLog(`扫描报错: ${err?.name || 'Error'}: ${err?.message || err}`);
+    }
+  }
+}
+
+async function runUsbDiagProbe() {
+  const port = state.serial.port;
+  if (!port) {
+    appendUsbDiagLog('请先扫描并选中一个设备。');
+    return;
+  }
+  if (state.serial.connected) {
+    appendUsbDiagLog('串口监视器正在占用该端口，请先断开串口监视器再测。');
+    return;
+  }
+  appendUsbDiagLog(`>>> 尝试打开设备 (${describeSerialPort(port).detail}) @ 115200 baud...`);
+  try {
+    await port.open({ baudRate: 115200 });
+    appendUsbDiagLog(`✓ open(115200) 成功！${port.isWebUSB ? `实际启用驱动=${port.driverName}` : ''}`);
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    appendUsbDiagLog('✓ setSignals(DTR=0, RTS=0) 成功！');
+    if (port.setBaudRate) {
+      await port.setBaudRate(460800);
+      appendUsbDiagLog('✓ setBaudRate(460800) 原位切波特率成功！');
+      await port.setBaudRate(115200);
+    }
+    await port.close();
+    appendUsbDiagLog('✓ close() 正常释放。该设备可以直接点击「烧录」或「连接串口」使用！');
+    showToast('USB 通信握手测试通过！');
+  } catch (err) {
+    appendUsbDiagLog(`✕ 试连失败: ${err?.name || 'Error'}: ${err?.message || err}`);
+    try { await port.close(); } catch (_) {}
   }
 }
 
@@ -2569,6 +2731,11 @@ function wireEvents() {
       closeAllDropdowns();
       oPop.classList.remove('open');
     }
+    const pWrap = $('portAnchor');
+    const pPop = $('portPopover');
+    if (pWrap && pPop && !pPop.classList.contains('hidden') && !pWrap.contains(e.target)) {
+      pPop.classList.add('hidden');
+    }
   });
   $('compileBtn').onclick = () => handleAction(false);
   $('flashBtn').onclick = () => handleAction(true);
@@ -2578,7 +2745,48 @@ function wireEvents() {
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
   $('tabSerialBtn').onclick = () => switchConsoleTab('serial');
 
-  $('selectPortBtn')?.addEventListener('click', () => selectSerialPort(true));
+  $('selectPortBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('portPopover');
+    if (!pop) {
+      selectSerialPort(true);
+      return;
+    }
+    const opening = pop.classList.contains('hidden');
+    closeAllDropdowns();
+    closeTopPopovers(opening ? 'port' : null);
+    pop.classList.toggle('hidden', !opening);
+    if (opening) updatePortUI();
+  });
+  $('pickWebUSBBt')?.addEventListener('click', () => {
+    $('portPopover')?.classList.add('hidden');
+    selectSerialPort(true, 'webusb');
+  });
+  $('pickWebSerialBt')?.addEventListener('click', () => {
+    $('portPopover')?.classList.add('hidden');
+    selectSerialPort(true, 'webserial');
+  });
+  $('openUsbDiagBtn')?.addEventListener('click', () => {
+    $('portPopover')?.classList.add('hidden');
+    openUsbDiagModal();
+  });
+  $('closeUsbDiagBtn')?.addEventListener('click', closeUsbDiagModal);
+  $('closeUsbDiagOkBtn')?.addEventListener('click', closeUsbDiagModal);
+  $('usbDiagModal')?.addEventListener('click', (e) => {
+    if (e.target === $('usbDiagModal')) closeUsbDiagModal();
+  });
+  $('diagScanWebUsbBtn')?.addEventListener('click', () => runUsbDiagScan('webusb'));
+  $('diagScanAllUsbBtn')?.addEventListener('click', () => runUsbDiagScan('webusb-all'));
+  $('diagScanSerialBtn')?.addEventListener('click', () => runUsbDiagScan('webserial'));
+  $('diagProbePortBtn')?.addEventListener('click', runUsbDiagProbe);
+  $('copyUsbDiagBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('usbDiagLog')?.textContent || '');
+      showToast('已复制 USB 诊断报告');
+    } catch (_) {
+      showToast('请长按或手动复制日志内容');
+    }
+  });
   $('serialSwitchPortBtn')?.addEventListener('click', () => selectSerialPort(true));
   $('serialConnectBtn').onclick = () => {
     if (state.serial.connected) disconnectSerial(false);

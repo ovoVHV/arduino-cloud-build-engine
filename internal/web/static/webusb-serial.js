@@ -618,33 +618,82 @@ export class WebUSBSerialPort {
   }
 }
 
+export function isAndroidOrHarmonyBrowser() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  const plat = (typeof navigator !== 'undefined' && navigator.platform) || '';
+  const touch = (typeof navigator !== 'undefined' && navigator.maxTouchPoints) || 0;
+  if (/Android|HarmonyOS|OpenHarmony|HMOS|HUAWEI|HONOR/i.test(ua)) return true;
+  // Catch Android / HarmonyOS tablets running Chrome/Edge in "Desktop site" mode (Linux UA + touch screen)
+  if (touch > 0 && /Linux/i.test(`${plat} ${ua}`) && !/Win|Mac/i.test(plat)) return true;
+  return false;
+}
+
 export function isAndroidBrowser() {
-  return /Android/i.test(navigator.userAgent || '');
+  return isAndroidOrHarmonyBrowser();
 }
 
 export function isIOSBrowser() {
-  const ua = navigator.userAgent || '';
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
   return /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 }
 
 export function getSerialTransportCapabilities() {
   const hasWebSerial = typeof navigator !== 'undefined' && 'serial' in navigator;
   const hasWebUSB = typeof navigator !== 'undefined' && 'usb' in navigator;
-  const android = isAndroidBrowser();
+  const isSecure = typeof window !== 'undefined' ? Boolean(window.isSecureContext) : true;
+  const androidOrHarmony = isAndroidOrHarmonyBrowser();
   const ios = isIOSBrowser();
-  // On Android phones/tablets, prefer WebUSB OTG first because Chrome's native WebSerial
-  // is unavailable on Android <=16 and only partially supported on Android 17+.
-  // On Desktop (Windows/macOS/Linux), prefer native WebSerial to avoid OS driver claim conflicts.
-  const defaultMode = android
+  // On Android / HarmonyOS phones & tablets, native navigator.serial is often Bluetooth-only
+  // (shows "找不到兼容的设备" for wired OTG boards), so prefer WebUSB OTG first whenever available.
+  const defaultMode = androidOrHarmony
     ? (hasWebUSB ? 'webusb' : (hasWebSerial ? 'webserial' : 'none'))
     : (hasWebSerial ? 'webserial' : (hasWebUSB ? 'webusb' : 'none'));
   return {
     hasWebSerial,
     hasWebUSB,
+    isSecure,
     supported: hasWebSerial || hasWebUSB,
-    android,
+    android: androidOrHarmony,
     ios,
     defaultMode,
+  };
+}
+
+export function inspectUSBDevice(usbDevice) {
+  const vid = usbDevice?.vendorId || 0;
+  const pid = usbDevice?.productId || 0;
+  const vidHex = `0x${vid.toString(16).padStart(4, '0').toUpperCase()}`;
+  const pidHex = `0x${pid.toString(16).padStart(4, '0').toUpperCase()}`;
+  const ifaces = [];
+  const cfg = usbDevice?.configuration || (usbDevice?.configurations && usbDevice.configurations[0]);
+  if (cfg && cfg.interfaces) {
+    for (const iface of cfg.interfaces) {
+      for (const alt of iface.alternates) {
+        const eps = (alt.endpoints || []).map((ep) => `${ep.direction}:${ep.type}#${ep.endpointNumber}(${ep.packetSize || 0}B)`);
+        ifaces.push(`#${iface.interfaceNumber}(cls=0x${(alt.interfaceClass || 0).toString(16).padStart(2, '0')}, ${eps.join(', ') || 'no-ep'})`);
+      }
+    }
+  }
+  let matchedDriver = null;
+  let driverError = '';
+  try {
+    const meta = findInterfacesAndDriver(usbDevice);
+    matchedDriver = meta.driver;
+  } catch (err) {
+    driverError = err?.message || String(err);
+  }
+  return {
+    vid,
+    pid,
+    vidHex,
+    pidHex,
+    productName: usbDevice?.productName || '',
+    manufacturerName: usbDevice?.manufacturerName || '',
+    serialNumber: usbDevice?.serialNumber || '',
+    matchedDriver,
+    canUse: Boolean(matchedDriver),
+    driverError,
+    interfaces: ifaces,
   };
 }
 
@@ -652,11 +701,18 @@ export async function requestCompatSerialPort(preferredMode = null) {
   const caps = getSerialTransportCapabilities();
   const mode = preferredMode || caps.defaultMode;
   if (mode === 'webserial' && caps.hasWebSerial) {
-    const port = await navigator.serial.requestPort();
-    return port;
+    return await navigator.serial.requestPort();
+  }
+  if (mode === 'webusb-all' && caps.hasWebUSB) {
+    const usbDevice = await navigator.usb.requestDevice({ filters: [] });
+    return new WebUSBSerialPort(usbDevice);
   }
   if (mode === 'webusb' && caps.hasWebUSB) {
     const usbDevice = await navigator.usb.requestDevice({ filters: WEBUSB_FILTERS });
+    return new WebUSBSerialPort(usbDevice);
+  }
+  if (caps.hasWebUSB && (mode === 'webusb' || mode === 'webusb-all')) {
+    const usbDevice = await navigator.usb.requestDevice({ filters: mode === 'webusb-all' ? [] : WEBUSB_FILTERS });
     return new WebUSBSerialPort(usbDevice);
   }
   if (caps.hasWebSerial) {
@@ -667,7 +723,7 @@ export async function requestCompatSerialPort(preferredMode = null) {
     return new WebUSBSerialPort(usbDevice);
   }
   if (caps.ios) {
-    throw new Error('iPhone / iPad 系统浏览器暂未开放 USB / 串口权限；你仍可在线写代码、云端编译并下载固件。手机 OTG 直刷请使用安卓手机/平板 + Chrome / Edge。');
+    throw new Error('iPhone / iPad 系统浏览器暂未开放 USB / 串口权限；你仍可在线写代码、云端编译并下载固件。手机 OTG 直刷请使用安卓/鸿蒙设备 + Chrome / Edge。');
   }
   throw new Error('当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge 浏览器（HTTPS 环境）。');
 }
