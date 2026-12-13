@@ -115,6 +115,10 @@ var (
 	pchLastTouchMu sync.Mutex
 	pchLastTouch   = make(map[string]time.Time)
 
+	// Process-wide serialization lock shared across Dynamic Split-Link and Dynamic PCH
+	// background warmups so at most ONE background compiler/linker runs at a time on 4C4G hosts.
+	bgWarmupExecMu sync.Mutex
+
 	// Bounded deduplicated FIFO background warmup queue drained by strictly ONE goroutine
 	// at a time across the process so concurrent misses are NEVER silently dropped while
 	// keeping 4C4G RAM bounded to a single PCH compiler process.
@@ -626,6 +630,8 @@ func drainDynamicPCHWarmupQueue() {
 				execFn(task)
 				return
 			}
+			bgWarmupExecMu.Lock()
+			defer bgWarmupExecMu.Unlock()
 			task.runner.buildDynamicPCHSingleflight(
 				context.Background(),
 				task.prof,
@@ -819,15 +825,47 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 	skipPCH bool,
 	asyncOnMiss bool,
 ) (headerPath string, extraBind string) {
+	hdr, bind, _ := r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, asyncOnMiss, nil)
+	return hdr, bind
+}
+
+// EnsureDynamicHeavyPCHDeferred behaves like EnsureDynamicHeavyPCH with asyncOnMiss=true,
+// except that on a cache miss it passes the warmup enqueue closure to deferEnqueue instead
+// of starting a background compiler immediately — keeping foreground builds free of CPU/IO
+// contention until the foreground compile completes.
+func (r *Runner) EnsureDynamicHeavyPCHDeferred(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	deferEnqueue func(func()),
+) (headerPath string, extraBind string, warmupScheduled bool) {
+	return r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, true, deferEnqueue)
+}
+
+func (r *Runner) ensureDynamicHeavyPCH(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	asyncOnMiss bool,
+	deferEnqueue func(func()),
+) (headerPath string, extraBind string, warmupScheduled bool) {
 	plan := planDynamicHeavyPCH(prof, spec, files, reg, resolved, skipPCH)
 	if plan == nil {
-		return "", ""
+		return "", "", false
 	}
 
 	pchFlightMu.Lock()
 	if pchFailedKeys[plan.CacheKey] {
 		pchFlightMu.Unlock()
-		return "", ""
+		return "", "", false
 	}
 	pchFlightMu.Unlock()
 
@@ -841,7 +879,7 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 
 	if hp, ok := loadDynamicPCHArtifact(finalDir, plan.DepDigest); ok {
 		touchDynamicPCHEntry(finalDir)
-		return hp, bindDir
+		return hp, bindDir, false
 	}
 
 	// Never stall a user's build for 10-20s synchronously compiling a 50-80 MiB dynamic .gch:
@@ -851,8 +889,9 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 		pchFlightMu.Lock()
 		_, alreadyRunning := pchFlightCalls[plan.CacheKey]
 		pchFlightMu.Unlock()
+		scheduled := false
 		if !alreadyRunning {
-			enqueueDynamicPCHWarmup(&pchWarmupTask{
+			task := &pchWarmupTask{
 				runner:    r,
 				prof:      prof,
 				spec:      spec,
@@ -860,16 +899,23 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 				pchParent: pchParent,
 				finalDir:  finalDir,
 				bindDir:   bindDir,
-			})
+			}
+			if deferEnqueue != nil {
+				deferEnqueue(func() { enqueueDynamicPCHWarmup(task) })
+			} else {
+				enqueueDynamicPCHWarmup(task)
+			}
+			scheduled = true
 		}
 		if subHdr, subDir := lookupBestSubsetDynamicPCH(pchParent, prof, plan); subHdr != "" {
 			touchDynamicPCHEntry(subDir)
-			return subHdr, bindDir
+			return subHdr, bindDir, scheduled
 		}
-		return "", ""
+		return "", "", scheduled
 	}
 
-	return r.buildDynamicPCHSingleflight(ctx, prof, spec, plan, pchParent, finalDir, bindDir, false)
+	hp, bd := r.buildDynamicPCHSingleflight(ctx, prof, spec, plan, pchParent, finalDir, bindDir, false)
+	return hp, bd, false
 }
 
 // planDynamicBasePCH plans a lightweight Arduino.h (or WiFi/WebServer) PCH for dynamic
@@ -993,6 +1039,40 @@ func (r *Runner) EnsureDynamicBasePCH(
 	skipPCH bool,
 	asyncOnMiss bool,
 ) (headerPath string, extraBind string) {
+	return r.ensureDynamicBasePCH(ctx, prof, spec, files, reg, resolved, skipPCH, asyncOnMiss, nil)
+}
+
+// EnsureDynamicBasePCHDeferred looks up any cached dynamic base PCH immediately (0ms hit),
+// and on a miss optionally defers background warmup via deferEnqueue (or skips queueing if
+// skipWarmup is true, e.g. when a heavy PCH warmup is already scheduled for this request).
+func (r *Runner) EnsureDynamicBasePCHDeferred(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	skipWarmup bool,
+	deferEnqueue func(func()),
+) (headerPath string, extraBind string) {
+	if skipWarmup {
+		return r.ensureDynamicBasePCH(ctx, prof, spec, files, reg, resolved, skipPCH, true, func(func()) {})
+	}
+	return r.ensureDynamicBasePCH(ctx, prof, spec, files, reg, resolved, skipPCH, true, deferEnqueue)
+}
+
+func (r *Runner) ensureDynamicBasePCH(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	asyncOnMiss bool,
+	deferEnqueue func(func()),
+) (headerPath string, extraBind string) {
 	plan := planDynamicBasePCH(prof, spec, files, reg, resolved, skipPCH)
 	if plan == nil {
 		return "", ""
@@ -1022,7 +1102,7 @@ func (r *Runner) EnsureDynamicBasePCH(
 		_, alreadyRunning := pchFlightCalls[plan.CacheKey]
 		pchFlightMu.Unlock()
 		if !alreadyRunning {
-			enqueueDynamicPCHWarmup(&pchWarmupTask{
+			task := &pchWarmupTask{
 				runner:    r,
 				prof:      prof,
 				spec:      spec,
@@ -1030,7 +1110,12 @@ func (r *Runner) EnsureDynamicBasePCH(
 				pchParent: pchParent,
 				finalDir:  finalDir,
 				bindDir:   bindDir,
-			})
+			}
+			if deferEnqueue != nil {
+				deferEnqueue(func() { enqueueDynamicPCHWarmup(task) })
+			} else {
+				enqueueDynamicPCHWarmup(task)
+			}
 		}
 		return "", ""
 	}

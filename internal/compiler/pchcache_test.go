@@ -679,3 +679,83 @@ func TestPlanDynamicHeavyPCH_IncludesHeavyCoreLibraryLikeBLE(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureDynamicPCHDeferredHoldsUntilTriggered(t *testing.T) {
+	base := t.TempDir()
+	tmp := t.TempDir()
+	spec, ok := boards.Lookup("esp32:esp32:esp32c3")
+	if !ok {
+		t.Fatal("missing esp32c3 spec")
+	}
+	wf := func(rel, content string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigPad := strings.Repeat("extern int sym_def_pad;\n", 3000)
+	wf("user/libraries/FakeDeferred/library.properties", "name=FakeDeferred\narchitectures=*\n")
+	wf("user/libraries/FakeDeferred/src/FakeDeferred.h", "#pragma once\n"+bigPad)
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{Chip: "esp32c3", CompilerBin: "/nonexistent/g++", CompileArgs: []string{"-Os"}}
+	files := map[string]string{"sketch.ino": "#include <FakeDeferred.h>\nvoid setup(){}\n"}
+	res, err := ResolveSketchLibraries(files, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var executed atomic.Int32
+	pchQueueMu.Lock()
+	pchWarmupExecFunc = func(task *pchWarmupTask) {
+		executed.Add(1)
+	}
+	pchQueueMu.Unlock()
+	defer func() {
+		runner.WaitPendingMaterializations()
+		pchQueueMu.Lock()
+		pchWarmupExecFunc = nil
+		pchQueueMu.Unlock()
+	}()
+
+	var deferred []func()
+	hdr, _, scheduled := runner.EnsureDynamicHeavyPCHDeferred(context.Background(), prof, spec, files, reg, res, false, func(fn func()) {
+		deferred = append(deferred, fn)
+	})
+	if hdr != "" {
+		t.Fatalf("expected cache miss on fresh dir, got %q", hdr)
+	}
+	if !scheduled || len(deferred) != 1 {
+		t.Fatalf("expected exactly 1 deferred heavy PCH warmup, scheduled=%v len=%d", scheduled, len(deferred))
+	}
+	// Calling EnsureDynamicBasePCHDeferred with skipWarmup=true must not enqueue a redundant base warmup.
+	runner.EnsureDynamicBasePCHDeferred(context.Background(), prof, spec, files, reg, res, false, scheduled, func(fn func()) {
+		deferred = append(deferred, fn)
+	})
+	if len(deferred) != 1 {
+		t.Fatalf("expected skipWarmup=true to suppress redundant base PCH warmup, got len=%d", len(deferred))
+	}
+	// Before explicit trigger, background worker must NOT have run anything.
+	time.Sleep(40 * time.Millisecond)
+	if got := executed.Load(); got != 0 {
+		t.Fatalf("expected 0 executions before deferred trigger, got %d", got)
+	}
+	// Triggering deferred warmups post-compile must execute cleanly.
+	for _, fn := range deferred {
+		fn()
+	}
+	runner.WaitPendingMaterializations()
+	if got := executed.Load(); got != 1 {
+		t.Fatalf("expected 1 execution after deferred trigger, got %d", got)
+	}
+}

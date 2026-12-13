@@ -89,20 +89,32 @@ func desiredDynamicSplitTier(resolved *ResolvedLibraries) string {
 	return baseTier
 }
 
-func enqueueDynamicSplitWarmup(task *dynSplitWarmupTask) {
+func enqueueDynamicSplitWarmup(task *dynSplitWarmupTask) bool {
+	if task == nil || task.runner == nil {
+		return false
+	}
 	dynSplitWarmupOnce.Do(func() {
 		dynSplitWarmupCh = make(chan *dynSplitWarmupTask, 16)
 		go func() {
 			for t := range dynSplitWarmupCh {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-				_ = t.runner.BuildDynamicSplitLinkBase(ctx, t.baseProf, t.prof, t.spec, t.compileOpts, t.tier, t.reg)
-				cancel()
+				func() {
+					defer t.runner.bgWG.Done()
+					bgWarmupExecMu.Lock()
+					defer bgWarmupExecMu.Unlock()
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					_ = t.runner.BuildDynamicSplitLinkBase(ctx, t.baseProf, t.prof, t.spec, t.compileOpts, t.tier, t.reg)
+				}()
 			}
 		}()
 	})
+	task.runner.bgWG.Add(1)
 	select {
 	case dynSplitWarmupCh <- task:
+		return true
 	default:
+		task.runner.bgWG.Done()
+		return false
 	}
 }
 
@@ -136,7 +148,7 @@ func (r *Runner) TriggerDynamicSplitLinkWarmup(
 	dynSplitInFlight[key] = true
 	dynSplitFlightMu.Unlock()
 
-	enqueueDynamicSplitWarmup(&dynSplitWarmupTask{
+	if !enqueueDynamicSplitWarmup(&dynSplitWarmupTask{
 		runner:      r,
 		baseProf:    baseProf,
 		prof:        prof,
@@ -144,7 +156,11 @@ func (r *Runner) TriggerDynamicSplitLinkWarmup(
 		compileOpts: compileOpts,
 		tier:        tier,
 		reg:         reg,
-	})
+	}) {
+		dynSplitFlightMu.Lock()
+		delete(dynSplitInFlight, key)
+		dynSplitFlightMu.Unlock()
+	}
 }
 
 func locateStockSectionsLD(prof *FastPathProfile) string {

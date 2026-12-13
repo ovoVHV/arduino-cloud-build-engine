@@ -993,6 +993,21 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
 	}
 
+	// Collect asynchronous background warmups (Dynamic Split-Link first, then Dynamic PCH) and
+	// trigger them ONLY AFTER the foreground compile+pack succeeds so background compilers never
+	// compete with the user's own Request #1 for CPU/RAM/IO (and syntax errors never waste CPU).
+	var postSuccessWarmups []func()
+	addPostWarmup := func(fn func()) {
+		if fn != nil {
+			postSuccessWarmups = append(postSuccessWarmups, fn)
+		}
+	}
+	firePostSuccessWarmups := func() {
+		for _, fn := range postSuccessWarmups {
+			fn()
+		}
+	}
+
 	// Check if A10 Split-Link Base+Overlay is enabled and covers all heavy core libs
 	// (supports both offline default bases AND asynchronously-materialized dynamic profile bases!).
 	var splitMeta *SplitLinkBaseMeta
@@ -1007,7 +1022,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				desiredTier := desiredDynamicSplitTier(resolved)
 				if canBuildDynamicSplitLink(validated.Spec, compileOpts, desiredTier) {
 					if _, statErr := os.Stat(filepath.Join(dynSplitRoot, desiredTier, "meta.json")); statErr != nil {
-						r.TriggerDynamicSplitLinkWarmup(baseProf, prof, validated.Spec, compileOpts, desiredTier, reg)
+						tierCopy := desiredTier
+						addPostWarmup(func() {
+							r.TriggerDynamicSplitLinkWarmup(baseProf, prof, validated.Spec, compileOpts, tierCopy, reg)
+						})
 						splitSkipReason = "warmup:dyn:" + desiredTier
 					}
 				}
@@ -1139,10 +1157,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	pchHdr := ""
 	usedDynPCH := false
+	heavyPCHWarmupScheduled := false
 	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
 	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
 	if !skipPCH && allowDynPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
-		if dynHdr, dynBind := r.EnsureDynamicHeavyPCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, true); dynHdr != "" {
+		var dynHdr, dynBind string
+		dynHdr, dynBind, heavyPCHWarmupScheduled = r.EnsureDynamicHeavyPCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, addPostWarmup)
+		if dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
 			addROBind(dynBind)
@@ -1152,7 +1173,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		pchHdr = selectBestPCH(prof, validated.Files, resolved, false)
 	}
 	if !skipPCH && pchHdr == "" && allowDynPCH && prof.CorePCHHeader == "" && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
-		if dynBaseHdr, dynBaseBind := r.EnsureDynamicBasePCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, true); dynBaseHdr != "" {
+		if dynBaseHdr, dynBaseBind := r.EnsureDynamicBasePCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, heavyPCHWarmupScheduled, addPostWarmup); dynBaseHdr != "" {
 			pchHdr = dynBaseHdr
 			usedDynPCH = true
 			addROBind(dynBaseBind)
@@ -1381,6 +1402,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		diagTag := fmt.Sprintf("[pch=%s libs=%s]", pchDiag, libsDiag)
 		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes, diagTag)
 		if handled {
+			if serr == nil {
+				firePostSuccessWarmups()
+			}
 			return out, true, fpRetryNone, serr
 		}
 		// Rare post-link rejection or tight-partition overflow -> retry A9 Full-Link FastPath directly!
@@ -1405,6 +1429,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	diagTag := fmt.Sprintf("[pch=%s libs=%s split=%s]", pchDiag, libsDiag, splitDiag)
 	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes, diagTag)
+	if h && e == nil {
+		firePostSuccessWarmups()
+	}
 	return o, h, fpRetryNone, e
 }
 
