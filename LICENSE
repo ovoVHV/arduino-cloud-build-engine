@@ -1,17 +1,109 @@
-MIT License
+CK Arduino Studio Non-Commercial Attribution License v1.0
+CK Arduino Studio 非商用署名源码开放许可协议 v1.0
 
-Copyright (c) 2026 CK Arduino Studio Contributors (ovoVHV)
+Copyright (c) 2026 CK Arduino Studio (ovoVHV)
+Project Repository / 项目官方来源:
+https://github.com/ovoVHV/arduino-cloud-build-engine
+Commercial Licensing Contact / 商业授权联系:
+QQ: 1302600171  |  Email: 1302600171@qq.com
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+================================================================================
+中文条款（与英文条款具有同等效力；如有歧义，以本协议禁止未经授权商业使用之核心意图为准）
+================================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+本软件及相关源码、文档、界面资源（统称“本软件”）面向公众开放源码，允许个人、学校及
+非营利机构在遵守署名要求的前提下免费使用，但严格禁止未经作者书面授权的任何商业用途。
 
+一、允许的非商业使用范围（免费，须保留项目来源）
+在完整遵守本协议所有条件的前提下，作者授予你一项非独占、免版税、不可再许可的许可，
+仅限于以下非商业用途使用、复制、修改、部署及分发本软件及其衍生作品：
+1. 个人学习、科研探索、个人 DIY 电子制作及非营利个人展示；
+2. 各类学校、高等院校、实验室及非营利教育机构的公益教学、课程实验与校内免费部署；
+3. 同样遵守本非商用协议、不以营利为目的的社区交流与技术研究。
+
+二、署名与项目来源要求（必须遵守）
+无论你以源码形式、编译产物形式还是在线部署网站形式使用、修改或分发本软件，均必须：
+1. 完整保留本软件中的版权声明、本许可协议全文及项目来源链接；
+2. 在显著位置（如项目 README、关于页面、网页页脚或教学文档中）清晰标注项目来源：
+   “基于 CK Arduino Studio (https://github.com/ovoVHV/arduino-cloud-build-engine)”。
+3. 不得移除、隐藏或伪造原作者名称与项目来源信息。
+
+三、禁止未经授权的商业用途（商用必须联系作者授权）
+未经作者（ovoVHV）事先书面商业授权，任何个人、团队、企业、机构或组织均不得将本软件
+（全部或部分代码、前端界面、后端引擎或衍生修改版本）用于任何直接或间接以营利为目的的
+商业活动，包括但不限于：
+1. 商业公司内部或对外产品集成、二次开发、商业外包/接单交付；
+2. 面向用户的收费平台、付费 SaaS / 云编译服务、会员制网站或通过广告/流量变现运营；
+3. 商业教培机构、营利性编程/创客培训班、付费课程配套平台部署；
+4. 随开发板、电子套件、硬件产品捆绑销售、附赠或作为商业卖点宣传；
+5. 出售、出租、分许可本软件源码、安装包或部署服务。
+
+如需任何商业使用授权，请提前联系作者洽谈：
+- QQ：1302600171
+- 邮箱：1302600171@qq.com
+
+四、第三方组件说明
+本仓库引用的第三方开源组件（包括但不限于 esptool-js、pako、Go 第三方依赖模块及
+工具链/Arduino 社区库）分别遵循其各自原有的开源协议，不受本协议限制或变更。
+
+五、免责声明
+本软件按“现状”（"AS IS"）提供，不附带任何明示或默示的担保，包括但不限于适销性、
+特定用途适用性及不侵权担保。在任何情况下，作者或版权持有人均不对因使用、部署本软件
+或通过本软件编译烧录硬件设备所引起的任何直接、间接、附带、特殊或后果性损害（包括但
+不限于数据丢失、硬件损坏、业务中断等）承担任何责任。
+
+六、违约终止
+如你违反本协议的任何条款，你在本协议项下获得的全部授权将自动立即终止，并应立即停止
+一切使用、分发和线上部署行为；作者保留依法追究法律责任的权利。
+
+================================================================================
+ENGLISH TERMS
+================================================================================
+
+This software and its associated source code, documentation, and web interface
+files (collectively, the "Software") are made publicly available under a
+Source-Available Non-Commercial Attribution License.
+
+1. Permitted Non-Commercial Use
+Subject to full compliance with this License, the Licensor grants you a
+non-exclusive, royalty-free, non-sublicensable license to use, copy, modify,
+self-host, and redistribute the Software strictly for Non-Commercial purposes:
+  (a) Personal learning, hobbyist/DIY projects, and non-profit personal use;
+  (b) Schools, universities, academic labs, and non-profit educational
+      institutions for free classroom teaching, research, and campus hosting;
+  (c) Non-profit technical research and community sharing under the same
+      non-commercial restrictions.
+
+2. Mandatory Attribution & Source Notice
+Any use, modification, redistribution, or public/campus deployment of the
+Software (in source, binary, or hosted web form) MUST:
+  (a) Retain this License and all copyright notices intact; and
+  (b) Clearly attribute the project source in a visible place (such as README,
+      documentation, or web UI/about notice):
+      "CK Arduino Studio (https://github.com/ovoVHV/arduino-cloud-build-engine)".
+
+3. Commercial Use Prohibited Without Written Permission
+Without prior written commercial license from the Licensor (ovoVHV), you may
+NOT use, integrate, deploy, or distribute the Software (in whole or in part)
+for any commercial or revenue-generating purpose, including but not limited to:
+  (a) Commercial products, paid SaaS/cloud services, or ad/membership-monetized
+      deployments;
+  (b) For-profit training institutions, paid bootcamps, or commercial course
+      platforms;
+  (c) Bundling with commercial hardware kits, development boards, or paid
+      client/contract deliverables;
+  (d) Selling, leasing, sublicensing, or offering commercial hosting of the
+      Software.
+
+For commercial licensing inquiries, please contact the author:
+  QQ: 1302600171  |  Email: 1302600171@qq.com
+
+4. Third-Party Components
+Third-party libraries and dependencies included or referenced by this project
+(such as esptool-js, pako, Go modules, and Arduino libraries) remain governed
+by their respective original licenses.
+
+5. Disclaimer of Warranty & Limitation of Liability
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -19,3 +111,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+6. Termination
+Your rights under this License terminate automatically upon any breach of its
+terms.
