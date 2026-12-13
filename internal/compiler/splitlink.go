@@ -330,6 +330,16 @@ func (c *cachedSplitBase) getProvidedSyms() map[string]struct{} {
 // <baseDir>/precompiled-cores/fastpath/<chip>/split/*/meta.json (e.g. core, wifi, ble).
 func discoverSplitLinkTiers(baseDir, chip string) []*cachedSplitBase {
 	splitRoot := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split")
+	return discoverSplitLinkTiersInDir(splitRoot, chip)
+}
+
+func invalidateSplitTierListCache(splitRoot string) {
+	splitTierListCacheMu.Lock()
+	delete(splitTierListCache, splitRoot)
+	splitTierListCacheMu.Unlock()
+}
+
+func discoverSplitLinkTiersInDir(splitRoot, chip string) []*cachedSplitBase {
 	splitTierListCacheMu.RLock()
 	tiers, ok := splitTierListCache[splitRoot]
 	splitTierListCacheMu.RUnlock()
@@ -355,7 +365,7 @@ func discoverSplitLinkTiers(baseDir, chip string) []*cachedSplitBase {
 	}
 	out := make([]*cachedSplitBase, 0, len(tiers))
 	for _, tier := range tiers {
-		if cb, err := loadSplitLinkBaseEntry(baseDir, chip, tier); err == nil && cb != nil {
+		if cb, err := loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier); err == nil && cb != nil {
 			out = append(out, cb)
 		}
 	}
@@ -431,7 +441,16 @@ func selectBestSplitLinkBase(
 	resolved *ResolvedLibraries,
 	libArts map[string]*CompiledLibraryArtifact,
 ) (*SplitLinkBaseMeta, []byte, string) {
-	candidates := discoverSplitLinkTiers(baseDir, chip)
+	splitRoot := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split")
+	return selectBestSplitLinkBaseInDir(splitRoot, chip, resolved, libArts)
+}
+
+func selectBestSplitLinkBaseInDir(
+	splitRoot, chip string,
+	resolved *ResolvedLibraries,
+	libArts map[string]*CompiledLibraryArtifact,
+) (*SplitLinkBaseMeta, []byte, string) {
+	candidates := discoverSplitLinkTiersInDir(splitRoot, chip)
 	if len(candidates) == 0 {
 		return nil, nil, "skip:no_base"
 	}
@@ -629,7 +648,12 @@ func loadSplitLinkBase(baseDir, chip, tier string) (*SplitLinkBaseMeta, []byte, 
 }
 
 func loadSplitLinkBaseEntry(baseDir, chip, tier string) (*cachedSplitBase, error) {
-	metaPath := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split", tier, "meta.json")
+	splitRoot := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "split")
+	return loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier)
+}
+
+func loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier string) (*cachedSplitBase, error) {
+	metaPath := filepath.Join(splitRoot, tier, "meta.json")
 	splitBaseCacheMu.RLock()
 	if c, ok := splitBaseCache[metaPath]; ok {
 		splitBaseCacheMu.RUnlock()

@@ -1081,7 +1081,10 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     (void)spi_bus_free(SPI2_HOST);
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
     EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+    analogRead(0);
+#endif
     (void)tolower(si); (void)toupper(si); randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
     // Arduino uses the new RMT driver. Retaining the legacy driver too causes
     // IDF 5.x to abort before setup(), even for sketches that never use RMT.
@@ -1096,7 +1099,9 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     (void)esp_task_wdt_status(nullptr);
     (void)esp_task_wdt_deinit();
     (void)esp_task_wdt_reconfigure((const esp_task_wdt_config_t *)nullptr);
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     (void)analogReadMilliVolts(0);
+#endif
     (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
     hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
     struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
@@ -1202,7 +1207,10 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     esp_sha(SHA1, tb, 1, __acbe_sha_out);
 #endif
     static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogReadMilliVolts(0); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+    analogRead(0); analogReadMilliVolts(0);
+#endif
     (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
     (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
     (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
@@ -1345,7 +1353,10 @@ extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
     SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2);
     SPI.transfer16(0); SPI.write(0); SPI.write16(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.endTransaction(); SPI.end();
     Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.end();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogRead(0); analogReadMilliVolts(0); analogWrite(2, 128);
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128);
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+    analogRead(0); analogReadMilliVolts(0);
+#endif
     attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2);
     delay(1); delayMicroseconds(1); millis(); micros();
     (void)esp_timer_is_active((esp_timer_handle_t)nullptr); (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);

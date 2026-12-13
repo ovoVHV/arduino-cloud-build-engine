@@ -460,6 +460,7 @@ func canInheritBaseThirdPartyLib(
 	sort.Slice(checkLibs, func(i, j int) bool { return checkLibs[i].Key < checkLibs[j].Key })
 
 	kh := sha256.New()
+	fmt.Fprintf(kh, "PRIMARY:%s\n", lib.Key)
 	for _, cl := range checkLibs {
 		if _, err := ComputeLibraryContentHash(cl); err != nil {
 			return false
@@ -493,7 +494,18 @@ func canInheritBaseThirdPartyLib(
 	safe := true
 outer:
 	for _, cl := range checkLibs {
-		scanPaths := collectLibraryCodeFiles(cl)
+		var scanPaths []string
+		if cl.Key == lib.Key {
+			scanPaths = collectLibraryCodeFiles(cl)
+		} else {
+			// Compiling lib only preprocesses headers/templates of dependency libraries, never their .cpp TUs.
+			hdrs, hasSrcInc := collectLibraryHeaderFiles(cl)
+			if hasSrcInc {
+				scanPaths = collectLibraryCodeFiles(cl)
+			} else {
+				scanPaths = hdrs
+			}
+		}
 		for _, p := range scanPaths {
 			raw, err := os.ReadFile(p)
 			if err != nil {
@@ -563,6 +575,166 @@ func collectLibraryCodeFiles(lib *LibraryInfo) []string {
 	}
 	sort.Strings(paths)
 	return paths
+}
+
+// collectLibraryHeaderFiles returns header/template files under lib.IncludeDir and reports
+// whether any header directly #include's a .c/.cpp/.cc/.cxx implementation file (rare v1.0 pattern).
+func collectLibraryHeaderFiles(lib *LibraryInfo) (headers []string, hasSourceInclude bool) {
+	all := collectLibraryCodeFiles(lib)
+	for _, p := range all {
+		ext := strings.ToLower(filepath.Ext(p))
+		if libHeaderExts[ext] || ext == ".inc" || ext == ".tpp" || ext == ".inl" {
+			headers = append(headers, p)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return nil, true // fail-closed
+			}
+			for _, m := range includeDirectiveRe.FindAllStringSubmatch(string(raw), -1) {
+				incExt := strings.ToLower(filepath.Ext(strings.TrimSpace(m[2])))
+				if libSourceExts[incExt] {
+					hasSourceInclude = true
+				}
+			}
+		}
+	}
+	return headers, hasSourceInclude
+}
+
+// findAffectedLibrarySources computes the exact conservative subset of indices in lib.SourceFiles
+// whose compiled object output can differ between baseProf and dynProf under pure-macro compileOpts.
+// Works for both user:* and core:* libraries (e.g. U8g2 1/134, core:BLE 2/30, core:WiFi 1/8).
+// Returns (nil, false) fail-closed whenever codegen changed, a dependency header is affected,
+// or any file cannot be read cleanly.
+func findAffectedLibrarySources(
+	baseProf, dynProf *FastPathProfile,
+	spec boards.Spec,
+	compileOpts map[string]string,
+	lib *LibraryInfo,
+	ownIncFlags []string,
+	reg *LibraryRegistry,
+) (affectedIdx []int, ok bool) {
+	if lib == nil || len(lib.SourceFiles) == 0 || lib.PrecompiledFull {
+		return nil, false
+	}
+	sdkOpts, _ := splitSDKAndMacroOpts(compileOpts)
+	if len(sdkOpts) > 0 {
+		return nil, false
+	}
+	exact, prefixes, tokOK := sensitiveTokensForCompileOpts(baseProf, dynProf, spec, compileOpts)
+	if !tokOK {
+		return nil, false
+	}
+	exactBytes := make([][]byte, len(exact))
+	for i, e := range exact {
+		exactBytes[i] = []byte(e)
+	}
+	pfxBytes := make([][]byte, len(prefixes))
+	for i, p := range prefixes {
+		pfxBytes[i] = []byte(p)
+	}
+	hasSensitive := func(raw []byte) bool {
+		for _, nb := range exactBytes {
+			if containsWholeIdent(raw, nb) {
+				return true
+			}
+		}
+		for _, pb := range pfxBytes {
+			if containsIdentPrefix(raw, pb) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Check all dependency libraries' headers: if any dependency header is affected, fail closed.
+	if reg != nil && len(ownIncFlags) > 0 {
+		incSet := make(map[string]bool, len(ownIncFlags))
+		for _, f := range ownIncFlags {
+			if strings.HasPrefix(f, "-I") {
+				incSet[f[2:]] = true
+			}
+		}
+		for _, cand := range reg.Libs {
+			if cand.Key == lib.Key || !incSet[cand.IncludeDir] {
+				continue
+			}
+			depPaths, hasSrcInc := collectLibraryHeaderFiles(cand)
+			if hasSrcInc {
+				depPaths = collectLibraryCodeFiles(cand)
+			}
+			for _, p := range depPaths {
+				raw, err := os.ReadFile(p)
+				if err != nil || hasSensitive(raw) {
+					return nil, false
+				}
+			}
+		}
+	}
+
+	// 2. Scan lib's own headers and non-SourceFile included files (e.g. .inc/.tpp/.inl/Extensions/*.cpp).
+	srcSet := make(map[string]bool, len(lib.SourceFiles))
+	for _, sp := range lib.SourceFiles {
+		srcSet[filepath.Clean(sp)] = true
+	}
+	hdrContents := make(map[string]string)
+	affectedHdrs := make(map[string]bool)
+	for _, p := range collectLibraryCodeFiles(lib) {
+		if srcSet[filepath.Clean(p)] {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, false
+		}
+		baseName := filepath.Base(p)
+		txt := string(raw)
+		hdrContents[baseName] = hdrContents[baseName] + "\n" + txt
+		if hasSensitive(raw) {
+			affectedHdrs[baseName] = true
+		}
+	}
+	// Transitive #include closure over lib's headers
+	for {
+		changed := false
+		for hName, txt := range hdrContents {
+			if affectedHdrs[hName] {
+				continue
+			}
+			for _, m := range includeDirectiveRe.FindAllStringSubmatch(txt, -1) {
+				incBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(m[2]), "\\", "/"))
+				if affectedHdrs[incBase] {
+					affectedHdrs[hName] = true
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// 3. Evaluate each source file in lib.SourceFiles independently.
+	for idx, sp := range lib.SourceFiles {
+		raw, err := os.ReadFile(sp)
+		if err != nil {
+			return nil, false
+		}
+		hit := hasSensitive(raw)
+		if !hit && len(affectedHdrs) > 0 {
+			for _, m := range includeDirectiveRe.FindAllStringSubmatch(string(raw), -1) {
+				incBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(m[2]), "\\", "/"))
+				if affectedHdrs[incBase] {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			affectedIdx = append(affectedIdx, idx)
+		}
+	}
+	return affectedIdx, true
 }
 
 // summarizeSplitFallbackReason reads a captured overlay ld stderr file and returns a

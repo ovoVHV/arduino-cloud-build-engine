@@ -443,3 +443,151 @@ func TestCanInheritBaseThirdPartyLib_TransitiveCoreDep(t *testing.T) {
 		t.Fatal("expected safe true when neither userLib nor its core dep references F_CPU")
 	}
 }
+
+func TestPerObjectLibraryAnalysisAndHeaderOnlyDepScan(t *testing.T) {
+	base := t.TempDir()
+	spec, _ := boards.Lookup("esp32:esp32:esp32c3")
+	write := func(rel, body string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dependency library BusIO: header is clean, ONLY its .cpp references F_CPU!
+	write("user/libraries/FakeBusIO/library.properties", "name=FakeBusIO\narchitectures=*\n")
+	write("user/libraries/FakeBusIO/src/FakeBusIO.h", "#pragma once\nint busInit();\n")
+	write("user/libraries/FakeBusIO/src/FakeBusIO_I2C.cpp", "#include \"FakeBusIO.h\"\nint busInit(){ return (int)F_CPU; }\n")
+	write("user/libraries/FakeBusIO/src/FakeBusIO_SPI.cpp", "#include \"FakeBusIO.h\"\nint busSpi(){ return 1; }\n")
+
+	// Dependent library GFX: includes FakeBusIO.h, zero F_CPU references anywhere!
+	write("user/libraries/FakeGFX2/library.properties", "name=FakeGFX2\narchitectures=*\n")
+	write("user/libraries/FakeGFX2/src/FakeGFX2.h", "#pragma once\n#include <FakeBusIO.h>\nvoid draw();\n")
+	write("user/libraries/FakeGFX2/src/FakeGFX2.cpp", "#include \"FakeGFX2.h\"\nvoid draw(){ busInit(); }\n")
+
+	// U8g2-style multi-file library: ONLY 1 of 4 source files references F_CPU!
+	write("user/libraries/FakeU8/library.properties", "name=FakeU8\narchitectures=*\n")
+	write("user/libraries/FakeU8/src/FakeU8.h", "#pragma once\nvoid u8init();\n")
+	write("user/libraries/FakeU8/src/a_u8x8lib.cpp", "#include \"FakeU8.h\"\nvoid u8init(){ volatile long x = F_CPU; (void)x; }\n")
+	write("user/libraries/FakeU8/src/b_font1.c", "const unsigned char f1[] = {1,2,3};\n")
+	write("user/libraries/FakeU8/src/c_font2.c", "const unsigned char f2[] = {4,5,6};\n")
+	write("user/libraries/FakeU8/src/d_drv.c", "int drv(){ return 7; }\n")
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatalf("DiscoverLibraries: %v", err)
+	}
+	busLib := reg.ByKey["user:FakeBusIO"]
+	gfxLib := reg.ByKey["user:FakeGFX2"]
+	u8Lib := reg.ByKey["user:FakeU8"]
+
+	baseProf := &FastPathProfile{
+		Chip: spec.Chip, CompilerBin: "/bin/g++", CCompilerBin: "/bin/gcc",
+		CompileArgs: []string{"-Os", "-DF_CPU=160000000L"}, CCompileArgs: []string{"-Os", "-DF_CPU=160000000L"},
+	}
+	dynProf := &FastPathProfile{
+		Chip: spec.Chip, CompilerBin: "/bin/g++", CCompilerBin: "/bin/gcc",
+		CompileArgs: []string{"-Os", "-DF_CPU=40000000L"}, CCompileArgs: []string{"-Os", "-DF_CPU=40000000L"},
+	}
+	opts := map[string]string{"CPUFreq": "40"}
+
+	// 1. GFX depends on BusIO whose .cpp (not .h) uses F_CPU -> GFX MUST still be 100% safe to inherit!
+	gfxInc := []string{"-I" + gfxLib.IncludeDir, "-I" + busLib.IncludeDir}
+	if !canInheritBaseThirdPartyLib(baseProf, dynProf, spec, opts, gfxLib, gfxInc, reg) {
+		t.Fatal("expected FakeGFX2 to inherit cleanly when dependency FakeBusIO only uses F_CPU in its .cpp")
+	}
+	affGFX, ok := findAffectedLibrarySources(baseProf, dynProf, spec, opts, gfxLib, gfxInc, reg)
+	if !ok || len(affGFX) != 0 {
+		t.Fatalf("expected 0 affected sources for FakeGFX2, got ok=%v idx=%v", ok, affGFX)
+	}
+
+	// 2. BusIO itself has 1/2 files affected -> NOT full inherit, returns exact index of FakeBusIO_I2C.cpp!
+	affBus, ok := findAffectedLibrarySources(baseProf, dynProf, spec, opts, busLib, []string{"-I" + busLib.IncludeDir}, reg)
+	if !ok || len(affBus) != 1 || filepath.Base(busLib.SourceFiles[affBus[0]]) != "FakeBusIO_I2C.cpp" {
+		t.Fatalf("expected only FakeBusIO_I2C.cpp affected, got ok=%v idx=%v", ok, affBus)
+	}
+
+	// 3. U8g2-style library has 1/4 files affected (a_u8x8lib.cpp), leaving 3/4 untouched!
+	affU8, ok := findAffectedLibrarySources(baseProf, dynProf, spec, opts, u8Lib, []string{"-I" + u8Lib.IncludeDir}, reg)
+	if !ok || len(affU8) != 1 || filepath.Base(u8Lib.SourceFiles[affU8[0]]) != "a_u8x8lib.cpp" {
+		t.Fatalf("expected only a_u8x8lib.cpp affected, got ok=%v idx=%v", ok, affU8)
+	}
+
+	// 4. Member matching handles numbered archive/obj names uniquely and rejects duplicates.
+	m, ok := matchLibSourceToMember("/src/U8x8lib.cpp", 0, []string{"000_U8x8lib.cpp.o", "001_u8g2_fonts.c.o"})
+	if !ok || m != "000_U8x8lib.cpp.o" {
+		t.Fatalf("matchLibSourceToMember exact = (%q,%v)", m, ok)
+	}
+	m2, ok := matchLibSourceToMember("/src/BLEUtils.cpp", 5, []string{"001_BLE2902.cpp.o", "019_BLEUtils.cpp.o"})
+	if !ok || m2 != "019_BLEUtils.cpp.o" {
+		t.Fatalf("matchLibSourceToMember stripped = (%q,%v)", m2, ok)
+	}
+	if _, ok := matchLibSourceToMember("/src/dup.cpp", 9, []string{"001_dup.cpp.o", "002_dup.cpp.o"}); ok {
+		t.Fatal("expected matchLibSourceToMember to reject duplicate basenames")
+	}
+}
+
+func TestDynamicSplitLinkHelpers(t *testing.T) {
+	// 1. patchSplitSectionsLD injects +0x30000 IROM, +0x20000 DROM, and USER_IRAM window cleanly.
+	sampleLD := `
+  .flash.text : {
+    *(.text)
+    _instruction_reserved_end = ABSOLUTE(.);
+  } > default_code_seg
+  .flash.rodata : {
+    _rodata_reserved_end = ABSOLUTE(.);
+  } > default_rodata_seg
+  .iram0.text_end (NOLOAD) : {
+    _iram_text_end = ABSOLUTE(.);
+  } > iram0_0_seg
+`
+	patched, err := patchSplitSectionsLD(sampleLD, "esp32s3", 0x2000)
+	if err != nil {
+		t.Fatalf("patchSplitSectionsLD(esp32s3): %v", err)
+	}
+	for _, want := range []string{
+		"_instruction_reserved_end = ABSOLUTE(. + 0x30000);",
+		"_rodata_reserved_end = ABSOLUTE(. + 0x20000);",
+		"__acbe_user_iram_start = ABSOLUTE(.);",
+		". += 0x2000;",
+		"__acbe_user_iram_end = ABSOLUTE(.);",
+	} {
+		if !strings.Contains(patched, want) {
+			t.Fatalf("patched sections.ld missing %q:\n%s", want, patched)
+		}
+	}
+
+	// 2. locateStockSectionsLD prefers -L<mem_type> (e.g. qio_opi) over default qio_qspi!
+	td := t.TempDir()
+	qspiDir := filepath.Join(td, "qio_qspi")
+	opiDir := filepath.Join(td, "qio_opi")
+	_ = os.MkdirAll(qspiDir, 0o755)
+	_ = os.MkdirAll(opiDir, 0o755)
+	_ = os.WriteFile(filepath.Join(qspiDir, "sections.ld"), []byte("qspi"), 0o644)
+	_ = os.WriteFile(filepath.Join(opiDir, "sections.ld"), []byte("opi"), 0o644)
+	opiProf := &FastPathProfile{
+		SDKDir:   td,
+		LinkArgs: []string{"-L" + opiDir, "-Tsections.ld"},
+	}
+	if got := locateStockSectionsLD(opiProf); got != filepath.Join(opiDir, "sections.ld") {
+		t.Fatalf("locateStockSectionsLD(opi) = %q, want qio_opi/sections.ld", got)
+	}
+
+	// 3. Eligibility & tier selection
+	s3Spec, _ := boards.Lookup("esp32:esp32:esp32s3")
+	if !canBuildDynamicSplitLink(s3Spec, map[string]string{"PSRAM": "opi", "CPUFreq": "160"}, "core") {
+		t.Fatal("expected S3 PSRAM=opi+CPUFreq=160 eligible for dynamic splitlink")
+	}
+	if canBuildDynamicSplitLink(s3Spec, map[string]string{"ZigbeeMode": "ed"}, "core") {
+		t.Fatal("expected ZigbeeMode ineligible for dynamic splitlink")
+	}
+	if got := desiredDynamicSplitTier(&ResolvedLibraries{Libs: []*LibraryInfo{{Scope: "core", DirName: "BLE"}}}); got != "ble" {
+		t.Fatalf("desiredDynamicSplitTier(BLE) = %q, want ble", got)
+	}
+	if got := desiredDynamicSplitTier(&ResolvedLibraries{Libs: []*LibraryInfo{{Scope: "core", DirName: "WiFi"}}}); got != "wifi" {
+		t.Fatalf("desiredDynamicSplitTier(WiFi) = %q, want wifi", got)
+	}
+}

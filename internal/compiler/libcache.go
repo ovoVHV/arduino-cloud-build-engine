@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1845,6 +1846,443 @@ func (r *Runner) EnsureLibraryCompiled(
 	call.art = art
 	call.err = err
 	return art, err
+}
+
+// lookupCachedLibraryArtifact checks whether prof already has verified SHA-256 precompiled
+// linker artifacts for lib (either in prof.PrecompiledLibs or fastpath-runtime/libs/), without
+// triggering any compilation on miss.
+func (r *Runner) lookupCachedLibraryArtifact(
+	prof *FastPathProfile,
+	lib *LibraryInfo,
+	depContentHash string,
+) (*CompiledLibraryArtifact, bool) {
+	if prof == nil || lib == nil {
+		return nil, false
+	}
+	if pre, ok := prof.PrecompiledLibs[lib.Key]; ok && !pre.Incompatible && pre.ContentHash == lib.ContentHash {
+		if validLibraryOutputs("", pre.DotALinkage, pre.ArchivePath, pre.ObjFiles, pre.Artifacts) {
+			return &CompiledLibraryArtifact{
+				Library:             lib,
+				ArchivePath:         pre.ArchivePath,
+				ObjFiles:            append([]string(nil), pre.ObjFiles...),
+				PrecompiledLinkArgs: append([]string(nil), lib.LDFlags...),
+				FromCache:           true,
+			}, true
+		}
+	}
+	cacheRoot, needsExtraBind := r.resolveRuntimeCacheRoot()
+	keyHash := sha256.Sum256([]byte(profileCompileSignature(prof) + "|" + lib.Key + "|" + lib.ContentHash + "|" + depContentHash))
+	safeName := sanitizeCacheToken(lib.DirName)
+	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
+	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
+	extraBind := ""
+	if needsExtraBind {
+		extraBind = cacheRoot
+	}
+	return loadRuntimeLibArtifact(finalDir, lib, extraBind)
+}
+
+var numberedObjPrefixRe = regexp.MustCompile(`^[0-9]+_(.+)$`)
+
+// matchLibSourceToMember maps lib.SourceFiles[idx] to its unique corresponding member name
+// inside a parent precompiled library archive or object list. Returns ("", false) on any ambiguity.
+func matchLibSourceToMember(srcPath string, idx int, memberNames []string) (string, bool) {
+	base := filepath.Base(srcPath)
+	wantNumbered := fmt.Sprintf("%03d_%s.o", idx, sanitizeCacheToken(base))
+	for _, m := range memberNames {
+		if m == wantNumbered {
+			return m, true
+		}
+	}
+	wantPlain := base + ".o"
+	wantSanitized := sanitizeCacheToken(base) + ".o"
+	matched := ""
+	for _, m := range memberNames {
+		cand := m
+		if sub := numberedObjPrefixRe.FindStringSubmatch(m); len(sub) == 2 {
+			cand = sub[1]
+		}
+		if m == wantPlain || cand == wantPlain || cand == wantSanitized {
+			if matched != "" && matched != m {
+				return "", false // ambiguous duplicate basename
+			}
+			matched = m
+		}
+	}
+	return matched, matched != ""
+}
+
+// EnsureLibraryCompiledIncremental accelerates dynamic pure-macro builds (e.g. CPUFreq=40 + U8g2,
+// CDCOnBoot=cdc + WiFi/BLE, CPUFreq=80 + Adafruit_BusIO) by reusing verified baseProf object files
+// and recompiling ONLY the 1-2 source files referencing changed macros, then publishing a full
+// SHA-256-verified artifact for dynProf. Strictly fail-closed: falls through to EnsureLibraryCompiled.
+func (r *Runner) EnsureLibraryCompiledIncremental(
+	ctx context.Context,
+	baseProf, dynProf *FastPathProfile,
+	spec boards.Spec,
+	compileOpts map[string]string,
+	lib *LibraryInfo,
+	ownIncFlags []string,
+	ownDepHash string,
+	reg *LibraryRegistry,
+) (*CompiledLibraryArtifact, bool, error) {
+	if lib == nil || lib.PrecompiledFull || len(lib.SourceFiles) == 0 {
+		art, err := r.EnsureLibraryCompiled(ctx, dynProf, spec, lib, ownIncFlags, ownDepHash)
+		return art, false, err
+	}
+	// 1. Fast 0ms hit if dynProf already has this library cached.
+	if art, ok := r.lookupCachedLibraryArtifact(dynProf, lib, ownDepHash); ok {
+		return art, false, nil
+	}
+	// 2. Check if baseProf already has a verified artifact AND we can safely derive incrementally.
+	if baseProf != nil && dynProf != nil && baseProf != dynProf && !boards.IsAVRChip(spec.Chip) {
+		if affectedIdx, ok := findAffectedLibrarySources(baseProf, dynProf, spec, compileOpts, lib, ownIncFlags, reg); ok {
+			if len(affectedIdx) == 0 {
+				if baseArt, hit := r.lookupCachedLibraryArtifact(baseProf, lib, ownDepHash); hit {
+					return baseArt, true, nil
+				}
+				if lib.Scope == "user" {
+					if baseArt, bErr := r.EnsureLibraryCompiled(ctx, baseProf, spec, lib, ownIncFlags, ownDepHash); bErr == nil && baseArt != nil {
+						return baseArt, true, nil
+					}
+				}
+			} else if len(lib.SourceFiles) >= 2 && len(affectedIdx) < len(lib.SourceFiles) &&
+				(len(lib.SourceFiles) <= 4 || len(affectedIdx)*2 <= len(lib.SourceFiles)) {
+				if baseArt, hit := r.lookupCachedLibraryArtifact(baseProf, lib, ownDepHash); hit {
+					if art, incOK := r.deriveIncrementalLibrarySingleflight(ctx, dynProf, spec, lib, ownIncFlags, ownDepHash, baseArt, affectedIdx); incOK && art != nil {
+						return art, false, nil
+					}
+				}
+			}
+		}
+	}
+	art, err := r.EnsureLibraryCompiled(ctx, dynProf, spec, lib, ownIncFlags, ownDepHash)
+	return art, false, err
+}
+
+func (r *Runner) deriveIncrementalLibrarySingleflight(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	lib *LibraryInfo,
+	allIncludeFlags []string,
+	depContentHash string,
+	baseArt *CompiledLibraryArtifact,
+	affectedIdx []int,
+) (*CompiledLibraryArtifact, bool) {
+	cacheRoot, needsExtraBind := r.resolveRuntimeCacheRoot()
+	keyHash := sha256.Sum256([]byte(profileCompileSignature(prof) + "|" + lib.Key + "|" + lib.ContentHash + "|" + depContentHash))
+	safeName := sanitizeCacheToken(lib.DirName)
+	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
+	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
+	extraBind := ""
+	if needsExtraBind {
+		extraBind = cacheRoot
+	}
+
+	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
+		return art, true
+	}
+
+	libFlightMu.Lock()
+	if call, exists := libFlightCalls[cacheKey]; exists {
+		libFlightMu.Unlock()
+		call.wg.Wait()
+		if call.err == nil && call.art != nil {
+			return call.art, true
+		}
+		return nil, false
+	}
+	call := &libFlightCall{}
+	call.wg.Add(1)
+	libFlightCalls[cacheKey] = call
+	libFlightMu.Unlock()
+
+	defer func() {
+		call.wg.Done()
+		libFlightMu.Lock()
+		delete(libFlightCalls, cacheKey)
+		libFlightMu.Unlock()
+	}()
+
+	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
+		call.art = art
+		return art, true
+	}
+
+	art, ok := r.deriveIncrementalLibraryToCache(ctx, prof, spec, lib, allIncludeFlags, cacheRoot, finalDir, extraBind, baseArt, affectedIdx)
+	if !ok || art == nil {
+		// Fall back to full compile inside the same singleflight call so waiting goroutines get the artifact cleanly.
+		fullArt, fullErr := r.compileLibraryToCache(ctx, prof, spec, lib, allIncludeFlags, cacheRoot, finalDir, extraBind)
+		call.art = fullArt
+		call.err = fullErr
+		return fullArt, fullErr == nil
+	}
+	call.art = art
+	return art, true
+}
+
+func (r *Runner) deriveIncrementalLibraryToCache(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	lib *LibraryInfo,
+	allIncludeFlags []string,
+	cacheRoot, finalDir, extraBind string,
+	baseArt *CompiledLibraryArtifact,
+	affectedIdx []int,
+) (*CompiledLibraryArtifact, bool) {
+	if prof == nil || lib == nil || baseArt == nil || len(affectedIdx) == 0 {
+		return nil, false
+	}
+
+	// Inspect parent member list (either .a archive members or loose .o files)
+	var parentMembers []string
+	parentObjByMember := make(map[string]string)
+	isParentArchive := baseArt.ArchivePath != ""
+	if isParentArchive {
+		if prof.ARBin == "" {
+			return nil, false
+		}
+		out, err := exec.CommandContext(ctx, prof.ARBin, "t", baseArt.ArchivePath).Output()
+		if err != nil {
+			return nil, false
+		}
+		for _, ln := range strings.Split(string(out), "\n") {
+			m := strings.TrimSpace(ln)
+			if m != "" {
+				parentMembers = append(parentMembers, m)
+			}
+		}
+	} else {
+		for _, objP := range baseArt.ObjFiles {
+			bn := filepath.Base(objP)
+			parentMembers = append(parentMembers, bn)
+			parentObjByMember[bn] = objP
+		}
+	}
+	if len(parentMembers) != len(lib.SourceFiles) {
+		return nil, false
+	}
+
+	// Map each affected source index to its unique parent member name
+	rebuiltMemberSet := make(map[string]bool, len(affectedIdx))
+	type rebuildTarget struct {
+		srcPath    string
+		memberName string
+	}
+	targets := make([]rebuildTarget, 0, len(affectedIdx))
+	for _, idx := range affectedIdx {
+		if idx < 0 || idx >= len(lib.SourceFiles) {
+			return nil, false
+		}
+		srcPath := lib.SourceFiles[idx]
+		member, ok := matchLibSourceToMember(srcPath, idx, parentMembers)
+		if !ok || rebuiltMemberSet[member] {
+			return nil, false
+		}
+		rebuiltMemberSet[member] = true
+		targets = append(targets, rebuildTarget{srcPath: srcPath, memberName: member})
+	}
+
+	libsParent := filepath.Join(cacheRoot, "libs")
+	if err := os.MkdirAll(libsParent, 0o755); err != nil {
+		return nil, false
+	}
+	randID := randomHex(6)
+	workJobID := fmt.Sprintf("libinc-%s-%s", sanitizeCacheToken(lib.DirName), randID)
+	if len(workJobID) > 60 {
+		workJobID = workJobID[:60]
+	}
+	absTmpBase, err := filepath.Abs(filepath.Clean(r.cfg.TmpBase))
+	if err != nil {
+		return nil, false
+	}
+	_ = os.MkdirAll(absTmpBase, 0o755)
+	workJobDir := filepath.Join(absTmpBase, workJobID)
+	if err := os.Mkdir(workJobDir, 0o755); err != nil {
+		return nil, false
+	}
+	defer os.RemoveAll(workJobDir)
+
+	outDir := filepath.Join(workJobDir, "out")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		return nil, false
+	}
+	workRoot := r.cfg.Sandbox.WorkRoot(workJobDir)
+	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
+
+	var incFlags []string
+	seenInc := make(map[string]bool)
+	addInc := func(flag string) {
+		if !seenInc[flag] {
+			seenInc[flag] = true
+			incFlags = append(incFlags, flag)
+		}
+	}
+	addInc("-I" + lib.IncludeDir)
+	if lib.HasUtilityDir {
+		addInc("-I" + filepath.Join(lib.IncludeDir, "utility"))
+	}
+	for _, f := range allIncludeFlags {
+		addInc(f)
+	}
+
+	var compileCmds []string
+	var rebuiltWorkObjs []string
+	for _, tgt := range targets {
+		ext := strings.ToLower(filepath.Ext(tgt.srcPath))
+		var bin string
+		var templateArgs []string
+		switch ext {
+		case ".c":
+			bin = prof.CCompilerBin
+			templateArgs = prof.CCompileArgs
+		case ".s":
+			bin = prof.SCompilerBin
+			templateArgs = prof.SCompileArgs
+		default:
+			bin = prof.CompilerBin
+			templateArgs = prof.CompileArgs
+		}
+		if bin == "" || len(templateArgs) == 0 {
+			return nil, false
+		}
+		workObjPath := workOutDir + "/" + tgt.memberName
+		rebuiltWorkObjs = append(rebuiltWorkObjs, workObjPath)
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": lib.IncludeDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": tgt.srcPath,
+			"{{SRC_FILE}}":   tgt.srcPath,
+			"{{SKETCH_OBJ}}": workObjPath,
+			"{{OBJ_FILE}}":   workObjPath,
+		}
+		args := expandProfileArgs(templateArgs, repl)
+		cleanedArgs := make([]string, 0, len(args)+len(incFlags))
+		for _, a := range args {
+			if a == "-I"+lib.IncludeDir {
+				continue
+			}
+			cleanedArgs = append(cleanedArgs, a)
+		}
+		cleanedArgs = append(incFlags, cleanedArgs...)
+		if ext != ".s" {
+			cleanedArgs = prependPipeFlag(cleanedArgs)
+		}
+		compileCmds = append(compileCmds, formatShellCmd(bin, cleanedArgs))
+	}
+
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\nset -e\n")
+	const batchWidth = 3
+	for i := 0; i < len(compileCmds); i += batchWidth {
+		end := i + batchWidth
+		if end > len(compileCmds) {
+			end = len(compileCmds)
+		}
+		batch := compileCmds[i:end]
+		if len(batch) == 1 {
+			script.WriteString(batch[0])
+			script.WriteByte('\n')
+			continue
+		}
+		script.WriteString("FAIL=0\n")
+		for bi, cmdStr := range batch {
+			fmt.Fprintf(&script, "%s &\nP%d=$!\n", cmdStr, bi)
+		}
+		for bi := range batch {
+			fmt.Fprintf(&script, "wait \"$P%d\" || FAIL=1\n", bi)
+		}
+		script.WriteString("[ \"$FAIL\" -eq 0 ]\n")
+	}
+
+	useArchive := (isParentArchive || lib.DotALinkage || len(parentMembers) > 4) && prof.ARBin != ""
+	archiveName := ""
+	if useArchive {
+		archiveName = "lib" + sanitizeCacheToken(lib.DirName) + ".a"
+		workArchive := workOutDir + "/" + archiveName
+		if isParentArchive {
+			fmt.Fprintf(&script, "cp %s %s\nchmod 644 %s\n", shellSingleQuote(baseArt.ArchivePath), shellSingleQuote(workArchive), shellSingleQuote(workArchive))
+			arArgs := append([]string{"rcs", workArchive}, rebuiltWorkObjs...)
+			script.WriteString(formatShellCmd(prof.ARBin, arArgs))
+			script.WriteByte('\n')
+		} else {
+			allObjs := make([]string, 0, len(parentMembers))
+			for _, m := range parentMembers {
+				if rebuiltMemberSet[m] {
+					allObjs = append(allObjs, workOutDir+"/"+m)
+				} else {
+					allObjs = append(allObjs, parentObjByMember[m])
+				}
+			}
+			arArgs := append([]string{"rcs", workArchive}, allObjs...)
+			script.WriteString(formatShellCmd(prof.ARBin, arArgs))
+			script.WriteByte('\n')
+		}
+	}
+
+	scriptPath := filepath.Join(workJobDir, "buildlib_inc.sh")
+	if err := os.WriteFile(scriptPath, []byte(script.String()), 0o755); err != nil {
+		return nil, false
+	}
+
+	limits := resolveLimits(spec, sandbox.Limits{}, r.cfg.MaxLogBytes)
+	if len(compileCmds) > 1 && limits.CPUQuotaPct < 300 {
+		limits.CPUQuotaPct = 300
+	}
+	var extraBinds []string
+	seenB := make(map[string]bool)
+	for _, b := range []string{extraBind, baseArt.ExtraROBind} {
+		if b != "" && !seenB[b] {
+			seenB[b] = true
+			extraBinds = append(extraBinds, b)
+		}
+	}
+	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
+		JobID:        workJobID,
+		JobDir:       workJobDir,
+		Binary:       "/bin/sh",
+		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "buildlib_inc.sh"))},
+		ExtraROBinds: extraBinds,
+		Limits:       limits,
+	})
+	if execRes.Err != nil {
+		return nil, false
+	}
+
+	stageDir := filepath.Join(libsParent, ".stage_"+filepath.Base(finalDir)+"_"+randID)
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, false
+	}
+	defer os.RemoveAll(stageDir)
+
+	meta := runtimeLibMeta{
+		ContentHash: lib.ContentHash,
+		DotALinkage: useArchive && archiveName != "",
+	}
+	if meta.DotALinkage {
+		if err := copyFileExact(filepath.Join(outDir, archiveName), filepath.Join(stageDir, archiveName)); err != nil {
+			return nil, false
+		}
+		meta.ArchivePath = filepath.Join(finalDir, archiveName)
+	} else {
+		for _, m := range parentMembers {
+			src := parentObjByMember[m]
+			if rebuiltMemberSet[m] {
+				src = filepath.Join(outDir, m)
+			}
+			if err := copyFileExact(src, filepath.Join(stageDir, m)); err != nil {
+				return nil, false
+			}
+			meta.ObjFiles = append(meta.ObjFiles, filepath.Join(finalDir, m))
+		}
+	}
+	art, err := publishRuntimeLibrary(ctx, stageDir, finalDir, lib, meta, extraBind)
+	if err != nil {
+		return nil, false
+	}
+	return art, true
 }
 
 func loadRuntimeLibArtifact(dir string, lib *LibraryInfo, extraBind string) (*CompiledLibraryArtifact, bool) {

@@ -943,16 +943,24 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		var err error
 		inherited := false
 		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
-			targetProf := prof
-			if (r.cfg.EnableHeuristicLibInherit || allowPureMacroLibInherit) && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
-				targetProf = baseProf
-				inherited = true
-			}
-			art, err = r.EnsureLibraryCompiled(ctx, targetProf, validated.Spec, lib, ownInc, ownDepHash)
-			if err != nil && inherited {
-				// Fail-closed retry with the exact dynamic profile flags if base inheritance failed.
-				inherited = false
-				art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+			if allowPureMacroLibInherit {
+				art, inherited, err = r.EnsureLibraryCompiledIncremental(ctx, baseProf, prof, validated.Spec, compileOpts, lib, ownInc, ownDepHash, reg)
+				if err != nil && inherited {
+					inherited = false
+					art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+				}
+			} else {
+				targetProf := prof
+				if r.cfg.EnableHeuristicLibInherit && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
+					targetProf = baseProf
+					inherited = true
+				}
+				art, err = r.EnsureLibraryCompiled(ctx, targetProf, validated.Spec, lib, ownInc, ownDepHash)
+				if err != nil && inherited {
+					// Fail-closed retry with the exact dynamic profile flags if base inheritance failed.
+					inherited = false
+					art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+				}
 			}
 		} else {
 			err = depErr
@@ -985,12 +993,26 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
 	}
 
-	// Check if A10 Split-Link Base+Overlay is enabled and covers all heavy core libs (zero compileOpts).
+	// Check if A10 Split-Link Base+Overlay is enabled and covers all heavy core libs
+	// (supports both offline default bases AND asynchronously-materialized dynamic profile bases!).
 	var splitMeta *SplitLinkBaseMeta
 	var splitBlob []byte
 	splitSkipReason := ""
-	if allowSplitLink && !boards.IsAVRChip(validated.Spec.Chip) && len(compileOpts) == 0 {
-		splitMeta, splitBlob, splitSkipReason = selectBestSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, resolved, libArts)
+	if allowSplitLink && !boards.IsAVRChip(validated.Spec.Chip) {
+		if len(compileOpts) == 0 {
+			splitMeta, splitBlob, splitSkipReason = selectBestSplitLinkBase(r.cfg.BaseDir, validated.Spec.Chip, resolved, libArts)
+		} else if dynSplitRoot := dynamicProfileSplitRoot(prof); dynSplitRoot != "" {
+			splitMeta, splitBlob, splitSkipReason = selectBestSplitLinkBaseInDir(dynSplitRoot, validated.Spec.Chip, resolved, libArts)
+			if splitMeta == nil {
+				desiredTier := desiredDynamicSplitTier(resolved)
+				if canBuildDynamicSplitLink(validated.Spec, compileOpts, desiredTier) {
+					if _, statErr := os.Stat(filepath.Join(dynSplitRoot, desiredTier, "meta.json")); statErr != nil {
+						r.TriggerDynamicSplitLinkWarmup(baseProf, prof, validated.Spec, compileOpts, desiredTier, reg)
+						splitSkipReason = "warmup:dyn:" + desiredTier
+					}
+				}
+			}
+		}
 	}
 
 	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
@@ -1367,13 +1389,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	splitDiag := "na"
 	if !boards.IsAVRChip(validated.Spec.Chip) {
 		switch {
-		case len(compileOpts) > 0:
-			splitDiag = "skip:compile_opts"
 		case !allowSplitLink:
 			splitDiag = "fallback:post_link_check"
 		case splitMeta == nil:
 			if splitSkipReason != "" {
 				splitDiag = splitSkipReason
+			} else if len(compileOpts) > 0 {
+				splitDiag = "skip:compile_opts"
 			} else {
 				splitDiag = "skip:no_base"
 			}
