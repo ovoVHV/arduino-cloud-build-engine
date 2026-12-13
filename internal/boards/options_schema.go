@@ -1,6 +1,10 @@
 package boards
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // OptionChoice describes one selectable value for a board menu option.
 type OptionChoice struct {
@@ -51,18 +55,22 @@ func DisplayName(baseFQBN string) string {
 	}
 }
 
+func isESP32CoreV3(coreVersion string) bool {
+	return strings.HasPrefix(strings.TrimSpace(coreVersion), "3.")
+}
+
 type menuMeta struct {
 	key      string
 	label    string
 	category string
 	fastPath string
-	choices  func(chip string) []OptionChoice
+	choices  func(chip, coreVersion string) []OptionChoice
 }
 
 var orderedMenuMetas = []menuMeta{
 	{
 		key: "cpu", label: "处理器 (Processor)", category: "hardware", fastPath: "dynamic_profile",
-		choices: func(chip string) []OptionChoice {
+		choices: func(chip, _ string) []OptionChoice {
 			switch chip {
 			case "avr_nano":
 				return []OptionChoice{
@@ -82,7 +90,7 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "FlashSize", label: "Flash 容量 (Flash Size)", category: "flash", fastPath: "zero_cold_start",
-		choices: func(chip string) []OptionChoice {
+		choices: func(chip, _ string) []OptionChoice {
 			switch chip {
 			case "esp32s3":
 				return []OptionChoice{
@@ -91,15 +99,9 @@ var orderedMenuMetas = []menuMeta{
 					{Value: "16M", Label: "16MB (128Mb)"},
 					{Value: "32M", Label: "32MB (256Mb)"},
 				}
-			case "esp32c3", "esp32":
-				return []OptionChoice{
-					{Value: "2M", Label: "2MB (16Mb)"},
-					{Value: "4M", Label: "4MB (32Mb)"},
-					{Value: "8M", Label: "8MB (64Mb)"},
-					{Value: "16M", Label: "16MB (128Mb)"},
-				}
 			default:
 				return []OptionChoice{
+					{Value: "2M", Label: "2MB (16Mb)"},
 					{Value: "4M", Label: "4MB (32Mb)"},
 					{Value: "8M", Label: "8MB (64Mb)"},
 					{Value: "16M", Label: "16MB (128Mb)"},
@@ -109,35 +111,68 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "PartitionScheme", label: "分区方案 (Partition Scheme)", category: "flash", fastPath: "zero_cold_start",
-		choices: func(chip string) []OptionChoice {
+		choices: func(chip, coreVersion string) []OptionChoice {
+			isV3 := isESP32CoreV3(coreVersion)
 			base := []OptionChoice{
-				{Value: "default", Label: "Default 4MB (1.2MB APP / 1.5MB SPIFFS)"},
+				{Value: "default", Label: "Default 4MB with SPIFFS (1.2MB APP / 1.5MB SPIFFS)"},
 				{Value: "huge_app", Label: "Huge APP (3MB No OTA / 1MB SPIFFS)"},
-				{Value: "min_spiffs", Label: "Minimal SPIFFS (1.9MB APP w/ OTA)"},
+				{Value: "min_spiffs", Label: "Minimal SPIFFS (1.9MB APP w/ OTA / 128KB SPIFFS)"},
 				{Value: "no_ota", Label: "No OTA (2MB APP / 2MB SPIFFS)"},
-				{Value: "defaultffat", Label: "Default 4MB with FFat"},
-				{Value: "fatflash", Label: "4MB with 1.5MB FFat"},
-				{Value: "rainmaker_4MB", Label: "RainMaker 4MB (No OTA)"},
-				{Value: "storage_4MB", Label: "Storage 4MB (No OTA)"},
+				{Value: "no_fs", Label: "No FS 4MB (2MB APP ×2)"},
+				{Value: "minimal", Label: "Minimal (1.3MB APP / 700KB SPIFFS)"},
+				{Value: "defaultffat", Label: "Default 4MB with FFat (1.2MB APP / 1.5MB FATFS)"},
+				{Value: "noota_3g", Label: "No OTA (1MB APP / 3MB SPIFFS)"},
+				{Value: "noota_ffat", Label: "No OTA (2MB APP / 2MB FATFS)"},
+				{Value: "noota_3gffat", Label: "No OTA (1MB APP / 3MB FATFS)"},
 				{Value: "default_8MB", Label: "8MB Flash (3MB APP / 1.5MB SPIFFS)"},
+				{Value: "fatflash", Label: "16MB Flash (2MB APP / 12.5MB FATFS)"},
 				{Value: "app3M_fat9M_16MB", Label: "16MB Flash (3MB APP / 9.9MB FATFS)"},
+				{Value: "matter", Label: "Matter 4MB with SPIFFS"},
+				{Value: "matter_8MB", Label: "Matter 8MB with SPIFFS"},
+				{Value: "rainmaker", Label: "RainMaker 4MB"},
+				{Value: "rainmaker_4MB", Label: "RainMaker 4MB (No OTA)"},
+				{Value: "rainmaker_8MB", Label: "RainMaker 8MB"},
 			}
-			if chip == "esp32s3" {
+			switch chip {
+			case "esp32":
 				base = append(base,
-					OptionChoice{Value: "app13M_data7M_32MB", Label: "32MB Flash (13MB APP / 7MB Data)"},
-					OptionChoice{Value: "app5M_fat24M_32MB", Label: "32MB Flash (5MB APP / 24MB FATFS)"},
-					OptionChoice{Value: "app5M_little24M_32MB", Label: "32MB Flash (5MB APP / 24MB LittleFS)"},
+					OptionChoice{Value: "storage_4MB", Label: "Storage APP 4MB (2MB APP / 1MB NVS / 1MB SPIFFS)"},
 				)
+			case "esp32s3":
+				base = append(base,
+					OptionChoice{Value: "esp_sr_16", Label: "ESP SR 16MB (3MB APP / 6MB SPIFFS / 3.9MB MODEL)"},
+					OptionChoice{Value: "app5M_fat24M_32MB", Label: "32MB Flash (4.8MB APP / 22MB FATFS)"},
+					OptionChoice{Value: "app5M_little24M_32MB", Label: "32MB Flash (4.8MB APP / 22MB LittleFS)"},
+					OptionChoice{Value: "app13M_data7M_32MB", Label: "32MB Flash (13MB APP / 6.75MB SPIFFS)"},
+				)
+			case "esp32c5", "esp32c6":
+				base = append(base,
+					OptionChoice{Value: "zigbee_2MB", Label: "Zigbee 2MB with SPIFFS"},
+					OptionChoice{Value: "zigbee", Label: "Zigbee 4MB with SPIFFS"},
+					OptionChoice{Value: "zigbee_8MB", Label: "Zigbee 8MB with SPIFFS"},
+				)
+				if !isV3 {
+					base = append(base, OptionChoice{Value: "zigbee_16MB", Label: "Zigbee 16MB with SPIFFS"})
+				}
+				base = append(base, OptionChoice{Value: "zigbee_zczr_2MB", Label: "Zigbee ZCZR 2MB with SPIFFS"})
+			}
+			base = append(base,
+				OptionChoice{Value: "zigbee_zczr", Label: "Zigbee ZCZR 4MB with SPIFFS"},
+				OptionChoice{Value: "zigbee_zczr_8MB", Label: "Zigbee ZCZR 8MB with SPIFFS"},
+			)
+			if !isV3 {
+				base = append(base, OptionChoice{Value: "zigbee_zczr_16MB", Label: "Zigbee ZCZR 16MB with SPIFFS"})
 			}
 			return base
 		},
 	},
 	{
 		key: "FlashMode", label: "Flash 模式 (Flash Mode)", category: "flash", fastPath: "zero_cold_start",
-		choices: func(chip string) []OptionChoice {
+		choices: func(chip, _ string) []OptionChoice {
 			if chip == "esp32s3" {
 				return []OptionChoice{
 					{Value: "qio", Label: "QIO 80MHz"},
+					{Value: "qio120", Label: "QIO 120MHz"},
 					{Value: "dio", Label: "DIO 80MHz"},
 					{Value: "opi", Label: "OPI 80MHz (Octal Flash)"},
 				}
@@ -145,14 +180,12 @@ var orderedMenuMetas = []menuMeta{
 			return []OptionChoice{
 				{Value: "qio", Label: "QIO"},
 				{Value: "dio", Label: "DIO"},
-				{Value: "qout", Label: "QOUT"},
-				{Value: "dout", Label: "DOUT"},
 			}
 		},
 	},
 	{
 		key: "FlashFreq", label: "Flash 频率 (Flash Freq)", category: "flash", fastPath: "zero_cold_start",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "80", Label: "80MHz"},
 				{Value: "40", Label: "40MHz"},
@@ -161,7 +194,7 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "PSRAM", label: "PSRAM 内存", category: "hardware", fastPath: "dynamic_profile",
-		choices: func(chip string) []OptionChoice {
+		choices: func(chip, _ string) []OptionChoice {
 			if chip == "esp32s3" {
 				return []OptionChoice{
 					{Value: "disabled", Label: "Disabled"},
@@ -176,8 +209,63 @@ var orderedMenuMetas = []menuMeta{
 		},
 	},
 	{
+		key: "CPUFreq", label: "CPU 主频 (CPU Freq)", category: "hardware", fastPath: "dynamic_profile",
+		choices: func(chip, _ string) []OptionChoice {
+			switch chip {
+			case "esp32":
+				return []OptionChoice{
+					{Value: "240", Label: "240MHz (WiFi/BT)"},
+					{Value: "160", Label: "160MHz (WiFi/BT)"},
+					{Value: "80", Label: "80MHz (WiFi/BT)"},
+					{Value: "40", Label: "40MHz (40MHz XTAL)"},
+					{Value: "26", Label: "26MHz (26MHz XTAL)"},
+					{Value: "20", Label: "20MHz (40MHz XTAL)"},
+					{Value: "13", Label: "13MHz (26MHz XTAL)"},
+					{Value: "10", Label: "10MHz (40MHz XTAL)"},
+				}
+			case "esp32s2", "esp32s3":
+				return []OptionChoice{
+					{Value: "240", Label: "240MHz (WiFi)"},
+					{Value: "160", Label: "160MHz (WiFi)"},
+					{Value: "80", Label: "80MHz (WiFi)"},
+					{Value: "40", Label: "40MHz"},
+					{Value: "20", Label: "20MHz"},
+					{Value: "10", Label: "10MHz"},
+				}
+			case "esp32c3":
+				return []OptionChoice{
+					{Value: "160", Label: "160MHz (WiFi)"},
+					{Value: "80", Label: "80MHz (WiFi / 低功耗)"},
+					{Value: "40", Label: "40MHz"},
+					{Value: "20", Label: "20MHz"},
+					{Value: "10", Label: "10MHz"},
+				}
+			case "esp32c5":
+				return []OptionChoice{
+					{Value: "240", Label: "240MHz (WiFi)"},
+					{Value: "120", Label: "120MHz (WiFi)"},
+					{Value: "80", Label: "80MHz (WiFi / 低功耗)"},
+					{Value: "40", Label: "40MHz"},
+					{Value: "20", Label: "20MHz"},
+					{Value: "10", Label: "10MHz"},
+				}
+			case "esp32c6":
+				return []OptionChoice{
+					{Value: "160", Label: "160MHz (WiFi)"},
+					{Value: "120", Label: "120MHz (WiFi)"},
+					{Value: "80", Label: "80MHz (WiFi / 低功耗)"},
+					{Value: "40", Label: "40MHz"},
+					{Value: "20", Label: "20MHz"},
+					{Value: "10", Label: "10MHz"},
+				}
+			default:
+				return nil
+			}
+		},
+	},
+	{
 		key: "CDCOnBoot", label: "USB CDC On Boot", category: "usb", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "default", Label: "Disabled (UART0)"},
 				{Value: "cdc", Label: "Enabled (USB-CDC 串口打印)"},
@@ -186,7 +274,7 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "USBMode", label: "USB 模式 (USB Mode)", category: "usb", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "hwcdc", Label: "Hardware CDC and JTAG"},
 				{Value: "default", Label: "USB-OTG (TinyUSB)"},
@@ -194,25 +282,38 @@ var orderedMenuMetas = []menuMeta{
 		},
 	},
 	{
-		key: "CPUFreq", label: "CPU 主频 (CPU Freq)", category: "hardware", fastPath: "dynamic_profile",
-		choices: func(chip string) []OptionChoice {
-			if chip == "esp32c3" || chip == "esp32c6" {
+		key: "MSCOnBoot", label: "USB Firmware MSC", category: "usb", fastPath: "dynamic_profile",
+		choices: func(chip, _ string) []OptionChoice {
+			if chip == "esp32s3" {
 				return []OptionChoice{
-					{Value: "160", Label: "160MHz (WiFi)"},
-					{Value: "80", Label: "80MHz (WiFi / 低功耗)"},
-					{Value: "40", Label: "40MHz"},
+					{Value: "default", Label: "Disabled"},
+					{Value: "msc", Label: "Enabled (需 USB-OTG 模式)"},
 				}
 			}
 			return []OptionChoice{
-				{Value: "240", Label: "240MHz (WiFi/BT)"},
-				{Value: "160", Label: "160MHz (WiFi/BT)"},
-				{Value: "80", Label: "80MHz (WiFi/BT)"},
+				{Value: "default", Label: "Disabled"},
+				{Value: "msc", Label: "Enabled"},
+			}
+		},
+	},
+	{
+		key: "DFUOnBoot", label: "USB DFU On Boot", category: "usb", fastPath: "dynamic_profile",
+		choices: func(chip, _ string) []OptionChoice {
+			if chip == "esp32s3" {
+				return []OptionChoice{
+					{Value: "default", Label: "Disabled"},
+					{Value: "dfu", Label: "Enabled (需 USB-OTG 模式)"},
+				}
+			}
+			return []OptionChoice{
+				{Value: "default", Label: "Disabled"},
+				{Value: "dfu", Label: "Enabled"},
 			}
 		},
 	},
 	{
 		key: "DebugLevel", label: "核心调试日志 (Core Debug)", category: "runtime", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "none", Label: "None"},
 				{Value: "error", Label: "Error"},
@@ -225,7 +326,7 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "LoopCore", label: "Arduino Loop 运行核", category: "runtime", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "1", Label: "Core 1 (默认)"},
 				{Value: "0", Label: "Core 0"},
@@ -234,7 +335,7 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "EventsCore", label: "Events 运行核", category: "runtime", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
 				{Value: "1", Label: "Core 1 (默认)"},
 				{Value: "0", Label: "Core 0"},
@@ -243,47 +344,59 @@ var orderedMenuMetas = []menuMeta{
 	},
 	{
 		key: "ZigbeeMode", label: "Zigbee 模式", category: "runtime", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(chip, _ string) []OptionChoice {
+			if chip == "esp32c5" || chip == "esp32c6" {
+				return []OptionChoice{
+					{Value: "default", Label: "Disabled"},
+					{Value: "ed", Label: "Zigbee ED (End Device)"},
+					{Value: "zczr", Label: "Zigbee ZCZR (Coordinator/Router)"},
+					{Value: "ed_debug", Label: "Zigbee ED - Debug"},
+					{Value: "zczr_debug", Label: "Zigbee ZCZR - Debug"},
+				}
+			}
 			return []OptionChoice{
 				{Value: "default", Label: "Disabled"},
-				{Value: "ed", Label: "Zigbee ED (End Device)"},
 				{Value: "zczr", Label: "Zigbee ZCZR (Coordinator/Router)"},
 			}
 		},
 	},
 	{
 		key: "MatterNetwork", label: "Matter 网络", category: "runtime", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
+		choices: func(_, _ string) []OptionChoice {
 			return []OptionChoice{
-				{Value: "default", Label: "Default"},
+				{Value: "default", Label: "Disabled"},
 				{Value: "wifi", Label: "Wi-Fi"},
 				{Value: "thread", Label: "Thread"},
 			}
 		},
 	},
 	{
-		key: "MSCOnBoot", label: "USB Firmware MSC", category: "usb", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
-			return []OptionChoice{
-				{Value: "default", Label: "Disabled"},
-				{Value: "msc", Label: "Enabled"},
+		key: "UploadMode", label: "上传模式 (Upload Mode)", category: "upload", fastPath: "upload_only",
+		choices: func(chip, _ string) []OptionChoice {
+			if chip == "esp32s3" {
+				return []OptionChoice{
+					{Value: "default", Label: "UART0 / Hardware CDC"},
+					{Value: "cdc", Label: "USB-OTG CDC (TinyUSB)"},
+				}
 			}
-		},
-	},
-	{
-		key: "DFUOnBoot", label: "USB DFU On Boot", category: "usb", fastPath: "dynamic_profile",
-		choices: func(_ string) []OptionChoice {
 			return []OptionChoice{
-				{Value: "default", Label: "Disabled"},
-				{Value: "dfu", Label: "Enabled"},
+				{Value: "default", Label: "UART0"},
+				{Value: "cdc", Label: "Internal USB"},
 			}
 		},
 	},
 }
 
-// OptionsSchema returns the supported UI option menus and one-click presets for baseFQBN.
+// OptionsSchema returns the supported UI option menus and one-click presets for baseFQBN
+// (using the latest/superset ESP32 core menu definition).
 // AVR Uno returns nil slices because it takes no FQBN board_options.
 func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
+	return OptionsSchemaForCore(baseFQBN, "")
+}
+
+// OptionsSchemaForCore returns the exact supported UI option menus and presets for (baseFQBN, coreVersion),
+// aligned with official arduino-avr 1.8.8 and esp32 3.3.13 / 4.0.0 boards.txt definitions.
+func OptionsSchemaForCore(baseFQBN, coreVersion string) ([]OptionMenuSpec, []OptionPreset) {
 	spec, ok := Lookup(baseFQBN)
 	if !ok || spec.Chip == "avr" {
 		return nil, nil
@@ -294,9 +407,13 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 		if !IsMenuSupportedOnChip(spec.Chip, meta.key) {
 			continue
 		}
+		choices := meta.choices(spec.Chip, coreVersion)
+		if len(choices) == 0 {
+			continue
+		}
 		fp := meta.fastPath
 		if spec.Chip == "esp32s3" && meta.key == "FlashMode" {
-			fp = "dynamic_profile" // S3 FlashMode switches OPI vs QIO memory config
+			fp = "dynamic_profile" // S3 FlashMode switches OPI / QIO 120MHz vs QIO 80MHz memory config
 		}
 		menus = append(menus, OptionMenuSpec{
 			Key:      meta.key,
@@ -304,11 +421,59 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 			Category: meta.category,
 			Default:  DefaultBoardOptionValue(spec.Chip, meta.key),
 			FastPath: fp,
-			Choices:  meta.choices(spec.Chip),
+			Choices:  choices,
 		})
 	}
 
 	return menus, presetsForChip(spec.Chip)
+}
+
+// IsOptionValueValidForChip checks whether (key, val) is a valid choice on chip for coreVersion.
+// When coreVersion is empty, the superset across supported cores (4.0.0) is accepted.
+func IsOptionValueValidForChip(chip, coreVersion, key, val string) bool {
+	if !IsMenuSupportedOnChip(chip, key) {
+		return false
+	}
+	for _, meta := range orderedMenuMetas {
+		if meta.key != key {
+			continue
+		}
+		for _, ch := range meta.choices(chip, coreVersion) {
+			if ch.Value == val {
+				return true
+			}
+		}
+		return false
+	}
+	// Upload-only menus not in orderedMenuMetas (UploadSpeed, EraseFlash, JTAGAdapter)
+	// remain validated by allowedOptionKeys in boards.go.
+	return true
+}
+
+// ValidateOptionsForCore checks whether every board_option in opts is valid for (baseFQBN, coreVersion).
+func ValidateOptionsForCore(baseFQBN, coreVersion string, opts map[string]string) error {
+	if len(opts) == 0 {
+		return nil
+	}
+	spec, ok := Lookup(baseFQBN)
+	if !ok {
+		return fmt.Errorf("unsupported fqbn %q", baseFQBN)
+	}
+	keys := make([]string, 0, len(opts))
+	for k := range opts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		val := opts[k]
+		if !IsOptionValueValidForChip(spec.Chip, coreVersion, k, val) {
+			if coreVersion != "" {
+				return fmt.Errorf("board_option %q=%q is not supported on %s (core %s)", k, val, spec.BaseFQBN, coreVersion)
+			}
+			return fmt.Errorf("board_option %q=%q is not supported on %s", k, val, spec.BaseFQBN)
+		}
+	}
+	return nil
 }
 
 func presetsForChip(chip string) []OptionPreset {

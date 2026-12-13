@@ -309,17 +309,18 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		poolStats, _ = obs.QueueStats(r.Context())
 	}
 	type boardEntry struct {
-		BaseFQBN           string                  `json:"base_fqbn"`
-		DisplayName        string                  `json:"display_name"`
-		ArchPool           boards.ArchPool         `json:"arch_pool"`
-		Chip               string                  `json:"chip"`
-		FirmwareExt        string                  `json:"firmware_ext"`
-		FlashOffset        string                  `json:"flash_offset,omitempty"`
-		DefaultCoreVersion string                  `json:"default_core_version,omitempty"`
-		CoreVersions       []boards.CoreOption     `json:"core_versions,omitempty"`
-		Queue              jobs.PoolQueueStats     `json:"queue"`
-		Options            []boards.OptionMenuSpec `json:"options,omitempty"`
-		Presets            []boards.OptionPreset   `json:"presets,omitempty"`
+		BaseFQBN           string                             `json:"base_fqbn"`
+		DisplayName        string                             `json:"display_name"`
+		ArchPool           boards.ArchPool                    `json:"arch_pool"`
+		Chip               string                             `json:"chip"`
+		FirmwareExt        string                             `json:"firmware_ext"`
+		FlashOffset        string                             `json:"flash_offset,omitempty"`
+		DefaultCoreVersion string                             `json:"default_core_version,omitempty"`
+		CoreVersions       []boards.CoreOption                `json:"core_versions,omitempty"`
+		Queue              jobs.PoolQueueStats                `json:"queue"`
+		Options            []boards.OptionMenuSpec            `json:"options,omitempty"`
+		OptionsByCore      map[string][]boards.OptionMenuSpec `json:"options_by_core,omitempty"`
+		Presets            []boards.OptionPreset              `json:"presets,omitempty"`
 	}
 	fqbns := boards.SupportedFQBNs()
 	out := make([]boardEntry, 0, len(fqbns))
@@ -329,12 +330,20 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		if spec.Ext == ".merged.bin" {
 			offset = "0x0"
 		}
-		menus, presets := boards.OptionsSchema(spec.BaseFQBN)
 		var coreOpts []boards.CoreOption
 		defaultCore := ""
 		if spec.ArchPool != boards.PoolAVR && len(s.esp32Cores) > 0 {
 			coreOpts = s.esp32Cores
 			defaultCore = s.defaultESP32Core
+		}
+		menus, presets := boards.OptionsSchemaForCore(spec.BaseFQBN, defaultCore)
+		var optsByCore map[string][]boards.OptionMenuSpec
+		if len(coreOpts) > 0 {
+			optsByCore = make(map[string][]boards.OptionMenuSpec, len(coreOpts))
+			for _, c := range coreOpts {
+				cm, _ := boards.OptionsSchemaForCore(spec.BaseFQBN, c.Version)
+				optsByCore[c.Version] = cm
+			}
 		}
 		out = append(out, boardEntry{
 			BaseFQBN:           spec.BaseFQBN,
@@ -347,6 +356,7 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 			CoreVersions:       coreOpts,
 			Queue:              poolStats[spec.ArchPool],
 			Options:            menus,
+			OptionsByCore:      optsByCore,
 			Presets:            presets,
 		})
 	}
@@ -522,6 +532,10 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 
 	resolvedCore, err := s.resolveRequestedCoreVersion(norm.Spec, req.CoreVersion)
 	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := boards.ValidateOptionsForCore(norm.Spec.BaseFQBN, resolvedCore, norm.BoardOptions); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}

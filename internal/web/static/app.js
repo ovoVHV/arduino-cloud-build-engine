@@ -346,8 +346,10 @@ function setActiveCoreVersion(ver, silent = false) {
   if (!opt) return;
   const changed = state.coreVersion !== opt.version;
   state.coreVersion = opt.version;
+  sanitizeOptionsForBoard(b);
   syncCoreControls();
-  renderCoreSegmentedSection();
+  renderOptionsDrawer();
+  updateFqbnPreview();
   savePersisted();
   if (!silent && changed) {
     showToast(`已热切内核：${opt.label}${opt.summary ? `（${opt.summary}）` : ''}`);
@@ -1167,6 +1169,27 @@ function syncEditorFromState() {
   updateFqbnPreview();
 }
 
+function activeMenusForBoard(b) {
+  if (!b) return [];
+  const ver = activeCoreVersionForBoard(b);
+  if (ver && b.options_by_core && Array.isArray(b.options_by_core[ver])) {
+    return b.options_by_core[ver];
+  }
+  return Array.isArray(b.options) ? b.options : [];
+}
+
+function updateUploadOptionHighlights() {
+  const b = currentBoard();
+  const isAvr = !b || b.arch_pool === 'avr';
+  const baudMod = !isAvr && Boolean($('flashBaudSelect')?.value && $('flashBaudSelect').value !== '460800');
+  const eraseMod = !isAvr && Boolean($('eraseAllChk')?.checked);
+  const stdMod = !isAvr && Boolean($('standardLinkChk')?.checked);
+  $('espFlashOptsWrap')?.classList.toggle('is-modified', baudMod);
+  $('eraseAllWrap')?.classList.toggle('is-modified', eraseMod);
+  $('stdLinkWrap')?.classList.toggle('is-modified', stdMod);
+  return (baudMod ? 1 : 0) + (eraseMod ? 1 : 0) + (stdMod ? 1 : 0);
+}
+
 function updateFqbnPreview() {
   const b = currentBoard();
   if (!b) return;
@@ -1176,28 +1199,27 @@ function updateFqbnPreview() {
     : b.base_fqbn;
   $('fqbnPreview').textContent = fqbnStr;
 
+  const isAvr = b.arch_pool === 'avr';
+  const menus = activeMenusForBoard(b);
+  const hasOpts = menus.length > 0 || !isAvr;
+  $('toggleOptsBtn').disabled = !hasOpts;
+  if (!hasOpts) $('optionsDrawer').classList.remove('open');
+  $('espFlashSection')?.classList.toggle('hidden', isAvr);
+  $('espFlashOptsWrap')?.classList.toggle('hidden', isAvr);
+  $('eraseAllWrap')?.classList.toggle('hidden', isAvr);
+  $('stdLinkWrap')?.classList.toggle('hidden', isAvr);
+
+  const extraCount = updateUploadOptionHighlights();
+  const totalMod = entries.length + extraCount;
   const badge = $('optsCountBadge');
-  if (entries.length > 0) {
-    badge.textContent = String(entries.length);
+  if (totalMod > 0) {
+    badge.textContent = String(totalMod);
     badge.classList.remove('hidden');
   } else {
     badge.classList.add('hidden');
   }
-
-  const isAvr = b.arch_pool === 'avr';
-  const hasOpts = Array.isArray(b.options) && b.options.length > 0;
-  $('toggleOptsBtn').disabled = !hasOpts;
-  if (!hasOpts) $('optionsDrawer').classList.remove('open');
-  $('espFlashOptsWrap').classList.toggle('hidden', isAvr);
-  $('eraseAllWrap').classList.toggle('hidden', isAvr);
-  $('stdLinkWrap')?.classList.toggle('hidden', isAvr);
   syncCoreControls();
 }
-
-const ESSENTIAL_OPT_KEYS = new Set([
-  'FlashSize', 'PartitionScheme', 'PSRAM', 'CDCOnBoot', 'FlashMode', 'CPUFreq', 'cpu',
-]);
-let showAdvancedOpts = false;
 
 function shortOptLabel(label) {
   return String(label || '').replace(/\s*\([^)]*\)\s*$/, '').trim() || label;
@@ -1206,12 +1228,15 @@ function shortOptLabel(label) {
 function renderOptionsDrawer() {
   const b = currentBoard();
   const grid = $('optionsGrid');
+  const uploadSlot = $('uploadModeSlot');
   const presetRow = $('presetRow');
   while (optionMenus.length) optionMenus.pop().destroy();
   grid.innerHTML = '';
+  if (uploadSlot) uploadSlot.innerHTML = '';
   presetRow.innerHTML = '';
   renderCoreSegmentedSection();
-  if (!b || !b.options || b.options.length === 0) return;
+  const menus = activeMenusForBoard(b);
+  if (!b || menus.length === 0) return;
 
   if (b.presets && b.presets.length > 0) {
     for (const p of b.presets) {
@@ -1221,6 +1246,7 @@ function renderOptionsDrawer() {
       btn.textContent = p.label;
       btn.onclick = () => {
         state.boardOptions = { ...(p.options || {}) };
+        sanitizeOptionsForBoard(b);
         renderOptionsDrawer();
         updateFqbnPreview();
         savePersisted();
@@ -1230,18 +1256,6 @@ function renderOptionsDrawer() {
     }
   }
 
-  const primaryOpts = [];
-  const advancedOpts = [];
-  for (const menu of b.options) {
-    if (ESSENTIAL_OPT_KEYS.has(menu.key)) primaryOpts.push(menu);
-    else advancedOpts.push(menu);
-  }
-  const hasModifiedAdv = advancedOpts.some((m) => {
-    const cur = state.boardOptions[m.key] ?? m.default;
-    return cur !== m.default;
-  });
-  if (hasModifiedAdv) showAdvancedOpts = true;
-
   const appendOptionRow = (menu, parent) => {
     const row = document.createElement('div');
     const curVal = state.boardOptions[menu.key] ?? menu.default;
@@ -1250,10 +1264,17 @@ function renderOptionsDrawer() {
 
     const label = document.createElement('span');
     label.className = 'opt-label';
-    const isFast = menu.fast_path === 'zero_cold_start';
     const dot = document.createElement('span');
-    dot.className = 'opt-dot ' + (isFast ? 'opt-dot-fast' : 'opt-dot-dyn');
-    dot.title = isFast ? '复用预编译底座' : '首次配置后缓存复用';
+    if (menu.fast_path === 'upload_only') {
+      dot.className = 'opt-dot opt-dot-upload';
+      dot.title = '仅影响烧录方式，不触发重新编译';
+    } else if (menu.fast_path === 'zero_cold_start') {
+      dot.className = 'opt-dot opt-dot-fast';
+      dot.title = '复用预编译底座（零冷启动）';
+    } else {
+      dot.className = 'opt-dot opt-dot-dyn';
+      dot.title = '首次配置后缓存复用';
+    }
     const nameSpan = document.createElement('span');
     nameSpan.textContent = shortOptLabel(menu.label);
     nameSpan.title = menu.label;
@@ -1264,7 +1285,7 @@ function renderOptionsDrawer() {
     csel.className = 'csel';
     const ctrl = mountDropdown(csel, {
       keepDrawerOpen: true,
-      menuMinWidth: 214,
+      menuMinWidth: menu.key === 'PartitionScheme' ? 308 : 232,
       onChange: (val) => {
         if (val === menu.default) {
           delete state.boardOptions[menu.key];
@@ -1292,42 +1313,40 @@ function renderOptionsDrawer() {
     parent.appendChild(row);
   };
 
-  for (const menu of primaryOpts) appendOptionRow(menu, grid);
+  const groups = [
+    { title: '存储与核心', match: (c) => c === 'flash' || c === 'hardware' },
+    { title: 'USB 配置', match: (c) => c === 'usb' },
+    { title: '运行与调试', match: (c) => c === 'runtime' },
+  ];
+  const uploadMenus = menus.filter((m) => m.category === 'upload');
+  const activeGroups = groups
+    .map((g) => ({ title: g.title, items: menus.filter((m) => g.match(m.category)) }))
+    .filter((g) => g.items.length > 0);
 
-  if (advancedOpts.length > 0) {
-    const advWrap = document.createElement('div');
-    advWrap.style.display = showAdvancedOpts ? 'flex' : 'none';
-    advWrap.style.flexDirection = 'column';
-    advWrap.style.gap = '2px';
-    for (const menu of advancedOpts) appendOptionRow(menu, advWrap);
-
-    const toggle = document.createElement('button');
-    toggle.type = 'button';
-    toggle.className = 'opt-adv-toggle';
-    const updateToggleText = () => {
-      toggle.textContent = showAdvancedOpts
-        ? `收起高级选项 ▴`
-        : `展开更多高级选项 (${advancedOpts.length}) ▾`;
-    };
-    updateToggleText();
-    toggle.onclick = (e) => {
-      e.stopPropagation();
-      showAdvancedOpts = !showAdvancedOpts;
-      advWrap.style.display = showAdvancedOpts ? 'flex' : 'none';
-      updateToggleText();
-    };
-    grid.appendChild(toggle);
-    grid.appendChild(advWrap);
+  for (const grp of activeGroups) {
+    if (activeGroups.length > 1) {
+      const h = document.createElement('div');
+      h.className = 'opt-sec-title';
+      h.textContent = grp.title;
+      grid.appendChild(h);
+    }
+    for (const menu of grp.items) appendOptionRow(menu, grid);
   }
+
+  if (uploadSlot && uploadMenus.length > 0) {
+    for (const menu of uploadMenus) appendOptionRow(menu, uploadSlot);
+  }
+  updateUploadOptionHighlights();
 }
 
 function sanitizeOptionsForBoard(b) {
-  if (!b || !b.options) {
+  const menus = activeMenusForBoard(b);
+  if (!b || menus.length === 0) {
     state.boardOptions = {};
     return;
   }
   const valid = {};
-  for (const m of b.options) {
+  for (const m of menus) {
     const v = state.boardOptions[m.key];
     if (v && v !== m.default && m.choices.some((c) => c.value === v)) {
       valid[m.key] = v;
@@ -3046,7 +3065,13 @@ async function submitLibRequest(e) {
 
 function wireEvents() {
   const editor = $('codeEditor');
-  $('standardLinkChk').addEventListener('change', savePersisted);
+  $('standardLinkChk').addEventListener('change', () => {
+    updateFqbnPreview();
+    savePersisted();
+  });
+  $('eraseAllChk')?.addEventListener('change', () => {
+    updateFqbnPreview();
+  });
   let suppressInput = false;
   const commitEdit = () => {
     state.files[state.activeFile] = editor.value;
@@ -3140,8 +3165,9 @@ function wireEvents() {
   });
   dropdownRegistry.set('flashBaud', mountDropdown($('flashBaudPicker'), {
     selectEl: $('flashBaudSelect'),
-    openUp: true,
-    menuMinWidth: 104,
+    keepDrawerOpen: true,
+    menuMinWidth: 232,
+    onChange: () => updateFqbnPreview(),
   }));
   dropdownRegistry.set('serialBaud', mountDropdown($('serialBaudPicker'), {
     selectEl: $('serialBaudSelect'),
@@ -3178,10 +3204,16 @@ function wireEvents() {
     if (b && b.default_core_version) {
       state.coreVersion = b.default_core_version;
     }
+    if ($('eraseAllChk')) $('eraseAllChk').checked = false;
+    if ($('standardLinkChk')) $('standardLinkChk').checked = false;
+    if ($('flashBaudSelect')) {
+      $('flashBaudSelect').value = '460800';
+      dropdownRegistry.get('flashBaud')?.setValue('460800');
+    }
     renderOptionsDrawer();
     updateFqbnPreview();
     savePersisted();
-    showToast('已恢复默认板卡配置');
+    showToast('已恢复默认板卡与烧录配置');
   };
 
   $('addFileBtn').onclick = () => openInlineNewFile();

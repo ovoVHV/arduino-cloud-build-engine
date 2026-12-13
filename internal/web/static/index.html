@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=27" />
+  <link rel="stylesheet" href="/static/styles.css?v=28" />
 </head>
 <body>
   <div class="app">
@@ -100,29 +100,66 @@
           <span class="strip-sep"></span>
 
           <div class="popover-anchor" id="optsAnchor">
-            <button type="button" class="btn btn-ghost strip-btn" id="toggleOptsBtn" title="配置 Flash、分区表、PSRAM、USB-CDC 等板卡参数">
+            <button type="button" class="btn btn-ghost strip-btn" id="toggleOptsBtn" title="配置内核、Flash、分区表、PSRAM、USB、烧录波特率与整片擦除">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
               <span>配置</span>
               <span class="count-badge hidden" id="optsCountBadge">0</span>
             </button>
 
-            <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡参数配置">
+            <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡与烧录配置">
               <div class="fp-head">
-                <strong>板卡参数配置</strong>
+                <strong>板卡与烧录配置</strong>
                 <div class="fp-head-actions">
                   <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
                   <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
                 </div>
               </div>
-              <div class="core-seg-section hidden" id="coreSegSection"></div>
-              <div class="preset-row" id="presetRow"></div>
-              <div class="options-list" id="optionsGrid"></div>
-              <div class="options-foot" id="stdLinkWrap">
-                <label class="switch-wrap switch-sm" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
-                  <input type="checkbox" id="standardLinkChk" />
-                  <span>标准链接模式</span>
-                </label>
-                <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
+              <div class="options-scroll">
+                <div class="core-seg-section hidden" id="coreSegSection"></div>
+                <div class="preset-row" id="presetRow"></div>
+                <div class="options-list" id="optionsGrid"></div>
+                <div class="opt-upload-section" id="espFlashSection">
+                  <div class="opt-sec-title">烧录与链接</div>
+                  <div id="uploadModeSlot"></div>
+                  <div class="opt-row" id="espFlashOptsWrap">
+                    <span class="opt-label">
+                      <span class="opt-dot opt-dot-upload" title="仅影响浏览器串口烧录速度，不触发重新编译"></span>
+                      <span>烧录波特率</span>
+                    </span>
+                    <div class="csel" id="flashBaudPicker">
+                      <select id="flashBaudSelect" class="sr-select" aria-label="烧录波特率">
+                        <option value="921600">921600</option>
+                        <option value="460800" selected>460800 (推荐)</option>
+                        <option value="230400">230400</option>
+                        <option value="115200">115200</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="opt-row opt-switch-row" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash（清除原有 WiFi/NVS/文件系统数据）">
+                    <div class="opt-switch-meta">
+                      <span class="opt-label">
+                        <span class="opt-dot opt-dot-upload"></span>
+                        <span>烧录前整片擦除</span>
+                      </span>
+                      <span class="opt-foot-hint">Erase All Flash（清除 NVS 与旧分区数据）</span>
+                    </div>
+                    <label class="switch-wrap switch-sm">
+                      <input type="checkbox" id="eraseAllChk" />
+                    </label>
+                  </div>
+                  <div class="opt-row opt-switch-row" id="stdLinkWrap" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
+                    <div class="opt-switch-meta">
+                      <span class="opt-label">
+                        <span class="opt-dot opt-dot-dyn"></span>
+                        <span>标准链接模式</span>
+                      </span>
+                      <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
+                    </div>
+                    <label class="switch-wrap switch-sm">
+                      <input type="checkbox" id="standardLinkChk" />
+                    </label>
+                  </div>
+                </div>
               </div>
             </section>
           </div>
@@ -307,21 +344,6 @@
             </div>
 
             <div class="console-right-ctrls">
-              <div class="baud-ctrl" id="espFlashOptsWrap">
-                <span class="ctrl-lbl">波特率</span>
-                <div class="csel csel-sm csel-up" id="flashBaudPicker">
-                  <select id="flashBaudSelect" class="sr-select" aria-label="烧录波特率">
-                    <option value="921600">921600</option>
-                    <option value="460800" selected>460800</option>
-                    <option value="115200">115200</option>
-                  </select>
-                </div>
-              </div>
-              <label class="switch-wrap switch-sm" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash">
-                <input type="checkbox" id="eraseAllChk" />
-                <span>擦除</span>
-              </label>
-              <span class="top-sep"></span>
               <button type="button" class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
             </div>
           </div>
@@ -522,6 +544,6 @@
     <div id="projectList"></div>
   </dialog>
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=30"></script>
+  <script type="module" src="/static/app.js?v=31"></script>
 </body>
 </html>

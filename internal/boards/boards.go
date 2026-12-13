@@ -389,6 +389,9 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 			if k == "PartitionScheme" && val == "custom" {
 				return nil, errors.New("PartitionScheme=custom requires a custom partitions.csv file and is not supported")
 			}
+			if !IsOptionValueValidForChip(spec.Chip, "", k, val) {
+				return nil, fmt.Errorf("disallowed board_option value %q=%q for %s", k, val, spec.BaseFQBN)
+			}
 			normOpts[k] = val
 			parts = append(parts, k+"="+val)
 		}
