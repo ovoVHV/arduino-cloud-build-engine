@@ -12,7 +12,9 @@ import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
 
-const STORAGE_KEY = 'acbe_cloud_ide_v1';
+import { SOURCE_NAME } from '/static/projects.mjs?v=1';
+import { createProjectUI } from '/static/project-ui.mjs?v=1';
+
 const THEME_KEY = 'acbe_cloud_ide_theme';
 
 const state = {
@@ -283,37 +285,46 @@ function applyTheme(theme) {
   try { localStorage.setItem(THEME_KEY, isLight ? 'light' : 'dark'); } catch (_) {}
 }
 
-function loadPersisted() {
+function loadTheme() {
   try {
     const savedTheme = localStorage.getItem(THEME_KEY);
     applyTheme(savedTheme === 'light' ? 'light' : 'dark');
   } catch (_) {
     applyTheme('dark');
   }
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return;
-    const saved = JSON.parse(raw);
-    if (saved.fqbn) state.fqbn = saved.fqbn;
-    if (typeof saved.coreVersion === 'string') state.coreVersion = saved.coreVersion;
-    if (saved.boardOptions && typeof saved.boardOptions === 'object') state.boardOptions = saved.boardOptions;
-    if (saved.files && saved.files['sketch.ino']) {
-      state.files = saved.files;
-      state.activeFile = state.files[saved.activeFile] ? saved.activeFile : 'sketch.ino';
-    }
-  } catch (_) {}
 }
 
-function savePersisted() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      fqbn: state.fqbn,
-      coreVersion: state.coreVersion,
-      boardOptions: state.boardOptions,
-      files: state.files,
-      activeFile: state.activeFile,
-    }));
-  } catch (_) {}
+const projects = createProjectUI({ state, apply: applyProject, toast: showToast });
+const savePersisted = projects.save;
+
+function applyProject(data, initial = false) {
+  state.fqbn = data.fqbn;
+  state.coreVersion = data.coreVersion;
+  state.boardOptions = { ...data.boardOptions };
+  state.files = { ...data.files };
+  state.activeFile = data.activeFile;
+  $('standardLinkChk').checked = data.standardLink;
+  if (initial) return;
+
+  state.activeLine = 1;
+  state.fileFilter = '';
+  state.renamingFile = null;
+  state.errorLinesByFile = {};
+  state.lastFirmware = null;
+  $('downloadBtn').disabled = true;
+  $('fileSearch').value = '';
+  $('boardSelect').value = state.fqbn;
+  dropdownRegistry.get('board')?.setValue(state.fqbn);
+  closeInlineNewFile();
+  closeTabPopover();
+  clearBuildLog();
+  hideBuildBadges();
+  setProgress(0);
+  setStage('就绪', '');
+  setPipeline(null);
+  if (state.boards.length) sanitizeOptionsForBoard(currentBoard());
+  renderOptionsDrawer();
+  syncEditorFromState();
 }
 
 function currentBoard() {
@@ -469,6 +480,7 @@ function jumpToLine(file, lineNo, colNo = 1) {
     state.files[state.activeFile] = $('codeEditor').value;
     state.activeFile = file;
     syncEditorFromState();
+    savePersisted();
   }
   const editor = $('codeEditor');
   const lines = editor.value.split('\n');
@@ -588,7 +600,7 @@ function updateCursorInfo() {
   }
 }
 
-const FILE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.(ino|h|hpp|c|cpp)$/i;
+const FILE_NAME_RE = SOURCE_NAME;
 const RENAME_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>';
 const TAB_CHECK_SVG = '<svg class="tab-pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
@@ -1816,25 +1828,10 @@ function populateTemplates() {
   const applyTemplateById = (tplId) => {
     const tpl = TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
-    state.fqbn = tpl.fqbn;
-    $('boardSelect').value = tpl.fqbn;
-    dropdownRegistry.get('board')?.setValue(tpl.fqbn);
-    state.boardOptions = { ...(tpl.options || {}) };
-    state.files = { ...tpl.files };
-    state.activeFile = 'sketch.ino';
-    state.activeLine = 1;
-    state.fileFilter = '';
-    state.renamingFile = null;
-    const fs = $('fileSearch');
-    if (fs) fs.value = '';
-    closeInlineNewFile();
-    closeTabPopover();
-    clearErrors();
-    sanitizeOptionsForBoard(currentBoard());
-    renderOptionsDrawer();
-    syncEditorFromState();
-    savePersisted();
-    showToast(`已加载模板：${tpl.name}`);
+    projects.create({
+      name: tpl.name, fqbn: tpl.fqbn, boardOptions: tpl.options,
+      files: tpl.files, activeFile: 'sketch.ino',
+    });
     sel.value = '';
     dropdownRegistry.get('template')?.setValue('');
   };
@@ -3049,6 +3046,7 @@ async function submitLibRequest(e) {
 
 function wireEvents() {
   const editor = $('codeEditor');
+  $('standardLinkChk').addEventListener('change', savePersisted);
   let suppressInput = false;
   const commitEdit = () => {
     state.files[state.activeFile] = editor.value;
@@ -3418,10 +3416,12 @@ function wireEvents() {
 }
 
 async function init() {
-  loadPersisted();
+  loadTheme();
+  await projects.init();
   populateTemplates();
   wireEvents();
   syncEditorFromState();
+  $('codeEditor').disabled = false;
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   connectQueueStream(true);
   updateSerialUI();

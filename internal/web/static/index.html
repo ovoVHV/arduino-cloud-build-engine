@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=26" />
+  <link rel="stylesheet" href="/static/styles.css?v=27" />
 </head>
 <body>
   <div class="app">
@@ -243,6 +243,15 @@
           <div class="editor-tabs-bar">
             <div class="editor-tabs" id="editorTabs"></div>
             <div class="editor-tab-actions">
+              <div class="project-tools">
+                <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
+                  项目<span id="projectName"></span>
+                </button>
+                <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
+                  <span id="saveState">读取中</span>
+                </button>
+              </div>
               <div class="popover-anchor hidden" id="tabOverflowAnchor">
                 <button type="button" class="tab-overflow-btn" id="tabOverflowBtn" title="快速切换全部工程文件">
                   <span id="tabOverflowCount">0</span>
@@ -265,7 +274,7 @@
             <div class="gutter" id="lineGutter"></div>
             <div class="code-stage">
               <pre class="code-highlight" id="codeHighlight" aria-hidden="true"></pre>
-              <textarea id="codeEditor" class="code-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+              <textarea id="codeEditor" class="code-input" disabled spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
             </div>
           </div>
         </div>
@@ -487,7 +496,32 @@
     </div>
   </div>
 
+  <dialog id="projectsDialog" aria-labelledby="projectsTitle">
+    <div class="projects-header">
+      <h2 id="projectsTitle">我的项目</h2>
+      <button type="button" class="btn btn-icon" id="closeProjects" aria-label="关闭项目管理">×</button>
+    </div>
+    <p class="projects-note">自动保存到此浏览器。换设备或清理缓存前，请导出完整项目。共用电脑请留意源码中的密码。</p>
+    <div class="project-row">
+      <input type="text" id="projectTitle" maxlength="64" autocomplete="off" aria-label="当前项目名称" placeholder="项目名称" />
+      <button type="button" class="btn btn-primary" id="renameProject">保存名称</button>
+      <button type="button" class="btn" id="copyProject">另存为</button>
+    </div>
+    <div class="project-row project-transfers">
+      <button type="button" class="btn" id="exportProject">导出完整项目</button>
+      <button type="button" class="btn" id="exportSource">下载当前源码</button>
+      <button type="button" class="btn" id="importProject">导入项目</button>
+      <input id="projectInput" type="file" accept=".json,.ino" hidden />
+    </div>
+    <p class="projects-note">完整项目（.ckproj.json）包含所有源码及板卡设置。也可导入单个 .ino 文件。导入会新建项目。</p>
+    <p id="projectMessage" role="status"></p>
+    <div class="projects-header">
+      <strong>本机项目</strong>
+      <button type="button" class="btn btn-primary" id="newProject">＋ 新建项目</button>
+    </div>
+    <div id="projectList"></div>
+  </dialog>
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=29"></script>
+  <script type="module" src="/static/app.js?v=30"></script>
 </body>
 </html>

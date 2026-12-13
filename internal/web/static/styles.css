@@ -3077,3 +3077,90 @@ input[type="text"].tab-pop-search:focus {
   .top-right-primary .btn { padding: 0 8px; }
   .status-chip { padding: 0 7px; font-size: 11px; }
 }
+
+/* Project controls stay next to the tabs even when the file drawer is closed. */
+.project-tools {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+.project-tools button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  height: 24px;
+  color: var(--text);
+  font: 12px var(--sans);
+  cursor: pointer;
+  background: var(--surface);
+  border: none;
+  white-space: nowrap;
+}
+.project-tools button:hover { background: var(--surface-hover); }
+.project-tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.project-tools svg { width: 14px; height: 14px; color: var(--accent); }
+#projectName { max-width: min(13vw, 175px); overflow: hidden; text-overflow: ellipsis; color: var(--text-dim); }
+#saveProjectBtn { border-left: 1px solid var(--border-strong); color: var(--accent); }
+#saveProjectBtn[data-state="pending"] { color: var(--amber-bright); }
+#saveProjectBtn[data-state="failed"] { color: var(--red); background: var(--red-dim); }
+#projectsDialog {
+  margin: auto;
+  width: min(550px, calc(100vw - 24px));
+  max-height: 88vh;
+  max-height: 88dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--menu-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 19px;
+  color: var(--text);
+  box-shadow: 0 18px 70px #0005;
+}
+#projectsDialog::backdrop { background: #05081199; }
+.projects-header, .project-row, .local-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.projects-header { justify-content: space-between; }
+.projects-header h2 { font-size: 18px; font-weight: 650; }
+#closeProjects { font-size: 21px; }
+.projects-note { font-size: 12px; line-height: 1.65; color: var(--text-dim); margin: 9px 0 14px; }
+#projectsDialog .btn { font-size: 13px; min-height: 34px; padding: 0 10px; }
+#projectsDialog .btn:not(.btn-primary) { border-color: var(--border-strong); }
+#projectTitle {
+  min-width: 0;
+  flex: 1;
+  background: var(--editor-bg);
+  color: var(--text);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  padding: 8px;
+  font: 14px var(--sans);
+}
+#projectTitle:focus { outline: 2px solid var(--accent-ring); border-color: var(--accent); }
+.project-transfers { margin-top: 10px; flex-wrap: wrap; }
+.project-transfers .btn { flex: 1; }
+#projectMessage { font-size: 13px; color: var(--accent); margin-bottom: 12px; overflow-wrap: anywhere; }
+#projectMessage.error, #projectsDialog .project-delete { color: var(--red); }
+.local-project { margin-top: 9px; border-top: 1px solid var(--border); padding-top: 9px; }
+.local-project > div { min-width: 0; flex: 1; }
+.local-project strong, .local-project small { display: block; overflow-wrap: anywhere; }
+.local-project strong { font-weight: 600; font-size: 14px; }
+.local-project small { color: var(--text-dim); margin-top: 3px; font-size: 11.5px; }
+.local-project [aria-current] { font-size: 12px; color: var(--accent); }
+@media (max-width: 820px) {
+  #projectName { display: none; }
+  .editor-tabs-bar { height: 38px; padding-right: 5px; }
+  .editor-tab-actions { padding-left: 3px; gap: 4px; }
+  .project-tools button { height: 30px; padding: 0 6px; }
+  #projectsDialog { padding: 14px; }
+  #projectsDialog .btn { font-size: 12px; padding: 0 7px; min-height: 37px; }
+  #projectTitle { font-size: 16px; }
+  .project-row { gap: 5px; flex-wrap: wrap; }
+  #stagePill { max-width: 18vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
