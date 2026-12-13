@@ -2417,30 +2417,20 @@ input[type="text"]:focus {
   z-index: 80;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1180px) {
   .brand-name { display: none; }
   .pipeline .pipe-arrow, .pipeline .pipe-step:not(.active):not(.error) { display: none; }
-}
-
-@media (max-width: 820px) {
   .topbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     height: auto;
-    padding: 6px 8px;
+    padding: 6px 10px;
     gap: 6px;
   }
-  .top-left {
-    order: 1;
-    gap: 5px;
-  }
-  .top-right {
-    order: 2;
-    gap: 4px;
-    flex-shrink: 0;
-  }
+  .top-left { order: 1; gap: 6px; }
+  .top-right { order: 2; gap: 5px; flex-shrink: 0; }
   .top-center {
     order: 3;
     flex-basis: 100%;
@@ -2451,10 +2441,19 @@ input[type="text"]:focus {
     padding-bottom: 1px;
   }
   .top-center::-webkit-scrollbar { display: none; }
-  .cmd-strip {
-    max-width: none;
-    flex-shrink: 0;
+  .cmd-strip { max-width: none; flex-shrink: 0; }
+  .port-popover {
+    position: fixed;
+    left: 10px;
+    top: 84px;
+    max-width: calc(100vw - 20px);
   }
+}
+
+@media (max-width: 820px) {
+  .topbar { padding: 6px 8px; }
+  .top-left { gap: 5px; }
+  .top-right { gap: 4px; }
   .top-right .switch-wrap,
   .top-right .top-sep,
   .top-right #githubLink {
