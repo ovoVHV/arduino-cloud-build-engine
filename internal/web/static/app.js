@@ -53,6 +53,19 @@ function closeAllDropdowns(except = null) {
   }
 }
 
+function positionResponsivePopover(popEl) {
+  if (!popEl) return;
+  if (window.innerWidth <= 1240) {
+    const bar = document.querySelector('.topbar');
+    const topPx = bar ? Math.round(bar.getBoundingClientRect().bottom + 6) : 88;
+    popEl.style.top = `${topPx}px`;
+    popEl.style.maxHeight = `${Math.max(180, window.innerHeight - topPx - 12)}px`;
+  } else {
+    popEl.style.top = '';
+    popEl.style.maxHeight = '';
+  }
+}
+
 function closeTopPopovers(except = null) {
   if (except !== 'queue') $('queuePopover')?.classList.add('hidden');
   if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
@@ -2620,6 +2633,7 @@ function wireEvents() {
     closeAllDropdowns();
     closeTopPopovers(opening ? 'options' : null);
     drawer.classList.toggle('open', opening);
+    if (opening) positionResponsivePopover(drawer);
   };
   $('closeOptsBtn').onclick = () => {
     closeAllDropdowns();
@@ -2712,6 +2726,7 @@ function wireEvents() {
     closeTopPopovers(opening ? 'queue' : null);
     pop.classList.toggle('hidden', !opening);
     if (opening) {
+      positionResponsivePopover(pop);
       pollQueueStatusOnce();
       if (!queueStreamES || queueStreamES.readyState !== EventSource.OPEN) {
         connectQueueStream(true);
@@ -2756,7 +2771,10 @@ function wireEvents() {
     closeAllDropdowns();
     closeTopPopovers(opening ? 'port' : null);
     pop.classList.toggle('hidden', !opening);
-    if (opening) updatePortUI();
+    if (opening) {
+      updatePortUI();
+      positionResponsivePopover(pop);
+    }
   });
   $('pickWebUSBBt')?.addEventListener('click', () => {
     $('portPopover')?.classList.add('hidden');
