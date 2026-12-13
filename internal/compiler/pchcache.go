@@ -872,6 +872,171 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 	return r.buildDynamicPCHSingleflight(ctx, prof, spec, plan, pchParent, finalDir, bindDir, false)
 }
 
+// planDynamicBasePCH plans a lightweight Arduino.h (or WiFi/WebServer) PCH for dynamic
+// BoardOptions profiles that lack offline static core.h.gch, saving ~0.8-1.5s of header
+// parsing on subsequent compiles without stalling Request #1.
+func planDynamicBasePCH(
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+) *dynamicPCHPlan {
+	if skipPCH || prof == nil || reg == nil || resolved == nil || boards.IsAVRChip(spec.Chip) {
+		return nil
+	}
+	if prof.CorePCHHeader != "" || prof.CompilerBin == "" || len(prof.CompileArgs) == 0 {
+		return nil
+	}
+	if configuredMaxPCHCacheBytes() <= 0 {
+		return nil
+	}
+	var inoNames []string
+	for name := range files {
+		if strings.EqualFold(filepath.Ext(name), ".ino") {
+			inoNames = append(inoNames, name)
+		}
+	}
+	sort.Strings(inoNames)
+	tier := "core"
+	for _, name := range inoNames {
+		if hasDefineBeforeInclude(files[name], files) {
+			return nil
+		}
+		for _, hdr := range extractUnconditionalSystemIncludes(files[name]) {
+			if hdr == "WiFi.h" || hdr == "WebServer.h" || hdr == "HTTPClient.h" {
+				tier = "wifi"
+			}
+		}
+	}
+
+	baseHeaders := []string{"Arduino.h"}
+	var baseCoreDirs []string
+	var baseHeaderPairs []struct{ dir, hdr string }
+	if tier == "wifi" {
+		baseCoreDirs = []string{"Wire", "SPI", "Preferences", "WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer", "FS"}
+		baseHeaderPairs = []struct{ dir, hdr string }{
+			{"Wire", "Wire.h"},
+			{"SPI", "SPI.h"},
+			{"Preferences", "Preferences.h"},
+			{"WiFi", "WiFi.h"},
+			{"HTTPClient", "HTTPClient.h"},
+			{"WebServer", "WebServer.h"},
+		}
+	}
+
+	seenInc := make(map[string]bool)
+	var incFlags []string
+	addInc := func(flag string) {
+		if flag != "" && !seenInc[flag] {
+			seenInc[flag] = true
+			incFlags = append(incFlags, flag)
+		}
+	}
+	depMap := make(map[string]string)
+	for _, dir := range baseCoreDirs {
+		if cl := reg.ByKey["core:"+dir]; cl != nil {
+			_, _ = ComputeLibraryContentHash(cl)
+			addInc("-I" + cl.IncludeDir)
+			if cl.HasUtilityDir {
+				addInc("-I" + filepath.Join(cl.IncludeDir, "utility"))
+			}
+			depMap[cl.Key] = cl.ContentHash
+		}
+	}
+	for _, p := range baseHeaderPairs {
+		if reg.ByKey["core:"+p.dir] != nil {
+			baseHeaders = append(baseHeaders, p.hdr)
+		}
+	}
+
+	depKeys := make([]string, 0, len(depMap))
+	for k := range depMap {
+		depKeys = append(depKeys, k)
+	}
+	sort.Strings(depKeys)
+
+	dh := sha256.New()
+	fmt.Fprintf(dh, "pch_base_v1|%s|%s\n", prof.Chip, tier)
+	for _, h := range baseHeaders {
+		fmt.Fprintf(dh, "hdr=%s\n", h)
+	}
+	for _, k := range depKeys {
+		fmt.Fprintf(dh, "dep=%s:%s\n", k, depMap[k])
+	}
+	depDigest := hex.EncodeToString(dh.Sum(nil))
+	profSig := profileCompileSignature(prof)
+	kh := sha256.Sum256([]byte(profSig + "|" + depDigest))
+	cacheKey := fmt.Sprintf("%s_base_%s_%s", prof.Chip, tier, hex.EncodeToString(kh[:])[:16])
+
+	return &dynamicPCHPlan{
+		Tier:         tier,
+		ProfileSig:   profSig,
+		CacheKey:     cacheKey,
+		DepDigest:    depDigest,
+		Headers:      baseHeaders,
+		DepMap:       depMap,
+		IncludeFlags: incFlags,
+	}
+}
+
+// EnsureDynamicBasePCH returns a cached lightweight base PCH (Arduino.h or WiFi/WebServer)
+// for dynamic BoardOptions profiles that don't have static core.h.gch.
+func (r *Runner) EnsureDynamicBasePCH(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	asyncOnMiss bool,
+) (headerPath string, extraBind string) {
+	plan := planDynamicBasePCH(prof, spec, files, reg, resolved, skipPCH)
+	if plan == nil {
+		return "", ""
+	}
+	pchFlightMu.Lock()
+	if pchFailedKeys[plan.CacheKey] {
+		pchFlightMu.Unlock()
+		return "", ""
+	}
+	pchFlightMu.Unlock()
+
+	cacheRoot, needsExtraBind := r.resolveRuntimeCacheRoot()
+	pchParent := filepath.Join(cacheRoot, "pch")
+	finalDir := filepath.Join(pchParent, plan.CacheKey)
+	bindDir := ""
+	if needsExtraBind {
+		bindDir = cacheRoot
+	}
+
+	if hp, ok := loadDynamicPCHArtifact(finalDir, plan.DepDigest); ok {
+		touchDynamicPCHEntry(finalDir)
+		return hp, bindDir
+	}
+
+	if asyncOnMiss {
+		pchFlightMu.Lock()
+		_, alreadyRunning := pchFlightCalls[plan.CacheKey]
+		pchFlightMu.Unlock()
+		if !alreadyRunning {
+			enqueueDynamicPCHWarmup(&pchWarmupTask{
+				runner:    r,
+				prof:      prof,
+				spec:      spec,
+				plan:      plan,
+				pchParent: pchParent,
+				finalDir:  finalDir,
+				bindDir:   bindDir,
+			})
+		}
+		return "", ""
+	}
+	return r.buildDynamicPCHSingleflight(ctx, prof, spec, plan, pchParent, finalDir, bindDir, false)
+}
+
 func (r *Runner) buildDynamicPCHSingleflight(
 	ctx context.Context,
 	prof *FastPathProfile,
@@ -1048,12 +1213,17 @@ func (r *Runner) compileDynamicPCHToCache(
 		limits.Timeout = 3 * time.Minute
 	}
 
+	var extraBinds []string
+	if cacheRoot, needsBind := r.resolveRuntimeCacheRoot(); needsBind && cacheRoot != "" {
+		extraBinds = append(extraBinds, cacheRoot)
+	}
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
-		JobID:  workJobID,
-		JobDir: workJobDir,
-		Binary: "/bin/sh",
-		Args:   []string{filepath.ToSlash(filepath.Join(workRoot, "buildpch.sh"))},
-		Limits: limits,
+		JobID:        workJobID,
+		JobDir:       workJobDir,
+		Binary:       "/bin/sh",
+		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "buildpch.sh"))},
+		ExtraROBinds: extraBinds,
+		Limits:       limits,
 	})
 	if execRes.Err != nil {
 		return "", fmt.Errorf("dynamic pch compile %s failed: %w", plan.CacheKey, execRes.Err)

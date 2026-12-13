@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,6 +231,15 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 		return nil
 	}
 
+	// Fast path for proven pure-macro ESP32 options (CPUFreq, LoopCore, EventsCore, CDCOnBoot,
+	// USBMode, MSCOnBoot, DFUOnBoot) — or pure-macro options layered over a cached SDK dynamic
+	// profile (e.g. PSRAM=opi + CPUFreq=160). Recompiles ONLY the 1-9 affected core .c/.cpp
+	// files in parallel and updates core.a via `ar rcs` (~0.6-1.5s vs ~30s full arduino-cli).
+	// Strictly fail-closed: any ambiguity falls through to full arduino-cli materialization.
+	if derived, ok := r.tryDeriveIncrementalCoreProfile(ctx, baseProf, validated, profilesRoot, key, finalDir); ok && derived != nil {
+		return nil
+	}
+
 	// Run clean minimal seed (sketch.ino + seed_c.c) in ephemeral tmpfs dir
 	randID := randomHex(6)
 	workJobID := "dynprof-" + randID
@@ -269,9 +279,19 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 		return err
 	}
 
-	matJobs := 2
+	matJobs := runtime.NumCPU()
+	if matJobs < 2 {
+		matJobs = 2
+	}
+	if matJobs > 4 {
+		matJobs = 4
+	}
 	if r.cfg.CompileJobs > matJobs {
 		matJobs = r.cfg.CompileJobs
+	}
+	cpuQuota := 200
+	if runtime.NumCPU() >= 4 {
+		cpuQuota = 300
 	}
 	cliBin := filepath.Join(r.cfg.BaseDir, "bin", "arduino-cli")
 	cliArgs := []string{
@@ -285,7 +305,7 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 		filepath.Join(workRoot, "sketch"),
 	}
 	limits := resolveLimits(validated.Spec, sandbox.Limits{
-		CPUQuotaPct: 200,
+		CPUQuotaPct: cpuQuota,
 		Timeout:     180 * time.Second,
 		MaxLogBytes: 2 * 1024 * 1024,
 	}, 2*1024*1024)
@@ -801,4 +821,691 @@ func queryCompilerIncludeDirs(compilerBin string) []string {
 		}
 	}
 	return dirs
+}
+
+// pureMacroOverrideFlag maps verified pure-macro ESP32 board options (identical in both
+// Arduino-ESP32 3.3.13 and 4.0.0 boards.txt, changing ONLY -D defines and -DARDUINO_FQBN,
+// never SDK directories, linker scripts, or codegen flags) to their exact compiler macro.
+func pureMacroOverrideFlag(key, val string) (macroName, macroVal string, ok bool) {
+	switch key {
+	case "CPUFreq":
+		mhz, err := strconv.Atoi(val)
+		if err != nil || mhz <= 0 {
+			return "", "", false
+		}
+		return "F_CPU", strconv.Itoa(mhz) + "000000L", true
+	case "LoopCore":
+		if val == "0" || val == "1" {
+			return "ARDUINO_RUNNING_CORE", val, true
+		}
+	case "EventsCore":
+		if val == "0" || val == "1" {
+			return "ARDUINO_EVENT_RUNNING_CORE", val, true
+		}
+	case "CDCOnBoot":
+		switch val {
+		case "default":
+			return "ARDUINO_USB_CDC_ON_BOOT", "0", true
+		case "cdc":
+			return "ARDUINO_USB_CDC_ON_BOOT", "1", true
+		}
+	case "USBMode":
+		switch val {
+		case "hwcdc":
+			return "ARDUINO_USB_MODE", "1", true
+		case "default":
+			return "ARDUINO_USB_MODE", "0", true
+		}
+	case "MSCOnBoot":
+		switch val {
+		case "default":
+			return "ARDUINO_USB_MSC_ON_BOOT", "0", true
+		case "msc":
+			return "ARDUINO_USB_MSC_ON_BOOT", "1", true
+		}
+	case "DFUOnBoot":
+		switch val {
+		case "default":
+			return "ARDUINO_USB_DFU_ON_BOOT", "0", true
+		case "dfu":
+			return "ARDUINO_USB_DFU_ON_BOOT", "1", true
+		}
+	}
+	return "", "", false
+}
+
+// splitSDKAndMacroOpts separates SDK/codegen-changing options (PSRAM, ZigbeeMode, MatterNetwork,
+// DebugLevel, S3 FlashMode=dio/opi, AVR cpu) from pure-macro options.
+func splitSDKAndMacroOpts(opts map[string]string) (sdkOpts, macroOpts map[string]string) {
+	sdkOpts = make(map[string]string)
+	macroOpts = make(map[string]string)
+	for k, v := range opts {
+		if _, _, ok := pureMacroOverrideFlag(k, v); ok {
+			macroOpts[k] = v
+		} else {
+			sdkOpts[k] = v
+		}
+	}
+	return sdkOpts, macroOpts
+}
+
+// patchMacroCompilerArgs updates -D<MACRO>=<VAL> and -DARDUINO_FQBN="<fullFQBN>" in-place,
+// inserting any missing overrides deterministically before input/output placeholders.
+func patchMacroCompilerArgs(args []string, overrides map[string]string, fullFQBN string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	want := make(map[string]string, len(overrides)+1)
+	for k, v := range overrides {
+		want[k] = v
+	}
+	if fullFQBN != "" {
+		want["ARDUINO_FQBN"] = `"` + fullFQBN + `"`
+	}
+	seen := make(map[string]bool, len(want))
+	out := make([]string, 0, len(args)+len(want))
+	for _, a := range args {
+		if strings.HasPrefix(a, "-D") && len(a) > 2 {
+			body := a[2:]
+			name := body
+			if eq := strings.IndexByte(body, '='); eq >= 0 {
+				name = body[:eq]
+			}
+			if val, ok := want[name]; ok {
+				out = append(out, "-D"+name+"="+val)
+				seen[name] = true
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	var missing []string
+	for k := range want {
+		if !seen[k] {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) == 0 {
+		return out
+	}
+	sort.Strings(missing)
+	extra := make([]string, 0, len(missing))
+	for _, k := range missing {
+		extra = append(extra, "-D"+k+"="+want[k])
+	}
+	insertAt := len(out)
+	for i, a := range out {
+		if a == "{{SKETCH_CPP}}" || a == "{{SRC_FILE}}" || a == "-o" || a == "-c" {
+			insertAt = i
+			break
+		}
+	}
+	res := make([]string, 0, len(out)+len(extra))
+	res = append(res, out[:insertAt]...)
+	res = append(res, extra...)
+	res = append(res, out[insertAt:]...)
+	return res
+}
+
+func patchDefinesList(baseDefs []string, overrides map[string]string, fullFQBN string) []string {
+	want := make(map[string]string, len(overrides)+1)
+	for k, v := range overrides {
+		want[k] = v
+	}
+	if fullFQBN != "" {
+		want["ARDUINO_FQBN"] = `"` + fullFQBN + `"`
+	}
+	seen := make(map[string]bool, len(baseDefs)+len(want))
+	out := make([]string, 0, len(baseDefs)+len(want))
+	for _, d := range baseDefs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		name := d
+		if eq := strings.IndexByte(d, '='); eq >= 0 {
+			name = d[:eq]
+		}
+		if _, replaced := want[name]; replaced {
+			continue
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for k, v := range want {
+		entry := k + "=" + v
+		if !seen[entry] {
+			seen[entry] = true
+			out = append(out, entry)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func locateESP32CoreSourceDir(baseDir, platSubdir string) string {
+	platParent := filepath.Join(baseDir, platSubdir)
+	entries, err := os.ReadDir(platParent)
+	if err != nil {
+		return ""
+	}
+	var vers []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			vers = append(vers, e.Name())
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(vers)))
+	for _, ver := range vers {
+		cand := filepath.Join(platParent, ver, "cores", "esp32")
+		if st, err := os.Stat(filepath.Join(cand, "Arduino.h")); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// findAffectedCoreSources computes the conservative set of core source files under coreDir
+// affected by changedMacros (via direct reference or transitive header inclusion).
+// Returns (nil, false) fail-closed if duplicate basenames exist or any member in archiveMembers
+// cannot be mapped back to coreDir.
+func findAffectedCoreSources(coreDir string, changedMacros []string, archiveMembers map[string]bool) ([]string, bool) {
+	if coreDir == "" || len(archiveMembers) == 0 {
+		return nil, false
+	}
+	headers := make(map[string]string)
+	sources := make(map[string]string)
+	srcByObj := make(map[string]string)
+	dupBase := false
+	err := filepath.WalkDir(coreDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		ext := filepath.Ext(name)
+		switch ext {
+		case ".h", ".hpp":
+			raw, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			headers[name] = string(raw)
+		case ".c", ".cpp", ".S":
+			objName := name + ".o"
+			if _, exists := srcByObj[objName]; exists {
+				dupBase = true
+				return nil
+			}
+			raw, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return rerr
+			}
+			sources[path] = string(raw)
+			srcByObj[objName] = path
+		}
+		return nil
+	})
+	if err != nil || dupBase {
+		return nil, false
+	}
+	// Fail-closed: every member in core.a must correspond to an audited source under coreDir.
+	for member := range archiveMembers {
+		if _, ok := srcByObj[member]; !ok {
+			return nil, false
+		}
+	}
+
+	tokenSet := map[string]bool{"ARDUINO_FQBN": true}
+	usbMacroChanged := false
+	for _, m := range changedMacros {
+		tokenSet[m] = true
+		if m == "F_CPU" {
+			tokenSet["clockCycles"] = true
+		}
+		switch m {
+		case "ARDUINO_USB_CDC_ON_BOOT", "ARDUINO_USB_MODE", "ARDUINO_USB_MSC_ON_BOOT", "ARDUINO_USB_DFU_ON_BOOT":
+			usbMacroChanged = true
+		}
+	}
+	if usbMacroChanged {
+		// Arduino.h includes HardwareSerial.h which defines Serial/Serial0/USBSerial/HWCDCSerial;
+		// matching those identifiers catches any core TU that accesses Serial solely via Arduino.h.
+		for _, sym := range []string{"Serial", "Serial0", "USBSerial", "HWCDCSerial", "FirmwareMSC"} {
+			tokenSet[sym] = true
+		}
+	}
+	tokens := make([]string, 0, len(tokenSet))
+	for t := range tokenSet {
+		tokens = append(tokens, t)
+	}
+	hasAnyToken := func(txt string) bool {
+		for _, t := range tokens {
+			if strings.Contains(txt, t) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Exclude umbrella headers (Arduino.h, esp32-hal.h) from header-closure seeding because
+	// esp32-hal.h only carries fallback #ifndef guards and Arduino.h is included everywhere.
+	skipHdr := map[string]bool{"Arduino.h": true, "esp32-hal.h": true}
+	affectedHdrs := make(map[string]bool)
+	for hName, txt := range headers {
+		if skipHdr[hName] {
+			continue
+		}
+		if hasAnyToken(txt) {
+			affectedHdrs[hName] = true
+		}
+	}
+	// Transitive closure across core headers
+	for {
+		changed := false
+		for hName, txt := range headers {
+			if skipHdr[hName] || affectedHdrs[hName] {
+				continue
+			}
+			for _, m := range includeDirectiveRe.FindAllStringSubmatch(txt, -1) {
+				incBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(m[2]), "\\", "/"))
+				if affectedHdrs[incBase] {
+					affectedHdrs[hName] = true
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	var affected []string
+	for srcPath, txt := range sources {
+		objName := filepath.Base(srcPath) + ".o"
+		if !archiveMembers[objName] {
+			continue
+		}
+		matched := hasAnyToken(txt)
+		if !matched {
+			for _, m := range includeDirectiveRe.FindAllStringSubmatch(txt, -1) {
+				incBase := filepath.Base(strings.ReplaceAll(strings.TrimSpace(m[2]), "\\", "/"))
+				if affectedHdrs[incBase] {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			affected = append(affected, srcPath)
+		}
+	}
+	sort.Strings(affected)
+	return affected, true
+}
+
+func (r *Runner) tryDeriveIncrementalCoreProfile(
+	ctx context.Context,
+	baseProf *FastPathProfile,
+	validated *boards.NormalizedInput,
+	profilesRoot, key, finalDir string,
+) (*FastPathProfile, bool) {
+	if baseProf == nil || validated == nil || baseProf.SchemaVersion < 2 || boards.IsAVRChip(validated.Spec.Chip) {
+		return nil, false
+	}
+	sdkOpts, macroOpts := splitSDKAndMacroOpts(validated.BoardOptions)
+	if len(macroOpts) == 0 {
+		return nil, false
+	}
+
+	parentProf := baseProf
+	if len(sdkOpts) > 0 {
+		sdkInput, err := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, sdkOpts, "", validated.Files)
+		if err != nil {
+			return nil, false
+		}
+		sdkProf, _, ok := r.loadDynamicFastPathProfile(baseProf, sdkInput)
+		if !ok || sdkProf == nil {
+			// Parent SDK dynamic profile not cached yet: let full arduino-cli build directly once.
+			return nil, false
+		}
+		parentProf = sdkProf
+	}
+	if parentProf.ARBin == "" || parentProf.CompilerBin == "" || len(parentProf.CompileArgs) == 0 || len(parentProf.LinkArgs) == 0 {
+		return nil, false
+	}
+
+	parentCoreA := ""
+	coreAIdx := -1
+	for i, a := range parentProf.LinkArgs {
+		if strings.HasSuffix(filepath.ToSlash(a), "/core.a") && !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "@") {
+			parentCoreA = a
+			coreAIdx = i
+			break
+		}
+	}
+	if parentCoreA == "" || coreAIdx < 0 {
+		return nil, false
+	}
+	if st, err := os.Stat(parentCoreA); err != nil || st.Size() == 0 {
+		return nil, false
+	}
+
+	// Read exact archive member list from parent core.a (<2ms)
+	arOut, err := exec.CommandContext(ctx, parentProf.ARBin, "t", parentCoreA).Output()
+	if err != nil {
+		return nil, false
+	}
+	archiveMembers := make(map[string]bool)
+	for _, line := range strings.Split(string(arOut), "\n") {
+		m := strings.TrimSpace(line)
+		if m != "" {
+			archiveMembers[m] = true
+		}
+	}
+	if len(archiveMembers) == 0 {
+		return nil, false
+	}
+
+	coreDir := locateESP32CoreSourceDir(r.cfg.BaseDir, validated.Spec.PlatSubdir)
+	if coreDir == "" {
+		return nil, false
+	}
+
+	overrides := make(map[string]string, len(macroOpts))
+	changedMacros := make([]string, 0, len(macroOpts))
+	for k, v := range macroOpts {
+		mName, mVal, ok := pureMacroOverrideFlag(k, v)
+		if !ok {
+			return nil, false
+		}
+		overrides[mName] = mVal
+		changedMacros = append(changedMacros, mName)
+	}
+	sort.Strings(changedMacros)
+
+	affected, ok := findAffectedCoreSources(coreDir, changedMacros, archiveMembers)
+	if !ok || len(affected) == 0 || len(affected) > 25 {
+		return nil, false
+	}
+
+	// Patch compiler recipes (keeping parent's readable @... paths for the sandbox build step)
+	buildCPPArgs := patchMacroCompilerArgs(parentProf.CompileArgs, overrides, validated.FullFQBN)
+	buildCArgs := patchMacroCompilerArgs(parentProf.CCompileArgs, overrides, validated.FullFQBN)
+	buildSArgs := patchMacroCompilerArgs(parentProf.SCompileArgs, overrides, validated.FullFQBN)
+
+	randID := randomHex(6)
+	workJobID := "dyninc-" + randID
+	absTmpBase, err := filepath.Abs(filepath.Clean(r.cfg.TmpBase))
+	if err != nil {
+		return nil, false
+	}
+	_ = os.MkdirAll(absTmpBase, 0o755)
+	workJobDir := filepath.Join(absTmpBase, workJobID)
+	if err := os.Mkdir(workJobDir, 0o755); err != nil {
+		return nil, false
+	}
+	defer os.RemoveAll(workJobDir)
+
+	outDir := filepath.Join(workJobDir, "out")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		return nil, false
+	}
+	workRoot := r.cfg.Sandbox.WorkRoot(workJobDir)
+	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
+
+	var compileCmds []string
+	var objPaths []string
+	for _, srcPath := range affected {
+		baseName := filepath.Base(srcPath)
+		objWork := workOutDir + "/" + baseName + ".o"
+		objPaths = append(objPaths, objWork)
+
+		var bin string
+		var templateArgs []string
+		switch filepath.Ext(baseName) {
+		case ".cpp":
+			bin = parentProf.CompilerBin
+			templateArgs = buildCPPArgs
+		case ".c":
+			bin = parentProf.CCompilerBin
+			templateArgs = buildCArgs
+		case ".S":
+			bin = parentProf.SCompilerBin
+			templateArgs = buildSArgs
+		default:
+			return nil, false
+		}
+		if bin == "" || len(templateArgs) == 0 {
+			return nil, false
+		}
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": workOutDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": srcPath,
+			"{{SRC_FILE}}":   srcPath,
+			"{{SKETCH_OBJ}}": objWork,
+			"{{OBJ_FILE}}":   objWork,
+		}
+		args := make([]string, 0, len(templateArgs)+1)
+		for _, a := range templateArgs {
+			if a == "-I{{SKETCH_DIR}}" {
+				continue
+			}
+			v := a
+			for rk, rv := range repl {
+				if strings.Contains(v, rk) {
+					v = strings.ReplaceAll(v, rk, rv)
+				}
+			}
+			args = append(args, v)
+		}
+		args = prependPipeFlag(args)
+		compileCmds = append(compileCmds, formatShellCmd(bin, args))
+	}
+
+	maxPar := runtime.NumCPU()
+	if maxPar < 2 {
+		maxPar = 2
+	}
+	if maxPar > 4 {
+		maxPar = 4
+	}
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\nset -e\n")
+	for i := 0; i < len(compileCmds); i += maxPar {
+		end := i + maxPar
+		if end > len(compileCmds) {
+			end = len(compileCmds)
+		}
+		batch := compileCmds[i:end]
+		if len(batch) == 1 {
+			script.WriteString(batch[0])
+			script.WriteByte('\n')
+			continue
+		}
+		script.WriteString("FAIL=0\n")
+		for bi, cmdStr := range batch {
+			fmt.Fprintf(&script, "%s &\nP%d=$!\n", cmdStr, bi)
+		}
+		for bi := range batch {
+			fmt.Fprintf(&script, "wait \"$P%d\" || FAIL=1\n", bi)
+		}
+		script.WriteString("[ \"$FAIL\" -eq 0 ]\n")
+	}
+	workCoreA := workOutDir + "/core.a"
+	fmt.Fprintf(&script, "cp %s %s\nchmod 644 %s\n", shellSingleQuote(parentCoreA), shellSingleQuote(workCoreA), shellSingleQuote(workCoreA))
+	arArgs := append([]string{"rcs", workCoreA}, objPaths...)
+	script.WriteString(formatShellCmd(parentProf.ARBin, arArgs))
+	script.WriteByte('\n')
+
+	scriptHost := filepath.Join(workJobDir, "derive_core.sh")
+	if err := os.WriteFile(scriptHost, []byte(script.String()), 0o755); err != nil {
+		return nil, false
+	}
+
+	cpuQuota := 200
+	if runtime.NumCPU() >= 4 {
+		cpuQuota = 300
+	}
+	limits := resolveLimits(validated.Spec, sandbox.Limits{
+		CPUQuotaPct: cpuQuota,
+		Timeout:     60 * time.Second,
+		MaxLogBytes: 512 * 1024,
+	}, 512*1024)
+	var extraBinds []string
+	if cacheRoot, needsBind := r.resolveRuntimeCacheRoot(); needsBind && cacheRoot != "" {
+		extraBinds = append(extraBinds, cacheRoot)
+	}
+	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
+		JobID:        workJobID,
+		JobDir:       workJobDir,
+		Binary:       "/bin/sh",
+		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "derive_core.sh"))},
+		ExtraROBinds: extraBinds,
+		Limits:       limits,
+	})
+	if execRes.Err != nil {
+		return nil, false
+	}
+
+	builtCoreA := filepath.Join(outDir, "core.a")
+	if st, err := os.Stat(builtCoreA); err != nil || st.Size() == 0 {
+		return nil, false
+	}
+
+	// Stage self-contained profile directory
+	stageDir := filepath.Join(profilesRoot, ".stage_"+key+"_"+randID)
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return nil, false
+	}
+	defer os.RemoveAll(stageDir)
+
+	if err := copyFileExact(builtCoreA, filepath.Join(stageDir, "core.a")); err != nil {
+		return nil, false
+	}
+	blDst := filepath.Join(finalDir, "bootloader.bin")
+	partDst := filepath.Join(finalDir, "partitions.bin")
+	if parentProf.BootloaderPath == "" || parentProf.PartitionsPath == "" {
+		return nil, false
+	}
+	if err := copyFileExact(parentProf.BootloaderPath, filepath.Join(stageDir, "bootloader.bin")); err != nil {
+		return nil, false
+	}
+	if err := copyFileExact(parentProf.PartitionsPath, filepath.Join(stageDir, "partitions.bin")); err != nil {
+		return nil, false
+	}
+
+	// Copy any @-file residing inside profilesRoot into stageDir so each dynamic profile is self-contained.
+	cleanProfilesRoot := filepath.Clean(profilesRoot) + string(filepath.Separator)
+	copiedAt := make(map[string]string)
+	rewriteAtFiles := func(args []string) ([]string, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		out := make([]string, len(args))
+		for i, a := range args {
+			if strings.HasPrefix(a, "@") && len(a) > 1 {
+				srcP := filepath.Clean(a[1:])
+				if strings.HasPrefix(srcP, cleanProfilesRoot) {
+					if mapped, ok := copiedAt[srcP]; ok {
+						out[i] = "@" + mapped
+						continue
+					}
+					baseName := filepath.Base(srcP)
+					if err := copyFileExact(srcP, filepath.Join(stageDir, baseName)); err != nil {
+						return nil, err
+					}
+					mapped := filepath.Join(finalDir, baseName)
+					copiedAt[srcP] = mapped
+					out[i] = "@" + mapped
+					continue
+				}
+			}
+			out[i] = a
+		}
+		return out, nil
+	}
+
+	finalCPPArgs, err := rewriteAtFiles(buildCPPArgs)
+	if err != nil {
+		return nil, false
+	}
+	finalCArgs, err := rewriteAtFiles(buildCArgs)
+	if err != nil {
+		return nil, false
+	}
+	finalSArgs, err := rewriteAtFiles(buildSArgs)
+	if err != nil {
+		return nil, false
+	}
+	finalLinkArgs, err := rewriteAtFiles(parentProf.LinkArgs)
+	if err != nil {
+		return nil, false
+	}
+	finalLinkArgs[coreAIdx] = filepath.Join(finalDir, "core.a")
+
+	// Fail-closed self-check: zero ephemeral workRoot/workJobDir paths may leak into profile.json
+	for _, list := range [][]string{finalCPPArgs, finalCArgs, finalSArgs, finalLinkArgs} {
+		for _, tok := range list {
+			if strings.Contains(tok, workRoot) || strings.Contains(tok, workJobDir) || strings.Contains(tok, "/../") {
+				return nil, false
+			}
+		}
+	}
+
+	derived := &FastPathProfile{
+		SchemaVersion:     2,
+		Chip:              validated.Spec.Chip,
+		BaseFQBN:          validated.Spec.BaseFQBN,
+		FullFQBN:          validated.FullFQBN,
+		CompilerBin:       parentProf.CompilerBin,
+		CompileArgs:       finalCPPArgs,
+		CCompilerBin:      parentProf.CCompilerBin,
+		CCompileArgs:      finalCArgs,
+		SCompilerBin:      parentProf.SCompilerBin,
+		SCompileArgs:      finalSArgs,
+		ARBin:             parentProf.ARBin,
+		CTagsBin:          parentProf.CTagsBin,
+		LinkerBin:         parentProf.LinkerBin,
+		LinkArgs:          finalLinkArgs,
+		BootloaderPath:    blDst,
+		BootloaderOffset:  parentProf.BootloaderOffset,
+		PartitionsPath:    partDst,
+		PartitionsOffset:  parentProf.PartitionsOffset,
+		BootApp0Path:      parentProf.BootApp0Path,
+		BootApp0Offset:    parentProf.BootApp0Offset,
+		AppOffset:         parentProf.AppOffset,
+		SDKDir:            parentProf.SDKDir,
+		PartitionsDir:     parentProf.PartitionsDir,
+		BootMode:          parentProf.BootMode,
+		BootFreq:          parentProf.BootFreq,
+		FlashMode:         parentProf.FlashMode,
+		FlashFreq:         parentProf.FlashFreq,
+		FlashSize:         parentProf.FlashSize,
+		FlashMaxBytes:     parentProf.FlashMaxBytes,
+		RAMMaxBytes:       parentProf.RAMMaxBytes,
+		SystemIncludeDirs: append([]string(nil), parentProf.SystemIncludeDirs...),
+		Defines:           patchDefinesList(parentProf.Defines, overrides, validated.FullFQBN),
+	}
+
+	profBytes, err := json.MarshalIndent(derived, "", "  ")
+	if err != nil {
+		return nil, false
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "profile.json"), profBytes, 0o644); err != nil {
+		return nil, false
+	}
+	if err := os.Rename(stageDir, finalDir); err != nil {
+		if _, statErr := os.Stat(filepath.Join(finalDir, "profile.json")); statErr == nil {
+			return derived, true
+		}
+		return nil, false
+	}
+	return derived, true
 }

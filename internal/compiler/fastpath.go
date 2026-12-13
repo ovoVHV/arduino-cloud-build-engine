@@ -679,8 +679,10 @@ func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOp
 		case "FlashSize", "FlashFreq", "PartitionScheme":
 			packOpts[k] = v
 		case "FlashMode":
-			if chip == "esp32s3" {
-				// On ESP32-S3, non-default FlashMode selects SDK memory_type (dio_qspi / qio120 / opi_opi).
+			if chip == "esp32s3" && strings.ToLower(v) != "qio120" {
+				// On ESP32-S3, dio / opi switch SDK memory_type (dio_qspi / opi_*);
+				// qio120 keeps build.boot=qio (identical memory_type, compile flags, and core.a)
+				// and only selects bootloader_qio_120m.elf at packaging time.
 				compileOpts[k] = v
 			} else {
 				packOpts[k] = v
@@ -721,6 +723,11 @@ func resolveESPPackagingParams(prof *FastPathProfile, packOpts map[string]string
 		case "qio":
 			bootMode = "qio"
 			flashMode = "dio"
+		case "qio120":
+			bootMode = "qio"
+			bootFreq = "120m"
+			flashMode = "dio"
+			flashFreq = "80m"
 		case "dio":
 			bootMode = "dio"
 			flashMode = "dio"
@@ -738,7 +745,9 @@ func resolveESPPackagingParams(prof *FastPathProfile, packOpts map[string]string
 	if v, ok := packOpts["FlashFreq"]; ok && v != "" {
 		ff := strings.ToLower(strings.TrimSuffix(v, "m")) + "m"
 		flashFreq = ff
-		bootFreq = ff
+		if strings.ToLower(packOpts["FlashMode"]) != "qio120" {
+			bootFreq = ff
+		}
 	}
 	if v, ok := packOpts["FlashSize"]; ok && v != "" {
 		fs := strings.ToUpper(v)
@@ -1117,6 +1126,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	if !skipPCH && pchHdr == "" && allowStaticPCH {
 		pchHdr = selectBestPCH(prof, validated.Files, resolved, false)
+	}
+	if !skipPCH && pchHdr == "" && allowDynPCH && prof.CorePCHHeader == "" && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
+		if dynBaseHdr, dynBaseBind := r.EnsureDynamicBasePCH(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, true); dynBaseHdr != "" {
+			pchHdr = dynBaseHdr
+			usedDynPCH = true
+			addROBind(dynBaseBind)
+		}
 	}
 	if pchHdr != "" {
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
