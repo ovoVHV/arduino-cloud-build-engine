@@ -443,7 +443,11 @@ function renderCoreSegmentedSection() {
       </span>
       <span class="core-seg-desc">${c.summary || c.label}</span>
     `;
-    btn.onclick = () => setActiveCoreVersion(c.version);
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      closeAllDropdowns();
+      setActiveCoreVersion(c.version);
+    };
     grid.appendChild(btn);
   }
   wrap.appendChild(grid);
@@ -1244,7 +1248,9 @@ function renderOptionsDrawer() {
       btn.type = 'button';
       btn.className = 'preset-btn';
       btn.textContent = p.label;
-      btn.onclick = () => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        closeAllDropdowns();
         state.boardOptions = { ...(p.options || {}) };
         sanitizeOptionsForBoard(b);
         renderOptionsDrawer();
@@ -3354,26 +3360,28 @@ function wireEvents() {
     }
   };
   document.addEventListener('click', (e) => {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    const inside = (el) => Boolean(el && (el.contains(e.target) || path.includes(el)));
     const qWrap = $('queuePillWrap');
     const qPop = $('queuePopover');
-    if (qWrap && qPop && !qPop.classList.contains('hidden') && !qWrap.contains(e.target)) {
+    if (qWrap && qPop && !qPop.classList.contains('hidden') && !inside(qWrap)) {
       qPop.classList.add('hidden');
     }
     const oWrap = $('optsAnchor');
     const oPop = $('optionsDrawer');
-    const inMenu = e.target.closest?.('.csel-menu');
-    if (oWrap && oPop && oPop.classList.contains('open') && !oWrap.contains(e.target) && !inMenu) {
+    const inMenu = e.target.closest?.('.csel-menu') || path.some((n) => n?.classList?.contains('csel-menu'));
+    if (oWrap && oPop && oPop.classList.contains('open') && !inside(oWrap) && !inMenu) {
       closeAllDropdowns();
       oPop.classList.remove('open');
     }
     const pWrap = $('portAnchor');
     const pPop = $('portPopover');
-    if (pWrap && pPop && !pPop.classList.contains('hidden') && !pWrap.contains(e.target)) {
+    if (pWrap && pPop && !pPop.classList.contains('hidden') && !inside(pWrap)) {
       pPop.classList.add('hidden');
     }
     const tWrap = $('tabOverflowAnchor');
     const tPop = $('tabListPopover');
-    if (tWrap && tPop && !tPop.classList.contains('hidden') && !tWrap.contains(e.target)) {
+    if (tWrap && tPop && !tPop.classList.contains('hidden') && !inside(tWrap)) {
       closeTabPopover();
     }
   });
