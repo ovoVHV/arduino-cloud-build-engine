@@ -368,7 +368,8 @@ func sensitiveTokensForCompileOpts(
 			addExact("BOARD_HAS_PSRAM", "ps_malloc", "ps_calloc", "ps_realloc",
 				"psramInit", "psramFound", "MALLOC_CAP_SPIRAM",
 				"heap_caps_malloc", "heap_caps_calloc", "heap_caps_realloc", "EXT_RAM_BSS_ATTR")
-			addPfx("CONFIG_SPIRAM", "CONFIG_ESP32S3_SPIRAM", "CONFIG_ESP32S2_SPIRAM")
+			addPfx("CONFIG_SPIRAM", "CONFIG_ESP32S3_SPIRAM", "CONFIG_ESP32S2_SPIRAM",
+				"CONFIG_ESP_WIFI_", "CONFIG_ESP32_WIFI_", "CONFIG_WIFI_RMT_", "CONFIG_LWIP_TCP_OOSEQ_")
 		case "CDCOnBoot", "USBMode", "MSCOnBoot", "DFUOnBoot":
 			// CDCOnBoot changes the C++ class behind global `Serial` (HardwareSerial vs HWCDC/USBCDC).
 			addExact("ARDUINO_USB_CDC_ON_BOOT", "ARDUINO_USB_MODE", "ARDUINO_USB_MSC_ON_BOOT",
@@ -600,8 +601,25 @@ func collectLibraryHeaderFiles(lib *LibraryInfo) (headers []string, hasSourceInc
 	return headers, hasSourceInclude
 }
 
+// canIncrementalDeriveLibraries returns true when compileOpts only combine pure-macro
+// options and/or non-Classic-ESP32 PSRAM (where S3/S2 codegen flags are identical to baseProf
+// and the audited sdkconfig.h diff is strictly bounded to CONFIG_SPIRAM/WIFI/LWIP tokens).
+func canIncrementalDeriveLibraries(spec boards.Spec, compileOpts map[string]string) bool {
+	if boards.IsAVRChip(spec.Chip) || len(compileOpts) == 0 {
+		return false
+	}
+	sdkOpts, _ := splitSDKAndMacroOpts(compileOpts)
+	for k, v := range sdkOpts {
+		if k == "PSRAM" && spec.Chip != "esp32" && v != "" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // findAffectedLibrarySources computes the exact conservative subset of indices in lib.SourceFiles
-// whose compiled object output can differ between baseProf and dynProf under pure-macro compileOpts.
+// whose compiled object output can differ between baseProf and dynProf under audited compileOpts.
 // Works for both user:* and core:* libraries (e.g. U8g2 1/134, core:BLE 2/30, core:WiFi 1/8).
 // Returns (nil, false) fail-closed whenever codegen changed, a dependency header is affected,
 // or any file cannot be read cleanly.
@@ -616,8 +634,7 @@ func findAffectedLibrarySources(
 	if lib == nil || len(lib.SourceFiles) == 0 || lib.PrecompiledFull {
 		return nil, false
 	}
-	sdkOpts, _ := splitSDKAndMacroOpts(compileOpts)
-	if len(sdkOpts) > 0 {
+	if !canIncrementalDeriveLibraries(spec, compileOpts) {
 		return nil, false
 	}
 	exact, prefixes, tokOK := sensitiveTokensForCompileOpts(baseProf, dynProf, spec, compileOpts)

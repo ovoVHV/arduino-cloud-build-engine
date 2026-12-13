@@ -84,6 +84,8 @@ func inheritSafeBasePrecompiledLibs(baseProf *FastPathProfile, validated *boards
 				return nil
 			}
 			exclude["core:Matter"] = true
+			exclude["core:WiFi"] = true
+			exclude["core:Network"] = true
 		case "CDCOnBoot", "USBMode", "MSCOnBoot", "DFUOnBoot":
 			// Exclude every bundled core library whose .c/.cpp references USB macros or global Serial/HWCDC
 			// (audited across both Arduino-ESP32 3.3.13 and 4.0.0 libraries/).
@@ -877,12 +879,28 @@ func pureMacroOverrideFlag(key, val string) (macroName, macroVal string, ok bool
 		case "dfu":
 			return "ARDUINO_USB_DFU_ON_BOOT", "1", true
 		}
+	case "DebugLevel":
+		switch val {
+		case "none":
+			return "CORE_DEBUG_LEVEL", "0", true
+		case "error":
+			return "CORE_DEBUG_LEVEL", "1", true
+		case "warn":
+			return "CORE_DEBUG_LEVEL", "2", true
+		case "info":
+			return "CORE_DEBUG_LEVEL", "3", true
+		case "debug":
+			return "CORE_DEBUG_LEVEL", "4", true
+		case "verbose":
+			return "CORE_DEBUG_LEVEL", "5", true
+		}
 	}
 	return "", "", false
 }
 
 // splitSDKAndMacroOpts separates SDK/codegen-changing options (PSRAM, ZigbeeMode, MatterNetwork,
-// DebugLevel, S3 FlashMode=dio/opi, AVR cpu) from pure-macro options.
+// S3 FlashMode=dio/opi, AVR cpu) from pure-macro options (CPUFreq, LoopCore, EventsCore,
+// CDCOnBoot, USBMode, MSCOnBoot, DFUOnBoot, DebugLevel).
 func splitSDKAndMacroOpts(opts map[string]string) (sdkOpts, macroOpts map[string]string) {
 	sdkOpts = make(map[string]string)
 	macroOpts = make(map[string]string)
@@ -1069,10 +1087,14 @@ func findAffectedCoreSources(coreDir string, changedMacros []string, archiveMemb
 
 	tokenSet := map[string]bool{"ARDUINO_FQBN": true}
 	usbMacroChanged := false
+	debugMacroChanged := false
 	for _, m := range changedMacros {
 		tokenSet[m] = true
 		if m == "F_CPU" {
 			tokenSet["clockCycles"] = true
+		}
+		if m == "CORE_DEBUG_LEVEL" {
+			debugMacroChanged = true
 		}
 		switch m {
 		case "ARDUINO_USB_CDC_ON_BOOT", "ARDUINO_USB_MODE", "ARDUINO_USB_MSC_ON_BOOT", "ARDUINO_USB_DFU_ON_BOOT":
@@ -1083,6 +1105,16 @@ func findAffectedCoreSources(coreDir string, changedMacros []string, archiveMemb
 		// Arduino.h includes HardwareSerial.h which defines Serial/Serial0/USBSerial/HWCDCSerial;
 		// matching those identifiers catches any core TU that accesses Serial solely via Arduino.h.
 		for _, sym := range []string{"Serial", "Serial0", "USBSerial", "HWCDCSerial", "FirmwareMSC"} {
+			tokenSet[sym] = true
+		}
+	}
+	if debugMacroChanged {
+		// esp32-hal-log.h expands log_e/log_w/log_i/log_d/log_v/log_n/isr_log_* based on CORE_DEBUG_LEVEL.
+		for _, sym := range []string{
+			"CORE_DEBUG_LEVEL", "log_e", "log_w", "log_i", "log_d", "log_v", "log_n",
+			"isr_log_e", "isr_log_w", "isr_log_i", "isr_log_d", "isr_log_v",
+			"ARDUHAL_LOG", "ESP_LOG", "CONFIG_LOG_DEFAULT_LEVEL",
+		} {
 			tokenSet[sym] = true
 		}
 	}
@@ -1237,7 +1269,13 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 	sort.Strings(changedMacros)
 
 	affected, ok := findAffectedCoreSources(coreDir, changedMacros, archiveMembers)
-	if !ok || len(affected) == 0 || len(affected) > 25 {
+	maxAffected := 25
+	if _, hasDebug := macroOpts["DebugLevel"]; hasDebug {
+		// DebugLevel changes CORE_DEBUG_LEVEL across ~35-50 core TUs; compiling them directly
+		// in parallel (~4-6s) is still ~10x faster than full arduino-cli seed compilation (~60s).
+		maxAffected = len(archiveMembers)
+	}
+	if !ok || len(affected) == 0 || len(affected) > maxAffected {
 		return nil, false
 	}
 

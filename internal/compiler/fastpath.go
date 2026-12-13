@@ -910,8 +910,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	libsCold := 0
 	libsOverridden := 0
 	isDynProfile := len(compileOpts) > 0 && prof != baseProf
-	sdkCompileOpts, _ := splitSDKAndMacroOpts(compileOpts)
-	allowPureMacroLibInherit := isDynProfile && len(sdkCompileOpts) == 0 && !boards.IsAVRChip(validated.Spec.Chip)
+	allowIncrementalLibDerive := isDynProfile && canIncrementalDeriveLibraries(validated.Spec, compileOpts)
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
 	for _, lib := range resolved.Libs {
 		// Libraries customized via sketch-local config headers (e.g. TFT_eSPI + User_Setup.h /
@@ -943,7 +942,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		var err error
 		inherited := false
 		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
-			if allowPureMacroLibInherit {
+			if allowIncrementalLibDerive {
 				art, inherited, err = r.EnsureLibraryCompiledIncremental(ctx, baseProf, prof, validated.Spec, compileOpts, lib, ownInc, ownDepHash, reg)
 				if err != nil && inherited {
 					inherited = false
@@ -1347,9 +1346,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 		// Smart fast-path error reporting: return definitive user syntax/type/undeclared-identifier
 		// errors immediately (< 1s) without burning 20s+ re-running arduino-cli!
+		// When pchHdr == "" (no PCH was injected at all), g++ already compiled the raw user code
+		// with exact #include ordering, so pre-include macros/local headers cannot cause a PCH artifact.
 		phaseRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_phase"))
 		phase := strings.TrimSpace(string(phaseRaw))
-		allowUndeclaredFastFail := !usedDynPCH && len(prep.PreIncludeMacros) == 0 && !prep.HasLocalHeaderBeforeInclude
+		allowUndeclaredFastFail := pchHdr == "" || (!usedDynPCH && len(prep.PreIncludeMacros) == 0 && !prep.HasLocalHeaderBeforeInclude)
 		if phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown &&
 			isDefinitiveUserCompileError(execRes.Logs, validated.Files, allowUndeclaredFastFail) {
 			return &CompileOutput{

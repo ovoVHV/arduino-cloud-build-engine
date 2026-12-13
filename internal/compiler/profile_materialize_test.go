@@ -67,6 +67,10 @@ func TestPureMacroOverrideAndSplit(t *testing.T) {
 		{"USBMode", "hwcdc", "ARDUINO_USB_MODE", "1"},
 		{"MSCOnBoot", "msc", "ARDUINO_USB_MSC_ON_BOOT", "1"},
 		{"DFUOnBoot", "dfu", "ARDUINO_USB_DFU_ON_BOOT", "1"},
+		{"DebugLevel", "none", "CORE_DEBUG_LEVEL", "0"},
+		{"DebugLevel", "warn", "CORE_DEBUG_LEVEL", "2"},
+		{"DebugLevel", "info", "CORE_DEBUG_LEVEL", "3"},
+		{"DebugLevel", "verbose", "CORE_DEBUG_LEVEL", "5"},
 	}
 	for _, tc := range validCases {
 		name, val, ok := pureMacroOverrideFlag(tc.k, tc.v)
@@ -76,13 +80,13 @@ func TestPureMacroOverrideAndSplit(t *testing.T) {
 		}
 	}
 
-	// SDK/codegen options MUST NEVER be classified as pure-macro options.
+	// SDK/codegen options and invalid values MUST NEVER be classified as pure-macro options.
 	for _, tc := range [][2]string{
 		{"PSRAM", "opi"},
 		{"PSRAM", "enabled"},
 		{"ZigbeeMode", "ed_debug"},
 		{"MatterNetwork", "thread"},
-		{"DebugLevel", "verbose"},
+		{"DebugLevel", "invalid"},
 		{"FlashMode", "opi"},
 		{"cpu", "atmega168"},
 		{"CPUFreq", "0"},
@@ -94,15 +98,28 @@ func TestPureMacroOverrideAndSplit(t *testing.T) {
 	}
 
 	sdkOpts, macroOpts := splitSDKAndMacroOpts(map[string]string{
-		"PSRAM":     "opi",
-		"CPUFreq":   "160",
-		"CDCOnBoot": "cdc",
+		"PSRAM":      "opi",
+		"CPUFreq":    "160",
+		"CDCOnBoot":  "cdc",
+		"DebugLevel": "info",
 	})
 	if !reflect.DeepEqual(sdkOpts, map[string]string{"PSRAM": "opi"}) {
 		t.Fatalf("unexpected sdkOpts: %v", sdkOpts)
 	}
-	if !reflect.DeepEqual(macroOpts, map[string]string{"CPUFreq": "160", "CDCOnBoot": "cdc"}) {
+	if !reflect.DeepEqual(macroOpts, map[string]string{"CPUFreq": "160", "CDCOnBoot": "cdc", "DebugLevel": "info"}) {
 		t.Fatalf("unexpected macroOpts: %v", macroOpts)
+	}
+
+	specS3, _ := boards.Lookup("esp32:esp32:esp32s3")
+	specClassic, _ := boards.Lookup("esp32:esp32:esp32")
+	if !canIncrementalDeriveLibraries(specS3, map[string]string{"PSRAM": "opi", "CDCOnBoot": "cdc"}) {
+		t.Fatal("expected S3 PSRAM=opi+CDCOnBoot=cdc to allow incremental library derivation")
+	}
+	if canIncrementalDeriveLibraries(specClassic, map[string]string{"PSRAM": "enabled"}) {
+		t.Fatal("expected Classic ESP32 PSRAM=enabled to stay blocked from incremental library derivation")
+	}
+	if canIncrementalDeriveLibraries(specS3, map[string]string{"FlashMode": "opi"}) {
+		t.Fatal("expected S3 FlashMode=opi to stay blocked from incremental library derivation")
 	}
 }
 
