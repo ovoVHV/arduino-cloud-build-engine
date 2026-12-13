@@ -16,7 +16,7 @@
 - **浏览器直连硬件（电脑 WebSerial + 安卓 OTG WebUSB）**：内置 `esptool-js` 和 AVR STK500v1 烧录器，支持一键烧录、DTR/RTS 硬件复位和串口监视器；同时内建了纯 JS 的 WebUSB 串口驱动层（适配 CH340/CH341、CP2102/CP210x、CH343/CH9102、FT232 及标准 USB CDC-ACM 如 ESP32 原生 USB / Uno ATmega16U2）以及手机/平板响应式布局，安卓端插上 OTG 线就能在网页里直接烧录和看串口（iOS/iPadOS 受系统限制仅支持编写、编译和下载固件）。
 - **ESP32 双内核切换**：可以同时挂 `3.3.13`（ESP-IDF 5.5，兼容 `BLEDevice`、`FastLED` 等老生态库）和 `4.0.0`（ESP-IDF 6）两套工具链，在页面上直接切，缓存各自独立，不会互相污染。
 - **132 个预装常用库**：覆盖常见传感器、屏幕（`TFT_eSPI`、`U8g2`、`Adafruit_SSD1306`）、灯带（`FastLED`、`NeoPixel`）、网络和通信库（`ArduinoJson`、`PubSubClient`、`ESPAsyncWebServer`、BLE 等），侧边栏搜索后点一下就能插入 `#include`；没找到想要的库也可以直接在页面里点「没有想要的库？联系作者兼容」提交申请。
-- **板卡参数配置**：支持改 Flash 大小、分区表、PSRAM、USB-CDC、主频等选项，实时拼出对应 FQBN。
+- **板卡参数配置**：按内核完整对齐官方 `boards.txt` 选项（Flash 大小/模式/频率、分区表、PSRAM、USB-CDC/USBMode、主频、Core Debug、Loop/Events Core、烧录擦除策略等），内置 `ESP32-S3 N16R8`、`ESP32-C3 SuperMini` 等一键预设，实时拼出对应 FQBN。
 - **实时队列状态**：顶部状态栏通过 SSE（`/v1/queue/stream`）实时显示当前各板型池的排队和编译情况。
 
 ## 保存和带走项目
@@ -65,8 +65,8 @@
 
 这里有两项容易混淆的开关，源码里的默认行为说清楚：
 
-- **预编译核心库、第三方库缓存、改分区/Flash 参数免重编**：**默认开启**，和官方 `arduino-cli` 语义一致。
-- **ESP32 Split-Link（`ACBE_SPLIT_LINK_MODE`）**：**源码默认关闭（`off`）**。它的思路是提前把底层 SDK 链接好，编译时只链用户代码再拼出镜像，确实能把 ESP32 编译压快很多，但改变了常规链接和启动布局，不等同于官方工具链逐字节产物。如果要开，建议用 `allowlist` 按自己实测过的板型逐步放开；前端配置里也留了「标准链接模式」开关，出兼容问题随时切回标准链接。
+- **预编译核心库、单文件级增量库派生、改分区/Flash 参数免重编**：**默认开启**，与官方 `arduino-cli` 语义一致；切换 `CPUFreq`、`CDCOnBoot`、`LoopCore`、`EventsCore`、`DebugLevel` 或 S3/S2 PSRAM 时，只重编真正受宏影响的少数 `.o` 文件（例如 `U8g2` 仅重编 `1/134`、`core:WiFi` 仅重编 `1/8`），同时所有后台预热统一后置串行，不抢占前台编译。
+- **ESP32 Split-Link 与动态板参 Split-Link（`ACBE_SPLIT_LINK_MODE`）**：**源码默认关闭（`off`）**。它的思路是提前把底层 SDK 链接好，编译时只链用户代码再拼出镜像，并支持为自定义硬件配置（如 `S3 N16R8` 的 `PSRAM=opi + CDCOnBoot=cdc`、`C3 SuperMini` 等）在后台异步生成对应分体底座；ESP32 / C3 / C5 / C6 / S3 均已通过 Espressif QEMU 启动验真（含全局 C++ 构造顺序、`.data/.bss` 与 `analogRead` 安全回退）。如果要开，建议用 `allowlist` 按实测板型逐步放开；前端配置里也保留了「标准链接模式」开关，随时可一键切回标准链接。
 - **跨编译参数的库继承（`ACBE_HEURISTIC_LIB_INHERIT`）**：**默认关闭（`false`）**，不同编译宏默认各自独立缓存，减少奇奇怪怪的宏兼容坑。
 
 更多实现细节和已知边界见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
@@ -173,7 +173,7 @@ phase2-baseline/    # 早期 Phase-2 只读基线存档（不再改动）
 
 详细清单记在 [docs/ROADMAP.md](./docs/ROADMAP.md)，主要包括：
 
-- 用[实板回归工具](./tools/board-regress/HARDWARE.md)补齐硬件结果，继续排查 [QEMU 标准与分体比对](./tools/board-regress/README.md)发现的 S3、C6 超时；
+- 用[实板回归工具](./tools/board-regress/HARDWARE.md)补齐各开发板实体硬件验证（WiFi、BLE、屏幕、深睡与 C5 PSRAM 诊断；S3/C6 分体 QEMU 启动问题已修复并开放）；
 - 持续处理大家通过网页提交的第三方库兼容申请，跟进 `FastLED` 等上游库的新芯片适配；
 - 按需扩更多开发板（如 RP2040 / STM32 / ESP8266）以及云端工程保存/分享；
 - 以后单机撑不住、准备加第二台主机时，再切共享对象存储（S3 / R2 / OSS / MinIO）并把多机断网恢复与多 API 切换验证补齐。

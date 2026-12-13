@@ -20,6 +20,7 @@
 
 | 测试场景 | 完成数 / 唯一固件 | 全部完成耗时 | 纯编译 P50 / P95 | 端到端（含排队）P50 / P95 / Max | 内存峰值 |
 | --- | --- | ---: | ---: | ---: | ---: |
+| **v1.1.0 全 9 板极限混沌压测**（`95` 份复杂多库/多文件/25+ 混搭板参 + `5` 份故意语法错，`3.3.13`/`4.0.0` 双内核，含 `N16R8` / `qio120` / `DebugLevel` / `TFT_eSPI` 自定义 `User_Setup.h` / EMO BLE / U8g2 / AsyncWebServer / NimBLE，CPU steal `2.1%`） | `95/95`（95）+ `5/5` 秒报错 | `155.22 s` | `3.15 s` / `19.86 s` | `58.27 s` / `142.15 s` / `152.87 s` | `1.94 GiB` |
 | 混合场景 A：50 AVR + 30 C3 + 10 ESP32 + 10 S3（`3.3.13`，开 Split-Link，CPU steal `6.8%`） | `100/100`（100） | `53.94 s` | `1.07 s` / `7.04 s` | `24.49 s` / `52.64 s` / `53.94 s` | `1.66 GiB` |
 | 混合场景 B：全部 9 款板 + `3.3.13`/`4.0.0` 双内核重型组合（BLE+OLED、softAP+WebServer、FastLED、TFT_eSPI、AsyncTCP、U8g2+WiFi+JSON、S3 OPI PSRAM） | `98/100`*（98） | `184.53 s` | `3.82 s` / `14.59 s` | `99.41 s` / `174.38 s` / `184.28 s` | `1.91 GiB` |
 | 纯 AVR 多库（`Wire+SPI+EEPROM+SoftwareSerial`） | `100/100`（100） | `20.98 s` | `0.69 s` / `1.06 s` | `11.08 s` / `20.11 s` / `20.96 s` | `≤1.25 GiB` |
@@ -55,7 +56,10 @@
 
 ## 三、几个典型重型项目的单次对比（空闲单任务，`no_cache=true`）
 
-- **ESP32 `3.3.13` 桌面表情机器人**（`BLEDevice` + `BLEServer` + `Preferences` + `Adafruit_SSD1306` + `Adafruit_GFX` + `SPI`）：标准全量链接 `30.18 s` → 开 Split-Link (`ble`) 后 **`6.07 s`**（固件 `1.19 MB`，`esptool image-info` 校验通过）。
+- **ESP32-S3 N16R8**（`PSRAM=opi + CDCOnBoot=cdc + 16M + app3M`，`3.3.13` & `4.0.0`）：常规冷编 ~`35–36 s` → 动态 Split-Link 温热后 **`0.25 s`**（QEMU 启动验真通过）。
+- **ESP32-S3 `4.0.0` `qio120 + 16M + app3M`**：冷编 `36.28 s` → 纯 Go `qio120` 打包 + S3 Split-Link 后 **`0.41 s`**。
+- **ESP32-C3 `4.0.0` `CPUFreq=20` + `U8g2` (134 文件) + `BME280`**：整库重编 `49.6 s` → 单文件增量库派生（仅重编 `1/134` `U8x8lib.cpp`）**`4.05 s`**，温热动态 Split-Link **`3.08 s`**（QEMU 启动输出 `F_CPU=40000000`）。
+- **ESP32 `3.3.13` 桌面表情机器人（EMO 级）**（`BLEDevice` + `BLEServer` + `Adafruit_SSD1306` + `Adafruit_GFX` + `SPI` + `ArduinoJson`）：标准全量链接 `30.18 s` → 开 Split-Link (`ble`) + 动态组合 PCH 后 **`4.16 s`**。
 - **ESP32 `3.3.13` `ESPAsyncWebServer` + `AsyncTCP`**：`14.69 s` → 开 Split-Link (`wifi`) 后 **`6.60 s`**。
 
 ## 小结
