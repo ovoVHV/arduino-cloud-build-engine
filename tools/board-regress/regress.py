@@ -134,6 +134,19 @@ def emulate(board, image, folder, tag, timeout, record):
         re.sub(r"^([EW]) \(\d+\)", r"\1", line)
         for line in raw.decode(errors="replace").splitlines()
         if line.startswith(("E (", "W ("))]
+    return verify_board(board, raw, tag)
+
+
+def verify_board(board, raw, tag, memory=False):
+    if board == "esp32c5" and b"Failed to allocate dummy cacheline for PSRAM" in raw:
+        raise ValueError("C5 external heap registered too late for the MSPI barrier")
+    if memory:
+        if board != "esp32c5":
+            raise ValueError("memory test requires ESP32-C5")
+        lines = raw.splitlines()
+        for marker in (b"REGISTERED=1", b"BYTES=4194304", b"RAM_OK=4096"):
+            if lines.count(marker) != 1:
+                raise ValueError("missing C5 PSRAM marker: " + marker.decode())
     return verify(raw, tag)
 
 

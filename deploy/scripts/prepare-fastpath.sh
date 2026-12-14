@@ -95,6 +95,9 @@ BOARD_TARGETS = {
 
 ALL_BY_CHIP = {t[0]: t for grp in BOARD_TARGETS.values() for t in grp}
 
+if os.getenv("ACBE_RELINK_ONLY") == "1" and (pool not in ALL_BY_CHIP or is_avr_chip(pool)):
+    sys.exit("relink one ESP32 target at a time")
+
 targets = []
 if pool == "all":
     for k in ("avr", "esp32_xtensa", "esp32_riscv"):
@@ -311,7 +314,7 @@ def normalize_compile_cmd(cmd, src_suffix, chip_dir):
 ctags_bin = find_ctags_bin()
 print(f"Detected ctags_bin: {ctags_bin}")
 
-for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
+def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max):
     t_board = time.monotonic()
     print(f"\n=== Preparing Schema v2 Universal Fast-Path for {chip} ({fqbn}) ===")
     d = os.path.join(tmp, chip)
@@ -338,6 +341,20 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     sdk_dir = ""
     if not is_avr_chip(chip):
         sdk_dir = resolve_single_ver_dir(os.path.join(base, f"data/packages/esp32/tools/{chip}-libs"))
+        # Relink a private split staging tree using an already audited profile.
+        # Never merge partial results into a published tree.
+        if os.getenv("ACBE_RELINK_ONLY") == "1":
+            chip_dir = os.path.join(fp_root, chip)
+            if os.listdir(os.path.join(chip_dir, "split")):
+                sys.exit("relink requires an empty private split directory")
+            with open(os.path.join(chip_dir, "profile.json")) as f:
+                saved = json.load(f)
+            if saved["chip"] != chip:
+                sys.exit("unexpected profile")
+            rebuild_split(chip, chip_dir, [saved["compiler_bin"]], d, [saved["linker_bin"]],
+                          saved["compile_args"], saved["link_args"], plat_libs_root,
+                          saved["precompiled_libs"], sdk_dir, saved["system_include_dirs"])
+            return
         # Ensure Phase-2 ld_flags_nocref exists for newly enabled chips (NEVER touch existing files).
         ld_flags_src = os.path.join(sdk_dir, "flags", "ld_flags")
         ld_flags_nocref = os.path.join(sdk_dir, "flags", "ld_flags_nocref")
@@ -863,6 +880,21 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
     profile["precompiled_libs"] = dict(sorted(precompiled_libs.items()))
     print(f"  precompiled {ok_libs}/{len(discovered)} bundled libraries in {time.monotonic()-t_board:.1f}s (chip-incompatible skipped: {incompat_libs})")
 
+    rebuild_split(chip, chip_dir, cpp_cmd, d, link_cmd, norm_cpp, norm_link, plat_libs_root, precompiled_libs, sdk_dir, sys_inc_dirs)
+
+    # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
+    for field in ("compile_args", "c_compile_args", "s_compile_args", "link_args", "objcopy_args"):
+        for tok in profile.get(field, []):
+            if tmp in tok or "/../" in tok:
+                sys.exit(f"FAIL-CLOSED: leaked ephemeral or unnormalized path in {chip}.{field}: {tok}")
+
+    prof_path = os.path.join(chip_dir, "profile.json")
+    with open(prof_path, "w") as f:
+        json.dump(profile, f, indent=2)
+    print(f"  wrote {prof_path}")
+
+
+def rebuild_split(chip, chip_dir, cpp_cmd, d, link_cmd, norm_cpp, norm_link, plat_libs_root, precompiled_libs, sdk_dir, sys_inc_dirs):
     # --- A10: Offline Split-Link Base+Overlay Runtimes (core + wifi tiers) for all 6 ESP32 chips ---
     # Builds private sections.ld with +192 KiB IROM / +128 KiB DROM virtual reservations (0 bytes
     # wasted in flash, 0 SDK mutations, strictly 1 IROM + 1 DROM for stock ESP-IDF bootloader).
@@ -1295,16 +1327,8 @@ SECTIONS {{
                 json.dump(seal, f, sort_keys=True)
             print(f"  built split/{tier}: base={len(base_segs_blob)/1024:.0f}KiB user_irom=0x{user_irom_vma:08x} user_drom=0x{user_drom_vma:08x} user_iram=0x{user_iram_addr:08x} user_ram=0x{user_ram_addr:08x} ({time.monotonic()-t_sp:.1f}s)")
 
-    # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
-    for field in ("compile_args", "c_compile_args", "s_compile_args", "link_args", "objcopy_args"):
-        for tok in profile.get(field, []):
-            if tmp in tok or "/../" in tok:
-                sys.exit(f"FAIL-CLOSED: leaked ephemeral or unnormalized path in {chip}.{field}: {tok}")
-
-    prof_path = os.path.join(chip_dir, "profile.json")
-    with open(prof_path, "w") as f:
-        json.dump(profile, f, indent=2)
-    print(f"  wrote {prof_path}")
+for target in targets:
+    prepare_target(*target)
 
 print("\nFASTPATH_V2_PROFILES_READY")
 PYEOF

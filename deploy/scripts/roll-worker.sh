@@ -2,15 +2,17 @@
 # One Linux systemd host, two ESP32 SDKs, three pools. Run as root.
 # Usage: bash deploy/scripts/roll-worker.sh /absolute/path/to/verified-worker
 # The versioned drop-in is installed only for this host layout.
+# Optional $2: qualified /opt/acbe-board-layers/RELEASE directory.
 set -Eeuo pipefail
 umask 077
-[[ $EUID == 0 && $# == 1 && $1 == /* && -x $1 && -f $1 ]]
+[[ $EUID == 0 && ( $# == 1 || $# == 2 ) && $1 == /* && -x $1 && -f $1 ]]
 exec 9>/run/acbe-worker-roll.lock
 flock -n 9
 bin=/usr/local/bin/acbe-worker-agent
 envfile=/etc/acbe/env
 cfg=/etc/systemd/system/acbe-worker.service.d/60-local-operations.conf
 index=/var/cache/acbe-worker-audit
+board_cfg=/etc/systemd/system/acbe-worker.service.d/70-board-layer.conf
 [[ -f $bin && ! -L $bin && -f $envfile && ! -L $index && ! -L $cfg ]]
 [[ $(systemctl show -p MainPID --value acbe-worker) != 0 ]]
 systemctl is-active --quiet acbe-worker
@@ -41,13 +43,33 @@ Environment=ACBE_RUNTIME_BUDGET_MB=6144
 KillMode=mixed
 TimeoutStopSec=110s
 UNIT
+board_opts=()
+layer=""
+if [[ -f $board_cfg ]]; then
+  cp -p "$board_cfg" "$backup/previous-board.conf"
+  layer=$(sed -n 's|^EnvironmentFile=\(/opt/acbe-board-layers/[^/]*\)/qualified.env$|\1|p' "$board_cfg")
+  test -n "$layer"
+fi
+if [[ $# == 2 ]]; then
+  layer=$2
+  test -n "$layer"
+fi
+if [[ -n $layer ]]; then
+  bash "$(dirname "$0")/board-layer.sh" "$layer" >"$backup/next-board.conf"
+  while IFS= read -r setting; do
+    case "$setting" in
+      BindReadOnlyPaths=*|EnvironmentFile=*) board_opts+=(-p "$setting");;
+    esac
+  done < "$backup/next-board.conf"
+  [[ $# == 2 ]] || cmp "$board_cfg" "$backup/next-board.conf"
+fi
 unit=acbe-handoff-$$
 # Warm and check all target digests before allowing the bridge to fetch jobs.
-systemd-run --wait --pipe --collect --quiet -p "EnvironmentFile=$envfile" \
+systemd-run --wait --pipe --collect --quiet -p "EnvironmentFile=$envfile" "${board_opts[@]}" \
   -p "Environment=ACBE_AUDIT_CACHE_DIR=$index" \
   "$backup/next" -audit-only -require-precompiled -tmp /dev/shm/acbe-audit-roll
 idle() {
-  [[ $(runuser -u postgres -- psql -XAtq -d acbe -c "select count(*) from build_jobs where status in ('running','queued')") == 0 ]]
+  [[ $(cd /tmp && runuser -u postgres -- psql -XAtq -d acbe -c "select count(*) from build_jobs where status in ('running','queued')") == 0 ]]
 }
 ready() {
   local response
@@ -79,6 +101,11 @@ finish() {
     else
       rm -f -- "$cfg"
     fi
+    if [[ -e $backup/previous-board.conf ]]; then
+      cp -p "$backup/previous-board.conf" "$board_cfg" || exit 2
+    elif [[ -e $backup/next-board.conf ]]; then
+      rm -f -- "$board_cfg"
+    fi
     systemctl daemon-reload && systemctl start acbe-worker || exit 2
     for i in $(seq 1 120); do
       if curl --max-time 2 -fs http://127.0.0.1:9091/healthz >/dev/null; then break; fi
@@ -92,7 +119,7 @@ finish() {
 trap finish EXIT
 trap 'exit 1' INT TERM
 idle
-systemd-run --quiet --collect --unit="$unit" -p "EnvironmentFile=$envfile" \
+systemd-run --quiet --collect --unit="$unit" -p "EnvironmentFile=$envfile" "${board_opts[@]}" \
   -p "Environment=ACBE_AUDIT_CACHE_DIR=$index" -p KillMode=mixed -p TimeoutStopSec=110s \
   "$backup/next" -bwrap -cgroup -fastpath -require-tmpfs -require-precompiled -lease 60s \
   -worker-id "$unit" -max-compiles 1 -slots 1 -metrics-addr 127.0.0.1:19093 -ops-addr= -runtime-gc=report
@@ -104,6 +131,9 @@ changed=1
 systemctl stop acbe-worker
 mkdir -p "$(dirname "$cfg")"
 install -m644 "$backup/next.conf" "$cfg"
+if [[ -e $backup/next-board.conf ]]; then
+  install -m644 "$backup/next-board.conf" "$board_cfg"
+fi
 replace "$backup/next"
 systemctl daemon-reload
 systemctl start acbe-worker

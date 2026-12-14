@@ -68,7 +68,7 @@
 这里有两项容易混淆的开关，源码里的默认行为说清楚：
 
 - **预编译核心库、单文件级增量库派生、改分区/Flash 参数免重编**：**默认开启**，与官方 `arduino-cli` 语义一致；切换 `CPUFreq`、`CDCOnBoot`、`LoopCore`、`EventsCore`、`DebugLevel` 或 S3/S2 PSRAM 时，只重编真正受宏影响的少数 `.o` 文件（例如 `U8g2` 仅重编 `1/134`、`core:WiFi` 仅重编 `1/8`），同时所有后台预热统一后置串行，不抢占前台编译。
-- **ESP32 Split-Link 与动态板参 Split-Link（`ACBE_SPLIT_LINK_MODE`）**：**源码默认关闭（`off`）**。它的思路是提前把底层 SDK 链接好，编译时只链用户代码再拼出镜像，并支持为自定义硬件配置（如 `S3 N16R8` 的 `PSRAM=opi + CDCOnBoot=cdc`、`C3 SuperMini` 等）在后台异步生成对应分体底座；ESP32 / C3 / C5 / C6 / S3 均已通过 Espressif QEMU 启动验真（含全局 C++ 构造顺序、`.data/.bss` 与 `analogRead` 安全回退）。如果要开，建议用 `allowlist` 按实测板型逐步放开；前端配置里也保留了「标准链接模式」开关，随时可一键切回标准链接。
+- **ESP32 Split-Link 与动态板参 Split-Link（`ACBE_SPLIT_LINK_MODE`）**：**源码默认关闭（`off`）**。它的思路是提前把底层 SDK 链接好，编译时只链用户代码再拼出镜像，并支持为自定义硬件配置（如 `S3 N16R8` 的 `PSRAM=opi + CDCOnBoot=cdc`、`C3 SuperMini` 等）在后台异步生成对应分体底座；ESP32 / C3 / C5 / C6 / S3 均已通过 Espressif QEMU 启动验真（含全局 C++ 构造顺序、`.data/.bss` 与 `analogRead` 安全回退）。S2 在 Wokwi 上使用同源码比对两种链接的启动标记。C5 额外验证 4 MiB 模拟 PSRAM 的分配和读写。如果要开，建议用 `allowlist` 按实测板型逐步放开；前端配置里也保留了「标准链接模式」开关，随时可一键切回标准链接。
 - **跨编译参数的库继承（`ACBE_HEURISTIC_LIB_INHERIT`）**：**默认关闭（`false`）**，不同编译宏默认各自独立缓存，减少奇奇怪怪的宏兼容坑。
 
 更多实现细节和已知边界见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。

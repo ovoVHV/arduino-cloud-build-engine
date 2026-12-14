@@ -44,6 +44,19 @@ class ProbeTests(unittest.TestCase):
                 with patch.object(subprocess, "run", return_value=cp), self.assertRaises(ValueError):
                     r.build("unused", Path(temp), {}, "split-link", out, io.BytesIO())
 
+    def test_external_boot_gates(self):
+        ok = ("\r\n".join(r.expected("test")) + "\r\n").encode()
+        self.assertEqual(r.verify_board("esp32s2", ok, "test"), r.expected("test"))
+        for bad in (b"E (6) rmt(legacy): CONFLICT!", b"Rebooting..."):
+            with self.assertRaises(ValueError):
+                r.verify_board("esp32s2", bad + b"\n" + ok, "test")
+        mem = b"REGISTERED=1\r\nBYTES=4194304\r\nRAM_OK=4096\r\n" + ok
+        self.assertTrue(r.verify_board("esp32c5", mem, "test", True))
+        for bad in (b"E (1) MSPI Timing: Failed to allocate dummy cacheline for PSRAM memory barrier!\n" + mem,
+                    mem.replace(b"4096", b"4095"), mem.replace(b"4194304", b"0"), ok):
+            with self.assertRaises(ValueError):
+                r.verify_board("esp32c5", bad, "test", True)
+
     def test_kit_inventory_and_unique_ids(self):
         rows = []
         for board, core, mode in r.matrix((*r.ESP, *r.AVR), r.CORES):

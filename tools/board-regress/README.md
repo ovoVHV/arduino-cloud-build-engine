@@ -31,6 +31,38 @@ node tools/board-regress/test_kit.mjs /tmp/ck-hil/ui
 
 只用本次自行生成的可信包做 Node 测试。该测试执行包内脚本，用项目的实际导入函数及合成日志检查完整 28 项。每个实板工程必须先通过独立编译才会生成 ZIP。解压后按 [操作说明](HARDWARE.md) 打开 index.html，浏览器不会自动烧录。编译结果 COMPILED 与实板结果分别记录。
 
+## 2026-12-14 双内核增补验证
+
+3.3.13 的旧 S2 core 底座同时带有 `rmt_driver_install` 和 `rmt_new_tx_channel`，在进入 setup 之前因 RMT 冲突反复重启。用当前共用模板重建 core 和 WiFi 底座。使用 [Wokwi 自定义固件启动](https://docs.wokwi.com/guides/esp32#custom-application-firmware) 对照相同测试程序。两套内核的标准和分体镜像均通过 8 个启动标记检查。WiFi 连接和其他外设仍待实板验证。
+
+C5 的 ESP-IDF 启动钩子在 Arduino 把外部内存注册到堆之前尝试分配屏障缓存行。针对当前两套 SDK，链接层在外部堆可用后立即调用原有 MSPI 初始化函数。保留 SDK 原始分配和诊断，硬件缺失时不伪造可用内存。QEMU 重测标准和分体共 4 次，无原分配错误。Wokwi C5 设为 4 MiB quad PSRAM，显式启用 PSRAM 后两套内核均注册 4194304 字节并通过 4096 个 32 位字的写入回读。此项使用标准链接，不覆盖全部容量或实际硅片时序。
+
+在独立测试目录中按内核生成资源。`BASE` 必须为准备好静态 Fast-Path 的绝对路径，`DIR` 为新的版本目录，`V` 分别为 3 和 4。SDK 版本变化时需要重新评估 C5 适配，脚本会拒绝未知 IDF 版本。
+
+```bash
+mkdir -p "$DIR/$V"
+bash deploy/scripts/c5/prepare.sh "$BASE" "$DIR/$V/esp32c5"
+bash deploy/scripts/prepare-s2.sh "$BASE" "$DIR/$V/esp32s2"
+cc -Wall -Werror deploy/scripts/c5/test_order.c -o /tmp/acbe-test-order
+/tmp/acbe-test-order
+```
+
+在私有挂载命名空间将新目录的 `split` 绑定到各板型原有的 `precompiled-cores/fastpath/<chip>/split`，将 C5 的 `flags` 绑定到对应 SDK 的 `flags` 子目录。在此环境中运行以下检查。`verify` 之前，需在相应的模拟机上手动运行每个 `fw.bin` 并将完整启动串口文本放在同目录的 `uart.log`。只上传公开探针，切勿上传用户工程。
+
+```bash
+go build -o /tmp/board-check ./tools/board-regress
+python3 tools/board-regress/regress.py qemu --boards esp32c5 --builder /tmp/board-check --out /tmp/c5-qemu
+for board in esp32s2 esp32c5; do
+  python3 tools/board-regress/extra_boot.py build --board "$board" --builder /tmp/board-check --out "/tmp/check-$board"
+done
+# After capturing UART logs
+for board in esp32s2 esp32c5; do
+  python3 tools/board-regress/extra_boot.py verify --board "$board" --out "/tmp/check-$board"
+done
+```
+
+上线时使用 root 持有、其他用户不可写的 `/opt/acbe-board-layers/<release>` 目录。将已通过验证的完整白名单写入该目录的 `qualified.env`，只含一行 `ACBE_SPLIT_LINK_BOARDS=...`。将版本目录作为 `roll-worker.sh` 的第二参数，脚本会验证文件摘要，在预检、临时接力 Worker 和正式 Worker 中使用相同的只读挂载。不要在线覆盖已挂载的目录。若需回滚，同时恢复上个版本的 `70-board-layer.conf`，首次部署时移除该文件并重载 systemd。原厂 SDK 文件保持原样。
+
 ## 2026-12-13 首轮结果
 
 使用 [乐鑫 9.2.2 构建](https://github.com/espressif/qemu/releases/tag/esp-develop-9.2.2-20261109)，Arduino-ESP32 3.3.13 和 4.0.0 各跑一次标准和分体。表内计数分母为内核数。

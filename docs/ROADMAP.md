@@ -7,7 +7,7 @@
 - [ ] **实体板全覆盖回归**：把剩下的几块板子（ESP32-S2 / C3 / C5 / C6、Uno / Nano / Mega）逐个走一遍「网页编译 → WebSerial 烧录 → 硬件复位 → 串口输出」，尤其是开启 Split-Link 时的 WiFi、BLE、I2C/SPI 屏幕、硬件中断和深度睡眠。
 - [x] [Espressif QEMU 预热后回归](../tools/board-regress/README.md) 已支持双内核、同源码标准与分体启动比对，覆盖全局构造顺序、`.data/.bss`、中断与定时器。
 - [x] 修复 ESP32-S3 与 ESP32-C6 分体底座启动卡死（根因：`base_stub.cpp` 无条件引用 `analogRead(0)` 触发 `read_cal_channel`；已隔离并经 QEMU 4/4 启动验真，调用 `analogRead` 时自动 fail-closed 回退标准链接）。
-- [ ] 继续核实 ESP32-C5 两种模式下共有的 PSRAM 诊断（S2 暂无对应模拟机），并用[实板工具](../tools/board-regress/HARDWARE.md)记录实物结果。
+- [x] 修正 C5 外部堆注册与 MSPI 初始化顺序，重建 S2 分体底座。两套内核的模拟器验证见[回归说明](../tools/board-regress/README.md)。实板仍按上方清单独立验收。
 - [ ] **跟进第三方库适配与用户提交队列**：
   - 定期查看网页「没有想要的库？联系作者兼容」提交进数据库的申请（`library_requests` 表或 `journalctl -u acbe-api -g library-request`），补齐高频缺失库并重新预热缓存。
   - 跟进上游 `FastLED` 新版本对 `ESP32-C5` 的适配情况。
