@@ -3,7 +3,7 @@
 # ACBE_OPS_BCRYPT must contain a precomputed password hash.
 	# ACBE private dashboard. Mounted only in the explicit HTTPS site.
 	handle /ops {
-		redir /ops/ 308
+		redir * /ops/ 308
 	}
 	handle /ops/ {
 		route {
