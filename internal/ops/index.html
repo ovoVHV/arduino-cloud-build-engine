@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30">
+<title>CK · 编译运行监控</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f6f7;color:#193444;font:14px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0}
+header{background:#112f40;color:white;padding:18px 4%;display:flex;gap:12px;justify-content:space-between;flex-wrap:wrap;align-items:center}
+h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:16px;margin-bottom:7px}small,p{color:#506b7c}main{width:min(94%,1430px);margin:20px auto}
+section,article{background:white;border:1px solid #d9e3e6;border-radius:12px;padding:15px;overflow:auto}
+section{margin:14px 0}.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.two{grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr))}
+b{font-size:26px;display:block;line-height:1.45;color:#006a60}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:6px 10px;border-bottom:1px solid #e6edef}td:first-child,th:first-child{text-align:left}th{background:#eff6f6;color:#486270;font-weight:600}tr:hover{background:#f2fbf9}footer{color:#647784;margin-top:18px}
+</style>
+<header><h1>CK　编译运行监控</h1><span>{{.Ready}} 个架构池已就绪　·　北京时间 {{.Now}}　·　30 秒刷新</span></header>
+<main>
+<div class="grid">
+<article>排队 / 已领取<b>{{.Queue}} / {{.Running}}</b><small>当前任务</small></article>
+<article>活跃提交者<b>{{.ActiveOwners}}</b><small>近 10 分钟按归属去重</small></article>
+<article>完成 / 提交<b>{{.Success}} / {{.Total}}</b><small>近 24 小时　失败 {{.Failures}}　取消 {{.Cancelled}}</small></article>
+<article>排队 P95<b>{{printf "%.2f" .Queue95}} s</b><small>近 24 小时成功任务</small></article>
+<article>端到端 P95<b>{{printf "%.2f" .End95}} s</b><small>提交至完成，不含下载</small></article>
+<article>分体链接占比<b>{{pct .Split .Eligible}}</b><small>ESP32 实编，排除强制标准</small></article>
+<article>成品缓存命中<b>{{.Hits}}</b><small>近 24 小时命中数</small></article>
+</div>
+<section><h2>板型与内核 · 近 24 小时</h2><table><tr><th>开发板</th><th>内核</th><th>提交</th><th>成功</th><th>缓存命中</th><th>分体固件</th><th>端到端 P95</th></tr>
+{{range .Boards}}<tr><td>{{.Board}}</td><td>{{.Core}}</td><td>{{.Total}}</td><td>{{.Success}}</td><td>{{.Hits}}</td><td>{{.Split}}</td><td>{{printf "%.2f" .P95}} s</td></tr>{{else}}<tr><td>暂无提交</td></tr>{{end}}</table></section>
+<section><h2>可重建缓存</h2>{{if .LastSweep}}<p>{{.LastSweep}} 检查前磁盘使用率 {{.Cache.UsedPercent}}%　·　总量 {{mb .Cache.Bytes}} MiB　·　{{if .Cache.DryRun}}预估可回收 {{mb .Cache.Planned}}{{else}}本轮回收 {{mb .Cache.Reclaimed}}{{end}} MiB　·　本进程累计回收 {{mb .Freed}} MiB</p>
+{{range $key,$val:=.Cache.Sizes}}<strong>{{$key}}</strong>　{{mb $val}} MiB　　 {{end}}{{else}}<p>等待首次缓存检查</p>{{end}}</section>
+<h2>当前 Worker · 最近 {{.N}} 次处理</h2>
+{{define "rank"}}<table><tr><th>项目</th><th>次数</th><th>平均编译 ms</th></tr>{{range .}}<tr><td>{{.Name}}</td><td>{{.Count}}</td><td>{{.MS}}</td></tr>{{else}}<tr><td>暂无数据</td></tr>{{end}}</table>{{end}}
+<div class="grid two">
+<article><h2>链接路径与回退</h2>{{template "rank" .Reasons}}</article>
+<article><h2>预编译头使用情况</h2>{{template "rank" .PCH}}</article>
+<article><h2>常用库 · 快速路径</h2>{{template "rank" .Headers}}</article>
+<article><h2>耗时较长的自定义参数</h2>{{template "rank" .Params}}</article>
+<article><h2>编译错误与中断</h2>{{template "rank" .Errors}}</article>
+</div>
+<section><h2>最近 32 次处理 · 各阶段耗时（ms）</h2><table>
+<tr><th>时间</th><th>任务前缀</th><th>板型</th><th>内核</th><th>类型</th><th>排队</th><th>校验准备</th><th>等待槽位</th><th>编译</th><th>交付</th><th>结果</th></tr>
+{{range .Recent}}<tr><td>{{.At}}</td><td>{{.ID}}</td><td>{{.Board}}</td><td>{{.Core}}</td><td>{{.Class}}</td><td>{{.Queue}}</td><td>{{.Prepare}}</td><td>{{.Gate}}</td><td>{{.Compile}}</td><td>{{.Publish}}</td><td>{{.Status}}</td></tr>{{else}}<tr><td>等待首个任务</td></tr>{{end}}</table></section>
+<footer>统计包含测试请求。已领取的任务可能正在等待编译槽位。库和参数耗时取自整个工程，不能单独归因。任务明细随 Worker 重启清空。</footer>
+</main></html>

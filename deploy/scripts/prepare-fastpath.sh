@@ -16,10 +16,15 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$FP_ROOT" "$TMP"
 
+export ACBE_SPLIT_TEMPLATES="${ACBE_SPLIT_TEMPLATES:-$(dirname "$0")/../../internal/compiler/templates}"
 python3 -u - "$POOL" "$BASE" "$FP_ROOT" "$TMP" << 'PYEOF'
 import concurrent.futures, glob, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, time
 
 pool, base, fp_root, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def split_template(name):
+    with open(os.path.join(os.environ["ACBE_SPLIT_TEMPLATES"], name), encoding="utf-8") as src:
+        return src.read()
 
 def artifact_digests(entry):
     files = [entry["archive_path"]] if entry.get("dot_a_linkage") else entry["obj_files"]
@@ -989,264 +994,11 @@ for chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max in targets:
             open(os.path.join(dest_dir, "sections.ld"), "w").write(p_sec)
             return dest_dir
 
-        OVERLAY_ENTRY_SRC = """#include <stdint.h>
-extern void setup();
-extern void loop();
-extern "C" {
-  extern const uint8_t __acbe_data_load[];
-  extern uint8_t __acbe_data_start[];
-  extern uint8_t __acbe_data_end[];
-  extern void (*__acbe_init_start[])(void);
-  extern void (*__acbe_init_end[])(void);
-}
-struct AcbeUserHeader {
-  uint32_t magic;
-  void (*setup_fn)(void);
-  void (*loop_fn)(void);
-  const uint8_t *data_load;
-  uint8_t *data_start;
-  uint8_t *data_end;
-  void (**init_start)(void);
-  void (**init_end)(void);
-};
-__attribute__((section(".acbe_hdr"), used))
-extern const AcbeUserHeader __acbe_user_hdr = {
-  0x41434245u, &setup, &loop,
-  __acbe_data_load, __acbe_data_start, __acbe_data_end,
-  __acbe_init_start, __acbe_init_end
-};
-"""
+        OVERLAY_ENTRY_SRC = split_template("OverlayEntrySrc.cpp.tmpl")
 
-        CORE_STUB_BODY = """#include <Arduino.h>
-#include <Wire.h>
-#include <SPI.h>
-#include <FS.h>
-#include <SPIFFS.h>
-#include <Preferences.h>
-#include <EEPROM.h>
-#include <driver/spi_master.h>
-#include <esp_timer.h>
-#include <esp_sleep.h>
-#include <esp_task_wdt.h>
-#include <esp_idf_version.h>
-#include <soc/soc_caps.h>
-#include <time.h>
-#include <unistd.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <strings.h>
-#include <stdint.h>
-#include <ctype.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/event_groups.h>
-struct AcbeUserHeader {
-  uint32_t magic;
-  void (*setup_fn)(void);
-  void (*loop_fn)(void);
-  const uint8_t *data_load;
-  uint8_t *data_start;
-  uint8_t *data_end;
-  void (**init_start)(void);
-  void (**init_end)(void);
-};
-extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
-alignas(16) uint8_t __acbe_user_ram[32768];
-extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
-static volatile int __acbe_never_true = 0;
-extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
-  if (__acbe_never_true == 1234567) {
-    __acbe_user_ram[0] = 1;
-    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si); sscanf(sp, "%d", &si); (void)atoi(sp); (void)atol(sp); (void)atof(sp); (void)strtol(sp, nullptr, 10); (void)strtoul(sp, nullptr, 10); (void)strtof(sp, nullptr); (void)strtod(sp, nullptr); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)strncasecmp(sp, "1", 1); (void)abs(si); (void)labs((long)si); (void)bsearch(&si, sb, 1, 1, nullptr);
-    Serial.begin(115200); Serial.print("a"); Serial.print(si); Serial.print((long)si, 10); Serial.print((unsigned long)si, 10); Serial.print(1.5, 2); Serial.println("a"); Serial.println(si); Serial.println((long)si, 10); Serial.println((unsigned long)si, 16); Serial.println(1.5); Serial.println(); Serial.printf("%d %s %f\\n", si, sb, 1.5); Serial.available(); Serial.read(); Serial.write((uint8_t)1); Serial.write((const uint8_t*)sb, 1);
-    String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
-    uint8_t tb[2] = {0, 0};
-    Wire.begin(); Wire.setClock(400000); Wire.getClock(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.write((const uint8_t*)tb, 1); Wire.endTransmission(); Wire.endTransmission(false); Wire.requestFrom(0x40, 1); Wire.requestFrom((uint8_t)0x40, (uint8_t)1, (uint8_t)1); Wire.available(); Wire.read(); Wire.flush();
-    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.transfer16(0); SPI.transfer32(0); SPI.write(0); SPI.write16(0); SPI.write32(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.transferBytes((const uint8_t*)"a", tb, 1); SPI.endTransaction(); SPI.end();
-    if (SPIFFS.begin(false)) {
-      (void)SPIFFS.exists("/a");
-      fs::File f = SPIFFS.open("/a", "r");
-      if (f) {
-        (void)f.isDirectory(); (void)f.size(); (void)f.available(); (void)f.read(); (void)f.read(tb, 1);
-        (void)f.seek(0, fs::SeekSet); (void)f.position(); (void)f.write(tb, 1); f.close();
-      }
-      SPIFFS.end();
-    }
-    spi_bus_config_t buscfg = {}; spi_device_interface_config_t devcfg = {}; spi_device_handle_t dh = nullptr; spi_transaction_t *rt = nullptr;
-    (void)spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
-    (void)spi_bus_add_device(SPI2_HOST, &devcfg, &dh);
-    (void)spi_device_queue_trans(dh, rt, 0);
-    (void)spi_device_get_trans_result(dh, &rt, 0);
-    (void)spi_bus_remove_device(dh);
-    (void)spi_bus_free(SPI2_HOST);
-    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
-    EEPROM.begin(64); EEPROM.read(0); EEPROM.write(0, 1); EEPROM.commit();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); shiftOut(2, 3, MSBFIRST, 0); shiftIn(2, 3, MSBFIRST); pulseIn(2, HIGH, 1000); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
-#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
-    analogRead(0);
-#endif
-    (void)tolower(si); (void)toupper(si); randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
-    // Arduino uses the new RMT driver. Retaining the legacy driver too causes
-    // IDF 5.x to abort before setup(), even for sketches that never use RMT.
-    // Leave legacy symbols unresolved so those sketches take the full linker.
-    rmtInit(2, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000); rmtWrite(2, nullptr, 0, 0); rmtDeinit(2);
-    (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
-    (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
-    (void)esp_sleep_enable_timer_wakeup(1000);
-    (void)esp_light_sleep_start();
-    esp_deep_sleep(1000);
-    (void)esp_task_wdt_delete(nullptr);
-    (void)esp_task_wdt_status(nullptr);
-    (void)esp_task_wdt_deinit();
-    (void)esp_task_wdt_reconfigure((const esp_task_wdt_config_t *)nullptr);
-#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
-    (void)analogReadMilliVolts(0);
-#endif
-    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
-    hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
-    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
-    BaseType_t __acbe_hpw = 0; xEventGroupSetBitsFromISR((EventGroupHandle_t)nullptr, (EventBits_t)1, &__acbe_hpw);
-    static volatile uint8_t __acbe_ab = 0; (void)__atomic_exchange_n(&__acbe_ab, (uint8_t)si, __ATOMIC_SEQ_CST);
-    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
-    void *m = operator new(16); operator delete(m);
-    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
-    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
-  }
-}
-static const AcbeUserHeader *g_acbe_hdr = nullptr;
-static bool g_acbe_user_inited = false;
-static void __acbe_init_user_once() {
-  if (g_acbe_user_inited) return;
-  g_acbe_user_inited = true;
-  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
-  g_acbe_hdr = hdr;
-  if (hdr && hdr->magic == 0x41434245u) {
-    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
-    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
-    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
-  }
-}
-__attribute__((constructor(65535))) static void __acbe_early_user_init() {
-  __acbe_init_user_once();
-}
-void setup() {
-  __acbe_keep_refs();
-  __acbe_init_user_once();
-  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
-    g_acbe_hdr->setup_fn();
-  }
-}
-void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
-"""
+        CORE_STUB_BODY = split_template("CoreStubBody.cpp.tmpl")
 
-        WIFI_STUB_BODY = """#include <Arduino.h>
-#include <WiFi.h>
-#include <WiFiUdp.h>
-#include <HTTPClient.h>
-#include <WebServer.h>
-#include <Wire.h>
-#include <SPI.h>
-#include <FS.h>
-#include <Preferences.h>
-#include <esp_timer.h>
-#include <esp_sleep.h>
-#include <esp_task_wdt.h>
-#include <esp_netif.h>
-#include <lwip/dns.h>
-#include <lwip/tcp.h>
-#include <time.h>
-#include <unistd.h>
-#if __has_include(<sha/sha_dma.h>)
-#include <sha/sha_dma.h>
-#define __ACBE_HAS_ESP_SHA 1
-#elif __has_include(<sha/sha_parallel_engine.h>)
-#include <sha/sha_parallel_engine.h>
-#define __ACBE_HAS_ESP_SHA 1
-#endif
-#include <string.h>
-#include <strings.h>
-#include <stdlib.h>
-#include <stdint.h>
-struct AcbeUserHeader {
-  uint32_t magic;
-  void (*setup_fn)(void);
-  void (*loop_fn)(void);
-  const uint8_t *data_load;
-  uint8_t *data_start;
-  uint8_t *data_end;
-  void (**init_start)(void);
-  void (**init_end)(void);
-};
-extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
-alignas(16) uint8_t __acbe_user_ram[32768];
-extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
-static volatile int __acbe_never_true = 0;
-extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
-  if (__acbe_never_true == 1234567) {
-    __acbe_user_ram[0] = 1;
-    uint8_t tb[2] = {0, 0};
-    Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.printf("%d %s\\n", 1, "a"); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
-    String s("x"); s += String(123); s.toInt();
-    Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
-    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.endTransaction(); SPI.end();
-    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
-    WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
-    WiFi.softAP("ap", "12345678"); (void)WiFi.softAPIP(); (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
-    WiFiClient wc; (void)wc.remoteIP(); wc.setNoDelay(true); (void)wc.connect("127.0.0.1", 80); wc.stop();
-    WiFiServer ws(80); ws.begin(); ws.end();
-    WiFiUDP udp; udp.begin(1234); udp.beginPacket("127.0.0.1", 1234); udp.write((uint8_t)1); udp.endPacket(); udp.parsePacket(); udp.read(); udp.stop();
-    HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
-    WebServer srv(80); srv.on("/", [](){}); srv.onNotFound([](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); (void)srv.uri(); srv.begin(); srv.handleClient();
-    ip_addr_t __acbe_ip = {}; (void)dns_gethostbyname("a", &__acbe_ip, nullptr, nullptr);
-    (void)tcp_listen_with_backlog((struct tcp_pcb *)nullptr, 1);
-    (void)esp_netif_get_netif_impl_index(nullptr);
-    (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
-    (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
-#ifdef __ACBE_HAS_ESP_SHA
-    unsigned char __acbe_sha_out[32];
-    esp_sha(SHA1, tb, 1, __acbe_sha_out);
-#endif
-    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
-#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
-    analogRead(0); analogReadMilliVolts(0);
-#endif
-    (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
-    (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
-    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
-    hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
-    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
-    int si = __acbe_never_true; char sb[8] = "1"; sb[0] = (char)si; const char * volatile sp = "1"; randomSeed((unsigned long)si); (void)random(10); srand((unsigned int)si); (void)rand(); (void)atoi(sp); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
-    void *m = operator new(16); operator delete(m);
-    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
-    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
-  }
-}
-static const AcbeUserHeader *g_acbe_hdr = nullptr;
-static bool g_acbe_user_inited = false;
-static void __acbe_init_user_once() {
-  if (g_acbe_user_inited) return;
-  g_acbe_user_inited = true;
-  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
-  g_acbe_hdr = hdr;
-  if (hdr && hdr->magic == 0x41434245u) {
-    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
-    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
-    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
-  }
-}
-__attribute__((constructor(65535))) static void __acbe_early_user_init() {
-  __acbe_init_user_once();
-}
-void setup() {
-  __acbe_keep_refs();
-  __acbe_init_user_once();
-  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
-    g_acbe_hdr->setup_fn();
-  }
-}
-void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
-"""
+        WIFI_STUB_BODY = split_template("WiFiStubBody.cpp.tmpl")
 
         def chip_has_ble_support():
             ent_ble = precompiled_libs.get("core:BLE")
@@ -1308,94 +1060,7 @@ void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
                         syms.add(sym)
             return sorted(syms)
 
-        BLE_LEAN_STUB_BODY = """#include <Arduino.h>
-#include <Wire.h>
-#include <SPI.h>
-#include <Preferences.h>
-#include <esp_timer.h>
-#include <esp_sleep.h>
-#include <esp_task_wdt.h>
-#include <time.h>
-#include <unistd.h>
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <strings.h>
-#include <stdint.h>
-#include <ctype.h>
-struct AcbeUserHeader {
-  uint32_t magic;
-  void (*setup_fn)(void);
-  void (*loop_fn)(void);
-  const uint8_t *data_load;
-  uint8_t *data_start;
-  uint8_t *data_end;
-  void (**init_start)(void);
-  void (**init_end)(void);
-};
-extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
-alignas(16) uint8_t __acbe_user_ram[32768];
-extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
-static volatile int __acbe_never_true = 0;
-extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
-  if (__acbe_never_true == 1234567) {
-    __acbe_user_ram[0] = 1;
-    char sb[24]; int si = __acbe_never_true; const char * volatile sp = "1"; uint8_t tb[2] = {0, 0};
-    sprintf(sb, "%d", si); snprintf(sb, sizeof(sb), "%d", si);
-    (void)atoi(sp); (void)atol(sp); (void)atof(sp); (void)strtol(sp, nullptr, 10); (void)strtoul(sp, nullptr, 10);
-    (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
-    Serial.begin(115200); Serial.print("a"); Serial.print(si); Serial.print((long)si, 10); Serial.print(1.5, 2);
-    Serial.println("a"); Serial.println(si); Serial.println(); Serial.printf("%d %s\\n", si, sb);
-    Serial.available(); Serial.read(); Serial.write((uint8_t)1); Serial.write((const uint8_t*)sb, 1);
-    String s("x"); s += String(123); s += String(1.5f); s.toInt(); s.toFloat();
-    Wire.begin(); Wire.setClock(400000); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.write((const uint8_t*)tb, 1);
-    Wire.endTransmission(); Wire.endTransmission(false); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read(); Wire.flush();
-    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2);
-    SPI.transfer16(0); SPI.write(0); SPI.write16(0); SPI.writeBytes((const uint8_t*)"a", 1); SPI.endTransaction(); SPI.end();
-    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.end();
-    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128);
-#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
-    analogRead(0); analogReadMilliVolts(0);
-#endif
-    attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2);
-    delay(1); delayMicroseconds(1); millis(); micros();
-    (void)esp_timer_is_active((esp_timer_handle_t)nullptr); (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
-    (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
-    (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
-    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
-    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
-    randomSeed((unsigned long)si); (void)random((long)(si + 10)); srand((unsigned int)si); (void)rand();
-    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
-    void *m = operator new(16); operator delete(m);
-    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
-    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
-  }
-}
-static const AcbeUserHeader *g_acbe_hdr = nullptr;
-static bool g_acbe_user_inited = false;
-static void __acbe_init_user_once() {
-  if (g_acbe_user_inited) return;
-  g_acbe_user_inited = true;
-  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
-  g_acbe_hdr = hdr;
-  if (hdr && hdr->magic == 0x41434245u) {
-    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
-    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
-    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
-  }
-}
-__attribute__((constructor(65535))) static void __acbe_early_user_init() {
-  __acbe_init_user_once();
-}
-void setup() {
-  __acbe_keep_refs();
-  __acbe_init_user_once();
-  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
-    g_acbe_hdr->setup_fn();
-  }
-}
-void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }
-"""
+        BLE_LEAN_STUB_BODY = split_template("BLEStubBody.cpp.tmpl")
 
         SPLIT_TIERS = [
             ("core", CORE_STUB_BODY, ["Wire", "SPI", "FS", "SPIFFS", "Preferences", "EEPROM", "Hash"], [], ["Preferences", "FS", "Wire", "SPI", "EEPROM", "Hash"], ("HMAC", "PBKDF2", "SHA2", "SHA3")),
@@ -1622,6 +1287,12 @@ SECTIONS {{
                 "segments": seg_descs,
             }
             open(os.path.join(tier_dir, "meta.json"), "w").write(json.dumps(meta, indent=2))
+            seal = {}
+            for name in ("meta.json", "base.sym.elf", "base_segments.bin", "overlay.ld", "overlay_entry.o"):
+                with open(os.path.join(tier_dir, name), "rb") as asset:
+                    seal[name] = hashlib.sha256(asset.read()).hexdigest()
+            with open(os.path.join(tier_dir, "integrity.json"), "w") as f:
+                json.dump(seal, f, sort_keys=True)
             print(f"  built split/{tier}: base={len(base_segs_blob)/1024:.0f}KiB user_irom=0x{user_irom_vma:08x} user_drom=0x{user_drom_vma:08x} user_iram=0x{user_iram_addr:08x} user_ram=0x{user_ram_addr:08x} ({time.monotonic()-t_sp:.1f}s)")
 
     # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!

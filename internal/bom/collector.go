@@ -21,6 +21,7 @@ import (
 
 // CollectorOptions controls fail-closed BoM collection behavior.
 type CollectorOptions struct {
+	Batch                  *AuditBatch
 	BaseDir                string
 	RequirePrecompiledCore bool // if true, missing precompiled core.a is a hard error
 	SkipVersionExec        bool // for cross-platform unit tests with fake non-executable binaries
@@ -531,7 +532,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 
 	// 1. arduino-cli executable (REQUIRED)
 	cliPath := filepath.Join(baseDir, "bin", "arduino-cli")
-	cliTool, err := inspectToolStrict(baseDir, "arduino-cli", cliPath, []string{"version"}, opts.SkipVersionExec)
+	cliTool, err := opts.Batch.inspectToolStrict(baseDir, "arduino-cli", cliPath, []string{"version"}, opts.SkipVersionExec)
 	if err != nil {
 		return nil, fmt.Errorf("bom: arduino-cli: %w", err)
 	}
@@ -547,7 +548,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 
 	// 2a. Platform configs
 	for _, reqCfg := range []string{"boards.txt", "platform.txt"} {
-		fe, err := hashFileStrict(baseDir, filepath.Join(platVerDir, reqCfg), "platform_config", true)
+		fe, err := opts.Batch.hashFileStrict(baseDir, filepath.Join(platVerDir, reqCfg), "platform_config", true)
 		if err != nil {
 			return nil, fmt.Errorf("bom: required platform config %s: %w", reqCfg, err)
 		}
@@ -558,7 +559,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		if exists, statErr := fileExistsStrict(p); statErr != nil {
 			return nil, fmt.Errorf("bom: stat optional platform config %s: %w", optCfg, statErr)
 		} else if exists {
-			fe, err := hashFileStrict(baseDir, p, "platform_config", false)
+			fe, err := opts.Batch.hashFileStrict(baseDir, p, "platform_config", false)
 			if err != nil {
 				return nil, fmt.Errorf("bom: optional platform config %s: %w", optCfg, err)
 			}
@@ -572,7 +573,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		coreSubName = "arduino"
 	}
 	coreDir := filepath.Join(platVerDir, "cores", coreSubName)
-	coreFiles, err := walkAndHashStrict(baseDir, coreDir, "core_source", func(rel string, d fs.DirEntry) bool {
+	coreFiles, err := opts.Batch.walkAndHashStrict(baseDir, coreDir, "core_source", func(rel string, d fs.DirEntry) bool {
 		if strings.Contains(filepath.ToSlash(rel), ".gch/") || strings.HasSuffix(rel, ".gch") {
 			return false
 		}
@@ -590,7 +591,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	if exists, statErr := dirExistsStrict(pchDir); statErr != nil {
 		return nil, fmt.Errorf("bom: stat PCH dir: %w", statErr)
 	} else if exists {
-		pchs, err := walkAndHashStrict(baseDir, pchDir, "precompiled_header", func(_ string, d fs.DirEntry) bool {
+		pchs, err := opts.Batch.walkAndHashStrict(baseDir, pchDir, "precompiled_header", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".gch")
 		})
 		if err != nil {
@@ -601,7 +602,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 
 	// 2c. Variants directory (REQUIRED non-empty)
 	variantDir := filepath.Join(platVerDir, "variants", spec.VariantName)
-	variantFiles, err := walkAndHashStrict(baseDir, variantDir, "variant", func(_ string, d fs.DirEntry) bool {
+	variantFiles, err := opts.Batch.walkAndHashStrict(baseDir, variantDir, "variant", func(_ string, d fs.DirEntry) bool {
 		return !strings.HasSuffix(d.Name(), ".bak")
 	})
 	if err != nil {
@@ -618,12 +619,12 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		return nil, fmt.Errorf("bom: compiler dir (%s): %w", spec.CompilerSubdir, err)
 	}
 	compBin := filepath.Join(compVerDir, "bin", spec.CompilerBinName)
-	m.Compiler, err = inspectToolStrict(baseDir, spec.CompilerBinName, compBin, []string{"--version"}, opts.SkipVersionExec)
+	m.Compiler, err = opts.Batch.inspectToolStrict(baseDir, spec.CompilerBinName, compBin, []string{"--version"}, opts.SkipVersionExec)
 	if err != nil {
 		return nil, fmt.Errorf("bom: compiler binary: %w", err)
 	}
 	ldBin := filepath.Join(compVerDir, "bin", spec.LinkerBinName)
-	m.Linker, err = inspectToolStrict(baseDir, spec.LinkerBinName, ldBin, []string{"--version"}, opts.SkipVersionExec)
+	m.Linker, err = opts.Batch.inspectToolStrict(baseDir, spec.LinkerBinName, ldBin, []string{"--version"}, opts.SkipVersionExec)
 	if err != nil {
 		return nil, fmt.Errorf("bom: linker binary: %w", err)
 	}
@@ -631,7 +632,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	// 4. Architecture-specific SDK, linker scripts, esptool / objcopy, bootloaders, and tool scripts
 	if spec.ArchPool == boards.PoolAVR {
 		objBin := filepath.Join(compVerDir, "bin", spec.ObjcopyBinName)
-		objTool, err := inspectToolStrict(baseDir, spec.ObjcopyBinName, objBin, []string{"--version"}, opts.SkipVersionExec)
+		objTool, err := opts.Batch.inspectToolStrict(baseDir, spec.ObjcopyBinName, objBin, []string{"--version"}, opts.SkipVersionExec)
 		if err != nil {
 			return nil, fmt.Errorf("bom: avr-objcopy binary: %w", err)
 		}
@@ -642,11 +643,11 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			return nil, fmt.Errorf("bom: sdk dir (%s): %w", spec.SDKSubdir, err)
 		}
 
-		sdkCfg, err := hashFileStrict(baseDir, filepath.Join(sdkVerDir, "sdkconfig"), "sdk_flag", true)
+		sdkCfg, err := opts.Batch.hashFileStrict(baseDir, filepath.Join(sdkVerDir, "sdkconfig"), "sdk_flag", true)
 		if err != nil {
 			return nil, fmt.Errorf("bom: sdkconfig: %w", err)
 		}
-		flagFiles, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "flags"), "sdk_flag", func(_ string, d fs.DirEntry) bool {
+		flagFiles, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "flags"), "sdk_flag", func(_ string, d fs.DirEntry) bool {
 			name := d.Name()
 			return !strings.HasSuffix(name, ".orig") && !strings.Contains(name, ".bak")
 		})
@@ -658,7 +659,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.SDKFlags = append([]FileEntry{sdkCfg}, flagFiles...)
 
-		ldFiles, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "ld"), "linker_script", func(_ string, d fs.DirEntry) bool {
+		ldFiles, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "ld"), "linker_script", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".ld")
 		})
 		if err != nil {
@@ -669,7 +670,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		}
 		m.LinkerScripts = ldFiles
 
-		sdkLibs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "lib"), "sdk_archive", func(_ string, d fs.DirEntry) bool {
+		sdkLibs, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "lib"), "sdk_archive", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".a")
 		})
 		if err != nil {
@@ -685,7 +686,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			return nil, fmt.Errorf("bom: esptool dir: %w", err)
 		}
 		esptoolBin := filepath.Join(espVerDir, spec.EsptoolBinName)
-		et, err := inspectToolStrict(baseDir, spec.EsptoolBinName, esptoolBin, []string{"version"}, opts.SkipVersionExec)
+		et, err := opts.Batch.inspectToolStrict(baseDir, spec.EsptoolBinName, esptoolBin, []string{"version"}, opts.SkipVersionExec)
 		if err != nil {
 			return nil, fmt.Errorf("bom: esptool binary: %w", err)
 		}
@@ -696,7 +697,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			filepath.Join(platVerDir, "tools", "partitions", "boot_app0.bin"),
 		}
 		for _, tp := range reqTools {
-			fe, err := hashFileStrict(baseDir, tp, "tool_script", true)
+			fe, err := opts.Batch.hashFileStrict(baseDir, tp, "tool_script", true)
 			if err != nil {
 				return nil, fmt.Errorf("bom: required tool script %s: %w", tp, err)
 			}
@@ -708,13 +709,13 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		if exists, statErr := fileExistsStrict(cfgLinkLibs); statErr != nil {
 			return nil, fmt.Errorf("bom: stat configure_link_libs.sh: %w", statErr)
 		} else if exists {
-			fe, err := hashFileStrict(baseDir, cfgLinkLibs, "tool_script", true)
+			fe, err := opts.Batch.hashFileStrict(baseDir, cfgLinkLibs, "tool_script", true)
 			if err != nil {
 				return nil, fmt.Errorf("bom: configure_link_libs.sh: %w", err)
 			}
 			m.ToolScripts = append(m.ToolScripts, fe)
 		}
-		partCSVs, err := walkAndHashStrict(baseDir, filepath.Join(platVerDir, "tools", "partitions"), "partition_table", func(_ string, d fs.DirEntry) bool {
+		partCSVs, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(platVerDir, "tools", "partitions"), "partition_table", func(_ string, d fs.DirEntry) bool {
 			return strings.HasSuffix(strings.ToLower(d.Name()), ".csv")
 		})
 		if err != nil {
@@ -729,14 +730,14 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		if exists, statErr := fileExistsStrict(cachedBLScript); statErr != nil {
 			return nil, fmt.Errorf("bom: stat cached-bootloader.sh: %w", statErr)
 		} else if exists {
-			fe, err := hashFileStrict(baseDir, cachedBLScript, "tool_script", true)
+			fe, err := opts.Batch.hashFileStrict(baseDir, cachedBLScript, "tool_script", true)
 			if err != nil {
 				return nil, fmt.Errorf("bom: cached-bootloader.sh: %w", err)
 			}
 			m.ToolScripts = append(m.ToolScripts, fe)
 		}
 
-		sdkBLs, err := walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "bin"), "bootloader_elf", func(_ string, d fs.DirEntry) bool {
+		sdkBLs, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(sdkVerDir, "bin"), "bootloader_elf", func(_ string, d fs.DirEntry) bool {
 			name := strings.ToLower(d.Name())
 			return strings.HasPrefix(name, "bootloader_") && strings.HasSuffix(name, ".elf")
 		})
@@ -753,7 +754,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			return nil, fmt.Errorf("bom: stat cached bootloaders dir: %w", statErr)
 		} else if exists {
 			prefix := spec.Chip + "_"
-			cachedBLs, err := walkAndHashStrict(baseDir, cachedBLDir, "bootloader_cached_bin", func(_ string, d fs.DirEntry) bool {
+			cachedBLs, err := opts.Batch.walkAndHashStrict(baseDir, cachedBLDir, "bootloader_cached_bin", func(_ string, d fs.DirEntry) bool {
 				return strings.HasPrefix(d.Name(), prefix) && strings.HasSuffix(strings.ToLower(d.Name()), ".bin")
 			})
 			if err != nil {
@@ -764,7 +765,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	}
 
 	// 5. ALL Core Libraries AND ALL User Third-Party Libraries according to self-declared LibraryAuditPolicy.
-	coreLibs, err := collectLibrariesStrict(baseDir, filepath.Join(platVerDir, "libraries"), "core", spec.Chip)
+	coreLibs, err := opts.Batch.collectLibrariesStrict(baseDir, filepath.Join(platVerDir, "libraries"), "core", spec.Chip)
 	if err != nil {
 		return nil, fmt.Errorf("bom: core libraries: %w", err)
 	}
@@ -774,7 +775,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	if exists, statErr := dirExistsStrict(userLibRoot); statErr != nil {
 		return nil, fmt.Errorf("bom: stat user libraries dir: %w", statErr)
 	} else if exists {
-		userLibs, err := collectLibrariesStrict(baseDir, userLibRoot, "user", spec.Chip)
+		userLibs, err := opts.Batch.collectLibrariesStrict(baseDir, userLibRoot, "user", spec.Chip)
 		if err != nil {
 			return nil, fmt.Errorf("bom: user third-party libraries: %w", err)
 		}
@@ -797,7 +798,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 				continue
 			}
 			coreA := filepath.Join(coresCacheDir, e.Name(), "core.a")
-			fe, err := hashFileStrict(baseDir, coreA, "precompiled_core", true)
+			fe, err := opts.Batch.hashFileStrict(baseDir, coreA, "precompiled_core", true)
 			if err != nil {
 				return nil, fmt.Errorf("bom: precompiled core %s: %w", coreA, err)
 			}
@@ -813,7 +814,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	if exists, statErr := dirExistsStrict(fpChipDir); statErr != nil {
 		return nil, fmt.Errorf("bom: stat fastpath dir: %w", statErr)
 	} else if exists {
-		fpFiles, err := walkAndHashStrict(baseDir, fpChipDir, "fast_path_asset", func(_ string, d fs.DirEntry) bool {
+		fpFiles, err := opts.Batch.walkAndHashStrict(baseDir, fpChipDir, "fast_path_asset", func(_ string, d fs.DirEntry) bool {
 			return !strings.HasPrefix(d.Name(), ".")
 		})
 		if err != nil {
@@ -922,7 +923,7 @@ func ComputeBuildManifestWithPolicy(env *EnvironmentManifest, in *boards.Normali
 // inside every library directory, excluding ONLY the self-declared DefaultLibraryExcludedDirs
 // (".*", "examples", "src_cpp_backup"). Note: docs/, test/, tests/ are NOT skipped so
 // any headers/sources placed there are still audited.
-func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntry, error) {
+func (batch *AuditBatch) collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntry, error) {
 	entries, err := os.ReadDir(libRoot)
 	if err != nil {
 		return nil, err
@@ -999,7 +1000,7 @@ func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntr
 				return nil
 			}
 
-			fe, err := hashFileStrict(baseDir, path, role, false)
+			fe, err := batch.hashFileStrict(baseDir, path, role, false)
 			if err != nil {
 				return err // FAIL CLOSED
 			}
@@ -1024,7 +1025,7 @@ func collectLibrariesStrict(baseDir, libRoot, scope, chip string) ([]LibraryEntr
 	return out, nil
 }
 
-func walkAndHashStrict(baseDir, rootDir, role string, match func(rel string, d fs.DirEntry) bool) ([]FileEntry, error) {
+func (batch *AuditBatch) walkAndHashStrict(baseDir, rootDir, role string, match func(rel string, d fs.DirEntry) bool) ([]FileEntry, error) {
 	info, err := os.Stat(rootDir)
 	if err != nil {
 		return nil, err
@@ -1047,7 +1048,7 @@ func walkAndHashStrict(baseDir, rootDir, role string, match func(rel string, d f
 		if !match(rel, d) {
 			return nil
 		}
-		fe, err := hashFileStrict(baseDir, path, role, false)
+		fe, err := batch.hashFileStrict(baseDir, path, role, false)
 		if err != nil {
 			return err // FAIL CLOSED
 		}
@@ -1095,8 +1096,8 @@ func hashFileStrict(baseDir, absPath, role string, nonEmpty bool) (FileEntry, er
 	}, nil
 }
 
-func inspectToolStrict(baseDir, name, absPath string, versionArgs []string, skipExec bool) (ToolEntry, error) {
-	fe, err := hashFileStrict(baseDir, absPath, "tool_binary", true)
+func (batch *AuditBatch) inspectToolStrict(baseDir, name, absPath string, versionArgs []string, skipExec bool) (ToolEntry, error) {
+	fe, err := batch.hashFileStrict(baseDir, absPath, "tool_binary", true)
 	if err != nil {
 		return ToolEntry{}, err
 	}

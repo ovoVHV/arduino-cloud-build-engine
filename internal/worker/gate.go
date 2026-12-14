@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/planner"
 )
 
 // CompileGate limits total simultaneous compiler sandboxes on a single host while supporting
@@ -23,9 +24,13 @@ type PriorityCompileGate struct {
 	inflight     int
 	starveWindow time.Duration
 	waiters      []*gateWaiter
+	lastOwner    string
+	active       map[string]int
+	latency      map[string]time.Duration
 }
 
 type gateWaiter struct {
+	owner      string
 	pool       boards.ArchPool
 	prio       int
 	enqueuedAt time.Time
@@ -55,7 +60,8 @@ func NewPriorityCompileGate(capacity int, starveWindow time.Duration) *PriorityC
 		starveWindow = 15 * time.Second
 	}
 	return &PriorityCompileGate{
-		capacity:     capacity,
+		capacity: capacity,
+		active:   map[string]int{}, latency: map[string]time.Duration{},
 		starveWindow: starveWindow,
 	}
 }
@@ -65,16 +71,51 @@ func (g *PriorityCompileGate) Acquire(ctx context.Context, pool boards.ArchPool)
 		return nil, err
 	}
 
+	return g.acquire(ctx, pool, "", poolPriority(pool))
+}
+
+func (g *PriorityCompileGate) acquireBuild(ctx context.Context, pool boards.ArchPool, owner string, cost planner.Estimate) (func(), error) {
+	g.mu.Lock()
+	estimate := g.latency[cost.Key]
+	g.mu.Unlock()
+	rank := cost.Rank
+	if estimate > 0 && estimate < time.Second {
+		rank = 1
+	}
+	if estimate > 8*time.Second {
+		rank = 4
+	}
+	return g.acquire(ctx, pool, owner, rank)
+}
+func (g *PriorityCompileGate) observe(cost planner.Estimate, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if prev := g.latency[cost.Key]; prev > 0 {
+		d = prev*3/4 + d/4
+	}
+	if len(g.latency) >= 1024 {
+		clear(g.latency)
+	}
+	g.latency[cost.Key] = d
+}
+func (g *PriorityCompileGate) acquire(ctx context.Context, pool boards.ArchPool, owner string, rank int) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	g.mu.Lock()
 	if g.inflight < g.capacity && len(g.waiters) == 0 {
 		g.inflight++
+		g.active[owner]++
 		g.mu.Unlock()
-		return g.makeRelease(), nil
+		return g.makeRelease(owner), nil
 	}
 
 	w := &gateWaiter{
-		pool:       pool,
-		prio:       poolPriority(pool),
+		pool: pool,
+		prio: rank, owner: owner,
 		enqueuedAt: time.Now(),
 		granted:    make(chan struct{}),
 	}
@@ -83,7 +124,7 @@ func (g *PriorityCompileGate) Acquire(ctx context.Context, pool boards.ArchPool)
 
 	select {
 	case <-w.granted:
-		return g.makeRelease(), nil
+		return g.makeRelease(owner), nil
 	case <-ctx.Done():
 		g.mu.Lock()
 		if !w.removed {
@@ -100,22 +141,27 @@ func (g *PriorityCompileGate) Acquire(ctx context.Context, pool boards.ArchPool)
 		}
 		// w was already granted concurrently -> release slot immediately so we never leak capacity!
 		g.mu.Unlock()
-		g.release()
+		g.release(owner)
 		return nil, ctx.Err()
 	}
 }
 
-func (g *PriorityCompileGate) makeRelease() func() {
+func (g *PriorityCompileGate) makeRelease(owner string) func() {
 	var once sync.Once
 	return func() {
-		once.Do(g.release)
+		once.Do(func() { g.release(owner) })
 	}
 }
 
-func (g *PriorityCompileGate) release() {
+func (g *PriorityCompileGate) release(owner string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	g.lastOwner = owner
+	g.active[owner]--
+	if g.active[owner] == 0 {
+		delete(g.active, owner)
+	}
 	if len(g.waiters) == 0 {
 		if g.inflight > 0 {
 			g.inflight--
@@ -124,7 +170,7 @@ func (g *PriorityCompileGate) release() {
 	}
 
 	// Pick best next waiter: any waiter exceeding starveWindow gets highest urgency (oldest first);
-	// otherwise pick lowest prio number (avr=0 > esp32_riscv=1 > esp32_xtensa=2), FIFO within same prio.
+	// otherwise share slots by owner, then prefer lower estimated cost, FIFO within a class.
 	now := time.Now()
 	bestIdx := 0
 	for i := 1; i < len(g.waiters); i++ {
@@ -135,6 +181,7 @@ func (g *PriorityCompileGate) release() {
 	chosen := g.waiters[bestIdx]
 	g.waiters = append(g.waiters[:bestIdx], g.waiters[bestIdx+1:]...)
 	chosen.removed = true
+	g.active[chosen.owner]++
 	// inflight count stays constant because capacity transfers directly to chosen!
 	close(chosen.granted)
 }
@@ -148,8 +195,22 @@ func (g *PriorityCompileGate) betterWaiter(a, b *gateWaiter, now time.Time) bool
 	if aStarving && bStarving {
 		return a.enqueuedAt.Before(b.enqueuedAt)
 	}
+	// An idle owner gets a turn before a second slot goes to a busy owner.
+	if g.active[a.owner] != g.active[b.owner] {
+		return g.active[a.owner] < g.active[b.owner]
+	}
+	if a.owner != b.owner && g.lastOwner != "" && (a.owner == g.lastOwner || b.owner == g.lastOwner) {
+		return b.owner == g.lastOwner
+	}
 	if a.prio != b.prio {
 		return a.prio < b.prio
 	}
 	return a.enqueuedAt.Before(b.enqueuedAt)
+}
+
+// WarmupAllowed only admits background work between foreground builds.
+func (g *PriorityCompileGate) WarmupAllowed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inflight == 0 && len(g.waiters) == 0
 }

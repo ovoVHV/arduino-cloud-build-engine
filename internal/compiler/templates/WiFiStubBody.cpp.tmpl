@@ -1,0 +1,107 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <FS.h>
+#include <Preferences.h>
+#include <esp_timer.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
+#include <esp_netif.h>
+#include <lwip/dns.h>
+#include <lwip/tcp.h>
+#include <time.h>
+#include <unistd.h>
+#if __has_include(<sha/sha_dma.h>)
+#include <sha/sha_dma.h>
+#define __ACBE_HAS_ESP_SHA 1
+#elif __has_include(<sha/sha_parallel_engine.h>)
+#include <sha/sha_parallel_engine.h>
+#define __ACBE_HAS_ESP_SHA 1
+#endif
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+#include <stdint.h>
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+extern "C" alignas(16) uint8_t __acbe_user_ram[32768];
+alignas(16) uint8_t __acbe_user_ram[32768];
+extern "C" volatile uint32_t __acbe_user_hdr_addr = 0xDEADBEEFu;
+static volatile int __acbe_never_true = 0;
+extern "C" __attribute__((noinline, used)) void __acbe_keep_refs() {
+  if (__acbe_never_true == 1234567) {
+    __acbe_user_ram[0] = 1;
+    uint8_t tb[2] = {0, 0};
+    Serial.begin(115200); Serial.print("a"); Serial.println("a"); Serial.println(1); Serial.printf("%d %s\n", 1, "a"); Serial.available(); Serial.read(); Serial.write((uint8_t)1);
+    String s("x"); s += String(123); s.toInt();
+    Wire.begin(); Wire.beginTransmission(0x40); Wire.write((uint8_t)1); Wire.endTransmission(); Wire.requestFrom(0x40, 1); Wire.available(); Wire.read();
+    SPI.begin(); SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0)); SPI.transfer(0); SPI.transfer((void*)tb, (uint32_t)2); SPI.endTransaction(); SPI.end();
+    Preferences p; p.begin("a", false); p.getInt("k", 0); p.putInt("k", 1); p.getUInt("u", 0); p.putUInt("u", 1); p.getBool("b", false); p.putBool("b", true); p.getString("s", ""); p.putString("s", "v"); p.end();
+    WiFi.mode(WIFI_STA); WiFi.begin("a", "b"); WiFi.disconnect(); WiFi.status(); WiFi.localIP(); WiFi.RSSI(); WiFi.macAddress();
+    WiFi.softAP("ap", "12345678"); (void)WiFi.softAPIP(); (void)WiFi.scanNetworks(); (void)WiFi.SSID(0); (void)WiFi.channel();
+    WiFiClient wc; (void)wc.remoteIP(); wc.setNoDelay(true); (void)wc.connect("127.0.0.1", 80); wc.stop();
+    WiFiServer ws(80); ws.begin(); ws.end();
+    WiFiUDP udp; udp.begin(1234); udp.beginPacket("127.0.0.1", 1234); udp.write((uint8_t)1); udp.endPacket(); udp.parsePacket(); udp.read(); udp.stop();
+    HTTPClient h; h.begin("http://127.0.0.1/"); h.addHeader("X-A", "1"); h.GET(); h.POST("x"); h.getString(); h.end();
+    WebServer srv(80); srv.on("/", [](){}); srv.onNotFound([](){}); srv.send(200, "text/plain", "ok"); srv.arg("x"); srv.hasArg("x"); (void)srv.uri(); srv.begin(); srv.handleClient();
+    ip_addr_t __acbe_ip = {}; (void)dns_gethostbyname("a", &__acbe_ip, nullptr, nullptr);
+    (void)tcp_listen_with_backlog((struct tcp_pcb *)nullptr, 1);
+    (void)esp_netif_get_netif_impl_index(nullptr);
+    (void)esp_timer_is_active((esp_timer_handle_t)nullptr);
+    (void)esp_timer_restart((esp_timer_handle_t)nullptr, 1000);
+#ifdef __ACBE_HAS_ESP_SHA
+    unsigned char __acbe_sha_out[32];
+    esp_sha(SHA1, tb, 1, __acbe_sha_out);
+#endif
+    static volatile uint32_t __acbe_au32 = 0; uint32_t __acbe_exp = 0; (void)__atomic_compare_exchange_n(&__acbe_au32, &__acbe_exp, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)__atomic_fetch_add(&__acbe_au32, 1u, __ATOMIC_SEQ_CST);
+    pinMode(2, OUTPUT); digitalWrite(2, HIGH); digitalRead(2); analogWrite(2, 128); attachInterrupt(0, nullptr, RISING); attachInterruptArg(0, nullptr, nullptr, RISING); detachInterrupt(0); ledcAttach(2, 5000, 8); ledcWrite(2, 128); tone(2, 440, 10); noTone(2); delay(1); delayMicroseconds(1); millis(); micros();
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+    analogRead(0); analogReadMilliVolts(0);
+#endif
+    (void)esp_sleep_enable_timer_wakeup(1000); (void)esp_light_sleep_start(); esp_deep_sleep(1000);
+    (void)esp_task_wdt_delete(nullptr); (void)esp_task_wdt_status(nullptr);
+    (void)ESP.getFreeHeap(); (void)ESP.getEfuseMac(); (void)ESP.getChipModel(); ESP.restart();
+    hw_timer_t *__acbe_tmr = timerBegin(1000000); timerAttachInterrupt(__acbe_tmr, nullptr); timerAlarm(__acbe_tmr, 1000, true, 0); timerEnd(__acbe_tmr);
+    struct timespec __acbe_ts = {}; (void)clock_gettime(CLOCK_MONOTONIC, &__acbe_ts); (void)sleep(0); (void)usleep(0);
+    int si = __acbe_never_true; char sb[8] = "1"; sb[0] = (char)si; const char * volatile sp = "1"; randomSeed((unsigned long)si); (void)random(10); srand((unsigned int)si); (void)rand(); (void)atoi(sp); (void)strtok(sb, ","); (void)strrchr(sp, '1'); (void)strstr(sp, "1"); (void)strcasecmp(sp, "1"); (void)abs(si); (void)labs((long)si);
+    void *m = operator new(16); operator delete(m);
+    char * volatile __acbe_arr = new char[8]; operator delete[](__acbe_arr, (size_t)8);
+    char * volatile __acbe_arr2 = new char[8]; operator delete[](__acbe_arr2);
+  }
+}
+static const AcbeUserHeader *g_acbe_hdr = nullptr;
+static bool g_acbe_user_inited = false;
+static void __acbe_init_user_once() {
+  if (g_acbe_user_inited) return;
+  g_acbe_user_inited = true;
+  const AcbeUserHeader *hdr = reinterpret_cast<const AcbeUserHeader *>(static_cast<uintptr_t>(__acbe_user_hdr_addr));
+  g_acbe_hdr = hdr;
+  if (hdr && hdr->magic == 0x41434245u) {
+    size_t dlen = static_cast<size_t>(hdr->data_end - hdr->data_start);
+    if (dlen > 0) memcpy(hdr->data_start, hdr->data_load, dlen);
+    for (void (**fn)(void) = hdr->init_start; fn < hdr->init_end; ++fn) { if (*fn) (*fn)(); }
+  }
+}
+__attribute__((constructor(65535))) static void __acbe_early_user_init() {
+  __acbe_init_user_once();
+}
+void setup() {
+  __acbe_keep_refs();
+  __acbe_init_user_once();
+  if (g_acbe_hdr && g_acbe_hdr->magic == 0x41434245u && g_acbe_hdr->setup_fn) {
+    g_acbe_hdr->setup_fn();
+  }
+}
+void loop() { if (g_acbe_hdr && g_acbe_hdr->loop_fn) g_acbe_hdr->loop_fn(); }

@@ -18,13 +18,17 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/cache"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/templates"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
 // dynamicProfileKey computes a deterministic, environment-sensitive cache key for a custom FullFQBN.
-func dynamicProfileKey(baseProf *FastPathProfile, baseDir string, validated *boards.NormalizedInput) string {
+func (r *Runner) dynamicProfileKey(baseProf *FastPathProfile, baseDir string, validated *boards.NormalizedInput) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "dyn_v2|%s|%s\n", validated.FullFQBN, profileCompileSignature(baseProf))
+	digest, _ := r.environment.Load(validated.Spec.BaseFQBN)
+	fmt.Fprintf(h, "dyn_v3|%v|%s|%s|", digest, templates.Digest, baseDir)
+	fmt.Fprintf(h, "%s|%s\n", validated.FullFQBN, profileCompileSignature(baseProf))
 	// Also mix platform.txt & boards.txt mtime/size so platform edits invalidate dynamic profiles
 	platParent := filepath.Join(baseDir, validated.Spec.PlatSubdir)
 	if entries, err := os.ReadDir(platParent); err == nil {
@@ -47,7 +51,7 @@ func (r *Runner) loadDynamicFastPathProfile(baseProf *FastPathProfile, validated
 		return nil, "", false
 	}
 	cacheRoot, needsExtraBind := r.resolveRuntimeCacheRoot()
-	key := dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
+	key := r.dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
 	profPath := filepath.Join(cacheRoot, "profiles", key, "profile.json")
 	prof, err := loadFastPathProfileFromPath(profPath, validated.Spec.Chip)
 	if err != nil {
@@ -63,6 +67,7 @@ func (r *Runner) loadDynamicFastPathProfile(baseProf *FastPathProfile, validated
 	if needsExtraBind {
 		extraBind = cacheRoot
 	}
+	touchCache(profPath)
 	return prof, extraBind, true
 }
 
@@ -135,7 +140,7 @@ func (r *Runner) EnsureDynamicFastPathProfile(ctx context.Context, baseProf *Fas
 		return prof, bind, true
 	}
 
-	key := dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
+	key := r.dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
 	profFlightMu.Lock()
 	if existing, exists := profFlightCalls[key]; exists {
 		profFlightMu.Unlock()
@@ -172,40 +177,41 @@ func (r *Runner) EnsureDynamicFastPathProfile(ctx context.Context, baseProf *Fas
 	return r.loadDynamicFastPathProfile(baseProf, validated)
 }
 
+var profileQueue = make(chan struct{}, 8)
+
 // TriggerDynamicProfileWarmup asynchronously materializes a FastPathProfile for a custom
 // BoardOptions FQBN so all subsequent compiles for that FQBN execute on Fast-Path.
 func (r *Runner) TriggerDynamicProfileWarmup(validated *boards.NormalizedInput) {
-	if validated == nil || len(validated.BoardOptions) == 0 || !r.cfg.EnableFastPath {
+	if validated == nil || len(validated.BoardOptions) == 0 || !r.cfg.EnableFastPath || cache.Pressure(r.cfg.BaseDir) {
 		return
 	}
-	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
-	if err != nil {
+	select {
+	case profileQueue <- struct{}{}:
+	default:
 		return
 	}
-	key := dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
-
-	profFlightMu.Lock()
-	if _, exists := profFlightCalls[key]; exists {
-		profFlightMu.Unlock()
+	unlock, ok := r.pinWarmup()
+	if !ok {
+		<-profileQueue
 		return
 	}
-	call := &profFlightCall{}
-	call.wg.Add(1)
-	profFlightCalls[key] = call
-	profFlightMu.Unlock()
-
 	r.bgWG.Add(1)
 	go func() {
 		defer r.bgWG.Done()
-		defer func() {
-			call.wg.Done()
-			profFlightMu.Lock()
-			delete(profFlightCalls, key)
-			profFlightMu.Unlock()
-		}()
+		defer unlock()
+		defer func() { <-profileQueue }()
+		bgWarmupExecMu.Lock()
+		defer bgWarmupExecMu.Unlock()
+		if !r.waitForIdle() {
+			return
+		}
+		baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
+		if err != nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
-		call.err = r.MaterializeDynamicProfile(ctx, validated)
+		r.EnsureDynamicFastPathProfile(ctx, baseProf, validated)
 	}()
 }
 
@@ -234,7 +240,7 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 	if err := os.MkdirAll(profilesRoot, 0o755); err != nil {
 		return fmt.Errorf("create runtime profiles root: %w", err)
 	}
-	key := dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
+	key := r.dynamicProfileKey(baseProf, r.cfg.BaseDir, validated)
 	finalDir := filepath.Join(profilesRoot, key)
 	if _, err := os.Stat(filepath.Join(finalDir, "profile.json")); err == nil {
 		return nil

@@ -51,6 +51,7 @@ func TestSelectBestSplitLinkBaseSetCoverAndSkipUncovered(t *testing.T) {
 		}
 		meta := `{
   "schema_version": 1,
+  "base_segments_sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
   "chip": "esp32",
   "tier": "` + tier + `",
   "sym_elf_path": ` + `"` + filepath.ToSlash(sym) + `"` + `,
@@ -276,6 +277,7 @@ func TestSelectBestSplitLinkBase_ELFSymbolClosureAutoPromoteAndZeroMsSkip(t *tes
 		}
 		meta := fmt.Sprintf(`{
   "schema_version": 1,
+  "base_segments_sha256": "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
   "chip": "esp32",
   "tier": %q,
   "core_a_path": %q,

@@ -20,6 +20,9 @@ import (
 
 // RunnerConfig controls the decoupled compilation kernel.
 type RunnerConfig struct {
+	Idle                      func() bool
+	Stopping                  <-chan struct{}
+	ManagedCache              bool
 	BaseDir                   string          // read-only arduino-cli / data / user / precompiled-cores root
 	TmpBase                   string          // ephemeral tmpfs job workspace root (e.g. /dev/shm/arduino-jobs)
 	RequireTmpfs              bool            // enforce that TmpBase resides on a Linux tmpfs mount (statfs)
@@ -51,6 +54,9 @@ type MemoryUsage struct {
 
 // CompileOutput is the immutable result returned by Runner.Compile.
 type CompileOutput struct {
+	LinkReason    string        `json:"-"`
+	Libraries     []string      `json:"-"`
+	PCH           string        `json:"-"`
 	JobID         string        `json:"job_id"`
 	FQBN          string        `json:"fqbn"`
 	FirmwareName  string        `json:"firmware_name"`
@@ -69,11 +75,15 @@ type CompileOutput struct {
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
-	cfg  RunnerConfig
-	bgWG sync.WaitGroup
+	environment sync.Map
+	cfg         RunnerConfig
+	bgWG        sync.WaitGroup
 }
 
 var safeJobIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+// BindEnvironment namespaces derived profiles by the audited toolchain, SDK and board inputs.
+func (r *Runner) BindEnvironment(fqbn, digest string) { r.environment.Store(fqbn, digest) }
 
 func validateJobID(jobID string) error {
 	if jobID == "" || strings.TrimSpace(jobID) != jobID {
@@ -258,6 +268,11 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 		return nil, err
 	}
 
+	unlockCache, pinErr := r.pinRuntime()
+	if pinErr != nil {
+		return nil, pinErr
+	}
+	defer unlockCache()
 	// Defense-in-depth: never trust caller-constructed NormalizedInput blindly.
 	validated, err := boards.ValidateAndNormalize(in.Input.Spec.BaseFQBN, in.Input.BoardOptions, "", in.Input.Files)
 	if err != nil {

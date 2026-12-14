@@ -1,0 +1,26 @@
+#include <stdint.h>
+extern void setup();
+extern void loop();
+extern "C" {
+  extern const uint8_t __acbe_data_load[];
+  extern uint8_t __acbe_data_start[];
+  extern uint8_t __acbe_data_end[];
+  extern void (*__acbe_init_start[])(void);
+  extern void (*__acbe_init_end[])(void);
+}
+struct AcbeUserHeader {
+  uint32_t magic;
+  void (*setup_fn)(void);
+  void (*loop_fn)(void);
+  const uint8_t *data_load;
+  uint8_t *data_start;
+  uint8_t *data_end;
+  void (**init_start)(void);
+  void (**init_end)(void);
+};
+__attribute__((section(".acbe_hdr"), used))
+extern const AcbeUserHeader __acbe_user_hdr = {
+  0x41434245u, &setup, &loop,
+  __acbe_data_load, __acbe_data_start, __acbe_data_end,
+  __acbe_init_start, __acbe_init_end
+};

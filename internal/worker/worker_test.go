@@ -33,6 +33,7 @@ import (
 
 type fakeCompiler struct {
 	allowSplit atomic.Bool
+	variant    atomic.Int32
 	calls      atomic.Int32
 	fn         func(ctx context.Context, in compiler.CompileInput) (*compiler.CompileOutput, error)
 }
@@ -49,6 +50,9 @@ func (f *fakeCompiler) Compile(ctx context.Context, in compiler.CompileInput) (*
 		return out, err
 	}
 	payload := []byte(fmt.Sprintf("FW[%s]:%s", in.Input.FullFQBN, in.Input.Files["sketch.ino"]))
+	if x := f.variant.Load(); x != 0 {
+		payload = append(payload, byte(x))
+	}
 	sum := sha256.Sum256(payload)
 	if in.OnLogLine != nil {
 		in.OnLogLine("Compiling sketch...")
@@ -412,6 +416,36 @@ func TestWorkerAndAPIEndToEndCacheBypassAndVerifiedEvictionRebuild(t *testing.T)
 	}
 	if prom := reg.Render(); !strings.Contains(prom, `acbe_artifact_recoveries_total{arch_pool="avr"} 3`) {
 		t.Fatalf("expected acbe_artifact_recoveries_total=3 after direct + no_cache + double-corrupt recoveries, got:\n%s", prom)
+	}
+
+	// Rebuilds can differ from the cached immutable recovery key. Serve
+	// each new binary without invalidating the previous verified winner.
+	for v := int32(1); v <= 3; v++ {
+		fc.variant.Store(v)
+		id := submit(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"void setup(){pinMode(13,OUTPUT);} void loop(){}"}`)
+		doc := waitJobTerminal(t, client, ts.URL, id)
+		if doc["status"] != "succeeded" || doc["firmware_sha256"] == wantSHA {
+			t.Fatalf("variant not delivered: %+v", doc)
+		}
+		resp, e := client.Get(ts.URL + "/v1/jobs/" + id + "/firmware")
+		if e != nil {
+			t.Fatal(e)
+		}
+		raw, e := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if e != nil || resp.StatusCode != 200 || fmt.Sprintf("%x", sha256.Sum256(raw)) != doc["firmware_sha256"] {
+			t.Fatal("variant download mismatch")
+		}
+		current, e := repo.LookupCache(ctx, bh)
+		if e != nil || current.ArtifactKey != healedKey2 {
+			t.Fatal("lost healthy recovery key")
+		}
+	}
+	if !strings.Contains(reg.Render(), `acbe_artifact_recoveries_total{arch_pool="avr"} 3`) {
+		t.Fatal("variant was counted as a repair")
+	}
+	if got := waitJobTerminal(t, client, ts.URL, submit(sketchReq)); got["cache_hit"] != true || got["firmware_sha256"] != wantSHA {
+		t.Fatal("healthy winner not reusable")
 	}
 
 	cancel()
@@ -1156,5 +1190,33 @@ func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing
 	j4StillOK := runOne("job_mc_4ok", "4.0.0")
 	if j4StillOK.Status != jobs.StatusSucceeded || !j4StillOK.CacheHit {
 		t.Fatalf("expected 4.0.0 to remain unaffected by 3.3.13 drift, got %+v", j4StillOK)
+	}
+}
+
+type conflictOnce struct {
+	jobs.Repository
+	calls []jobs.CompletionResult
+}
+
+func (r *conflictOnce) CompleteJob(ctx context.Context, id, worker, token string, res jobs.CompletionResult) (*jobs.Job, error) {
+	if id != "job" || worker != "worker" || token != "token" {
+		return nil, errors.New("fence changed")
+	}
+	r.calls = append(r.calls, res)
+	if len(r.calls) == 1 {
+		return nil, jobs.ErrCacheConflict
+	}
+	return nil, jobs.ErrLeaseMismatch
+}
+func TestConcurrentCacheWinnerRetainsFencing(t *testing.T) {
+	repo := &conflictOnce{}
+	a := &Agent{cfg: Config{WorkerID: "worker", Repo: repo}}
+	bypass, err := a.commitPublished("job", "token", jobs.CompletionResult{ArtifactKey: "variant", UpdateCacheIndex: true, HealedFromKey: "old"})
+	if !bypass || !errors.Is(err, jobs.ErrLeaseMismatch) || len(repo.calls) != 2 {
+		t.Fatal("expected one fenced retry", err)
+	}
+	got := repo.calls[1]
+	if got.UpdateCacheIndex || got.HealedFromKey != "" || got.ArtifactKey != "variant" {
+		t.Fatal("retry changed artifact or retained repair event")
 	}
 }

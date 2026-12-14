@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	acbeUserHeaderMagic      = 0x41434245 // "ACBE"
+	acbeUserHeaderMagic       = 0x41434245 // "ACBE"
 	acbeUserHeaderPlaceholder = 0xDEADBEEF
-	acbeUserHeaderSize       = 32
+	acbeUserHeaderSize        = 32
 )
 
 // SplitLinkSegmentDesc describes one pre-merged logical segment stored in base_segments.bin.
@@ -65,6 +65,7 @@ type SplitLinkBaseMeta struct {
 }
 
 type cachedSplitBase struct {
+	checksum     string
 	meta         *SplitLinkBaseMeta
 	blob         []byte
 	providedOnce sync.Once
@@ -654,16 +655,15 @@ func loadSplitLinkBaseEntry(baseDir, chip, tier string) (*cachedSplitBase, error
 
 func loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier string) (*cachedSplitBase, error) {
 	metaPath := filepath.Join(splitRoot, tier, "meta.json")
-	splitBaseCacheMu.RLock()
-	if c, ok := splitBaseCache[metaPath]; ok {
-		splitBaseCacheMu.RUnlock()
-		return c, nil
-	}
-	splitBaseCacheMu.RUnlock()
-
-	raw, err := os.ReadFile(metaPath)
+	raw, blob, digest, err := readSplitBase(splitRoot, tier)
 	if err != nil {
 		return nil, err
+	}
+	splitBaseCacheMu.RLock()
+	cached := splitBaseCache[metaPath]
+	splitBaseCacheMu.RUnlock()
+	if cached != nil && cached.checksum == digest && cached.meta.Chip == chip && cached.meta.Tier == tier {
+		return cached, nil
 	}
 	var m SplitLinkBaseMeta
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -675,14 +675,19 @@ func loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier string) (*cachedSplitBa
 	if m.DROMSegIdx < 0 || m.DROMSegIdx >= len(m.Segments) || m.IROMSegIdx < 0 || m.IROMSegIdx >= len(m.Segments) || m.DROMSegIdx == m.IROMSegIdx {
 		return nil, fmt.Errorf("splitlink: invalid drom/irom indices in %s", metaPath)
 	}
-	for _, req := range []string{m.SymELFPath, m.OverlayLDPath, m.OverlayObj, m.BaseSegsPath} {
-		if _, err := os.Stat(req); err != nil {
-			return nil, fmt.Errorf("splitlink: missing artifact %s: %w", req, err)
+	dir := filepath.Dir(metaPath)
+	for i, path := range []string{m.SymELFPath, m.BaseSegsPath, m.OverlayLDPath, m.OverlayObj} {
+		if filepath.Clean(path) != filepath.Join(dir, splitAssets[i+1]) {
+			return nil, fmt.Errorf("split asset outside tier: %s", path)
 		}
 	}
-	blob, err := os.ReadFile(m.BaseSegsPath)
-	if err != nil {
-		return nil, fmt.Errorf("splitlink: read %s: %w", m.BaseSegsPath, err)
+	if m.BaseSegsSHA != fmt.Sprintf("%x", sha256.Sum256(blob)) {
+		return nil, fmt.Errorf("split image digest mismatch")
+	}
+	for _, seg := range m.Segments {
+		if seg.Offset < 0 || seg.Length <= 0 || seg.Offset > len(blob)-seg.Length {
+			return nil, fmt.Errorf("invalid split segment bounds")
+		}
 	}
 	// Auto-discover sibling libstdc++.a and libc.a next to libm.a when loading existing meta.json
 	// so every C/C++ stdlib symbol not already in base.sym.elf links directly into the overlay!
@@ -702,11 +707,14 @@ func loadSplitLinkBaseEntryFromDir(splitRoot, chip, tier string) (*cachedSplitBa
 		}
 	}
 
-	entry := &cachedSplitBase{meta: &m, blob: blob}
+	entry := &cachedSplitBase{meta: &m, blob: blob, checksum: digest}
 	splitBaseCacheMu.Lock()
-	if existing, ok := splitBaseCache[metaPath]; ok {
+	if existing, ok := splitBaseCache[metaPath]; ok && existing.checksum == digest {
 		splitBaseCacheMu.Unlock()
 		return existing, nil
+	}
+	if len(splitBaseCache) >= 64 {
+		clear(splitBaseCache)
 	}
 	splitBaseCache[metaPath] = entry
 	splitBaseCacheMu.Unlock()

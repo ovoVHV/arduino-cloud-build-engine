@@ -94,6 +94,7 @@ type pchFlightCall struct {
 }
 
 type pchWarmupTask struct {
+	unpin     func()
 	runner    *Runner
 	prof      *FastPathProfile
 	spec      boards.Spec
@@ -590,6 +591,14 @@ func enqueueDynamicPCHWarmup(task *pchWarmupTask) bool {
 		pchQueueMu.Unlock()
 		return false
 	}
+	if pchWarmupExecFunc == nil {
+		unlock, ok := task.runner.pinWarmup()
+		if !ok {
+			pchQueueMu.Unlock()
+			return false
+		}
+		task.unpin = unlock
+	}
 	pchQueuedKeys[queueKey] = true
 	task.runner.bgWG.Add(1)
 	pchQueue = append(pchQueue, task)
@@ -624,6 +633,9 @@ func drainDynamicPCHWarmupQueue() {
 				pchQueueMu.Lock()
 				delete(pchQueuedKeys, queueKey)
 				pchQueueMu.Unlock()
+				if task.unpin != nil {
+					task.unpin()
+				}
 				task.runner.bgWG.Done()
 			}()
 			if execFn != nil {
@@ -632,6 +644,9 @@ func drainDynamicPCHWarmupQueue() {
 			}
 			bgWarmupExecMu.Lock()
 			defer bgWarmupExecMu.Unlock()
+			if !task.runner.waitForIdle() {
+				return
+			}
 			task.runner.buildDynamicPCHSingleflight(
 				context.Background(),
 				task.prof,
@@ -1185,7 +1200,9 @@ func (r *Runner) buildDynamicPCHSingleflight(
 	}
 	call.headerPath = hp
 	call.extraBind = bindDir
-	prunePCHCacheLRU(pchParent, configuredMaxPCHCacheBytes(), plan.CacheKey)
+	if !r.cfg.ManagedCache {
+		prunePCHCacheLRU(pchParent, configuredMaxPCHCacheBytes(), plan.CacheKey)
+	}
 	return hp, bindDir
 }
 

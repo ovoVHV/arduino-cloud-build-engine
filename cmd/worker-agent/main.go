@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/ops"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
@@ -106,7 +108,20 @@ func main() {
 	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
+	auditOnly := flag.Bool("audit-only", false, "audit configured pools without connecting to services")
+	auditParallel := flag.Int("audit-parallel", envIntOrDefault("ACBE_AUDIT_PARALLEL", 2), "bounded pool audits (1-4)")
+	opsAddr := flag.String("ops-addr", os.Getenv("ACBE_OPS_ADDR"), "optional private dashboard on loopback IP:port")
+	cacheMode := flag.String("runtime-gc", envOrDefault("ACBE_RUNTIME_GC", "off"), "off | report | apply")
+	budget := flag.Int("runtime-budget-mb", envIntOrDefault("ACBE_RUNTIME_BUDGET_MB", 6144), "total regenerable cache budget across cores")
 	flag.Parse()
+	if (*cacheMode != "off" && *cacheMode != "apply" && *cacheMode != "report") || *budget <= 0 {
+		log.Fatal("invalid runtime cache policy")
+	}
+	capCompiles := *maxCompiles
+	if capCompiles <= 0 {
+		capCompiles = *slots
+	}
+	gate := worker.NewPriorityCompileGate(capCompiles, 15*time.Second)
 
 	legacySplitSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -152,11 +167,7 @@ func main() {
 		log.Fatalf("invalid pool config: %v", err)
 	}
 
-	type esp32CoreDirSpec struct {
-		Version string
-		BaseDir string
-	}
-	var esp32CoreSpecs []esp32CoreDirSpec
+	var esp32CoreSpecs []coreSpec
 	if raw := strings.TrimSpace(*esp32CoreDirsRaw); raw != "" {
 		seenVer := make(map[string]bool)
 		for _, part := range strings.Split(raw, ",") {
@@ -177,7 +188,7 @@ func main() {
 				continue
 			}
 			seenVer[ver] = true
-			esp32CoreSpecs = append(esp32CoreSpecs, esp32CoreDirSpec{Version: ver, BaseDir: dir})
+			esp32CoreSpecs = append(esp32CoreSpecs, coreSpec{Version: ver, BaseDir: dir})
 		}
 	}
 
@@ -198,7 +209,7 @@ func main() {
 			}
 		}
 		r, err := compiler.NewRunner(compiler.RunnerConfig{
-			BaseDir:                   runnerBaseDir,
+			BaseDir: runnerBaseDir, Idle: gate.WarmupAllowed, Stopping: ctx.Done(), ManagedCache: *cacheMode != "off",
 			TmpBase:                   tDir,
 			RequireTmpfs:              *requireTmpfs,
 			EnableFastPath:            *enableFastPath,
@@ -241,50 +252,18 @@ func main() {
 		_ = os.RemoveAll(procTmpBase)
 	}()
 
-	poolEnvs := make(map[boards.ArchPool]map[string]*bom.EnvironmentManifest, len(pools))
-	poolTargets := make(map[boards.ArchPool]map[string]worker.RuntimeTarget, len(pools))
 	defaultESP32Core := ""
 	if len(esp32CoreSpecs) > 0 {
 		defaultESP32Core = esp32CoreSpecs[0].Version
 	}
-
-	for _, archPool := range pools {
-		if archPool != boards.PoolAVR && len(esp32CoreSpecs) > 0 {
-			targets := make(map[string]worker.RuntimeTarget, len(esp32CoreSpecs))
-			for _, cs := range esp32CoreSpecs {
-				log.Printf("auditing BoM v3 environment for arch_pool=%s core=%s base=%s...", archPool, cs.Version, cs.BaseDir)
-				envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
-					BaseDir:                cs.BaseDir,
-					RequirePrecompiledCore: *requirePrecompiled,
-				}, archPool)
-				if err != nil {
-					log.Fatalf("FAIL-CLOSED startup BoM v3 audit failed (%s core=%s): %v", archPool, cs.Version, err)
-				}
-				for fqbn, env := range envs {
-					log.Printf("  audited %-20s pool=%-12s core=%s env_digest=%s", fqbn, archPool, env.CoreVersion, env.EnvironmentDigest[:16])
-				}
-				targets[cs.Version] = worker.RuntimeTarget{
-					CoreVersion: cs.Version,
-					BaseDir:     cs.BaseDir,
-					Compiler:    esp32RunnersByVer[cs.Version],
-					Envs:        envs,
-				}
+	audits := auditPools(ctx, pools, *baseDir, esp32CoreSpecs, baseRunner, esp32RunnersByVer, *requirePrecompiled, *auditParallel)
+	if *auditOnly {
+		for res := range audits {
+			if res.err != nil {
+				log.Fatal(res.err)
 			}
-			poolTargets[archPool] = targets
-			continue
 		}
-		log.Printf("auditing BoM v3 environment for arch_pool=%s base=%s...", archPool, *baseDir)
-		envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{
-			BaseDir:                *baseDir,
-			RequirePrecompiledCore: *requirePrecompiled,
-		}, archPool)
-		if err != nil {
-			log.Fatalf("FAIL-CLOSED startup BoM v3 audit failed (%s): %v", archPool, err)
-		}
-		for fqbn, env := range envs {
-			log.Printf("  audited %-20s pool=%-12s core=%s env_digest=%s", fqbn, archPool, env.CoreVersion, env.EnvironmentDigest[:16])
-		}
-		poolEnvs[archPool] = envs
+		return
 	}
 
 	// Reap orphaned tmpfs dirs left behind ONLY by dead worker PIDs (never live sibling workers).
@@ -357,51 +336,25 @@ func main() {
 
 	reg := metrics.NewRegistry()
 
-	capCompiles := *maxCompiles
-	if capCompiles <= 0 {
-		capCompiles = *slots
+	monitor := ops.New(pgRepo)
+	localDashboard(ctx, *opsAddr, monitor)
+	if *cacheMode != "off" && *enableFastPath {
+		go manage(ctx, allRunners, *cacheMode == "apply", *budget, monitor, reg)
 	}
-	var compileGate worker.CompileGate
-	if len(pools) > 1 || *maxCompiles > 0 {
-		compileGate = worker.NewPriorityCompileGate(capCompiles, 15*time.Second)
-	}
-
-	agents := make([]*worker.Agent, 0, len(pools))
-	for _, archPool := range pools {
-		wid := *workerID
-		if wid != "" && len(pools) > 1 {
-			wid = fmt.Sprintf("%s-%s", wid, archPool)
-		}
-		agCfg := worker.Config{
-			WorkerID:      wid,
-			ArchPool:      archPool,
-			Slots:         *slots,
-			LeaseDuration: *leaseDur,
-			CompileGate:   compileGate,
-			Repo:          pgRepo,
-			Broker:        nb,
-			Storage:       store,
-			BoMStore:      bomStore,
-			Metrics:       reg,
-		}
-		if targets := poolTargets[archPool]; len(targets) > 0 {
-			agCfg.RuntimeTargets = targets
-			agCfg.DefaultCoreVersion = defaultESP32Core
-		} else {
-			agCfg.Compiler = baseRunner
-			agCfg.BaseDir = *baseDir
-			agCfg.Envs = poolEnvs[archPool]
-		}
-		agent, err := worker.NewAgent(agCfg)
-		if err != nil {
-			log.Fatalf("init worker agent (%s): %v", archPool, err)
-		}
-		agents = append(agents, agent)
-	}
-
+	var ready atomic.Int32
 	if *metricsAddr != "" {
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", reg.Handler())
+		mux.HandleFunc("/readyz", func(w http.ResponseWriter, req *http.Request) {
+			n := int(ready.Load())
+			w.Header().Set("Content-Type", "application/json")
+			probe, done := context.WithTimeout(req.Context(), 2*time.Second)
+			defer done()
+			if n != len(pools) || ctx.Err() != nil || pgRepo.Ping(probe) != nil || nb.Ping(probe) != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			fmt.Fprintf(w, `{"ready_pools":%d,"total_pools":%d}`, n, len(pools))
+		})
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -425,14 +378,58 @@ func main() {
 		pools, *slots, capCompiles, *enableBwrap, *enableCgroup, *enableFastPath, modeStr, *enableHeuristicLibInherit, *requireTmpfs)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, len(agents))
-	for _, ag := range agents {
+	errCh := make(chan error, len(pools))
+	for res := range audits {
+		if res.err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			log.Fatal(res.err)
+		}
+		archPool := res.pool
+		wid := *workerID
+		if wid != "" && len(pools) > 1 {
+			wid = fmt.Sprintf("%s-%s", wid, archPool)
+		}
+		agCfg := worker.Config{
+			WorkerID:      wid,
+			ArchPool:      archPool,
+			Slots:         *slots,
+			LeaseDuration: *leaseDur,
+			CompileGate:   gate,
+			Monitor:       monitor,
+			DrainTimeout:  60 * time.Second,
+			Repo:          pgRepo,
+			Broker:        nb,
+			Storage:       store,
+			BoMStore:      bomStore,
+			Metrics:       reg,
+		}
+		if targets := res.targets; len(targets) > 0 {
+			agCfg.RuntimeTargets = targets
+			agCfg.DefaultCoreVersion = defaultESP32Core
+		} else {
+			agCfg.Compiler = baseRunner
+			agCfg.BaseDir = *baseDir
+			agCfg.Envs = res.envs
+		}
+		agent, err := worker.NewAgent(agCfg)
+		if err != nil {
+			log.Fatalf("init worker agent (%s): %v", archPool, err)
+		}
+
 		wg.Add(1)
-		a := ag
 		go func() {
 			defer wg.Done()
-			if err := a.Run(ctx); err != nil {
+			err := agent.RunReady(ctx, func() {
+				reg.SetGauge("acbe_pool_ready", map[string]string{"arch_pool": string(archPool)}, 1)
+				ready.Add(1)
+				monitor.Ready(string(archPool))
+				log.Printf("pool ready %s", archPool)
+			})
+			if err != nil {
 				errCh <- err
+				cancel()
 			}
 		}()
 	}

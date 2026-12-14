@@ -855,11 +855,11 @@ func targetArchForSpec(spec boards.Spec) string {
 }
 
 type cachedLibRegistryEntry struct {
-	coreRoot   string
-	coreMtime  int64
-	userRoot   string
-	userMtime  int64
-	reg        *LibraryRegistry
+	coreRoot  string
+	coreMtime int64
+	userRoot  string
+	userMtime int64
+	reg       *LibraryRegistry
 }
 
 var (
@@ -2292,6 +2292,7 @@ func loadRuntimeLibArtifact(dir string, lib *LibraryInfo, extraBind string) (*Co
 		!validLibraryOutputs(dir, meta.DotALinkage, meta.ArchivePath, meta.ObjFiles, meta.Artifacts) {
 		return nil, false
 	}
+	touchCache(filepath.Join(dir, "meta.json"))
 	return &CompiledLibraryArtifact{
 		Library:             lib,
 		ArchivePath:         meta.ArchivePath,

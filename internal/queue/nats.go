@@ -125,9 +125,11 @@ func (d *natsDelivery) Nak(delay time.Duration) error {
 	return d.raw.Nak()
 }
 
-// SubscribePool creates a durable pull consumer filtered strictly to pool's subject and
-// pulls messages one-by-one (backpressure friendly so workers never hoard unstarted jobs).
-func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, consumerName string, handler func(context.Context, Delivery) error) error {
+func (b *NATSBroker) EnsurePool(ctx context.Context, pool boards.ArchPool, name string) error {
+	_, err := b.consumer(ctx, pool, name)
+	return err
+}
+func (b *NATSBroker) consumer(ctx context.Context, pool boards.ArchPool, consumerName string) (jetstream.Consumer, error) {
 	if consumerName == "" {
 		consumerName = "worker_" + string(pool)
 	}
@@ -140,7 +142,17 @@ func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, co
 		MaxAckPending: 256,
 	})
 	if err != nil {
-		return fmt.Errorf("queue: ensure consumer %s: %w", consumerName, err)
+		return nil, fmt.Errorf("queue: ensure consumer %s: %w", consumerName, err)
+	}
+	return consumer, nil
+}
+
+// SubscribePool creates a durable pull consumer filtered strictly to pool's subject and
+// pulls messages one-by-one (backpressure friendly so workers never hoard unstarted jobs).
+func (b *NATSBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, consumerName string, handler func(context.Context, Delivery) error) error {
+	consumer, err := b.consumer(ctx, pool, consumerName)
+	if err != nil {
+		return err
 	}
 
 	for {

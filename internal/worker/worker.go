@@ -19,8 +19,10 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/planner"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/ops"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
@@ -41,6 +43,8 @@ type RuntimeTarget struct {
 
 // Config configures a decoupled, single-architecture-pool Worker Agent.
 type Config struct {
+	Monitor           *ops.Monitor
+	DrainTimeout      time.Duration
 	WorkerID          string
 	ArchPool          boards.ArchPool
 	Slots             int
@@ -390,11 +394,43 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 }
 
 // Run starts Slots concurrent consumer loops for ArchPool and blocks until ctx is cancelled.
-func (a *Agent) Run(ctx context.Context) error {
+func (a *Agent) Run(ctx context.Context) error { return a.RunReady(ctx, nil) }
+func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 	if err := a.PublishEnvironments(ctx); err != nil {
 		return err
 	}
 	consumerName := "worker_" + string(a.cfg.ArchPool)
+	if broker, ok := a.cfg.Broker.(interface {
+		EnsurePool(context.Context, boards.ArchPool, string) error
+	}); ok {
+		if err := broker.EnsurePool(ctx, a.cfg.ArchPool, consumerName); err != nil {
+			return err
+		}
+	}
+	// Cancel intake first. In-flight jobs keep renewing leases during a bounded drain.
+	intake, stop := context.WithCancel(ctx)
+	defer stop()
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	if a.cfg.DrainTimeout > 0 {
+		go func() {
+			select {
+			case <-work.Done():
+				return
+			case <-intake.Done():
+			}
+			timer := time.NewTimer(a.cfg.DrainTimeout)
+			defer timer.Stop()
+			select {
+			case <-work.Done():
+			case <-timer.C:
+				cancel()
+			}
+		}()
+	}
+	if ready != nil {
+		ready()
+	}
 	var wg sync.WaitGroup
 	errCh := make(chan error, a.cfg.Slots)
 	for i := 0; i < a.cfg.Slots; i++ {
@@ -402,11 +438,18 @@ func (a *Agent) Run(ctx context.Context) error {
 		slotID := i
 		go func() {
 			defer wg.Done()
-			err := a.cfg.Broker.SubscribePool(ctx, a.cfg.ArchPool, consumerName, func(c context.Context, del queue.Delivery) error {
+			err := a.cfg.Broker.SubscribePool(intake, a.cfg.ArchPool, consumerName, func(c context.Context, del queue.Delivery) error {
+				if intake.Err() != nil {
+					return del.Nak(time.Second)
+				}
+				if a.cfg.DrainTimeout > 0 {
+					c = work
+				}
 				return a.ProcessDelivery(c, slotID, del)
 			})
 			if err != nil && !errors.Is(err, context.Canceled) {
 				errCh <- err
+				stop()
 			}
 		}()
 	}
@@ -445,6 +488,15 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	if queueWait < 0 {
 		queueWait = 0
 	}
+	claimedAt := time.Now()
+	trace := ops.Trace{ID: job.JobID, Board: job.BaseFQBN, Core: job.CoreVersion, Queue: int64(queueWait * 1000), Options: ops.Options(job.BoardOptions), Status: "未完成"}
+	var publishAt time.Time
+	defer func() {
+		if !publishAt.IsZero() {
+			trace.Publish = time.Since(publishAt).Milliseconds()
+		}
+		a.cfg.Monitor.Record(trace)
+	}()
 	a.cfg.Metrics.ObserveHistogram("acbe_job_queue_wait_seconds", map[string]string{
 		"arch_pool": string(job.ArchPool),
 		"board":     job.BaseFQBN,
@@ -642,6 +694,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			// NEVER trust cache index blindly: stream-verify stored artifact SHA-256 & exact size in A5!
 			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, io.Discard, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
 			if res.Hit {
+				trace.Class = "cached"
+				trace.Prepare = time.Since(claimedAt).Milliseconds()
+				publishAt = time.Now()
 				if err := waitBoM(); err != nil {
 					stopHeartbeat()
 					if leaseLost.Load() {
@@ -680,6 +735,8 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					UpdateCacheIndex:  false,
 				})
 				if compErr == nil {
+					trace.Reason = "artifact"
+					trace.Status = "cache"
 					a.recordTerminalSuccessMetrics(job, 0)
 				}
 				_ = del.Ack()
@@ -712,9 +769,20 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 
 	// Step 5: Acquire optional host-wide compile slot gate (cache hits above bypassed this),
 	// then execute isolated compilation inside sandboxed Runner with live log forwarding.
+	cost := planner.Predict(normIn, job.CoreVersion, allowSplit)
+	trace.Class = cost.Class
+	gateStart := time.Now()
+	trace.Prepare = gateStart.Sub(claimedAt).Milliseconds()
+	gate, _ := a.cfg.CompileGate.(*PriorityCompileGate)
 	var releaseSlot func()
 	if a.cfg.CompileGate != nil {
-		rel, gateErr := a.cfg.CompileGate.Acquire(jobCtx, a.cfg.ArchPool)
+		var rel func()
+		var gateErr error
+		if gate != nil {
+			rel, gateErr = gate.acquireBuild(jobCtx, a.cfg.ArchPool, job.OwnerID, cost)
+		} else {
+			rel, gateErr = a.cfg.CompileGate.Acquire(jobCtx, a.cfg.ArchPool)
+		}
 		if gateErr != nil {
 			stopHeartbeat()
 			if leaseLost.Load() {
@@ -754,6 +822,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		}
 	}
 
+	gateWait := time.Since(gateStart)
+	trace.Gate = gateWait.Milliseconds()
+	a.cfg.Metrics.ObserveHistogram("acbe_compile_gate_wait_seconds", map[string]string{"class": cost.Class}, gateWait.Seconds())
 	_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "compiling", map[string]any{
 		"worker_id": a.cfg.WorkerID,
 		"slot":      slotID,
@@ -761,6 +832,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 
 	var logEventsSent atomic.Int32
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
+	compileStart := time.Now()
 	out, compileErr := targetCompiler.Compile(jobCtx, compiler.CompileInput{
 		JobID:        runnerJobID,
 		Input:        normIn,
@@ -771,6 +843,17 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			}
 		},
 	})
+	publishAt = time.Now()
+	trace.Compile = publishAt.Sub(compileStart).Milliseconds()
+	if compileErr == nil && out != nil {
+		if gate != nil {
+			gate.observe(cost, publishAt.Sub(compileStart))
+		}
+		trace.Reason = linkReason(out, allowSplit)
+		trace.Libraries = out.Libraries
+		trace.PCH = pchClass(out.PCH)
+		a.cfg.Metrics.IncCounter("acbe_compile_paths_total", map[string]string{"board": job.BaseFQBN, "reason": trace.Reason, "pch": trace.PCH}, 1)
+	}
 	if releaseSlot != nil {
 		// Release compile slot immediately after compiler finishes (before object-storage upload!)
 		releaseSlot()
@@ -783,6 +866,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 
 	if compileErr != nil {
+		trace.Status = failureClass(compileErr.Error())
+		if out != nil && out.Logs != "" {
+			trace.Status = failureClass(out.Logs)
+		}
 		stopHeartbeat()
 		retryable := errors.Is(ctx.Err(), context.Canceled) // worker shutting down -> requeue
 		failRes := jobs.FailureResult{
@@ -817,8 +904,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		})
 		return nil
 	}
-	healedArtifact := false
-	healedOldKey := ""
+	healedArtifact := corruptArtifactKey != ""
+	healedOldKey := corruptArtifactKey
+	preserveIndex := false
 	if corruptArtifactKey != "" && corruptArtifactKey == fwKey {
 		if recKey, recErr := storage.FirmwareRecoveryObjectKey(bm.BuildHash, out.SHA256, out.FirmwareExt, ""); recErr == nil {
 			healedOldKey = fwKey
@@ -857,11 +945,33 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			if putErr == nil {
 				oldKey := fwKey
 				fwKey = recKey
-				if healedOldKey == "" {
-					healedOldKey = oldKey
+				// A compiler can emit different bytes for the same inputs, e.g.
+				// standard fallback vs a newly warmed Split-Link base. Never
+				// replace a healthy winner solely because Put conflicted.
+				if job.StandardLink {
+					preserveIndex = true
+				} else if healedOldKey == "" {
+					existing, lookupErr := a.cfg.Repo.LookupCache(jobCtx, bm.BuildHash)
+					switch {
+					case errors.Is(lookupErr, jobs.ErrNotFound):
+						// No indexed artifact to repair. Normal jobs may fill the cache.
+					case lookupErr != nil || existing == nil:
+						preserveIndex = true
+					default:
+						check := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, existing.ArtifactKey, io.Discard, existing.FirmwareSHA256, existing.FirmwareSize)
+						switch {
+						case check.Invalidated || check.Reason == "not_found":
+							healedOldKey = existing.ArtifactKey
+							_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, healedOldKey)
+						case check.Hit && existing.ArtifactKey == recKey && existing.FirmwareSHA256 == out.SHA256:
+							// The original remains corrupt. Reuse the verified repair.
+							healedOldKey = oldKey
+						default:
+							preserveIndex = true
+						}
+					}
 				}
-				healedArtifact = true
-				_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, oldKey)
+				healedArtifact = healedOldKey != ""
 			}
 		}
 	}
@@ -908,7 +1018,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	if out.SplitLink {
 		linkMode = "split-link"
 	}
-	_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
+	result := jobs.CompletionResult{
 		BuildHash:         bm.BuildHash,
 		EnvironmentDigest: env.EnvironmentDigest,
 		CacheHit:          false,
@@ -924,9 +1034,14 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		LinkMode:          linkMode,
 		LogTail:           out.Logs,
 		LogTruncated:      out.LogTruncated,
-		UpdateCacheIndex:  (!job.NoCache && !job.StandardLink) || healedArtifact,
+		UpdateCacheIndex:  !preserveIndex && ((!job.NoCache && !job.StandardLink) || healedArtifact),
 		HealedFromKey:     healedOldKey,
-	})
+	}
+	bypass, compErr := a.commitPublished(job.JobID, claim.LeaseToken, result)
+	if bypass {
+		healedArtifact = false
+		preserveIndex = true
+	}
 	if compErr != nil {
 		if errors.Is(compErr, jobs.ErrLeaseMismatch) {
 			_ = del.Ack()
@@ -936,14 +1051,33 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return compErr
 	}
 
+	if preserveIndex {
+		a.cfg.Metrics.IncCounter("acbe_artifact_index_preserved_total", map[string]string{"arch_pool": string(job.ArchPool)}, 1)
+	}
 	if healedArtifact {
 		a.cfg.Metrics.IncCounter("acbe_artifact_recoveries_total", map[string]string{
 			"arch_pool": string(job.ArchPool),
 		}, 1)
 	}
+	trace.Status = "ok"
 	a.recordTerminalSuccessMetrics(job, out.CompileTime.Seconds())
 	_ = del.Ack()
 	return nil
+}
+
+// commitPublished runs only after the immutable object and BoM are durable.
+// A concurrent cache winner rolls the first transaction back. Complete only this
+// job in a new fenced transaction, without claiming a repair or moving the index.
+func (a *Agent) commitPublished(id, token string, res jobs.CompletionResult) (bool, error) {
+	ctx := context.Background()
+	_, err := a.cfg.Repo.CompleteJob(ctx, id, a.cfg.WorkerID, token, res)
+	if !res.UpdateCacheIndex || !errors.Is(err, jobs.ErrCacheConflict) {
+		return false, err
+	}
+	res.UpdateCacheIndex = false
+	res.HealedFromKey = ""
+	_, err = a.cfg.Repo.CompleteJob(ctx, id, a.cfg.WorkerID, token, res)
+	return true, err
 }
 
 func (a *Agent) failAndSettle(job *jobs.Job, leaseToken string, del queue.Delivery, res jobs.FailureResult) {

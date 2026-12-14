@@ -40,6 +40,7 @@ func computeSketchHeadersHash(files map[string]string) string {
 }
 
 type pendingOverrideCacheSave struct {
+	managed      bool
 	lib          *LibraryInfo
 	cacheParent  string
 	finalDir     string
@@ -103,7 +104,9 @@ func saveOverrideLibCache(p pendingOverrideCacheSave) {
 	if _, err := publishRuntimeLibrary(ctx, stageDir, p.finalDir, p.lib, meta, ""); err != nil {
 		return
 	}
-	pruneOverrideLibCacheLRU(p.cacheParent, maxOverrideLibCacheBytes, p.cacheKey)
+	if !p.managed {
+		pruneOverrideLibCacheLRU(p.cacheParent, maxOverrideLibCacheBytes, p.cacheKey)
+	}
 }
 
 func pruneOverrideLibCacheLRU(parent string, maxBytes int64, keepDirName string) {

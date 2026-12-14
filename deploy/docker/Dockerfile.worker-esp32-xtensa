@@ -17,9 +17,10 @@ COPY phase2-baseline/configs /src/phase2-baseline/configs
 COPY phase2-baseline/scripts/cached-bootloader.sh /src/phase2-baseline/scripts/cached-bootloader.sh
 COPY deploy/scripts/prepare-worker-env.sh /tmp/prepare-worker-env.sh
 COPY deploy/scripts/prepare-fastpath.sh /tmp/prepare-fastpath.sh
+COPY internal/compiler/templates/*.cpp.tmpl /src/templates/
 RUN chmod +x /tmp/prepare-worker-env.sh /tmp/prepare-fastpath.sh && \
     /tmp/prepare-worker-env.sh esp32_xtensa && \
-    /tmp/prepare-fastpath.sh esp32_xtensa && \
+    ACBE_SPLIT_TEMPLATES=/src/templates /tmp/prepare-fastpath.sh esp32_xtensa && \
     rm -rf /tmp/prepare-worker-env.sh /tmp/prepare-fastpath.sh /src
 
 COPY --from=builder /out/worker-agent /usr/local/bin/worker-agent

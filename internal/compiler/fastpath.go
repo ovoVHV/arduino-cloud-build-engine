@@ -23,47 +23,47 @@ import (
 //   - SchemaVersion 2: A7 universal profile (C++/C/ASM, bundled & 3rd-party precompiled libs,
 //     multi-file .ino/.cpp/.c, arduino-ctags prototypes, multi-tier PCH, custom BoardOptions)
 type FastPathProfile struct {
-	SchemaVersion       int                            `json:"schema_version"`
-	Chip                string                         `json:"chip"`
-	BaseFQBN            string                         `json:"base_fqbn"`
-	FullFQBN            string                         `json:"full_fqbn,omitempty"`
-	CompilerBin         string                         `json:"compiler_bin"`
-	CompileArgs         []string                       `json:"compile_args"`
-	CCompilerBin        string                         `json:"c_compiler_bin,omitempty"`
-	CCompileArgs        []string                       `json:"c_compile_args,omitempty"`
-	SCompilerBin        string                         `json:"s_compiler_bin,omitempty"`
-	SCompileArgs        []string                       `json:"s_compile_args,omitempty"`
-	ARBin               string                         `json:"ar_bin,omitempty"`
-	CTagsBin            string                         `json:"ctags_bin,omitempty"`
+	SchemaVersion            int                            `json:"schema_version"`
+	Chip                     string                         `json:"chip"`
+	BaseFQBN                 string                         `json:"base_fqbn"`
+	FullFQBN                 string                         `json:"full_fqbn,omitempty"`
+	CompilerBin              string                         `json:"compiler_bin"`
+	CompileArgs              []string                       `json:"compile_args"`
+	CCompilerBin             string                         `json:"c_compiler_bin,omitempty"`
+	CCompileArgs             []string                       `json:"c_compile_args,omitempty"`
+	SCompilerBin             string                         `json:"s_compiler_bin,omitempty"`
+	SCompileArgs             []string                       `json:"s_compile_args,omitempty"`
+	ARBin                    string                         `json:"ar_bin,omitempty"`
+	CTagsBin                 string                         `json:"ctags_bin,omitempty"`
 	CorePCHHeader            string                         `json:"core_pch_header,omitempty"`
 	PCHHeader                string                         `json:"pch_header,omitempty"`
 	PCHTriggerHeaders        []string                       `json:"pch_trigger_headers,omitempty"`
 	IOTFullPCHHeader         string                         `json:"iot_full_pch_header,omitempty"`
 	IOTFullPCHTriggerHeaders []string                       `json:"iot_full_pch_trigger_headers,omitempty"`
 	LinkerBin                string                         `json:"linker_bin"`
-	LinkArgs            []string                       `json:"link_args"`
-	ObjcopyBin          string                         `json:"objcopy_bin,omitempty"`
-	ObjcopyArgs         []string                       `json:"objcopy_args,omitempty"`
-	BootloaderPath      string                         `json:"bootloader_path,omitempty"`
-	BootloaderOffset    int                            `json:"bootloader_offset,omitempty"`
-	PartitionsPath      string                         `json:"partitions_path,omitempty"`
-	PartitionsOffset    int                            `json:"partitions_offset,omitempty"`
-	BootApp0Path        string                         `json:"boot_app0_path,omitempty"`
-	BootApp0Offset      int                            `json:"boot_app0_offset,omitempty"`
-	AppOffset           int                            `json:"app_offset,omitempty"`
-	SDKDir              string                         `json:"sdk_dir,omitempty"`
-	PartitionsDir       string                         `json:"partitions_dir,omitempty"`
-	BootMode            string                         `json:"boot_mode,omitempty"`
-	BootFreq            string                         `json:"boot_freq,omitempty"`
-	FlashMode           string                         `json:"flash_mode,omitempty"`
-	FlashFreq           string                         `json:"flash_freq,omitempty"`
-	FlashSize           string                         `json:"flash_size,omitempty"`
-	FlashMaxBytes       int64                          `json:"flash_max_bytes,omitempty"`
-	RAMMaxBytes         int64                          `json:"ram_max_bytes,omitempty"`
-	SystemIncludeDirs   []string                       `json:"system_include_dirs,omitempty"`
-	Defines             []string                       `json:"defines,omitempty"`
-	AllowedAngleHeaders []string                       `json:"allowed_angle_headers,omitempty"`
-	PrecompiledLibs     map[string]PrecompiledLibEntry `json:"precompiled_libs,omitempty"`
+	LinkArgs                 []string                       `json:"link_args"`
+	ObjcopyBin               string                         `json:"objcopy_bin,omitempty"`
+	ObjcopyArgs              []string                       `json:"objcopy_args,omitempty"`
+	BootloaderPath           string                         `json:"bootloader_path,omitempty"`
+	BootloaderOffset         int                            `json:"bootloader_offset,omitempty"`
+	PartitionsPath           string                         `json:"partitions_path,omitempty"`
+	PartitionsOffset         int                            `json:"partitions_offset,omitempty"`
+	BootApp0Path             string                         `json:"boot_app0_path,omitempty"`
+	BootApp0Offset           int                            `json:"boot_app0_offset,omitempty"`
+	AppOffset                int                            `json:"app_offset,omitempty"`
+	SDKDir                   string                         `json:"sdk_dir,omitempty"`
+	PartitionsDir            string                         `json:"partitions_dir,omitempty"`
+	BootMode                 string                         `json:"boot_mode,omitempty"`
+	BootFreq                 string                         `json:"boot_freq,omitempty"`
+	FlashMode                string                         `json:"flash_mode,omitempty"`
+	FlashFreq                string                         `json:"flash_freq,omitempty"`
+	FlashSize                string                         `json:"flash_size,omitempty"`
+	FlashMaxBytes            int64                          `json:"flash_max_bytes,omitempty"`
+	RAMMaxBytes              int64                          `json:"ram_max_bytes,omitempty"`
+	SystemIncludeDirs        []string                       `json:"system_include_dirs,omitempty"`
+	Defines                  []string                       `json:"defines,omitempty"`
+	AllowedAngleHeaders      []string                       `json:"allowed_angle_headers,omitempty"`
+	PrecompiledLibs          map[string]PrecompiledLibEntry `json:"precompiled_libs,omitempty"`
 }
 
 func loadFastPathProfile(baseDir, chip string) (*FastPathProfile, error) {
@@ -1020,7 +1020,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			if splitMeta == nil {
 				desiredTier := desiredDynamicSplitTier(resolved)
 				if canBuildDynamicSplitLink(validated.Spec, compileOpts, desiredTier) {
-					if _, statErr := os.Stat(filepath.Join(dynSplitRoot, desiredTier, "meta.json")); statErr != nil {
+					if _, statErr := loadSplitLinkBaseEntryFromDir(dynSplitRoot, validated.Spec.Chip, desiredTier); statErr != nil {
 						tierCopy := desiredTier
 						addPostWarmup(func() {
 							r.TriggerDynamicSplitLinkWarmup(baseProf, prof, validated.Spec, compileOpts, tierCopy, reg)
@@ -1395,15 +1395,31 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// Promote any freshly compiled sketch-overridden library objects into the bounded LRU cache
 	// so subsequent sketch.ino edits with the same User_Setup.h / tft_setup.h hit in 0ms!
 	for _, pending := range pendingOverrideSaves {
+		pending.managed = r.cfg.ManagedCache
 		saveOverrideLibCache(pending)
 	}
 
+	recordPlan := func(o *CompileOutput, reason string) {
+		if o == nil {
+			return
+		}
+		o.LinkReason = reason
+		o.PCH = pchDiag
+		if resolved != nil {
+			for _, lib := range resolved.Libs {
+				if lib != nil && len(o.Libraries) < 32 {
+					o.Libraries = append(o.Libraries, lib.DirName)
+				}
+			}
+		}
+	}
 	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
 	if strings.TrimSpace(string(modeRaw)) == "split" && splitMeta != nil {
 		diagTag := fmt.Sprintf("[pch=%s libs=%s]", pchDiag, libsDiag)
 		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes, diagTag)
 		if handled {
 			if serr == nil {
+				recordPlan(out, "split:"+splitMeta.Tier)
 				firePostSuccessWarmups()
 			}
 			return out, true, fpRetryNone, serr
@@ -1431,6 +1447,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	diagTag := fmt.Sprintf("[pch=%s libs=%s split=%s]", pchDiag, libsDiag, splitDiag)
 	o, h, e := r.packFastPathFirmware(in, validated, prof, packOpts, outDir, t0, execRes, diagTag)
 	if h && e == nil {
+		recordPlan(o, splitDiag)
 		firePostSuccessWarmups()
 	}
 	return o, h, fpRetryNone, e

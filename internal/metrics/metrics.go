@@ -103,9 +103,16 @@ func NewRegistry() *Registry {
 	r.RegisterCounter("acbe_lease_recoveries_total", "Total expired worker leases processed by crash recovery sweeper")
 	r.RegisterCounter("acbe_outbox_dispatches_total", "Total transactional outbox relay dispatch outcomes by arch_pool and outcome")
 	r.RegisterCounter("acbe_stale_queued_reconciled_total", "Total long-unclaimed queued jobs reconciled back into transactional outbox")
+	r.RegisterCounter("acbe_artifact_index_preserved_total", "Published immutable variants without replacing a cached artifact")
 	r.RegisterCounter("acbe_artifact_recoveries_total", "Total corrupted firmware artifacts healed by publishing to a fresh immutable recovery key")
 	r.RegisterCounter("acbe_http_requests_total", "Total HTTP API requests by route and status class")
 
+	r.RegisterHistogram("acbe_compile_gate_wait_seconds", "Wait after preparation for a physical compiler slot", QueueWaitBuckets)
+	r.RegisterCounter("acbe_compile_paths_total", "Compiler output path and bounded reason categories")
+	r.RegisterGauge("acbe_runtime_cache_bytes", "Pre-sweep regenerable bytes by kind")
+	r.RegisterGauge("acbe_runtime_disk_percent", "Runtime cache disk usage before latest sweep")
+	r.RegisterCounter("acbe_runtime_cache_reclaimed_bytes_total", "Runtime cache bytes reclaimed")
+	r.RegisterGauge("acbe_pool_ready", "Pools with audited and published environments")
 	r.RegisterGauge("acbe_jobs_inflight", "Current in-flight jobs by arch_pool and state")
 	return r
 }

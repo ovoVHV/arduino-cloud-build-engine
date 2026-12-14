@@ -1,0 +1,165 @@
+// Package cache coordinates regenerable runtime artifacts. Firmware, source,
+// BoMs, databases and static toolchains are intentionally outside its namespace.
+package cache
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"time"
+)
+
+type Report struct {
+	UsedPercent               int
+	Bytes, Planned, Reclaimed int64
+	Files                     int
+	Sizes                     map[string]int64
+	DryRun                    bool
+}
+type Policy struct {
+	Budget, PCHLimit, OverrideLimit int64
+	Apply                           bool
+}
+type entry struct {
+	path, group string
+	bytes       int64
+	modified    time.Time
+}
+
+var key = regexp.MustCompile(`^(avr(_mega|_nano)?|esp32(s[23]|c[356])?)_[a-zA-Z0-9_.-]*[0-9a-f]{16,20}$`)
+var kinds = map[string]string{"pch": "meta.json", "libs": "meta.json", "profiles": "profile.json", "override-libs": "meta.json"}
+
+func Pin(root string) (func(), error) { return lock(root, false) }
+func Pressure(root string) bool       { used, _, err := usage(root); return err == nil && used >= 85 }
+func safeDir(path string) bool        { fi, err := os.Lstat(path); return err == nil && fi.IsDir() }
+func inspect(root string) ([]entry, error) {
+	var items []entry
+	for kind, marker := range kinds {
+		parent := filepath.Join(root, kind)
+		if !safeDir(parent) {
+			continue
+		}
+		dirs, err := os.ReadDir(parent)
+		if err != nil {
+			return nil, err
+		}
+		for _, dir := range dirs {
+			if !dir.IsDir() || !key.MatchString(dir.Name()) {
+				continue
+			}
+			path := filepath.Join(parent, dir.Name())
+			meta, e := os.Lstat(filepath.Join(path, marker))
+			if e != nil || !meta.Mode().IsRegular() {
+				continue
+			}
+			item := entry{path: path, group: parent, modified: meta.ModTime()}
+			err = filepath.WalkDir(path, func(p string, de os.DirEntry, e error) error {
+				if e != nil {
+					return e
+				}
+				fi, e := de.Info()
+				if e != nil {
+					return e
+				}
+				if !fi.IsDir() && !fi.Mode().IsRegular() {
+					return fmt.Errorf("unexpected special file")
+				}
+				if fi.ModTime().After(item.modified) {
+					item.modified = fi.ModTime()
+				}
+				if fi.Mode().IsRegular() {
+					item.bytes += fi.Size()
+				}
+				return nil
+			})
+			if err == nil {
+				items = append(items, item)
+			}
+		}
+	}
+	return items, nil
+}
+
+func Sweep(roots []string, policy Policy) (Report, error) {
+	report := Report{Sizes: map[string]int64{"pch": 0, "profiles": 0, "libs": 0, "override-libs": 0}, DryRun: !policy.Apply}
+	var all []entry
+	var excess int64
+	seen := map[string]bool{}
+	for _, root := range roots {
+		if seen[root] {
+			continue
+		}
+		seen[root] = true
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil || real != root || filepath.Base(root) != "fastpath-runtime" || filepath.Base(filepath.Dir(root)) != "precompiled-cores" || !safeDir(root) {
+			return report, fmt.Errorf("invalid cache root")
+		}
+		unlock, err := lock(root, true)
+		if err != nil {
+			return report, err
+		}
+		defer unlock()
+		used, want, err := usage(root)
+		if err != nil {
+			return report, err
+		}
+		report.UsedPercent = max(report.UsedPercent, used)
+		if used >= 75 {
+			excess = max(excess, want)
+		}
+		items, err := inspect(root)
+		if err != nil {
+			return report, err
+		}
+		all = append(all, items...)
+	}
+	return trim(all, policy, report, excess, time.Now())
+}
+
+func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report, error) {
+	groups := map[string]int64{}
+	for _, e := range all {
+		r.Bytes += e.bytes
+		r.Sizes[filepath.Base(e.group)] += e.bytes
+		groups[e.group] += e.bytes
+	}
+	if p.Budget > 0 {
+		excess = max(excess, r.Bytes-p.Budget)
+	}
+	age, limit := time.Hour, int64(512<<20)
+	if r.UsedPercent >= 85 {
+		age = 30 * time.Minute
+		limit = 1024 << 20
+	}
+	if r.UsedPercent >= 90 {
+		age = 15 * time.Minute
+		limit = 2048 << 20
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].modified.Before(all[j].modified) })
+	for _, e := range all {
+		// Bound churn even when the cache contains thousands of tiny libraries.
+		if r.Files >= 96 || r.Planned >= limit || e.modified.After(now.Add(-age)) {
+			break
+		}
+		kind := filepath.Base(e.group)
+		over := (kind == "pch" && p.PCHLimit > 0 && groups[e.group] > p.PCHLimit) || (kind == "override-libs" && p.OverrideLimit > 0 && groups[e.group] > p.OverrideLimit)
+		if e.bytes > limit-r.Planned || (!over && r.Planned >= excess) {
+			continue
+		}
+		if p.Apply {
+			if !safeDir(e.path) || filepath.Dir(e.path) != e.group {
+				return r, fmt.Errorf("cache tree changed")
+			}
+			if err := os.RemoveAll(e.path); err != nil {
+				return r, err
+			}
+			r.Reclaimed += e.bytes
+		}
+		groups[e.group] -= e.bytes
+		r.Planned += e.bytes
+		r.Files++
+	}
+	return r, nil
+}
