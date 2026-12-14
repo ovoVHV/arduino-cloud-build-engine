@@ -76,3 +76,20 @@ func TestBuildCommandWithBwrapAndCgroupV2(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundScopeKeepsForegroundHeadroom(t *testing.T) {
+	for _, tc := range []struct {
+		background bool
+		request    int
+		quota      string
+	}{
+		{true, 300, "100%"}, {true, 0, "100%"}, {true, 60, "60%"}, {false, 300, "300%"},
+	} {
+		cfg := Config{EnableCgroupV2: true, Background: tc.background}
+		cmd, _ := cfg.BuildCommand(context.Background(), ExecRequest{JobID: "budget", Binary: "tool", Limits: Limits{CPUQuotaPct: tc.request}})
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, "-pCPUWeight=10 ") != tc.background || !strings.Contains(args, "-pCPUQuota="+tc.quota+" ") {
+			t.Fatalf("unexpected resource controls %s", args)
+		}
+	}
+}

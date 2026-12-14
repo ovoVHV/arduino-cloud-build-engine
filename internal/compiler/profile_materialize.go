@@ -312,6 +312,9 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 	if runtime.NumCPU() >= 4 {
 		cpuQuota = 300
 	}
+	if r.cfg.Sandbox.Background {
+		matJobs = 1
+	}
 	cliBin := filepath.Join(r.cfg.BaseDir, "bin", "arduino-cli")
 	cliArgs := []string{
 		"compile",

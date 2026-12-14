@@ -23,6 +23,7 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 		return 0, errors.New("preset missing audit or split-link permission")
 	}
 	cfg := r.cfg
+	cfg.Sandbox.Background = true
 	cfg.Idle = quiet
 	cfg.Stopping = ctx.Done()
 	seed, err := NewRunner(cfg)

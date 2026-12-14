@@ -15,6 +15,7 @@ import (
 type Limits struct {
 	Timeout     time.Duration
 	MemoryMaxMB int // cgroup v2 MemoryMax (with MemorySwapMax=0)
+	CPUWeight   int // optional cgroup CPU weight
 	CPUQuotaPct int // cgroup v2 CPUQuota (e.g. 100 = 1 vCPU)
 	TasksMax    int // cgroup v2 TasksMax (max PIDs/threads)
 	MaxLogBytes int // hard cap for in-memory compiler log capture
@@ -22,6 +23,7 @@ type Limits struct {
 
 // Config configures how compile commands are isolated on the host OS.
 type Config struct {
+	Background     bool   // low priority, at most one vCPU for speculative work
 	BaseDir        string // read-only toolchain/core/precompiled root (e.g. /opt/arduino-cloud-bench)
 	EnableBwrap    bool   // wrap execution in bubblewrap (--unshare-all)
 	EnableCgroupV2 bool   // wrap execution in systemd-run --scope cgroup v2 hard limits
@@ -32,8 +34,8 @@ type Config struct {
 // ExecRequest describes a single sandboxed command execution.
 type ExecRequest struct {
 	JobID        string
-	JobDir       string   // host tmpfs directory bound to /work inside bwrap
-	Binary       string   // path to arduino-cli or compiler script
+	JobDir       string // host tmpfs directory bound to /work inside bwrap
+	Binary       string // path to arduino-cli or compiler script
 	Args         []string
 	ExtraROBinds []string // optional additional host directories mounted read-only at the same path
 	Limits       Limits
@@ -71,6 +73,16 @@ func (c Config) WorkRoot(hostJobDir string) string {
 		return "/work"
 	}
 	return hostJobDir
+}
+
+func (c Config) scopeLimits(l Limits) Limits {
+	if c.Background {
+		l.CPUWeight = 10
+		if l.CPUQuotaPct <= 0 || l.CPUQuotaPct > 100 {
+			l.CPUQuotaPct = 100
+		}
+	}
+	return l
 }
 
 // BuildCommand constructs the exact OS command line (with optional cgroup v2 + bwrap)
@@ -135,6 +147,10 @@ func (c Config) BuildCommand(ctx context.Context, req ExecRequest) (cmd *exec.Cm
 				"-pMemorySwapMax=0",
 			)
 		}
+		req.Limits = c.scopeLimits(req.Limits)
+		if req.Limits.CPUWeight > 0 {
+			sdArgs = append(sdArgs, fmt.Sprintf("-pCPUWeight=%d", req.Limits.CPUWeight))
+		}
 		if req.Limits.CPUQuotaPct > 0 {
 			sdArgs = append(sdArgs, fmt.Sprintf("-pCPUQuota=%d%%", req.Limits.CPUQuotaPct))
 		}
@@ -182,7 +198,7 @@ func (c Config) Run(parentCtx context.Context, req ExecRequest) ExecResult {
 		directCG *directCgroupHandle
 	)
 	if c.EnableCgroupV2 {
-		if cg, ok := createDirectCgroup(req.JobID, req.Limits); ok {
+		if cg, ok := createDirectCgroup(req.JobID, c.scopeLimits(req.Limits)); ok {
 			directCG = cg
 			cfgDirect := c
 			cfgDirect.EnableCgroupV2 = false

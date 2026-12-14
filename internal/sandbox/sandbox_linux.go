@@ -93,6 +93,12 @@ func createDirectCgroup(jobID string, lim Limits) (*directCgroupHandle, bool) {
 			}
 		}
 	}
+	if lim.CPUWeight > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "cpu.weight"), []byte(strconv.Itoa(lim.CPUWeight)), 0644); err != nil {
+			cleanupOnErr()
+			return nil, false
+		}
+	}
 	if lim.CPUQuotaPct > 0 {
 		quota := fmt.Sprintf("%d 100000", lim.CPUQuotaPct*1000)
 		if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(quota), 0o644); err != nil {
