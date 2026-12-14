@@ -1632,13 +1632,7 @@ func (r *Runner) packFastPathFirmware(in CompileInput, validated *boards.Normali
 
 	sum := sha256.Sum256(fwBytes)
 	usage := parseELFMemoryUsage(validated.Spec.Chip, elfHostPath, flashMax, prof.RAMMaxBytes)
-	if in.OnLogLine != nil {
-		suffix := ""
-		if diagTag != "" {
-			suffix = " " + diagTag
-		}
-		in.OnLogLine(fmt.Sprintf("Fast-path compile+link+pack succeeded (%dms, %d bytes)%s", time.Since(t0).Milliseconds(), len(fwBytes), suffix))
-	}
+	r.recordCompletion(in, &execRes, fmt.Sprintf("Fast-path compile+link+pack succeeded (%dms, %d bytes)", time.Since(t0).Milliseconds(), len(fwBytes)), diagTag)
 
 	return &CompileOutput{
 		JobID:         in.JobID,
@@ -1748,13 +1742,7 @@ func (r *Runner) packSplitLinkFirmware(
 	}
 
 	sum := sha256.Sum256(merged)
-	if in.OnLogLine != nil {
-		suffix := ""
-		if diagTag != "" {
-			suffix = " " + diagTag
-		}
-		in.OnLogLine(fmt.Sprintf("Split-Link (%s) compile+overlay+pack succeeded (%dms, %d bytes)%s", splitMeta.Tier, time.Since(t0).Milliseconds(), len(merged), suffix))
-	}
+	r.recordCompletion(in, &execRes, fmt.Sprintf("Split-Link (%s) compile+overlay+pack succeeded (%dms, %d bytes)", splitMeta.Tier, time.Since(t0).Milliseconds(), len(merged)), diagTag)
 	return &CompileOutput{
 		JobID:         in.JobID,
 		FQBN:          validated.FullFQBN,
@@ -1771,4 +1759,32 @@ func (r *Runner) packSplitLinkFirmware(
 		FastPath:      true,
 		SplitLink:     true,
 	}, true, nil
+}
+
+// Persist the same diagnostic line delivered over SSE so direct POST and
+// status-only clients see the actual linker, PCH and library cache usage.
+func (r *Runner) recordCompletion(in CompileInput, res *sandbox.ExecResult, line, tag string) {
+	if tag != "" {
+		line += " " + tag
+	}
+	if in.OnLogLine != nil {
+		in.OnLogLine(line)
+	}
+	limit := in.Limits.MaxLogBytes
+	if limit <= 0 {
+		limit = r.cfg.MaxLogBytes
+	}
+	if limit <= 0 {
+		limit = sandbox.DefaultMaxLogBytes
+	}
+	if res.Logs != "" && !strings.HasSuffix(res.Logs, "\n") {
+		line = "\n" + line
+	}
+	line += "\n"
+	res.LogTotalBytes += int64(len(line))
+	if len(line) > limit-len(res.Logs) {
+		res.LogTruncated = true
+		return
+	}
+	res.Logs += line
 }

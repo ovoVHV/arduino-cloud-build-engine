@@ -108,6 +108,7 @@ func main() {
 	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
+	warmPresets := flag.Bool("warm-presets", strings.EqualFold(os.Getenv("ACBE_WARM_PRESETS"), "true"), "refresh S3 N16R8 and C3 SuperMini on the default core when idle")
 	auditOnly := flag.Bool("audit-only", false, "audit configured pools without connecting to services")
 	auditParallel := flag.Int("audit-parallel", envIntOrDefault("ACBE_AUDIT_PARALLEL", 2), "bounded pool audits (1-4)")
 	opsAddr := flag.String("ops-addr", os.Getenv("ACBE_OPS_ADDR"), "optional private dashboard on loopback IP:port")
@@ -431,6 +432,17 @@ func main() {
 				errCh <- err
 				cancel()
 			}
+		}()
+	}
+	if *warmPresets && capCompiles >= 2 && *enableFastPath && splitEnabled {
+		presetRunner := baseRunner
+		if defaultESP32Core != "" {
+			presetRunner = esp32RunnersByVer[defaultESP32Core]
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshPresets(ctx, presetRunner, defaultESP32Core, gate)
 		}()
 	}
 	wg.Wait()

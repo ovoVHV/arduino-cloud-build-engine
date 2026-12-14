@@ -119,7 +119,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 | `GET /v1/library-requests` | 查看收到的库兼容申请（仅管理员 API Key） |
 | `GET /v1/queue/status` | 当前排队和编译数快照 |
 | `GET /v1/queue/stream` | 实时队列状态 SSE 推送 |
-| `POST /v1/jobs` | 提交编译（支持 `code`/`files`、`fqbn`、`core_version`、`board_options`、`no_cache`、`standard_link`、`?wait_ms=`） |
+| `POST /v1/jobs` | 提交编译（支持 `code`/`files`、`fqbn`、`core_version`、`board_options`、`no_cache`、`standard_link`、`?wait_ms=`、`wait_compile=1`） |
 | `GET /v1/jobs/{id}` | 查询单个任务状态 |
 | `GET /v1/jobs/{id}/events` | 单个任务编译日志 SSE 流（支持 `Last-Event-ID` 断线续传） |
 | `GET /v1/jobs/{id}/firmware` | 下载固件（服务端校验 SHA-256，支持 `gzip`） |
@@ -127,12 +127,18 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 | `GET /v1/bom/{digest}` | 查看对应构建的环境与依赖清单 |
 | `GET /healthz`, `/readyz`, `/metrics` | 健康检查与 Prometheus 指标 |
 
+网页默认对非强制标准链接的任务使用 `?wait_ms=900&wait_compile=1`。即使跳过固件缓存，短编译也可以在同一次 POST 中返回终态。`wait_ms` 上限为 1000 毫秒，只限制提交后的额外等待。单独传 `wait_ms` 仍只等缓存命中。收到 HTTP 202 后使用任务号跟踪进度，网页在 SSE 静默 1.5 秒后查询状态，逐步退避至 5 秒，不重复提交。
+
+结果里的“入队等待”从创建计至首次领取，包含在“服务端总计”内。“端到端”从浏览器提交计至收到任务结果，不含后续固件下载与烧录。“耗时”日志单独记录提交往返、API 处理和提交后等待。API 处理计入提交往返，任务计时外的耗时也可能包含浏览器调度、代理、连接和通知延迟。
+
+Worker 开启 `ACBE_WARM_PRESETS=true` 后，在默认 ESP32 内核上预热 S3 N16R8（含 NeoPixel）和 C3 SuperMini。`deploy/scripts/roll-worker.sh` 会为常驻进程启用此设置。预热只处理已审计且允许分体链接的板型，使用正常沙箱和一个编译槽，不生成用户任务。启动后空闲时执行，成功后约每 30 分钟刷新。单槽、繁忙或磁盘使用达到 85% 时不启动新预热。首次生成底座期间的请求仍可能等待或采用标准链接。
+
 <details>
 <summary>curl 调用示例</summary>
 
 ```bash
-# 提交编译（wait_ms=15000 表示最多同步等 15 秒，超时则直接返回 202 任务号）
-curl -sS -c cookies.txt -X POST "https://goodicc.shop/v1/jobs?wait_ms=15000" \
+# 短编译可直接返回终态，未完成时返回 202 和任务号
+curl -sS -c cookies.txt -X POST "https://goodicc.shop/v1/jobs?wait_ms=900&wait_compile=1" \
   -H "Content-Type: application/json" \
   -d '{
     "fqbn": "esp32:esp32:esp32",

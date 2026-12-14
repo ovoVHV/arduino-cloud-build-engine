@@ -17,7 +17,7 @@ board_cfg=/etc/systemd/system/acbe-worker.service.d/70-board-layer.conf
 [[ $(systemctl show -p MainPID --value acbe-worker) != 0 ]]
 systemctl is-active --quiet acbe-worker
 curl -fsS --max-time 4 http://127.0.0.1:8088/readyz >/dev/null
-if grep -Eq '^(ACBE_OPS_ADDR|ACBE_RUNTIME_GC|ACBE_RUNTIME_BUDGET_MB|ACBE_AUDIT_CACHE_DIR)=' "$envfile"; then
+if grep -Eq '^(ACBE_OPS_ADDR|ACBE_RUNTIME_GC|ACBE_RUNTIME_BUDGET_MB|ACBE_AUDIT_CACHE_DIR|ACBE_WARM_PRESETS)=' "$envfile"; then
   echo 'Resolve competing EnvironmentFile settings before rollout.' >&2
   exit 1
 fi
@@ -40,6 +40,7 @@ Environment=ACBE_OPS_ADDR=127.0.0.1:9092
 Environment=ACBE_AUDIT_CACHE_DIR=/var/cache/acbe-worker-audit
 Environment=ACBE_RUNTIME_GC=apply
 Environment=ACBE_RUNTIME_BUDGET_MB=6144
+Environment=ACBE_WARM_PRESETS=true
 KillMode=mixed
 TimeoutStopSec=110s
 UNIT

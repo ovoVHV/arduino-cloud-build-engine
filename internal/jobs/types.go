@@ -367,3 +367,25 @@ func (j *Job) Clone() *Job {
 	cp.FinishedAt = cloneTimePtr(j.FinishedAt)
 	return &cp
 }
+
+// Keep completion metadata consistent across both repositories and the SSE fast path.
+func successEventPayload(j *Job) map[string]any {
+	return map[string]any{
+		"created_at":         j.CreatedAt,
+		"started_at":         j.StartedAt,
+		"finished_at":        j.FinishedAt,
+		"status":             j.Status,
+		"build_hash":         j.BuildHash,
+		"environment_digest": j.EnvironmentDigest,
+		"cache_hit":          j.CacheHit,
+		"firmware_name":      j.FirmwareName,
+		"firmware_size":      j.FirmwareSize,
+		"firmware_sha256":    j.FirmwareSHA256,
+		"flash_bytes":        j.FlashBytes,
+		"flash_max_bytes":    j.FlashMaxBytes,
+		"ram_bytes":          j.RAMBytes,
+		"ram_max_bytes":      j.RAMMaxBytes,
+		"compile_ms":         j.CompileMS,
+		"link_mode":          j.LinkMode,
+	}
+}

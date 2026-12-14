@@ -362,12 +362,19 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 			if claimErr != nil {
 				return nil
 			}
-			if strings.Contains(claim.Job.SourceFiles["sketch.ino"], "CACHE_HIT") {
+			short := strings.Contains(claim.Job.SourceFiles["sketch.ino"], "SHORT")
+			if short {
+				_, _ = repo.AppendEvent(c, claim.Job.JobID, "compiling", nil)
+				_, _ = repo.AppendEvent(c, claim.Job.JobID, "log", map[string]any{"line": "started"})
+				time.Sleep(35 * time.Millisecond)
+			}
+			if short || strings.Contains(claim.Job.SourceFiles["sketch.ino"], "CACHE_HIT") {
 				fwSHA := shaHex([]byte("AVRHEX"))
 				_, _ = repo.CompleteJob(c, claim.Job.JobID, "w-wait-test", claim.LeaseToken, jobs.CompletionResult{
 					BuildHash:         strings.Repeat("a", 64),
 					EnvironmentDigest: strings.Repeat("b", 64),
-					CacheHit:          true,
+					CacheHit:          !short,
+					LogTail:           "started",
 					ArtifactKey:       "artifacts/v3/aa/" + strings.Repeat("a", 64) + "/firmware.hex",
 					FirmwareName:      "firmware.hex",
 					FirmwareSize:      6,
@@ -397,12 +404,12 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 		t.Fatalf("expected HTTP 200 for fast-return cache hit, got %d", respHit.StatusCode)
 	}
 	var hitBody struct {
-		JobID         string      `json:"job_id"`
-		Status        jobs.Status `json:"status"`
-		CacheHit      bool        `json:"cache_hit"`
-		FirmwareSize  int64       `json:"firmware_size"`
-		FlashBytes    int64       `json:"flash_bytes"`
-		RAMBytes      int64       `json:"ram_bytes"`
+		JobID        string      `json:"job_id"`
+		Status       jobs.Status `json:"status"`
+		CacheHit     bool        `json:"cache_hit"`
+		FirmwareSize int64       `json:"firmware_size"`
+		FlashBytes   int64       `json:"flash_bytes"`
+		RAMBytes     int64       `json:"ram_bytes"`
 	}
 	_ = json.NewDecoder(respHit.Body).Decode(&hitBody)
 	if hitBody.Status != jobs.StatusSucceeded || !hitBody.CacheHit || hitBody.FlashBytes != 924 || hitBody.RAMBytes != 9 {
@@ -417,11 +424,37 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 	foundSucceededWithMem := false
 	for _, ev := range evs {
 		if ev.EventType == "succeeded" && strings.Contains(string(ev.Payload), `"flash_bytes":924`) && strings.Contains(string(ev.Payload), `"ram_bytes":9`) {
+			var event jobs.Job
+			if err := json.Unmarshal(ev.Payload, &event); err != nil || event.CreatedAt.IsZero() || event.StartedAt == nil || event.FinishedAt == nil {
+				t.Fatalf("missing completion times: %s", ev.Payload)
+			}
 			foundSucceededWithMem = true
 		}
 	}
 	if !foundSucceededWithMem {
 		t.Fatalf("expected succeeded SSE event to include flash_bytes & ram_bytes, got %+v", evs)
+	}
+
+	// Opt-in waits through compiling/log even on no_cache; ordinary clients still bail out below.
+	shortResp, err := http.Post(ts.URL+"/v1/jobs?wait_ms=900&wait_compile=1", "application/json",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"// SHORT\nvoid setup(){} void loop(){}"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shortResp.Body.Close()
+	var shortJob jobs.Job
+	if err := json.NewDecoder(shortResp.Body).Decode(&shortJob); err != nil || shortResp.StatusCode != 200 || shortJob.Status != jobs.StatusSucceeded || shortJob.CacheHit || shortJob.LogTail != "started" || shortJob.FinishedAt == nil || !strings.HasPrefix(shortResp.Header.Get("Server-Timing"), "submit;dur=") {
+		t.Fatalf("short build failed: status=%d job=%+v err=%v", shortResp.StatusCode, shortJob, err)
+	}
+	// A job that never completes still hands off to SSE.
+	slow, err := http.Post(ts.URL+"/v1/jobs?wait_ms=50&wait_compile=1", "application/json",
+		strings.NewReader(`{"fqbn":"arduino:avr:uno","no_cache":true,"code":"// SLOW\nvoid setup(){} void loop(){}"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Body.Close()
+	if slow.StatusCode != http.StatusAccepted {
+		t.Fatalf("slow job returned %d", slow.StatusCode)
 	}
 
 	// 2. Fresh compile emitting 'compiling' bails out of ?wait_ms=800 immediately (<300ms) with HTTP 202!

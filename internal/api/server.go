@@ -37,19 +37,19 @@ type Config struct {
 	SpoolDir               string
 	SSEPollInterval        time.Duration
 	SSEKeepalive           time.Duration
-	CORSOrigin             string        // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
-	MaxQueueDepth          int           // backpressure limit on total queued jobs (defaults to 500; <0 disables)
-	LibrariesDir           string        // optional read-only user/libraries directory for GET /v1/libraries
-	WebHandler             http.Handler  // optional embedded Web IDE handler served at /
-	SessionSecret          string        // HMAC-SHA256 secret signing browser acbe_sid cookies (random if empty)
-	SessionTTL             time.Duration // server-enforced lifetime of signed acbe_sid cookies (defaults to 7d)
-	APIKeys                []APIKeyEntry // optional API keys mapping credentials -> tenant/admin principals
-	RequireAuth            bool          // when true, require a valid API key on /v1/* and /metrics
-	TrustProxy             bool          // honor X-Forwarded-For / X-Real-IP when RemoteAddr is loopback/private
-	RateLimitPerOwnerRPM   int           // per-owner submit rate limit (requests/min; <=0 disables)
-	RateLimitPerOwnerBurst int           // per-owner submit burst
-	RateLimitPerIPRPM      int           // per-IP submit flood ceiling (requests/min; <=0 disables)
-	RateLimitPerIPBurst    int           // per-IP submit burst
+	CORSOrigin             string              // e.g. "*" or "https://ide.example.com" (empty disables CORS headers)
+	MaxQueueDepth          int                 // backpressure limit on total queued jobs (defaults to 500; <0 disables)
+	LibrariesDir           string              // optional read-only user/libraries directory for GET /v1/libraries
+	WebHandler             http.Handler        // optional embedded Web IDE handler served at /
+	SessionSecret          string              // HMAC-SHA256 secret signing browser acbe_sid cookies (random if empty)
+	SessionTTL             time.Duration       // server-enforced lifetime of signed acbe_sid cookies (defaults to 7d)
+	APIKeys                []APIKeyEntry       // optional API keys mapping credentials -> tenant/admin principals
+	RequireAuth            bool                // when true, require a valid API key on /v1/* and /metrics
+	TrustProxy             bool                // honor X-Forwarded-For / X-Real-IP when RemoteAddr is loopback/private
+	RateLimitPerOwnerRPM   int                 // per-owner submit rate limit (requests/min; <=0 disables)
+	RateLimitPerOwnerBurst int                 // per-owner submit burst
+	RateLimitPerIPRPM      int                 // per-IP submit flood ceiling (requests/min; <=0 disables)
+	RateLimitPerIPBurst    int                 // per-IP submit burst
 	MaxActivePerOwner      int                 // max concurrent queued+running jobs per guest session (<=0 disables)
 	MaxActivePerTenant     int                 // max concurrent queued+running jobs per API-key tenant (<=0 disables)
 	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
@@ -57,20 +57,20 @@ type Config struct {
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
 type Server struct {
-	cfg               Config
-	mux               *http.ServeMux
-	libs              *libraryCatalog
-	sessionKey        []byte
-	sessionTTL        time.Duration
-	nowFunc           func() time.Time
-	apiKeys           []APIKeyEntry
+	cfg                Config
+	mux                *http.ServeMux
+	libs               *libraryCatalog
+	sessionKey         []byte
+	sessionTTL         time.Duration
+	nowFunc            func() time.Time
+	apiKeys            []APIKeyEntry
 	ownerLimiter       *rateLimiter
 	ipLimiter          *rateLimiter
 	libReqOwnerLimiter *rateLimiter
 	libReqIPLimiter    *rateLimiter
 	esp32Cores         []boards.CoreOption
-	esp32CoreAllow    map[string]bool
-	defaultESP32Core  string
+	esp32CoreAllow     map[string]bool
+	defaultESP32Core   string
 
 	firmwareSmallBuffers firmwareBufferPool
 	firmwareLargeBuffers firmwareBufferPool
@@ -223,20 +223,20 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:              cfg,
-		mux:              http.NewServeMux(),
-		libs:             newLibraryCatalog(cfg.LibrariesDir),
-		sessionKey:       sessionKey,
-		sessionTTL:       sessionTTL,
-		nowFunc:          time.Now,
-		apiKeys:          append([]APIKeyEntry(nil), cfg.APIKeys...),
+		cfg:                cfg,
+		mux:                http.NewServeMux(),
+		libs:               newLibraryCatalog(cfg.LibrariesDir),
+		sessionKey:         sessionKey,
+		sessionTTL:         sessionTTL,
+		nowFunc:            time.Now,
+		apiKeys:            append([]APIKeyEntry(nil), cfg.APIKeys...),
 		ownerLimiter:       newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
 		ipLimiter:          newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
 		libReqOwnerLimiter: newRateLimiter(2, 5),
 		libReqIPLimiter:    newRateLimiter(6, 15),
 		esp32Cores:         esp32Cores,
-		esp32CoreAllow:   esp32CoreAllow,
-		defaultESP32Core: defaultESP32Core,
+		esp32CoreAllow:     esp32CoreAllow,
+		defaultESP32Core:   defaultESP32Core,
 	}
 	s.queueHub = newQueueStreamHub(s, defaultQueueHubPoll)
 	s.mux.HandleFunc("/healthz", s.handleHealth)
@@ -483,6 +483,7 @@ func formatJobResponse(j *jobs.Job, deduplicated bool, queuePos int) jobResponse
 }
 
 func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
+	submitStart := time.Now()
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -566,7 +567,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			s.notifyQueueChange()
-	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
+			s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "2xx"}, 1)
 			writeJSON(w, http.StatusAccepted, formatJobResponse(existing, true, qPos))
 			return
 		}
@@ -613,6 +614,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		MaxAttempts:    req.MaxAttempts,
 	}
 
+	waitCompile := r.URL.Query().Get("wait_compile") == "1"
 	var waitDur time.Duration
 	if rawWait := strings.TrimSpace(r.URL.Query().Get("wait_ms")); rawWait != "" {
 		if ms, err := strconv.Atoi(rawWait); err == nil && ms > 0 {
@@ -661,7 +663,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		waitUnsub func()
 		published bool
 	)
-	if waitDur > 0 && !req.NoCache && isNew && created.Status == jobs.StatusQueued {
+	if waitDur > 0 && (!req.NoCache || waitCompile) && isNew && created.Status == jobs.StatusQueued {
 		if watcher, ok := s.cfg.Repo.(jobs.EventWatcher); ok {
 			waitCh, waitUnsub = watcher.WatchJobEvents(r.Context(), created.JobID)
 			defer waitUnsub()
@@ -704,7 +706,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.notifyQueueChange()
-	s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
+		s.cfg.Metrics.IncCounter("acbe_jobs_total", map[string]string{
 			"arch_pool": string(created.ArchPool),
 			"board":     created.BaseFQBN,
 			"status":    string(jobs.StatusQueued),
@@ -718,10 +720,9 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Optional fast-return wait (?wait_ms=N, clamped to 1000ms): when the queue is idle (qPos <= 1),
-	// wait briefly for instant cache hits (~20-40ms) to complete in ONE single HTTP round-trip.
-	// The moment 'compiling', 'log', or 'requeued' arrives, bail out immediately so fresh compiles
-	// incur zero extra latency and transition straight to SSE streaming.
+	// wait_ms alone only waits for a cache hit. Opting in with wait_compile=1
+	// also lets short builds finish on the POST, even when bypassing cache.
+	// Neither option changes admission, cache lookup or the one second cap.
 	if waitDur > 0 && waitCh != nil && published && qPos <= 1 && !created.Status.IsTerminal() {
 		timer := time.NewTimer(waitDur)
 		defer timer.Stop()
@@ -738,7 +739,11 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 					if latest, gerr := s.cfg.Repo.GetJob(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
 						return true, latest
 					}
-				case "compiling", "log", "requeued":
+				case "compiling", "log":
+					if !waitCompile {
+						return true, nil
+					}
+				case "requeued":
 					return true, nil
 				}
 			}
@@ -761,7 +766,10 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 						qPos = 0
 					}
 					break waitLoop
-				case <-waitCh:
+				case _, ok := <-waitCh:
+					if !ok {
+						break waitLoop
+					}
 					if done, terminal := checkFastWait(); done {
 						if terminal != nil {
 							created = terminal
@@ -780,6 +788,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	if waitDur > 0 && created.Status.IsTerminal() {
 		statusCode = http.StatusOK
 	}
+	w.Header().Set("Server-Timing", fmt.Sprintf("submit;dur=%d", time.Since(submitStart).Milliseconds()))
 	writeJSON(w, statusCode, formatJobResponse(created, !isNew, qPos))
 }
 

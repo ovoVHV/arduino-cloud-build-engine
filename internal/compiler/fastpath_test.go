@@ -514,3 +514,20 @@ func TestLiveFastPathConcurrencyBench(t *testing.T) {
 		})
 	}
 }
+
+func TestCompletionVisibleWithoutSSEAndBounded(t *testing.T) {
+	r := &Runner{cfg: RunnerConfig{MaxLogBytes: 64}}
+	var event string
+	in := CompileInput{OnLogLine: func(s string) { event = s }}
+	res := sandbox.ExecResult{Logs: "warning", LogTotalBytes: 7}
+	r.recordCompletion(in, &res, "Split-Link", "[pch=warm]")
+	if event != "Split-Link [pch=warm]" || res.Logs != "warning\n"+event+"\n" || res.LogTruncated || int64(len(res.Logs)) != res.LogTotalBytes {
+		t.Fatalf("event %q result %+v", event, res)
+	}
+	previous := res.Logs
+	in.Limits.MaxLogBytes = len(previous)
+	r.recordCompletion(in, &res, "summary", "")
+	if !res.LogTruncated || res.Logs != previous || event != "summary" || res.LogTotalBytes != int64(len(previous)+8) {
+		t.Fatal("diagnostics exceeded log limit")
+	}
+}

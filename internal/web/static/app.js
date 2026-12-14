@@ -12,6 +12,7 @@ import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
 
+import { waitForJob, deliveryTiming } from '/static/job-delivery.mjs?v=1';
 import { SOURCE_NAME } from '/static/projects.mjs?v=1';
 import { createProjectUI } from '/static/project-ui.mjs?v=1';
 
@@ -1953,13 +1954,14 @@ async function runCompile(withFlash = false) {
     standard_link: stdLink || undefined,
   };
 
-  const submitUrl = (payload.no_cache || stdLink) ? '/v1/jobs' : '/v1/jobs?wait_ms=500';
+  const submitUrl = stdLink ? '/v1/jobs' : '/v1/jobs?wait_ms=900&wait_compile=1';
   const submitResp = await fetch(submitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const submitData = await submitResp.json();
+  const submitMs = performance.now() - t0;
   if (!submitResp.ok) {
     setPipeline('submit', 'error');
     throw new Error(submitData.error || `提交失败 HTTP ${submitResp.status}`);
@@ -1968,10 +1970,11 @@ async function runCompile(withFlash = false) {
   const jobId = submitData.job_id;
   stopActiveJobTimer();
   const streamedLogLines = new Set();
+  let via = '提交直返';
   let job = null;
 
   if (['succeeded', 'failed', 'cancelled'].includes(submitData.status)) {
-    // Fast-path single-RTT completion (cache hit returned directly by POST /v1/jobs?wait_ms=500)!
+    appendBuildLog('[提交] 任务 ' + jobId + ' 已直接返回结果', 'log-line-info');
     job = submitData;
   } else {
     const initPos = Math.max(1, submitData.queue_position || 1);
@@ -2063,19 +2066,17 @@ async function runCompile(withFlash = false) {
     renderLivePhase();
   };
 
-  let sseOutcome = null;
-  try {
-    sseOutcome = await new Promise((resolve, reject) => {
-      const es = new EventSource(`/v1/jobs/${jobId}/events?queue_progress=1`);
-      let finished = false;
-      const finish = (fn, arg) => {
-        if (finished) return;
-        finished = true;
-        es.close();
-        fn(arg);
-      };
+  const enterGateWait = () => {
+    if (tracker.phase === 'compiling') return;
+    tracker.phase = 'gate';
+    setPipeline('queue', 'active');
+    setStage('等待空闲核...', 'pill-amber');
+    renderLivePhase();
+  };
 
-      es.addEventListener('queue', (e) => {
+  try {
+    ({ job, via } = await waitForJob(jobId, {
+      queue: (e) => {
         try {
           const snap = JSON.parse(e.data);
           if (tracker.phase === 'compiling') return;
@@ -2086,9 +2087,9 @@ async function runCompile(withFlash = false) {
           setPipeline('queue', 'active');
           renderLivePhase();
         } catch (_) {}
-      });
+      },
 
-      es.addEventListener('log', (e) => {
+      log: (e) => {
         try {
           enterCompiling();
           const obj = JSON.parse(e.data);
@@ -2100,22 +2101,14 @@ async function runCompile(withFlash = false) {
             appendBuildLog(obj.line, isErr ? 'log-line-err' : isWarn ? 'log-line-warn' : '', diag);
           }
         } catch (_) {}
-      });
-
-      const enterGateWait = () => {
-        if (tracker.phase === 'compiling') return;
-        tracker.phase = 'gate';
-        setPipeline('queue', 'active');
-        setStage('等待空闲核...', 'pill-amber');
-        renderLivePhase();
-      };
+      },
 
       // Backend ClaimJob emits 'started' (keep 'running' as defensive alias).
-      es.addEventListener('started', enterGateWait);
-      es.addEventListener('running', enterGateWait);
+      started: enterGateWait,
+      running: enterGateWait,
 
       // Worker crash recovery or retryable failure emits 'requeued' -> return cleanly to queue progress.
-      es.addEventListener('requeued', (e) => {
+      requeued: (e) => {
         let reason = '节点重排';
         try {
           const obj = JSON.parse(e.data);
@@ -2129,45 +2122,12 @@ async function runCompile(withFlash = false) {
         setStage('重新排队中...', 'pill-amber');
         appendBuildLog(`[重排] 编译节点异常或触发重试（${reason}），已自动重新进入排队...`, 'log-line-warn');
         renderLivePhase();
-      });
+      },
 
-      es.addEventListener('compiling', () => {
-        enterCompiling();
-      });
-
-      es.addEventListener('succeeded', (e) => {
-        let payload = null;
-        try { payload = JSON.parse(e.data); } catch (_) {}
-        finish(resolve, { status: 'succeeded', payload });
-      });
-      es.addEventListener('failed', () => finish(resolve, { status: 'failed', payload: null }));
-      es.addEventListener('cancelled', () => finish(resolve, { status: 'cancelled', payload: null }));
-
-      es.onerror = () => {
-        setTimeout(async () => {
-          if (finished) return;
-          try {
-            const r = await fetch(`/v1/jobs/${jobId}`);
-            const j = await r.json();
-            if (['succeeded', 'failed', 'cancelled'].includes(j.status)) {
-              finish(resolve, { status: j.status, payload: j });
-            }
-          } catch (err) {
-            finish(reject, err);
-          }
-        }, 300);
-      };
-    });
+      compiling: enterCompiling,
+    }));
   } finally {
     stopActiveJobTimer();
-  }
-
-  // Skip the redundant GET /v1/jobs/{id} round-trip when SSE succeeded already carries full metadata!
-  if (sseOutcome && sseOutcome.status === 'succeeded' && sseOutcome.payload && sseOutcome.payload.firmware_sha256 && sseOutcome.payload.firmware_size > 0) {
-    job = { ...sseOutcome.payload, status: 'succeeded' };
-  } else {
-    const jobResp = await fetch(`/v1/jobs/${jobId}`);
-    job = await jobResp.json();
   }
   }
   if (job.status !== 'succeeded') {
@@ -2207,7 +2167,17 @@ async function runCompile(withFlash = false) {
     throw new Error(job.error_message || `编译失败 (${job.status})`);
   }
 
-  const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
+  const totalMs = performance.now() - t0;
+  const timing = deliveryTiming(job, totalMs, submitMs, via, submitResp.headers.get('Server-Timing'));
+  const totalSec = (totalMs / 1000).toFixed(2);
+  if (job.log_tail) {
+    for (const line of job.log_tail.split('\n')) {
+      if (!line.trim() || streamedLogLines.has(line.trim())) continue;
+      const diag = parseGccDiagnostic(line);
+      appendBuildLog(line, diag?.severity === 'warning' ? 'log-line-warn' : '', diag);
+    }
+  }
+  appendBuildLog(timing.log, 'log-line-info');
   const compileMs = job.cache_hit ? 0 : job.compile_ms;
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
   const fwRecord = {
@@ -2255,11 +2225,10 @@ async function runCompile(withFlash = false) {
     `[编译完成] ${fwRecord.name} (${fwRecord.size} B) 编译 ${compileSec}s / 总计 ${totalSec}s${linkTag}`,
     'log-line-ok',
   );
-  const queueSec = Math.max(0, parseFloat(totalSec) - parseFloat(compileSec)).toFixed(2);
   fwRecord.summary = {
     sub: `${fwRecord.name} (${formatBytes(fwRecord.size)})`,
     eta: job.cache_hit ? '命中缓存' : `纯编译 ${compileSec}s`,
-    meta: `排队/网络 ${queueSec}s  ·  纯编译 ${compileSec}s  ·  任务总计 ${totalSec}s`,
+    meta: timing.meta,
     elapsedText: `${totalSec}s`,
   };
   activeJobTracker = null;

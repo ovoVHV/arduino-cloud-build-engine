@@ -214,3 +214,20 @@ func (g *PriorityCompileGate) WarmupAllowed() bool {
 	defer g.mu.Unlock()
 	return g.inflight == 0 && len(g.waiters) == 0
 }
+
+// TryReserveWarmup never queues ahead of a build or takes the last slot.
+// While the slot is held, quiet reports whether any foreground work arrived.
+func (g *PriorityCompileGate) TryReserveWarmup() (release func(), quiet func() bool, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.capacity < 2 || g.inflight != 0 || len(g.waiters) != 0 {
+		return nil, nil, false
+	}
+	g.inflight++
+	g.active[""]++
+	return g.makeRelease(""), func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.inflight == 1 && len(g.waiters) == 0
+	}, true
+}

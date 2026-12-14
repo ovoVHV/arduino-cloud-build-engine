@@ -637,21 +637,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		}
 	}
 
-	evPayload, _ := marshalEventPayload(map[string]any{
-		"status":             j.Status,
-		"build_hash":         j.BuildHash,
-		"environment_digest": j.EnvironmentDigest,
-		"cache_hit":          j.CacheHit,
-		"firmware_name":      j.FirmwareName,
-		"firmware_size":      j.FirmwareSize,
-		"firmware_sha256":    j.FirmwareSHA256,
-		"flash_bytes":        j.FlashBytes,
-		"flash_max_bytes":    j.FlashMaxBytes,
-		"ram_bytes":          j.RAMBytes,
-		"ram_max_bytes":      j.RAMMaxBytes,
-		"compile_ms":         j.CompileMS,
-		"link_mode":          j.LinkMode,
-	})
+	evPayload, _ := marshalEventPayload(successEventPayload(j))
 	if _, err := tx.Exec(ctx, `INSERT INTO build_job_events (job_id, event_type, payload) VALUES ($1, 'succeeded', $2)`,
 		jobID, []byte(evPayload)); err != nil {
 		return nil, err

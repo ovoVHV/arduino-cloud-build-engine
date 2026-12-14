@@ -489,21 +489,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 		}, ts)
 	}
 
-	_, _ = m.appendEventLocked(jobID, "succeeded", map[string]any{
-		"status":             j.Status,
-		"build_hash":         j.BuildHash,
-		"environment_digest": j.EnvironmentDigest,
-		"cache_hit":          j.CacheHit,
-		"firmware_name":      j.FirmwareName,
-		"firmware_size":      j.FirmwareSize,
-		"firmware_sha256":    j.FirmwareSHA256,
-		"flash_bytes":        j.FlashBytes,
-		"flash_max_bytes":    j.FlashMaxBytes,
-		"ram_bytes":          j.RAMBytes,
-		"ram_max_bytes":      j.RAMMaxBytes,
-		"compile_ms":         j.CompileMS,
-		"link_mode":          j.LinkMode,
-	}, ts)
+	_, _ = m.appendEventLocked(jobID, "succeeded", successEventPayload(j), ts)
 	m.pruneTerminalJobsLocked()
 	return j.Clone(), nil
 }
