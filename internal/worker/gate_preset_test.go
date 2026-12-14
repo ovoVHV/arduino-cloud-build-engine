@@ -39,3 +39,50 @@ func TestPresetSlotIsIdleOnlyAndBounded(t *testing.T) {
 		t.Fatal("leaked capacity")
 	}
 }
+
+func TestAdaptiveLimitDrainsAndWakesQueuedBuilds(t *testing.T) {
+	g := NewPriorityCompileGate(2, time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	first, _ := g.Acquire(ctx, boards.PoolAVR)
+	second, _ := g.Acquire(ctx, boards.PoolAVR)
+	g.SetLimit(0)
+	if _, _, ok := g.TryReserveWarmup(); ok {
+		t.Fatal("speculation under pressure")
+	}
+	waiting := make(chan func(), 1)
+	go func() { rel, _ := g.Acquire(ctx, boards.PoolAVR); waiting <- rel }()
+	for {
+		g.mu.Lock()
+		n := len(g.waiters)
+		g.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	first()
+	g.mu.Lock()
+	pending, active := len(g.waiters), g.inflight
+	g.mu.Unlock()
+	if pending != 1 || active != 1 {
+		t.Fatal("capacity did not drain")
+	}
+	g.SetLimit(100)
+	select {
+	case rel := <-waiting:
+		if rel == nil {
+			t.Fatal("no grant")
+		}
+		rel()
+	case <-ctx.Done():
+		t.Fatal("did not wake")
+	}
+	second()
+	if !g.WarmupAllowed() {
+		t.Fatal("slot leaked")
+	}
+}

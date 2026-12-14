@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -34,7 +36,9 @@ func (p hotPreset) input(version string) (*boards.NormalizedInput, error) {
 
 // Never create a user job or publish a seed firmware. Refresh by normal use
 // within GC's one-hour grace period. The pressure policy still takes priority.
-func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gate *worker.PriorityCompileGate) {
+func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gate *worker.PriorityCompileGate, repo *jobs.PostgresRepository) {
+	var learnAt time.Time
+	var learned []*boards.NormalizedInput
 	next := make(map[string]time.Time)
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
@@ -44,17 +48,45 @@ func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gat
 			return
 		case <-timer.C:
 		}
-		for _, p := range hotPresets {
+		if !time.Now().Before(learnAt) && gate.WarmupAllowed() && version != "" {
+			query, stop := context.WithTimeout(ctx, 2*time.Second)
+			rows, err := repo.PopularOptions(query, version)
+			stop()
+			if err == nil {
+				learned = choosePopular(rows, version, r.CanWarmPreset)
+				learnAt = time.Now().Add(30 * time.Minute)
+			} else {
+				learnAt = time.Now().Add(5 * time.Minute)
+			}
+			for id, due := range next {
+				if time.Now().After(due) {
+					delete(next, id)
+				}
+			}
+		}
+		for i := 0; i < len(hotPresets)+len(learned); i++ {
 			if ctx.Err() != nil {
 				return
 			}
-			if time.Now().Before(next[p.id]) || !r.CanWarmPreset(p.fqbn) {
-				continue
+			fixed := i < len(hotPresets)
+			var id string
+			var in *boards.NormalizedInput
+			if fixed {
+				p := hotPresets[i]
+				id = p.id
+				if !r.CanWarmPreset(p.fqbn) {
+					continue
+				}
+				var err error
+				in, err = p.input(version)
+				if err != nil {
+					continue
+				}
+			} else {
+				in = learned[i-len(hotPresets)]
+				id = "learned/" + in.FullFQBN
 			}
-			in, err := p.input(version)
-			if err != nil {
-				log.Printf("preset %s unavailable: %v", p.id, err)
-				next[p.id] = time.Now().Add(time.Hour)
+			if time.Now().Before(next[id]) {
 				continue
 			}
 			release, quiet, ok := gate.TryReserveWarmup()
@@ -63,20 +95,71 @@ func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gat
 			}
 			start := time.Now()
 			work, cancel := context.WithTimeout(ctx, 4*time.Minute)
-			ms, err := r.WarmPreset(work, in, quiet)
+			ms, err := r.WarmPreset(work, in, quiet, fixed)
 			cancel()
 			release()
 			if errors.Is(err, compiler.ErrWarmupBusy) {
 				break
 			}
 			if err != nil {
-				log.Printf("preset %s core=%s deferred: %v", p.id, version, err)
-				next[p.id] = time.Now().Add(10 * time.Minute)
+				log.Printf("preset %s core=%s deferred: %v", id, version, err)
+				next[id] = time.Now().Add(10 * time.Minute)
 				continue
 			}
-			log.Printf("preset %s core=%s ready split_ms=%d total_ms=%d", p.id, version, ms.Milliseconds(), time.Since(start).Milliseconds())
-			next[p.id] = time.Now().Add(30 * time.Minute)
+			log.Printf("preset %s core=%s ready split_ms=%d total_ms=%d", id, version, ms.Milliseconds(), time.Since(start).Milliseconds())
+			next[id] = time.Now().Add(30 * time.Minute)
 		}
 		timer.Reset(time.Minute)
 	}
+}
+
+func preparePresets(ctx context.Context, r *compiler.Runner, version string) error {
+	for _, p := range hotPresets {
+		in, err := p.input(version)
+		if err != nil {
+			return err
+		}
+		if !r.CanWarmPreset(p.fqbn) {
+			return fmt.Errorf("preset %s requires an audited split-link board", p.id)
+		}
+		work, stop := context.WithTimeout(ctx, 4*time.Minute)
+		d, err := r.WarmPreset(work, in, func() bool { return ctx.Err() == nil }, true)
+		stop()
+		if err != nil {
+			return fmt.Errorf("prebuild %s: %w", p.id, err)
+		}
+		log.Printf("prebuilt preset %s core=%s split_ms=%d", p.id, version, d.Milliseconds())
+	}
+	return nil
+}
+
+func choosePopular(rows []jobs.PopularOptions, version string, allowed func(string) bool) []*boards.NormalizedInput {
+	const seed = "void setup(){ Serial.begin(115200); } void loop(){ delay(100); }"
+	var out []*boards.NormalizedInput
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if !allowed(row.Board) || !strings.HasPrefix(row.Board, "esp32:esp32:") {
+			continue
+		}
+		opts := map[string]string{}
+		for k, v := range row.Options {
+			switch k {
+			case "PSRAM", "CDCOnBoot", "CPUFreq", "USBMode":
+				opts[k] = v
+			}
+		}
+		if len(opts) == 0 || boards.ValidateOptionsForCore(row.Board, version, opts) != nil {
+			continue
+		}
+		in, e := boards.ValidateAndNormalize(row.Board, opts, seed, nil)
+		if e != nil || seen[in.FullFQBN] || in.FullFQBN == "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" || in.FullFQBN == "esp32:esp32:esp32c3:CDCOnBoot=cdc" {
+			continue
+		}
+		seen[in.FullFQBN] = true
+		out = append(out, in)
+		if len(out) == 2 {
+			break
+		}
+	}
+	return out
 }

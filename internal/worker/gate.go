@@ -21,6 +21,7 @@ type CompileGate interface {
 type PriorityCompileGate struct {
 	mu           sync.Mutex
 	capacity     int
+	limit        int
 	inflight     int
 	starveWindow time.Duration
 	waiters      []*gateWaiter
@@ -60,8 +61,8 @@ func NewPriorityCompileGate(capacity int, starveWindow time.Duration) *PriorityC
 		starveWindow = 15 * time.Second
 	}
 	return &PriorityCompileGate{
-		capacity: capacity,
-		active:   map[string]int{}, latency: map[string]time.Duration{},
+		capacity: capacity, limit: capacity,
+		active: map[string]int{}, latency: map[string]time.Duration{},
 		starveWindow: starveWindow,
 	}
 }
@@ -106,7 +107,7 @@ func (g *PriorityCompileGate) acquire(ctx context.Context, pool boards.ArchPool,
 		return nil, err
 	}
 	g.mu.Lock()
-	if g.inflight < g.capacity && len(g.waiters) == 0 {
+	if g.inflight < g.limit && len(g.waiters) == 0 {
 		g.inflight++
 		g.active[owner]++
 		g.mu.Unlock()
@@ -162,28 +163,37 @@ func (g *PriorityCompileGate) release(owner string) {
 	if g.active[owner] == 0 {
 		delete(g.active, owner)
 	}
-	if len(g.waiters) == 0 {
-		if g.inflight > 0 {
-			g.inflight--
-		}
-		return
-	}
+	g.inflight--
+	g.dispatchLocked()
+}
 
-	// Pick best next waiter: any waiter exceeding starveWindow gets highest urgency (oldest first);
-	// otherwise share slots by owner, then prefer lower estimated cost, FIFO within a class.
-	now := time.Now()
-	bestIdx := 0
-	for i := 1; i < len(g.waiters); i++ {
-		if g.betterWaiter(g.waiters[i], g.waiters[bestIdx], now) {
-			bestIdx = i
+// SetLimit drains excess work naturally. Restoring capacity must wake waiters
+// immediately, even when no other slot is about to finish.
+func (g *PriorityCompileGate) SetLimit(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.limit = max(1, min(g.capacity, n))
+	g.dispatchLocked()
+}
+
+func (g *PriorityCompileGate) dispatchLocked() {
+	for g.inflight < g.limit && len(g.waiters) > 0 {
+		// Pick best next waiter: any waiter exceeding starveWindow gets highest urgency (oldest first);
+		// otherwise share slots by owner, then prefer lower estimated cost, FIFO within a class.
+		now := time.Now()
+		bestIdx := 0
+		for i := 1; i < len(g.waiters); i++ {
+			if g.betterWaiter(g.waiters[i], g.waiters[bestIdx], now) {
+				bestIdx = i
+			}
 		}
+		chosen := g.waiters[bestIdx]
+		g.waiters = append(g.waiters[:bestIdx], g.waiters[bestIdx+1:]...)
+		chosen.removed = true
+		g.active[chosen.owner]++
+		g.inflight++
+		close(chosen.granted)
 	}
-	chosen := g.waiters[bestIdx]
-	g.waiters = append(g.waiters[:bestIdx], g.waiters[bestIdx+1:]...)
-	chosen.removed = true
-	g.active[chosen.owner]++
-	// inflight count stays constant because capacity transfers directly to chosen!
-	close(chosen.granted)
 }
 
 func (g *PriorityCompileGate) betterWaiter(a, b *gateWaiter, now time.Time) bool {
@@ -212,7 +222,7 @@ func (g *PriorityCompileGate) betterWaiter(a, b *gateWaiter, now time.Time) bool
 func (g *PriorityCompileGate) WarmupAllowed() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.inflight == 0 && len(g.waiters) == 0
+	return g.limit == g.capacity && g.inflight == 0 && len(g.waiters) == 0
 }
 
 // TryReserveWarmup never queues ahead of a build or takes the last slot.
@@ -220,7 +230,7 @@ func (g *PriorityCompileGate) WarmupAllowed() bool {
 func (g *PriorityCompileGate) TryReserveWarmup() (release func(), quiet func() bool, ok bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.capacity < 2 || g.inflight != 0 || len(g.waiters) != 0 {
+	if g.limit < 2 || g.limit < g.capacity || g.inflight != 0 || len(g.waiters) != 0 {
 		return nil, nil, false
 	}
 	g.inflight++
@@ -228,6 +238,6 @@ func (g *PriorityCompileGate) TryReserveWarmup() (release func(), quiet func() b
 	return g.makeRelease(""), func() bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return g.inflight == 1 && len(g.waiters) == 0
+		return g.limit == g.capacity && g.inflight == 1 && len(g.waiters) == 0
 	}, true
 }

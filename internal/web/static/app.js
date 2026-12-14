@@ -10,9 +10,9 @@ import {
 import { TEMPLATES } from '/static/templates.js?v=6';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs';
+import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs?v=2';
 
-import { waitForJob, deliveryTiming } from '/static/job-delivery.mjs?v=1';
+import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=1';
 import { createProjectUI } from '/static/project-ui.mjs?v=1';
 
@@ -1884,6 +1884,11 @@ function verifyDownload(fw) {
     if (state.lastFirmware !== fw) return;
     const done = phase === 'done';
     const failed = phase === 'error';
+    if (done && fw.delivery) {
+      const { local, download, sha } = fw.delivery;
+      appendBuildLog(local ? '[固件] 浏览器已校验缓存命中' :
+        '[固件] 下载 ' + Math.round(download) + 'ms · SHA-256 校验 ' + Math.round(sha) + 'ms', 'log-line-info');
+    }
     const title = done ? '固件已就绪' : failed ? '固件下载或校验失败' : '编译完成 · 正在下载和校验固件';
     const color = done ? 'pill-green' : failed ? 'pill-red' : 'pill-blue';
     setPipeline('verify', phase);
@@ -1971,6 +1976,7 @@ async function runCompile(withFlash = false) {
   stopActiveJobTimer();
   const streamedLogLines = new Set();
   let via = '提交直返';
+  const trace = {};
   let job = null;
 
   if (['succeeded', 'failed', 'cancelled'].includes(submitData.status)) {
@@ -2125,7 +2131,7 @@ async function runCompile(withFlash = false) {
       },
 
       compiling: enterCompiling,
-    }));
+    }, { trace }));
   } finally {
     stopActiveJobTimer();
   }
@@ -2178,6 +2184,8 @@ async function runCompile(withFlash = false) {
     }
   }
   appendBuildLog(timing.log, 'log-line-info');
+  const network = transportDetail(submitUrl, t0, trace);
+  if (network) appendBuildLog('[提交链路] ' + network, 'log-line-info');
   const compileMs = job.cache_hit ? 0 : job.compile_ms;
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
   const fwRecord = {

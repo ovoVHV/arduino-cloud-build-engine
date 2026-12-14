@@ -28,7 +28,7 @@ func TestPresetApprovalAndOptions(t *testing.T) {
 	if !r.CanWarmPreset(s3.Spec.BaseFQBN) || r.CanWarmPreset(c3.Spec.BaseFQBN) {
 		t.Fatal("split allowlist ignored")
 	}
-	if _, err := r.WarmPreset(context.Background(), s3, func() bool { return false }); err != compiler.ErrWarmupBusy {
+	if _, err := r.WarmPreset(context.Background(), s3, func() bool { return false }, false); err != compiler.ErrWarmupBusy {
 		t.Fatalf("should defer while busy, got %v", err)
 	}
 }

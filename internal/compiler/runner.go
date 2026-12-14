@@ -20,6 +20,8 @@ import (
 
 // RunnerConfig controls the decoupled compilation kernel.
 type RunnerConfig struct {
+	Incremental               bool
+	PresetDir                 string // private store outside the runtime cache, empty disables
 	Idle                      func() bool
 	Stopping                  <-chan struct{}
 	ManagedCache              bool
@@ -37,6 +39,7 @@ type RunnerConfig struct {
 
 // CompileInput is a single validated compilation task passed into the kernel.
 type CompileInput struct {
+	OwnerID      string
 	JobID        string
 	Input        *boards.NormalizedInput
 	StandardLink bool           // when true, force standard full linking (disable Split-Link for this build)
@@ -54,27 +57,29 @@ type MemoryUsage struct {
 
 // CompileOutput is the immutable result returned by Runner.Compile.
 type CompileOutput struct {
-	LinkReason    string        `json:"-"`
-	Libraries     []string      `json:"-"`
-	PCH           string        `json:"-"`
-	JobID         string        `json:"job_id"`
-	FQBN          string        `json:"fqbn"`
-	FirmwareName  string        `json:"firmware_name"`
-	FirmwareExt   string        `json:"firmware_ext"`
-	FirmwareBytes []byte        `json:"-"`
-	FirmwareSize  int64         `json:"firmware_size"`
-	SHA256        string        `json:"sha256"`
-	CompileTime   time.Duration `json:"compile_time"`
-	Usage         MemoryUsage   `json:"usage"`
-	Logs          string        `json:"logs,omitempty"`
-	LogTotalBytes int64         `json:"log_total_bytes"`
-	LogTruncated  bool          `json:"log_truncated"`
-	FastPath      bool          `json:"fast_path,omitempty"`
-	SplitLink     bool          `json:"split_link,omitempty"`
+	seedPCH, seedLib string
+	LinkReason       string        `json:"-"`
+	Libraries        []string      `json:"-"`
+	PCH              string        `json:"-"`
+	JobID            string        `json:"job_id"`
+	FQBN             string        `json:"fqbn"`
+	FirmwareName     string        `json:"firmware_name"`
+	FirmwareExt      string        `json:"firmware_ext"`
+	FirmwareBytes    []byte        `json:"-"`
+	FirmwareSize     int64         `json:"firmware_size"`
+	SHA256           string        `json:"sha256"`
+	CompileTime      time.Duration `json:"compile_time"`
+	Usage            MemoryUsage   `json:"usage"`
+	Logs             string        `json:"logs,omitempty"`
+	LogTotalBytes    int64         `json:"log_total_bytes"`
+	LogTruncated     bool          `json:"log_truncated"`
+	FastPath         bool          `json:"fast_path,omitempty"`
+	SplitLink        bool          `json:"split_link,omitempty"`
 }
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
+	units       unitStore
 	environment sync.Map
 	cfg         RunnerConfig
 	bgWG        sync.WaitGroup

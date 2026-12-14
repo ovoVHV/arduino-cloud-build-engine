@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { waitForJob, deliveryTiming } from './static/job-delivery.mjs';
+import { waitForJob, deliveryTiming, requestParts } from './static/job-delivery.mjs';
 
 class Stream extends EventTarget {
   constructor() { super(); Stream.last = this; }
@@ -57,4 +57,10 @@ test('failed SSE terminal fetches diagnostics; missing EventSource can still pol
   const polled = await waitForJob('xyz', {}, { EventStream: null, request: async () => response(completed) });
   assert.equal(polled.job.status, 'succeeded');
   await assert.rejects(waitForJob('xyz', {}, { EventStream: null, request: async () => ({ status: 404 }) }), /404/);
+});
+
+test('transport reports TLS only on a handshake and keeps negative / missing times out', () => {
+  const entry = { nextHopProtocol: 'h2', connectStart: 15, secureConnectionStart: 20, connectEnd: 35, requestStart: 37, responseStart: 440, responseEnd: 444 };
+  assert.deepEqual(requestParts(entry), ['h2', '连接 20ms', '其中 TLS 15ms', '请求至首字节 403ms', '接收 4ms']);
+  assert.deepEqual(requestParts({ secureConnectionStart: 0, connectEnd: 5, requestStart: 9, responseStart: 7 }), []);
 });

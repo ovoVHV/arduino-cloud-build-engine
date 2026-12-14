@@ -1808,6 +1808,9 @@ func (r *Runner) EnsureLibraryCompiled(
 	safeName := sanitizeCacheToken(lib.DirName)
 	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
 	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
+	if safeName == "Adafruit_NeoPixel" {
+		_ = r.auxSeed(prof.Chip, finalDir, false)
+	}
 	extraBind := ""
 	if needsExtraBind {
 		extraBind = cacheRoot
@@ -1875,6 +1878,9 @@ func (r *Runner) lookupCachedLibraryArtifact(
 	safeName := sanitizeCacheToken(lib.DirName)
 	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
 	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
+	if safeName == "Adafruit_NeoPixel" {
+		_ = r.auxSeed(prof.Chip, finalDir, false)
+	}
 	extraBind := ""
 	if needsExtraBind {
 		extraBind = cacheRoot

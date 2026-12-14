@@ -1189,6 +1189,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
 	script.WriteByte('\n')
 
+	unitCount := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
+	units := r.beginUnits(in, jobDir, unitCount)
 	// 4b. Compile extra user .cpp files
 	for _, cppName := range prep.ExtraCPPFiles {
 		objWork := workOutDir + "/" + cppName + ".o"
@@ -1207,7 +1209,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
 		args = prependPipeFlag(args)
-		script.WriteString(formatShellCmd(prof.CompilerBin, args))
+		script.WriteString(units.command(prof.CompilerBin, args))
 		script.WriteByte('\n')
 	}
 
@@ -1232,7 +1234,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
 		args = prependPipeFlag(args)
-		script.WriteString(formatShellCmd(prof.CCompilerBin, args))
+		script.WriteString(units.command(prof.CCompilerBin, args))
 		script.WriteByte('\n')
 	}
 
@@ -1399,11 +1401,22 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		saveOverrideLibCache(pending)
 	}
 
+	if units != nil {
+		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), unitCount)
+	}
 	recordPlan := func(o *CompileOutput, reason string) {
 		if o == nil {
 			return
 		}
 		o.LinkReason = reason
+		if usedDynPCH && pchHdr != "" {
+			o.seedPCH = filepath.Dir(pchHdr)
+		}
+		for _, art := range libArts {
+			if art != nil && filepath.Base(art.ArchivePath) == "libAdafruit_NeoPixel.a" {
+				o.seedLib = filepath.Dir(art.ArchivePath)
+			}
+		}
 		o.PCH = pchDiag
 		if resolved != nil {
 			for _, lib := range resolved.Libs {

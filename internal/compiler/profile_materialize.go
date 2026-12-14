@@ -246,6 +246,10 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 		return nil
 	}
 
+	if r.restorePreset(validated.Spec.Chip, key, finalDir) {
+		return nil
+	}
+
 	// Fast path for proven pure-macro ESP32 options (CPUFreq, LoopCore, EventsCore, CDCOnBoot,
 	// USBMode, MSCOnBoot, DFUOnBoot) — or pure-macro options layered over a cached SDK dynamic
 	// profile (e.g. PSRAM=opi + CPUFreq=160). Recompiles ONLY the 1-9 affected core .c/.cpp

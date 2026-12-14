@@ -1107,6 +1107,7 @@ func (r *Runner) ensureDynamicBasePCH(
 		bindDir = cacheRoot
 	}
 
+	_ = r.auxSeed(spec.Chip, finalDir, false)
 	if hp, ok := loadDynamicPCHArtifact(finalDir, plan.DepDigest); ok {
 		touchDynamicPCHEntry(finalDir)
 		return hp, bindDir

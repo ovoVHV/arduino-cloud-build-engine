@@ -17,7 +17,7 @@ board_cfg=/etc/systemd/system/acbe-worker.service.d/70-board-layer.conf
 [[ $(systemctl show -p MainPID --value acbe-worker) != 0 ]]
 systemctl is-active --quiet acbe-worker
 curl -fsS --max-time 4 http://127.0.0.1:8088/readyz >/dev/null
-if grep -Eq '^(ACBE_OPS_ADDR|ACBE_RUNTIME_GC|ACBE_RUNTIME_BUDGET_MB|ACBE_AUDIT_CACHE_DIR|ACBE_WARM_PRESETS)=' "$envfile"; then
+if grep -Eq '^(ACBE_OPS_ADDR|ACBE_RUNTIME_GC|ACBE_RUNTIME_BUDGET_MB|ACBE_AUDIT_CACHE_DIR|ACBE_WARM_PRESETS|ACBE_PRESET_DIR|ACBE_ADAPTIVE_SLOTS|ACBE_INCREMENTAL)=' "$envfile"; then
   echo 'Resolve competing EnvironmentFile settings before rollout.' >&2
   exit 1
 fi
@@ -41,6 +41,9 @@ Environment=ACBE_AUDIT_CACHE_DIR=/var/cache/acbe-worker-audit
 Environment=ACBE_RUNTIME_GC=apply
 Environment=ACBE_RUNTIME_BUDGET_MB=6144
 Environment=ACBE_WARM_PRESETS=true
+Environment=ACBE_PRESET_DIR=/var/cache/acbe-worker-presets
+Environment=ACBE_ADAPTIVE_SLOTS=true
+Environment=ACBE_INCREMENTAL=true
 KillMode=mixed
 TimeoutStopSec=110s
 UNIT
@@ -65,10 +68,6 @@ if [[ -n $layer ]]; then
   [[ $# == 2 ]] || cmp "$board_cfg" "$backup/next-board.conf"
 fi
 unit=acbe-handoff-$$
-# Warm and check all target digests before allowing the bridge to fetch jobs.
-systemd-run --wait --pipe --collect --quiet -p "EnvironmentFile=$envfile" "${board_opts[@]}" \
-  -p "Environment=ACBE_AUDIT_CACHE_DIR=$index" \
-  "$backup/next" -audit-only -require-precompiled -tmp /dev/shm/acbe-audit-roll
 idle() {
   [[ $(cd /tmp && runuser -u postgres -- psql -XAtq -d acbe -c "select count(*) from build_jobs where status in ('running','queued')") == 0 ]]
 }
@@ -119,6 +118,15 @@ finish() {
 }
 trap finish EXIT
 trap 'exit 1' INT TERM
+# Prepare through the same audited board mounts while the previous worker
+# still serves traffic. This command never consumes messages or creates jobs.
+idle
+presets=/var/cache/acbe-worker-presets
+test ! -L "$presets"
+install -d -m700 "$presets"
+systemd-run --wait --pipe --collect --quiet -p "EnvironmentFile=$envfile" "${board_opts[@]}" \
+  -p Nice=12 -p CPUWeight=20 -p "Environment=ACBE_AUDIT_CACHE_DIR=$index" \
+  "$backup/next" -prepare-presets -preset-dir "$presets" -runtime-gc report -require-precompiled -tmp /dev/shm/acbe-audit-roll
 idle
 systemd-run --quiet --collect --unit="$unit" -p "EnvironmentFile=$envfile" "${board_opts[@]}" \
   -p "Environment=ACBE_AUDIT_CACHE_DIR=$index" -p KillMode=mixed -p TimeoutStopSec=110s \

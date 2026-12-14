@@ -769,3 +769,41 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 		t.Fatalf("expected [..., artifact_healed, succeeded] in PG, got %+v", evs)
 	}
 }
+
+func TestLivePostgresPopularOptions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	repo, err := NewPostgresRepository(ctx, livePGDSN(t), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	prefix := "learn-" + NewLeaseToken()[:12]
+	defer func() {
+		_, _ = repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE owner_id LIKE $1`, prefix+"%")
+	}()
+	const board = "esp32:esp32:esp32c3"
+	for i := 0; i < 5; i++ {
+		owner := prefix + "-first"
+		if i > 2 {
+			owner = prefix + "-other"
+		}
+		j, _, e := repo.CreateJob(ctx, &Job{JobID: NewJobID(), OwnerID: owner, BaseFQBN: board, FullFQBN: board + ":CPUFreq=80", CoreVersion: prefix, ArchPool: boards.PoolESP32RISCV, BoardOptions: map[string]string{"CPUFreq": "80"}, SourceFiles: map[string]string{"sketch.ino": "void setup(){} void loop(){}"}, StandardLink: i == 3})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = repo.pool.Exec(ctx, `UPDATE build_jobs SET status='succeeded',finished_at=now() WHERE job_id=$1`, j.JobID); e != nil {
+			t.Fatal(e)
+		}
+		rows, e := repo.PopularOptions(ctx, prefix)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i < 4 && len(rows) != 0 {
+			t.Fatal("learned from a single owner or forced standard link")
+		}
+		if i == 4 && (len(rows) != 1 || rows[0].Board != board || rows[0].Options["CPUFreq"] != "80") {
+			t.Fatal(rows)
+		}
+	}
+}

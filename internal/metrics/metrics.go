@@ -109,6 +109,7 @@ func NewRegistry() *Registry {
 
 	r.RegisterHistogram("acbe_compile_gate_wait_seconds", "Wait after preparation for a physical compiler slot", QueueWaitBuckets)
 	r.RegisterCounter("acbe_compile_paths_total", "Compiler output path and bounded reason categories")
+	r.RegisterGauge("acbe_compile_slot_limit", "Current compile admission limit")
 	r.RegisterGauge("acbe_runtime_cache_bytes", "Pre-sweep regenerable bytes by kind")
 	r.RegisterGauge("acbe_runtime_disk_percent", "Runtime cache disk usage before latest sweep")
 	r.RegisterCounter("acbe_runtime_cache_reclaimed_bytes_total", "Runtime cache bytes reclaimed")

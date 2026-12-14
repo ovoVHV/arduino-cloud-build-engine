@@ -22,6 +22,7 @@ b{font-size:26px;display:block;line-height:1.45;color:#006a60}table{width:100%;b
 </div>
 <section><h2>板型与内核 · 近 24 小时</h2><table><tr><th>开发板</th><th>内核</th><th>提交</th><th>成功</th><th>缓存命中</th><th>分体固件</th><th>端到端 P95</th></tr>
 {{range .Boards}}<tr><td>{{.Board}}</td><td>{{.Core}}</td><td>{{.Total}}</td><td>{{.Success}}</td><td>{{.Hits}}</td><td>{{.Split}}</td><td>{{printf "%.2f" .P95}} s</td></tr>{{else}}<tr><td>暂无提交</td></tr>{{end}}</table></section>
+{{if .Capacity.Max}}<section><h2>编译并发　{{.Capacity.Limit}} / {{.Capacity.Max}} 槽</h2><p>{{.Capacity.Reason}}　·　主机可用内存 {{.Capacity.FreeMiB}} MiB　·　近 10 秒 CPU 等待 {{printf "%.1f" .Capacity.CPU}}%　·　内存等待 {{printf "%.1f" .Capacity.Memory}}%</p></section>{{end}}
 <section><h2>可重建缓存</h2>{{if .LastSweep}}<p>{{.LastSweep}} 检查前磁盘使用率 {{.Cache.UsedPercent}}%　·　总量 {{mb .Cache.Bytes}} MiB　·　{{if .Cache.DryRun}}预估可回收 {{mb .Cache.Planned}}{{else}}本轮回收 {{mb .Cache.Reclaimed}}{{end}} MiB　·　本进程累计回收 {{mb .Freed}} MiB</p>
 {{range $key,$val:=.Cache.Sizes}}<strong>{{$key}}</strong>　{{mb $val}} MiB　　 {{end}}{{else}}<p>等待首次缓存检查</p>{{end}}</section>
 <h2>当前 Worker · 最近 {{.N}} 次处理</h2>

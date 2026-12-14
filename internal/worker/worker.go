@@ -834,7 +834,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	runnerJobID := fmt.Sprintf("%s-a%d-s%d", job.JobID, job.Attempt, slotID)
 	compileStart := time.Now()
 	out, compileErr := targetCompiler.Compile(jobCtx, compiler.CompileInput{
-		JobID:        runnerJobID,
+		OwnerID: job.OwnerID, JobID: runnerJobID,
 		Input:        normIn,
 		StandardLink: job.StandardLink,
 		OnLogLine: func(line string) {

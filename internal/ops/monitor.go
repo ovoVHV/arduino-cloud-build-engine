@@ -23,7 +23,13 @@ type Trace struct {
 	Queue, Prepare, Gate, Compile, Publish                   int64
 	Libraries                                                []string
 }
+type Capacity struct {
+	Limit, Max, FreeMiB int
+	CPU, Memory         float64
+	Reason              string
+}
 type Monitor struct {
+	current    Capacity
 	mu         sync.Mutex
 	recent     [512]Trace
 	n          int
@@ -42,7 +48,8 @@ type Monitor struct {
 func New(repo *jobs.PostgresRepository) *Monitor {
 	return &Monitor{repo: repo, ready: map[string]bool{}}
 }
-func (m *Monitor) Ready(name string) { m.mu.Lock(); defer m.mu.Unlock(); m.ready[name] = true }
+func (m *Monitor) Capacity(c Capacity) { m.mu.Lock(); defer m.mu.Unlock(); m.current = c }
+func (m *Monitor) Ready(name string)   { m.mu.Lock(); defer m.mu.Unlock(); m.ready[name] = true }
 func (m *Monitor) Cache(report cache.Report) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -114,6 +121,7 @@ func (r ranks) list(slow bool) []rank {
 }
 
 type view struct {
+	Capacity Capacity
 	jobs.Snapshot
 	Now, LastSweep                        string
 	N, Ready                              int
@@ -138,6 +146,7 @@ func (m *Monitor) snapshot(ctx context.Context) (view, error) {
 	m.dbMu.Unlock()
 	m.mu.Lock()
 	v.Ready = len(m.ready)
+	v.Capacity = m.current
 	v.Cache = m.last
 	v.Freed = m.totalFreed
 	if !m.sweep.IsZero() {

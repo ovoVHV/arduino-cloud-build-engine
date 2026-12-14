@@ -109,6 +109,10 @@ func main() {
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
 	warmPresets := flag.Bool("warm-presets", strings.EqualFold(os.Getenv("ACBE_WARM_PRESETS"), "true"), "refresh S3 N16R8 and C3 SuperMini on the default core when idle")
+	incremental := flag.Bool("incremental", strings.EqualFold(os.Getenv("ACBE_INCREMENTAL"), "true"), "reuse scoped multi-file objects in bwrap")
+	adaptive := flag.Bool("adaptive-slots", strings.EqualFold(os.Getenv("ACBE_ADAPTIVE_SLOTS"), "true"), "reduce compile slots under sustained host pressure")
+	prepare := flag.Bool("prepare-presets", false, "audit and seed fixed presets offline without connecting to PostgreSQL or NATS")
+	presetDir := flag.String("preset-dir", os.Getenv("ACBE_PRESET_DIR"), "private path for verified preset snapshots")
 	auditOnly := flag.Bool("audit-only", false, "audit configured pools without connecting to services")
 	auditParallel := flag.Int("audit-parallel", envIntOrDefault("ACBE_AUDIT_PARALLEL", 2), "bounded pool audits (1-4)")
 	opsAddr := flag.String("ops-addr", os.Getenv("ACBE_OPS_ADDR"), "optional private dashboard on loopback IP:port")
@@ -210,7 +214,7 @@ func main() {
 			}
 		}
 		r, err := compiler.NewRunner(compiler.RunnerConfig{
-			BaseDir: runnerBaseDir, Idle: gate.WarmupAllowed, Stopping: ctx.Done(), ManagedCache: *cacheMode != "off",
+			Incremental: *incremental, PresetDir: *presetDir, BaseDir: runnerBaseDir, Idle: gate.WarmupAllowed, Stopping: ctx.Done(), ManagedCache: *cacheMode != "off",
 			TmpBase:                   tDir,
 			RequireTmpfs:              *requireTmpfs,
 			EnableFastPath:            *enableFastPath,
@@ -258,10 +262,22 @@ func main() {
 		defaultESP32Core = esp32CoreSpecs[0].Version
 	}
 	audits := auditPools(ctx, pools, *baseDir, esp32CoreSpecs, baseRunner, esp32RunnersByVer, *requirePrecompiled, *auditParallel)
-	if *auditOnly {
+	presetRunner := baseRunner
+	if defaultESP32Core != "" {
+		presetRunner = esp32RunnersByVer[defaultESP32Core]
+	}
+	if *prepare || *auditOnly {
 		for res := range audits {
 			if res.err != nil {
 				log.Fatal(res.err)
+			}
+		}
+		if *prepare {
+			if *presetDir == "" {
+				log.Fatal("prepare-presets requires a private preset directory")
+			}
+			if err := preparePresets(ctx, presetRunner, defaultESP32Core); err != nil {
+				log.Fatal(err)
 			}
 		}
 		return
@@ -338,6 +354,9 @@ func main() {
 	reg := metrics.NewRegistry()
 
 	monitor := ops.New(pgRepo)
+	if *adaptive {
+		go watchCapacity(ctx, gate, capCompiles, monitor, reg)
+	}
 	localDashboard(ctx, *opsAddr, monitor)
 	if *cacheMode != "off" && *enableFastPath {
 		go manage(ctx, allRunners, *cacheMode == "apply", *budget, monitor, reg)
@@ -435,14 +454,10 @@ func main() {
 		}()
 	}
 	if *warmPresets && capCompiles >= 2 && *enableFastPath && splitEnabled {
-		presetRunner := baseRunner
-		if defaultESP32Core != "" {
-			presetRunner = esp32RunnersByVer[defaultESP32Core]
-		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			refreshPresets(ctx, presetRunner, defaultESP32Core, gate)
+			refreshPresets(ctx, presetRunner, defaultESP32Core, gate, pgRepo)
 		}()
 	}
 	wg.Wait()

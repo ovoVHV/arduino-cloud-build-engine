@@ -1,0 +1,158 @@
+package compiler
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Keep only ccache result records, never manifests or input files. Each
+// invocation gets a private copy under /work. No shared writable sandbox mount.
+const (
+	unitLimit  = 4 << 20
+	unitBudget = 32 << 20
+)
+
+var recordName = regexp.MustCompile(`^(?:[0-9a-f]/){1,7}[a-z0-9]{12,64}R$`)
+
+type unitRecord struct {
+	data   []byte
+	digest [32]byte
+}
+type unitEntry struct {
+	files map[string]unitRecord
+	bytes int
+	last  time.Time
+}
+type unitStore struct {
+	mu      sync.Mutex
+	entries map[[32]byte]*unitEntry
+	bytes   int
+}
+type unitSession struct {
+	store *unitStore
+	scope [32]byte
+	dir   string
+}
+
+func (s *unitStore) load(key [32]byte) *unitEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.entries {
+		if time.Since(v.last) > 20*time.Minute {
+			s.bytes -= v.bytes
+			delete(s.entries, k)
+		}
+	}
+	v := s.entries[key]
+	if v != nil {
+		v.last = time.Now()
+	}
+	return v
+}
+func (s *unitStore) put(key [32]byte, e *unitEntry) {
+	if e.bytes <= 0 || e.bytes > unitLimit {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[[32]byte]*unitEntry)
+	}
+	if old := s.entries[key]; old != nil {
+		s.bytes -= old.bytes
+		delete(s.entries, key)
+	}
+	for s.bytes+e.bytes > unitBudget || len(s.entries) >= 64 {
+		var oldest [32]byte
+		var first time.Time
+		for k, item := range s.entries {
+			if first.IsZero() || item.last.Before(first) {
+				oldest = k
+				first = item.last
+			}
+		}
+		s.bytes -= s.entries[oldest].bytes
+		delete(s.entries, oldest)
+	}
+	e.last = time.Now()
+	s.entries[key] = e
+	s.bytes += e.bytes
+}
+
+func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSession {
+	if !r.cfg.Incremental || !r.cfg.Sandbox.EnableBwrap || in.OwnerID == "" || count == 0 || in.StandardLink {
+		return nil
+	}
+	env, ok := r.environment.Load(in.Input.Spec.BaseFQBN)
+	if !ok || env == "" {
+		return nil
+	}
+	if st, err := os.Stat("/usr/bin/ccache"); err != nil || !st.Mode().IsRegular() || st.Mode()&0111 == 0 {
+		return nil
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("units-v1|%q|%s|%s", in.OwnerID, env, in.Input.FullFQBN)))
+	dir := filepath.Join(jobDir, ".units-"+randomHex(5))
+	if os.Mkdir(dir, 0700) != nil {
+		return nil
+	}
+	u := &unitSession{&r.units, key, dir}
+	if e := r.units.load(key); e != nil {
+		for name, v := range e.files {
+			if !recordName.MatchString(name) || sha256.Sum256(v.data) != v.digest {
+				continue
+			}
+			path := filepath.Join(dir, name)
+			if os.MkdirAll(filepath.Dir(path), 0700) == nil {
+				_ = os.WriteFile(path, v.data, 0600)
+			}
+		}
+	}
+	return u
+}
+
+func (u *unitSession) command(bin string, args []string) string {
+	raw := formatShellCmd(bin, args)
+	if u == nil {
+		return raw
+	}
+	dir := "/work/" + filepath.Base(u.dir)
+	// Force preprocessing on each lookup, including changes to transitive
+	// headers and compiler-defined macros. Do not relax PCH or timestamp checks.
+	return "env -u CCACHE_DISABLE CCACHE_CONFIGPATH=/dev/null CCACHE_NODIRECT=1 CCACHE_DIR=" + dir + " CCACHE_TEMPDIR=/tmp CCACHE_STATSLOG=" + dir + "/hits /usr/bin/ccache " + raw
+}
+
+func (u *unitSession) commit() int {
+	if u == nil {
+		return 0
+	}
+	e := &unitEntry{files: map[string]unitRecord{}}
+	n := 0
+	_ = filepath.WalkDir(u.dir, func(path string, de os.DirEntry, err error) error {
+		n++
+		if n > 512 || len(e.files) >= 64 {
+			return filepath.SkipAll
+		}
+		if err != nil || !de.Type().IsRegular() {
+			return nil
+		}
+		name, _ := filepath.Rel(u.dir, path)
+		if !recordName.MatchString(name) {
+			return nil
+		}
+		b, err := limitedRead(path, unitLimit-e.bytes)
+		if err == nil && len(b) > 0 {
+			e.files[name] = unitRecord{b, sha256.Sum256(b)}
+			e.bytes += len(b)
+		}
+		return nil
+	})
+	u.store.put(u.scope, e)
+	stats, _ := limitedRead(filepath.Join(u.dir, "hits"), 65536)
+	return strings.Count(string(stats), "preprocessed_cache_hit")
+}

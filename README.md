@@ -131,7 +131,20 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 
 结果里的“入队等待”从创建计至首次领取，包含在“服务端总计”内。“端到端”从浏览器提交计至收到任务结果，不含后续固件下载与烧录。“耗时”日志单独记录提交往返、API 处理和提交后等待。API 处理计入提交往返，任务计时外的耗时也可能包含浏览器调度、代理、连接和通知延迟。
 
-Worker 开启 `ACBE_WARM_PRESETS=true` 后，在默认 ESP32 内核上预热 S3 N16R8（含 NeoPixel）和 C3 SuperMini。`deploy/scripts/roll-worker.sh` 会为常驻进程启用此设置。预热只处理已审计且允许分体链接的板型，使用正常沙箱和一个编译槽，不生成用户任务。启动后空闲时执行，成功后约每 30 分钟刷新。单槽、繁忙或磁盘使用达到 85% 时不启动新预热。首次生成底座期间的请求仍可能等待或采用标准链接。
+浏览器的“提交链路”日志根据 Resource Timing 显示协议、DNS、连接、TLS、请求至首字节和响应接收耗时。连接复用时部分耗时为零，TLS 已计入连接时间。请求至首字节包括服务端处理。浏览器未提供记录时省略相应项。固件下载、浏览器 SHA-256 校验另计。测量留在当前页面。
+
+### 单机加速与回退
+
+`deploy/scripts/roll-worker.sh` 面向当前双内核 Linux 主机。脚本在旧 Worker 仍可接单时，以候选版本完成环境审计和离线试编，通过后再滚动切换。运行时的默认开关保持关闭，脚本为常驻进程配置以下设置。
+
+| 设置 | 生效范围 |
+|---|---|
+| `ACBE_PRESET_DIR=/var/cache/acbe-worker-presets` | 固定预设为默认内核上的 S3 N16R8（含 Adafruit NeoPixel）和 C3 SuperMini。独立目录保存分体底座、动态配置、预编译头和相关库。按环境和配置匹配，SHA-256 验证完成后通过目录重命名发布。缺失、损坏或不匹配时按正常流程生成，首次生成仍需时间。 |
+| `ACBE_WARM_PRESETS=true` | 空闲时刷新固定预设，约每 30 分钟选取至多 2 组额外板参。统计近 7 天、默认内核最近 512 条符合条件的成功记录，要求同组合至少 3 次、涉及至少 2 个任务所有者。只使用允许的板型和选项，试编内置代码。单槽、繁忙、缩容或磁盘达到 85% 时跳过新的后台预热。 |
+| `ACBE_INCREMENTAL=true` | 在 bubblewrap 内使用 `/usr/bin/ccache` 4.x，复用额外的 `.cpp` 和 `.c` 编译单元。日志 `units=命中数/总数`。每次重新预处理。按任务所有者、环境和完整板参隔离，Runner 内存最多 32 MiB 结果数据，单组 4 MiB，20 分钟未使用在下次查询时清理。主 `.ino` 仍正常编译。强制标准链接、无用户标识或缺少 ccache 时跳过。 |
+| `ACBE_ADAPTIVE_SLOTS=true` | 每 2 秒读取 Linux 可用内存和 CPU、内存压力。持续过载时逐步降低准入并发，内存严重不足时降至 1 槽，连续 6 次采样恢复正常再逐槽增加，始终遵守 `-max-compiles`。已有任务自然完成。可从运维页和 `acbe_compile_slot_limit` 观察。 |
+
+单独预建时，在与目标服务相同的工具链挂载和环境变量下执行 `acbe-worker-agent -prepare-presets -preset-dir /var/cache/acbe-worker-presets -runtime-gc report`。命令无需连接数据库或消息队列，无需创建用户任务。预建目录应位于沙箱与运行缓存目录之外，仅服务账户可写。回退时可分别关闭开关，清空 `ACBE_PRESET_DIR` 可停用恢复。更新常驻服务的 systemd 配置后需重新加载并重启服务。
 
 <details>
 <summary>curl 调用示例</summary>
