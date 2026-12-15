@@ -374,7 +374,7 @@ func TestStrictRequireAuthCoversAllAPIEndpointsButLeavesHealthPublic(t *testing.
 		t.Fatal(err)
 	}
 
-	for _, path := range []string{"/v1/boards", "/v1/libraries", "/v1/jobs", "/v1/bom/" + strings.Repeat("a", 64), "/metrics"} {
+	for _, path := range []string{"/v1/survey", "/v1/boards", "/v1/libraries", "/v1/jobs", "/v1/bom/" + strings.Repeat("a", 64), "/metrics"} {
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != http.StatusUnauthorized {

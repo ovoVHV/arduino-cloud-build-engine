@@ -18,6 +18,9 @@ import (
 //go:embed migrations/001_phase3a_jobs.sql
 var initialMigrationSQL string
 
+//go:embed migrations/002_studio_survey.sql
+var surveyMigrationSQL string
+
 // PostgresRepository implements durable distributed job state management on PostgreSQL using pgx/v5.
 type PostgresRepository struct {
 	pool *pgxpool.Pool
@@ -199,6 +202,9 @@ func (p *PostgresRepository) Ping(ctx context.Context) error {
 func (p *PostgresRepository) Migrate(ctx context.Context) error {
 	if _, err := p.pool.Exec(ctx, initialMigrationSQL); err != nil {
 		return fmt.Errorf("jobs: apply postgres migration: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, surveyMigrationSQL); err != nil {
+		return fmt.Errorf("jobs: apply survey migration: %w", err)
 	}
 	return nil
 }

@@ -38,6 +38,7 @@ type MemoryRepository struct {
 	reconcile     map[string]memReconcileState
 	nextOutboxID  int64
 	watchers      map[string]map[chan struct{}]struct{}
+	surveys       map[string]SurveyAnswer
 	libRequests   []*LibraryRequest
 	nextLibReqID  int64
 	nowFunc       func() time.Time

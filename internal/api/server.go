@@ -68,6 +68,7 @@ type Server struct {
 	ipLimiter          *rateLimiter
 	libReqOwnerLimiter *rateLimiter
 	libReqIPLimiter    *rateLimiter
+	surveyIPLimiter    *rateLimiter
 	esp32Cores         []boards.CoreOption
 	esp32CoreAllow     map[string]bool
 	defaultESP32Core   string
@@ -234,6 +235,7 @@ func NewServer(cfg Config) (*Server, error) {
 		ipLimiter:          newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
 		libReqOwnerLimiter: newRateLimiter(2, 5),
 		libReqIPLimiter:    newRateLimiter(6, 15),
+		surveyIPLimiter:    newRateLimiter(30, 60),
 		esp32Cores:         esp32Cores,
 		esp32CoreAllow:     esp32CoreAllow,
 		defaultESP32Core:   defaultESP32Core,
@@ -247,6 +249,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/v1/queue/stream", s.handleQueueStreamSSE)
 	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
 	s.mux.HandleFunc("/v1/library-requests", s.handleLibraryRequests)
+	s.mux.HandleFunc("/v1/survey", s.handleSurvey)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)

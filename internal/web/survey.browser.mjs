@@ -1,0 +1,141 @@
+// Run only against a disposable local API: this test submits real survey answers.
+// STUDIO_TEST_PORT=... CHROME_BIN=... node internal/web/survey.browser.mjs
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+
+const port = Number(process.env.STUDIO_TEST_PORT);
+assert(Number.isInteger(port) && port > 1024 && port <= 65535, 'set STUDIO_TEST_PORT for a disposable local API');
+const origin = 'http://127.0.0.1:' + port;
+const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, chromiumSandbox: true, headless: true });
+const errors = [];
+const key = 'ck.studio.survey.v1';
+const show = (p,selector) => p.locator(selector).waitFor({ state: 'visible' });
+const hidden = (p,selector) => p.locator(selector).waitFor({ state: 'hidden' });
+const choose = (p,field,i) => p.locator('[data-name=' + field + '] label').nth(i).click();
+const start = async p => {
+  await p.goto(origin);
+  await show(p, '#codeEditor:enabled');
+  await show(p, '#surveyBtn');
+  assert.equal(await p.isVisible('#surveyDialog'), false);
+  assert.equal(await p.evaluate(k => localStorage.getItem(k), key), 'seen');
+};
+const capture = async (p, name) => {
+  const layout = await p.evaluate(() => {
+    const box = document.querySelector('#surveyDialog').getBoundingClientRect();
+    const scroll = document.querySelector('.sv-scroll');
+    const next = document.querySelector('#surveyNext').getBoundingClientRect();
+    return { x: box.x, y: box.y, overflow: scroll.scrollWidth - scroll.clientWidth, space: innerHeight - next.bottom };
+  });
+  assert(Object.values(layout).every(v => v >= 0) && layout.overflow === 0, JSON.stringify(layout));
+  if (process.env.STUDIO_SCREENSHOTS) await p.screenshot({path: process.env.STUDIO_SCREENSHOTS + '/' + name + '.png'});
+};
+
+try {
+  const ctx = await browser.newContext({viewport:{width: 900, height: 760}});
+  ctx.setDefaultTimeout(5500);
+  ctx.on('page', p => p.on('pageerror', e => errors.push(e.message)));
+  const p = await ctx.newPage();
+  await start(p);
+  await p.reload();
+  await show(p, '#surveyDialog');
+  await capture(p, 'desktop');
+  await p.click('#surveySkip');
+  const delay = await p.evaluate(k => Number(localStorage.getItem(k)) - Date.now(), key);
+  assert(delay > 6.99 * 86400000 && delay <= 7 * 86400000);
+  await p.reload();
+  await show(p, '#surveyBtn');
+  assert(!await p.isVisible('#surveyDialog'));
+  await p.click('#surveyBtn');
+  await p.click('#surveyNext');
+  await show(p, '#surveyAlert');
+  await choose(p,'rating',4);
+  await choose(p,'device',1);
+  await choose(p,'os',0);
+  await p.selectOption('#surveyUse','兴趣制作');
+  await p.click('#surveyNext');
+  await choose(p,'boards',0);
+  await p.fill('[name=board_model]','Uno R4 WiFi');
+  await choose(p,'blocks',0);
+  await choose(p,'simulation',1);
+  await p.fill('#surveySuggestion','希望支持串口绘图');
+  await p.click('#surveyBack');
+  assert(await p.isChecked('[name=device][value=电脑]'));
+  await p.click('#surveyNext');
+  await capture(p, 'features');
+  await p.route('**/v1/survey', r => r.fulfill({status:503,json:{}}), {times:1});
+  await p.click('#surveyNext');
+  await show(p, '#surveyAlert');
+  assert.equal(await p.inputValue('#surveySuggestion'), '希望支持串口绘图');
+  assert.notEqual(await p.evaluate(k => localStorage.getItem(k), key),'done');
+  const other = await ctx.newPage();
+  await other.goto(origin);
+  await other.click('#surveyBtn');
+  await show(other, '#surveyDialog');
+  await p.bringToFront();
+  await p.click('#surveyNext');
+  await show(p, '#surveyThanks');
+  await hidden(other, '#surveyDialog');
+  await other.close();
+  await p.click('#surveyReturn');
+  await p.reload();
+  await show(p, '#codeEditor:enabled');
+  await hidden(p, '#surveyBtn');
+  assert(!await p.isVisible('#surveyDialog'));
+  // The server can restore the completion marker even if local state is stale.
+  await p.evaluate(k => localStorage.setItem(k,'seen'),key);
+  await p.reload();
+  await p.waitForFunction(k => localStorage.getItem(k) === 'done', key);
+  assert(!await p.isVisible('#surveyDialog'));
+  await ctx.close();
+  console.log('PASS desktop, cooldown, validation, retry, cross-tab completion, restore');
+
+  const mobile = await browser.newPage({viewport:{width:360,height:740},isMobile:true,hasTouch:true});
+  mobile.setDefaultTimeout(5500);
+  mobile.on('pageerror',e => errors.push(e.message));
+  await start(mobile);
+  await mobile.reload();
+  await show(mobile, '#surveyDialog');
+  await mobile.evaluate(() => document.documentElement.dataset.theme='light');
+  await choose(mobile,'rating',3);
+  await choose(mobile,'device',0);
+  await choose(mobile,'os',4);
+  await capture(mobile,'mobile');
+  await mobile.click('#surveyNext');
+  await choose(mobile,'boards',0);
+  await mobile.fill('[name=board_model]','不要保存');
+  await choose(mobile,'boards',2);
+  await hidden(mobile, '#surveyModelWrap');
+  await choose(mobile,'blocks',1);
+  await choose(mobile,'simulation',0);
+  await mobile.setViewportSize({width:320,height:568});
+  await capture(mobile,'small');
+  await mobile.click('#surveyNext');
+  await show(mobile,'#surveyThanks');
+  await mobile.keyboard.press('Escape');
+  await hidden(mobile,'#surveyDialog');
+  await mobile.close();
+  console.log('PASS mobile, compact viewport, conditional model, submit, Escape');
+
+  const busy = await browser.newPage();
+  busy.setDefaultTimeout(5500);
+  busy.on('pageerror',e => errors.push(e.message));
+  await start(busy);
+  let release;
+  const hold = new Promise(resolve => { release = resolve; });
+  await busy.route('**/v1/survey', async r => { await hold; await r.fulfill({json:{answered:false}}); });
+  const pending = busy.waitForRequest('**/v1/survey');
+  await busy.reload();
+  await pending;
+  await busy.click('#codeEditor');
+  await busy.keyboard.type('// editing');
+  const responded = busy.waitForResponse('**/v1/survey');
+  release();
+  await (await responded).finished();
+  await busy.waitForTimeout(100);
+  assert(!await busy.isVisible('#surveyDialog'));
+  assert.equal(await busy.evaluate(() => document.activeElement.id),'codeEditor');
+  assert.deepEqual(errors,[]);
+  console.log('PASS slow request never interrupts editing');
+} finally {
+  await browser.close();
+}

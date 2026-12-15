@@ -40,9 +40,10 @@ type Monitor struct {
 	repo       interface {
 		Overview(context.Context) (jobs.Snapshot, error)
 	}
-	dbMu  sync.Mutex
-	db    jobs.Snapshot
-	until time.Time
+	dbMu   sync.Mutex
+	db     jobs.Snapshot
+	survey *surveyReport
+	until  time.Time
 }
 
 func New(repo *jobs.PostgresRepository) *Monitor {
@@ -121,6 +122,7 @@ func (r ranks) list(slow bool) []rank {
 }
 
 type view struct {
+	Survey   *surveyReport
 	Capacity Capacity
 	jobs.Snapshot
 	Now, LastSweep                        string
@@ -140,9 +142,20 @@ func (m *Monitor) snapshot(ctx context.Context) (view, error) {
 			return view{}, err
 		}
 		m.db = s
+		// A missing survey table during a rolling upgrade must not break health data.
+		if reader, ok := m.repo.(surveyReader); ok {
+			query, stop := context.WithTimeout(ctx, 450*time.Millisecond)
+			rows, err := reader.RecentSurvey(query)
+			stop()
+			if err == nil {
+				m.survey = summarizeSurvey(rows)
+			} else {
+				m.survey = nil
+			}
+		}
 		m.until = time.Now().Add(10 * time.Second)
 	}
-	v := view{Snapshot: m.db, Now: time.Now().UTC().Add(8 * time.Hour).Format("01-02 15:04:05")}
+	v := view{Survey: m.survey, Snapshot: m.db, Now: time.Now().UTC().Add(8 * time.Hour).Format("01-02 15:04:05")}
 	m.dbMu.Unlock()
 	m.mu.Lock()
 	v.Ready = len(m.ready)

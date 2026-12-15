@@ -6,6 +6,7 @@
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/static/styles.css?v=29" />
+  <link rel="stylesheet" href="/static/survey.css?v=1" />
 </head>
 <body>
   <div class="app">
@@ -429,6 +430,10 @@
         <span class="sb-tag">Spaces: 2</span>
         <span class="sb-tag">UTF-8</span>
         <span class="sb-tag">Arduino C++</span>
+        <button type="button" id="surveyBtn" aria-haspopup="dialog" hidden>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z"/><path d="M8 9h8M8 13h5"/></svg>
+          <span>使用反馈</span>
+        </button>
         <span class="sb-tag sb-alpha" title="Alpha 测试版 · 欢迎在 GitHub 反馈问题">Alpha</span>
       </div>
     </footer>
@@ -543,7 +548,56 @@
     </div>
     <div id="projectList"></div>
   </dialog>
+  <dialog id="surveyDialog" aria-labelledby="surveyTitle" aria-describedby="surveyIntro">
+    <form id="surveyForm" novalidate autocomplete="off">
+      <header class="sv-header">
+        <div class="sv-top">
+          <span class="sv-brand"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 10h6m-6 4h3"/></svg>使用反馈</span>
+          <span id="surveyStep">1 / 2</span>
+          <button type="button" id="surveyClose" aria-label="关闭问卷"><svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+        </div>
+        <h2 id="surveyTitle" tabindex="-1" autofocus>聊聊你的使用体验</h2>
+        <p id="surveyIntro">大约 30 秒，帮我们选出最值得改进的功能。</p>
+      </header>
+      <div class="sv-scroll">
+        <section id="surveyExperience">
+          <fieldset data-name="rating"><legend>整体体验如何？</legend></fieldset>
+          <fieldset data-name="device"><legend>你主要用什么设备？</legend></fieldset>
+          <fieldset data-name="os"><legend>这台设备用的是什么系统？</legend></fieldset>
+          <label class="sv-field" for="surveyUse">主要用来做什么？<small>选填</small></label>
+          <select name="main_use" id="surveyUse">
+            <option value="">请选择</option><option>学习入门</option><option>兴趣制作</option><option>教学</option><option>工作开发</option><option>其他</option>
+          </select>
+        </section>
+        <section id="surveyFeatures" hidden>
+          <fieldset data-name="boards"><legend>需要新增或定制开发板支持吗？</legend></fieldset>
+          <label class="sv-model" id="surveyModelWrap" hidden>
+            <span>想支持的板卡型号 <small>选填</small></span>
+            <input type="text" name="board_model" maxlength="100" placeholder="例如 Uno R4 WiFi 或自制板型号" />
+          </label>
+          <fieldset data-name="blocks"><legend>需要图形化积木编程吗？</legend></fieldset>
+          <fieldset data-name="simulation"><legend>需要在线仿真吗？<small>没有实物板也能试跑程序</small></legend></fieldset>
+          <label class="sv-field" for="surveySuggestion">最希望我们改进什么？<small>选填</small></label>
+          <textarea id="surveySuggestion" name="suggestion" rows="2" maxlength="500" placeholder="比如哪一步不顺手，或你想用的功能"></textarea>
+          <p class="sv-privacy">不附带项目代码。请勿填写密码或联系方式。</p>
+        </section>
+      </div>
+      <div id="surveyAlert" role="alert"></div>
+      <footer class="sv-actions">
+        <button type="button" id="surveySkip">跳过，7 天内不再提醒</button>
+        <button type="button" id="surveyBack" hidden>上一步</button>
+        <button type="submit" id="surveyNext">下一步 <span aria-hidden="true">→</span></button>
+      </footer>
+    </form>
+    <section id="surveyThanks" hidden>
+      <svg width="42" height="42" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="20" fill="var(--accent-dim)"/><path d="m11 20 6 6 12-12" fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h2 tabindex="-1">谢谢你的反馈！</h2>
+      <p>已收到问卷。这个浏览器不会再自动弹出邀请。</p>
+      <button type="button" id="surveyReturn">返回编辑器</button>
+    </section>
+  </dialog>
   <div class="toast" id="toast"></div>
   <script type="module" src="/static/app.js?v=34"></script>
+  <script type="module" src="/static/survey.mjs?v=1"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ h1,h2,p{margin:0}h1{font-size:20px}h2{font-size:16px;margin-bottom:7px}small,p{c
 section,article{background:white;border:1px solid #d9e3e6;border-radius:12px;padding:15px;overflow:auto}
 section{margin:14px 0}.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.two{grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr))}
 b{font-size:26px;display:block;line-height:1.45;color:#006a60}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:6px 10px;border-bottom:1px solid #e6edef}td:first-child,th:first-child{text-align:left}th{background:#eff6f6;color:#486270;font-weight:600}tr:hover{background:#f2fbf9}footer{color:#647784;margin-top:18px}
+.survey-notes{white-space:normal;table-layout:fixed}.survey-notes td,.survey-notes th{text-align:left;vertical-align:top;overflow-wrap:anywhere;white-space:pre-wrap}.survey-notes th:first-child{width:110px}.survey-notes th:nth-child(2){width:25%}
 </style>
 <header><h1>CK　编译运行监控</h1><span>{{.Ready}} 个架构池已就绪　·　北京时间 {{.Now}}　·　30 秒刷新</span></header>
 <main>
@@ -20,6 +21,19 @@ b{font-size:26px;display:block;line-height:1.45;color:#006a60}table{width:100%;b
 <article>分体链接占比<b>{{pct .Split .Eligible}}</b><small>ESP32 实编，排除强制标准</small></article>
 <article>成品缓存命中<b>{{.Hits}}</b><small>近 24 小时命中数</small></article>
 </div>
+<section id="survey">
+<h2>用户问卷 · 最近 500 份</h2>
+{{with .Survey}}{{if .Count}}
+<p>样本 {{.Count}} 份　·　平均体验 {{printf "%.2f" .Average}} / 5　·　1 分 {{index .Rating 0}}　2 分 {{index .Rating 1}}　3 分 {{index .Rating 2}}　4 分 {{index .Rating 3}}　5 分 {{index .Rating 4}}</p>
+<p>设备　{{range $name,$n:=.Devices}}{{$name}} {{$n}}　{{end}}</p>
+<p>系统　{{range $name,$n:=.Systems}}{{$name}} {{$n}}　{{end}}</p>
+{{if .Uses}}<p>主要用途　{{range $name,$n:=.Uses}}{{$name}} {{$n}}　{{end}}</p>{{end}}
+<table><tr><th>功能</th><th>需要</th><th>还不确定</th><th>不需要</th><th>需要占比</th></tr>
+{{range .Features}}<tr><td>{{.Label}}</td><td>{{.Yes}}</td><td>{{.Maybe}}</td><td>{{.No}}</td><td>{{pct .Yes $.Survey.Count}}</td></tr>{{end}}</table>
+{{if .Notes}}<h2>最近的板卡需求和建议</h2>
+<table class="survey-notes"><tr><th>时间</th><th>板卡型号</th><th>改进建议</th></tr>
+{{range .Notes}}<tr><td>{{.At}}</td><td>{{if .Board}}{{.Board}}{{else}}—{{end}}</td><td>{{if .Text}}{{.Text}}{{else}}—{{end}}</td></tr>{{end}}</table>{{end}}
+{{else}}<p>还没有收到问卷。</p>{{end}}{{else}}<p>问卷统计暂不可用。</p>{{end}}</section>
 <section><h2>板型与内核 · 近 24 小时</h2><table><tr><th>开发板</th><th>内核</th><th>提交</th><th>成功</th><th>缓存命中</th><th>分体固件</th><th>端到端 P95</th></tr>
 {{range .Boards}}<tr><td>{{.Board}}</td><td>{{.Core}}</td><td>{{.Total}}</td><td>{{.Success}}</td><td>{{.Hits}}</td><td>{{.Split}}</td><td>{{printf "%.2f" .P95}} s</td></tr>{{else}}<tr><td>暂无提交</td></tr>{{end}}</table></section>
 {{if .Capacity.Max}}<section><h2>编译并发　{{.Capacity.Limit}} / {{.Capacity.Max}} 槽</h2><p>{{.Capacity.Reason}}　·　主机可用内存 {{.Capacity.FreeMiB}} MiB　·　近 10 秒 CPU 等待 {{printf "%.1f" .Capacity.CPU}}%　·　内存等待 {{printf "%.1f" .Capacity.Memory}}%</p></section>{{end}}

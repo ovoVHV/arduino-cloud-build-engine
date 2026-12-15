@@ -1,0 +1,128 @@
+#surveyBtn:not([hidden]) + .sb-alpha { display: none; }
+#surveyBtn:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  flex-shrink: 0;
+  font: inherit;
+  color: var(--text-dim);
+  background: none;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+#surveyBtn:hover { background: var(--accent-dim); color: var(--accent); }
+#surveyBtn svg, #surveyDialog .sv-brand, #surveyThanks svg { color: var(--accent); }
+
+#surveyDialog:not([open]) { display: none; }
+:root[data-theme="light"] #surveyDialog { --accent: #08756b; }
+#surveyDialog {
+  --sv-height: calc(100vh - 24px);
+  --sv-pad: 26px;
+  width: min(500px, 100vw - 24px);
+  max-width: none;
+  max-height: var(--sv-height);
+  margin: auto;
+  padding: 0;
+  color: var(--text);
+  font: 14px/1.5 var(--sans);
+  background: var(--chrome-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  box-shadow: 0 24px 80px #0005;
+  overflow: hidden;
+}
+@supports (height: 100dvh) {
+  #surveyDialog { --sv-height: calc(100dvh - 24px); }
+}
+#surveyDialog::backdrop { background: rgba(5, 10, 21, .6); backdrop-filter: blur(4px); }
+#surveyDialog [hidden] { display: none !important; }
+#surveyForm { display: flex; flex-direction: column; max-height: calc(var(--sv-height) - 2px); }
+.sv-header { padding: 18px var(--sv-pad) 0; }
+.sv-top, .sv-brand, .sv-actions { display: flex; align-items: center; gap: 8px; }
+.sv-brand { font-weight: 650; font-size: 13px; }
+#surveyStep { color: var(--text-dim); font-size: 12px; margin-right: auto; }
+#surveyDialog h2 { font: 700 21px/1.35 var(--sans); margin: 12px 0 6px; outline: none; }
+#surveyDialog p { color: var(--text-dim); margin: 0; font-size: 13px; }
+#surveyDialog button {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 8px 12px;
+  border-radius: 9px;
+  cursor: pointer;
+  font: inherit;
+}
+#surveyDialog button:hover { background: var(--surface-hover); color: var(--text); }
+#surveyDialog #surveyClose { display: grid; place-items: center; margin-right: -8px; }
+.sv-scroll { padding: 20px var(--sv-pad); overflow: auto; overscroll-behavior: contain; min-height: 0; }
+#surveyDialog fieldset { border: none; padding: 0; margin: 0 0 18px; min-width: 0; }
+#surveyDialog legend, .sv-field, .sv-model > span { display: block; margin: 0 0 8px; padding: 0; font-weight: 600; }
+#surveyDialog small { color: var(--text-dim); font-size: 12px; font-weight: 400; margin-left: 7px; }
+.sv-choices { display: flex; gap: 7px; flex-wrap: wrap; }
+.sv-choices label { flex: 1; position: relative; cursor: pointer; }
+#surveyDialog [data-name="os"] label { flex: 1 1 21%; }
+#surveyDialog [data-name="os"] label:nth-child(6) { flex-basis: 31%; }
+.sv-choices input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.sv-choices span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 13px;
+  min-height: 39px;
+  background: var(--surface);
+  color: var(--text-dim);
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+}
+#surveyDialog [data-name="rating"] span { flex-direction: column; padding: 9px 0 7px; }
+.sv-choices label:hover span { color: var(--text); background: var(--surface-hover); }
+.sv-choices input:checked + span { color: var(--accent); background: var(--accent-dim); border-color: var(--accent); font-weight: 650; }
+.sv-choices input:focus-visible + span, #surveyDialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#surveyDialog :is(select, input[type=text], textarea) {
+  display: block;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  color: var(--text);
+  width: 100%;
+  padding: 9px 11px;
+  font: inherit;
+  min-height: 41px;
+  resize: vertical;
+}
+#surveyDialog :is(select, input[type=text], textarea):focus { border-color: var(--accent); outline: 2px solid var(--accent-ring); }
+.sv-model { display: block; margin: -4px 0 18px; }
+#surveyDialog .sv-privacy { font-size: 12px; margin-top: 8px; }
+#surveyAlert:not(:empty) { padding: 0 var(--sv-pad) 10px; color: var(--red); font-size: 13px; }
+.sv-actions { border-top: 1px solid var(--border); padding: 14px var(--sv-pad); justify-content: space-between; }
+#surveySkip, #surveyBack { margin-left: -12px; }
+#surveyDialog :is(#surveyNext, #surveyReturn) {
+  background: var(--accent-bg-hover);
+  color: white;
+  padding: 10px 24px;
+  font-weight: 600;
+}
+#surveyDialog :is(#surveyNext, #surveyReturn):hover { filter: brightness(1.1); }
+#surveyDialog button:disabled { opacity: .6; cursor: wait; }
+#surveyThanks { text-align: center; padding: 32px var(--sv-pad); max-height: calc(var(--sv-height) - 2px); overflow: auto; }
+#surveyReturn { margin-top: 24px; }
+@media (max-width: 540px), (max-height: 660px) {
+  #surveyDialog { --sv-pad: 16px; border-radius: 14px; }
+  .sv-header { padding-top: 9px; }
+  #surveyDialog h2 { font-size: 18px; margin-top: 6px; }
+  .sv-scroll { padding-block: 14px; }
+  #surveyDialog fieldset { margin-bottom: 14px; }
+  .sv-choices { gap: 6px; }
+  .sv-choices span { font-size: 12px; }
+  .sv-actions { padding-block: 10px; }
+  #surveyDialog :is(select, input[type=text], textarea) { font-size: 16px; }
+}
+@media (max-height: 440px) {
+  #surveyIntro, #surveyTitle { display: none; }
+  .sv-header { padding-top: 2px; }
+  .sv-actions { padding-block: 5px; }
+}
