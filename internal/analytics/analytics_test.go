@@ -1,0 +1,416 @@
+package analytics_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
+)
+
+func TestTrafficClassificationAndAntiSpoofing(t *testing.T) {
+	secret := []byte("super-secret-signing-key-for-tests")
+	now := time.Now().UTC()
+
+	// 1. Plain external browser request -> external
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0")
+	if got := analytics.ClassifyHTTPRequest(req, secret, false, false, now); got != analytics.TrafficExternal {
+		t.Fatalf("expected external, got %s", got)
+	}
+
+	// 2. Spoofed internal cookie & spoofed traffic token MUST be rejected -> external
+	spoof := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	spoof.Header.Set("User-Agent", "Mozilla/5.0 Chrome/130.0.0.0")
+	spoof.Header.Set(analytics.TrafficTokenHeader, "t1.automated_test.9999999999.00000000000000000000000000000000")
+	spoof.AddCookie(&http.Cookie{Name: analytics.InternalMarkerCookieName, Value: "v1.admin.9999999999.deadbeefdeadbeefdeadbeefdeadbeef"})
+	if got := analytics.ClassifyHTTPRequest(spoof, secret, false, false, now); got != analytics.TrafficExternal {
+		t.Fatalf("spoofed headers must stay external, got %s", got)
+	}
+
+	// 3. Cryptographically valid admin internal cookie -> admin_internal
+	validInternal := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	validInternal.AddCookie(&http.Cookie{
+		Name:  analytics.InternalMarkerCookieName,
+		Value: analytics.SignInternalMarker(secret, "owner", now.Add(time.Hour)),
+	})
+	if got := analytics.ClassifyHTTPRequest(validInternal, secret, false, false, now); got != analytics.TrafficAdminInternal {
+		t.Fatalf("expected admin_internal, got %s", got)
+	}
+
+	// 4. Expired internal cookie -> rejected
+	expired := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	expired.AddCookie(&http.Cookie{
+		Name:  analytics.InternalMarkerCookieName,
+		Value: analytics.SignInternalMarker(secret, "owner", now.Add(-time.Minute)),
+	})
+	if got := analytics.ClassifyHTTPRequest(expired, secret, false, false, now); got != analytics.TrafficExternal {
+		t.Fatalf("expired marker must not classify as internal, got %s", got)
+	}
+
+	// 5. Valid HMAC traffic token -> automated_test / warmup
+	ciReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	ciReq.Header.Set(analytics.TrafficTokenHeader, analytics.SignTrafficToken(secret, analytics.TrafficAutomatedTest, now.Add(time.Hour)))
+	if got := analytics.ClassifyHTTPRequest(ciReq, secret, false, false, now); got != analytics.TrafficAutomatedTest {
+		t.Fatalf("expected automated_test, got %s", got)
+	}
+
+	// 6. Known search bot -> bot
+	botReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	botReq.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Googlebot/2.1)")
+	if got := analytics.ClassifyHTTPRequest(botReq, secret, false, false, now); got != analytics.TrafficBot {
+		t.Fatalf("expected bot, got %s", got)
+	}
+}
+
+func TestDeviceAndAttributionParsing(t *testing.T) {
+	// Explicit HarmonyOS UA
+	hm := analytics.ParseUserAgent("Mozilla/5.0 (Phone; OpenHarmony 5.0) AppleWebKit/537.36 ArkWeb/4.1.6.1 Mobile HuaweiBrowser/5.0", "")
+	if hm.OSFamily != "HarmonyOS" || hm.DeviceType != "mobile" || hm.BrowserFamily != "HuaweiBrowser" {
+		t.Fatalf("unexpected HarmonyOS parse: %+v", hm)
+	}
+	// Generic Huawei Android without HarmonyOS marker MUST stay Android (honest, never guessed)
+	and := analytics.ParseUserAgent("Mozilla/5.0 (Linux; Android 12; ALN-AL00) AppleWebKit/537.36 Chrome/114.0 Mobile Safari/537.36", "")
+	if and.OSFamily != "Android" || and.DeviceType != "mobile" {
+		t.Fatalf("unexpected Android parse: %+v", and)
+	}
+	// Empty UA -> unknown
+	unk := analytics.ParseUserAgent("", "")
+	if unk.OSFamily != "unknown" || unk.DeviceType != "unknown" || unk.BrowserFamily != "unknown" {
+		t.Fatalf("empty UA must be unknown, got %+v", unk)
+	}
+
+	// Attribution + sensitive query stripping
+	attr := analytics.ClassifyAttribution("xianyu", "listing", "esp32_otg", "img1", "https://example.com/path?token=secret123", "", "goodicc.shop", true)
+	if attr.Channel != "xianyu" || attr.ReferrerDomain != "example.com" {
+		t.Fatalf("unexpected attribution: %+v", attr)
+	}
+	san := analytics.SanitizeQueryValues("utm_source=github&token=abc&password=123&campaign=demo")
+	if san.Get("token") != "" || san.Get("password") != "" || san.Get("utm_source") != "github" {
+		t.Fatalf("sensitive query params leaked: %+v", san)
+	}
+	// Missing referrer without browser context -> unknown (never fabricated)
+	noCtx := analytics.ClassifyAttribution("", "", "", "", "", "", "goodicc.shop", false)
+	if noCtx.Channel != "unknown" {
+		t.Fatalf("expected unknown without browser context, got %s", noCtx.Channel)
+	}
+}
+
+func TestFailureClassificationAndExports(t *testing.T) {
+	// Wrong board vs genuine missing library
+	wrong := analytics.ClassifyBuildFailure("arduino:avr:uno", "", "exit status 1", "sketch.ino:1:10: fatal error: WiFi.h: No such file or directory", "h1")
+	if wrong.Category != "wrong_board" || wrong.MissingHeader != "WiFi.h" {
+		t.Fatalf("expected wrong_board for WiFi.h on Uno, got %+v", wrong)
+	}
+	miss := analytics.ClassifyBuildFailure("esp32:esp32:esp32", "3.3.13", "exit status 1", "sketch.ino:1:10: fatal error: MyCustomSensor.h: No such file or directory", "h2")
+	if miss.Category != "missing_library" || miss.MissingHeader != "MyCustomSensor.h" {
+		t.Fatalf("expected missing_library, got %+v", miss)
+	}
+
+	// Formula injection sanitization
+	for _, evil := range []string{"=CMD|' /C calc'!A0", "+1+1", "@SUM(A1:A5)", "-2+3"} {
+		out := analytics.SanitizeSpreadsheetCell(evil)
+		if !strings.HasPrefix(out, "'") {
+			t.Fatalf("formula injection not neutralized for %q -> %q", evil, out)
+		}
+	}
+	if analytics.SanitizeSpreadsheetCell("-12.5") != "-12.5" {
+		t.Fatalf("valid negative number should remain numeric")
+	}
+
+	// CSV UTF-8 BOM + real XLSX zip validity
+	sheet := analytics.ExportSheet{
+		Name:    "测试表",
+		Headers: []string{"名称", "公式测试", "数值"},
+		Rows:    [][]string{{"ESP32-S3", "=SUM(A1:A2)", "42"}},
+	}
+	var csvBuf bytes.Buffer
+	if err := analytics.WriteCSV(&csvBuf, sheet); err != nil {
+		t.Fatalf("WriteCSV failed: %v", err)
+	}
+	if !bytes.HasPrefix(csvBuf.Bytes(), []byte{0xEF, 0xBB, 0xBF}) || !strings.Contains(csvBuf.String(), "'=SUM(A1:A2)") {
+		t.Fatalf("CSV BOM or formula neutralization missing: %q", csvBuf.String())
+	}
+
+	var xlsxBuf bytes.Buffer
+	if err := analytics.WriteXLSX(&xlsxBuf, []analytics.ExportSheet{sheet}); err != nil {
+		t.Fatalf("WriteXLSX failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(xlsxBuf.Bytes()), int64(xlsxBuf.Len()))
+	if err != nil {
+		t.Fatalf("XLSX is not a valid zip: %v", err)
+	}
+	foundSheet := false
+	for _, f := range zr.File {
+		if f.Name == "xl/worksheets/sheet1.xml" {
+			foundSheet = true
+		}
+	}
+	if !foundSheet {
+		t.Fatalf("XLSX missing xl/worksheets/sheet1.xml")
+	}
+}
+
+// TestLivePostgresAnalyticsSuite verifies ALL end-to-end durability, idempotency, retention,
+// cross-day/cross-month accuracy, GC survival, Worker restart persistence, and traffic isolation
+// against an isolated PostgreSQL database (set ACBE_TEST_POSTGRES_DSN).
+func TestLivePostgresAnalyticsSuite(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("ACBE_TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("ACBE_TEST_POSTGRES_DSN not set; skipping live PostgreSQL analytics suite")
+	}
+	ctx := context.Background()
+
+	// 1. Apply migrations twice (verifying idempotency)
+	repo, err := jobs.NewPostgresRepository(ctx, dsn, true)
+	if err != nil {
+		t.Fatalf("init postgres #1: %v", err)
+	}
+	if err := repo.Migrate(ctx); err != nil {
+		t.Fatalf("idempotent re-migrate failed: %v", err)
+	}
+	secret := []byte("live-test-session-secret")
+	store := analytics.NewStore(repo.Pool(), secret)
+
+	now := time.Now().UTC()
+	todayBJ := analytics.BJDayStart(now)
+	dayMinus10 := todayBJ.AddDate(0, 0, -10).Add(4 * time.Hour) // 10 days ago -> D1 & D7 mature, D30 immature!
+	dayMinus9 := todayBJ.AddDate(0, 0, -9).Add(5 * time.Hour)
+	dayMinus3 := todayBJ.AddDate(0, 0, -3).Add(6 * time.Hour)
+	dayToday := todayBJ.Add(3 * time.Hour) // today -> D1, D7, D30 all immature!
+
+	// 2. Duplicate event idempotency: same event_id written 4 times MUST count PV = 1
+	for i := 0; i < 4; i++ {
+		if err := store.WriteEventSync(ctx, analytics.TelemetryEvent{
+			EventID:      "evt_dup_check_0001",
+			OccurredAt:   dayMinus10,
+			VisitorID:    "vid_user_alpha_0001",
+			SessionID:    "ses_alpha_day10_0001",
+			TrafficClass: analytics.TrafficExternal,
+			Source:       "web",
+			EventName:    "page_view",
+			Device:       analytics.DeviceInfo{DeviceType: "desktop", OSFamily: "Windows", BrowserFamily: "Chrome"},
+			Attribution:  analytics.Attribution{Channel: "xianyu", UTMSource: "xianyu", UTMCampaign: "test"},
+		}); err != nil {
+			t.Fatalf("WriteEventSync dup %d: %v", i, err)
+		}
+	}
+	// Same user returns on D+1 and D+7 (for cohort retention check + multi-day UV dedupe check!)
+	for _, ts := range []time.Time{dayMinus9, dayMinus3} {
+		_ = store.WriteEventSync(ctx, analytics.TelemetryEvent{
+			EventID:      analytics.NewAnonymousID("evt_ret_"),
+			OccurredAt:   ts,
+			VisitorID:    "vid_user_alpha_0001",
+			SessionID:    analytics.NewAnonymousID("ses_ret_"),
+			TrafficClass: analytics.TrafficExternal,
+			Source:       "web",
+			EventName:    "page_view",
+			Device:       analytics.DeviceInfo{DeviceType: "desktop", OSFamily: "Windows", BrowserFamily: "Chrome"},
+			Attribution:  analytics.Attribution{Channel: "direct"},
+		})
+	}
+	// Brand new visitor today (immature cohort!)
+	_ = store.WriteEventSync(ctx, analytics.TelemetryEvent{
+		EventID:      "evt_today_beta_0001",
+		OccurredAt:   dayToday,
+		VisitorID:    "vid_user_beta_0002",
+		SessionID:    "ses_beta_today_0002",
+		TrafficClass: analytics.TrafficExternal,
+		Source:       "web",
+		EventName:    "page_view",
+		Device:       analytics.DeviceInfo{DeviceType: "mobile", OSFamily: "HarmonyOS", BrowserFamily: "HuaweiBrowser"},
+		Attribution:  analytics.Attribution{Channel: "github", ReferrerDomain: "github.com"},
+	})
+
+	// 3. Automated test & admin internal traffic MUST NOT pollute FilterRealOnly overview
+	_ = store.UpsertBuildFactSync(ctx, analytics.BuildFact{
+		JobID:        "job_autotest_001",
+		CreatedAt:    dayToday,
+		VisitorID:    "vid_ci_runner_0001",
+		TrafficClass: analytics.TrafficAutomatedTest,
+		BaseFQBN:     "esp32:esp32:esp32",
+		FullFQBN:     "esp32:esp32:esp32",
+		ArchPool:     "esp32_xtensa",
+		CoreVersion:  "3.3.13",
+		Status:       "succeeded",
+		CompileMS:    4200,
+	})
+
+	// 4. Anti-skew missing header test: 1 user fails 8x on SingleSpam.h vs 3 users fail 1x each on RealNeed.h
+	for i := 0; i < 8; i++ {
+		_ = store.UpsertBuildFactSync(ctx, analytics.BuildFact{
+			JobID:            analytics.NewAnonymousID("job_spam_"),
+			CreatedAt:        dayToday,
+			VisitorID:        "vid_spammer_00001",
+			TrafficClass:     analytics.TrafficExternal,
+			BaseFQBN:         "esp32:esp32:esp32s3",
+			FullFQBN:         "esp32:esp32:esp32s3",
+			ArchPool:         "esp32_xtensa",
+			CoreVersion:      "3.3.13",
+			Status:           "failed",
+			FailureCategory:  "missing_library",
+			MissingHeader:    "SingleSpam.h",
+			ErrorFingerprint: "fp_same_sketch_01",
+		})
+	}
+	for i := 0; i < 3; i++ {
+		_ = store.UpsertBuildFactSync(ctx, analytics.BuildFact{
+			JobID:            analytics.NewAnonymousID("job_real_"),
+			CreatedAt:        dayToday,
+			VisitorID:        analytics.NewAnonymousID("vid_real_"),
+			TrafficClass:     analytics.TrafficExternal,
+			BaseFQBN:         "esp32:esp32:esp32",
+			FullFQBN:         "esp32:esp32:esp32",
+			ArchPool:         "esp32_xtensa",
+			CoreVersion:      "3.3.13",
+			Status:           "failed",
+			FailureCategory:  "missing_library",
+			MissingHeader:    "RealNeed.h",
+			ErrorFingerprint: analytics.NewAnonymousID("fp_"),
+		})
+	}
+
+	// 5. Simulate pre-GC build_jobs backfill + FULL deletion of build_jobs (GC survival!)
+	oldJob, _, err := repo.CreateJob(ctx, &jobs.Job{
+		JobID:       "job_gc_survive_01",
+		OwnerID:     "sess:gc_test_owner_01",
+		RequestHash: "reqhash_gc_01",
+		BaseFQBN:    "arduino:avr:uno",
+		FullFQBN:    "arduino:avr:uno",
+		ArchPool:    boards.PoolAVR,
+		SourceFiles: map[string]string{"sketch.ino": "#include <Servo.h>\nvoid setup(){}\nvoid loop(){}"},
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	claim, err := repo.ClaimJob(ctx, oldJob.JobID, "w-test", 30*time.Second)
+	if err != nil {
+		t.Fatalf("ClaimJob: %v", err)
+	}
+	_, err = repo.CompleteJob(ctx, oldJob.JobID, "w-test", claim.LeaseToken, jobs.CompletionResult{
+		BuildHash: "bh_gc_01", EnvironmentDigest: "ed_gc_01", ArtifactKey: "artifacts/gc.hex",
+		FirmwareName: "firmware.hex", FirmwareSize: 1024, FirmwareSHA256: strings.Repeat("a", 64),
+		CompileMS: 950, LinkMode: "standard",
+	})
+	if err != nil {
+		t.Fatalf("CompleteJob: %v", err)
+	}
+	// Backfill twice -> idempotent!
+	bf1, err := store.BackfillFromBuildJobs(ctx, time.Time{})
+	if err != nil || bf1.InsertedFacts < 1 {
+		t.Fatalf("backfill #1 unexpected: %+v err=%v", bf1, err)
+	}
+	bf2, err := store.BackfillFromBuildJobs(ctx, time.Time{})
+	if err != nil || bf2.InsertedFacts != 0 {
+		t.Fatalf("backfill #2 MUST be idempotent (0 inserted), got %+v err=%v", bf2, err)
+	}
+
+	// Write a WorkerSample before simulating Worker restart
+	if err := store.WriteWorkerSampleSync(ctx, analytics.WorkerSample{
+		SampledAt: now, WorkerID: "w-before-restart", CPUPct: 22.5, MemPct: 18.0, FreeMiB: 3100, DiskUsedPct: 62.0,
+		SlotLimit: 4, SlotMax: 4, PGOK: true, NATSOK: true,
+	}); err != nil {
+		t.Fatalf("WriteWorkerSampleSync: %v", err)
+	}
+
+	// DELETE ALL build_jobs rows (simulating aggressive GC) AND restart Store/Repo!
+	if _, err := repo.Pool().Exec(ctx, `DELETE FROM build_jobs`); err != nil {
+		t.Fatalf("delete build_jobs: %v", err)
+	}
+	store.Close()
+	repo.Close()
+
+	// Re-open fresh repo + store (simulating Worker & API restart!)
+	repo2, err := jobs.NewPostgresRepository(ctx, dsn, false)
+	if err != nil {
+		t.Fatalf("reopen postgres: %v", err)
+	}
+	defer repo2.Close()
+	store2 := analytics.NewStore(repo2.Pool(), secret)
+	defer store2.Close()
+
+	dr30 := analytics.ResolveDateRange(now, "30d", "", "")
+
+	// Verify Overview after restart & GC:
+	// - job_gc_survive_01 MUST still be counted (12 external builds total: 8 spam + 3 real + 1 gc_survive)
+	// - job_autotest_001 MUST be excluded from FilterRealOnly, included in FilterAll!
+	ovReal, err := store2.QueryOverview(ctx, dr30, "previous", analytics.FilterRealOnly)
+	if err != nil {
+		t.Fatalf("QueryOverview real: %v", err)
+	}
+	if int64(ovReal.KPIs.Builds.Current) != 12 {
+		t.Fatalf("expected 12 external builds (automated_test excluded, GC-deleted job preserved), got %.0f", ovReal.KPIs.Builds.Current)
+	}
+	// Duplicate event_id check: vid_user_alpha_0001 had 4 dup page_views on day-10 (=1) + 2 return PVs + 1 beta PV = 4 total PVs!
+	if int64(ovReal.KPIs.PV.Current) != 4 {
+		t.Fatalf("expected exactly 4 deduplicated PVs, got %.0f", ovReal.KPIs.PV.Current)
+	}
+	ovAll, err := store2.QueryOverview(ctx, dr30, "previous", analytics.FilterAll)
+	if err != nil {
+		t.Fatalf("QueryOverview all: %v", err)
+	}
+	if int64(ovAll.KPIs.Builds.Current) != 13 {
+		t.Fatalf("expected 13 total builds under FilterAll, got %.0f", ovAll.KPIs.Builds.Current)
+	}
+
+	// Verify Growth & Cohort Retention maturity rules!
+	gr, err := store2.QueryGrowth(ctx, dr30, analytics.FilterRealOnly)
+	if err != nil {
+		t.Fatalf("QueryGrowth: %v", err)
+	}
+	day10Str := dayMinus10.In(analytics.BJLocation).Format("2006-01-02")
+	todayStr := dayToday.In(analytics.BJLocation).Format("2006-01-02")
+	var foundDay10, foundToday bool
+	for _, c := range gr.Cohorts {
+		if c.CohortDay == day10Str {
+			foundDay10 = true
+			if !c.D1Mature || c.D1Pct == nil || *c.D1Pct != 100.0 {
+				t.Fatalf("day-10 D1 retention should be mature 100%%, got %+v", c)
+			}
+			if !c.D7Mature || c.D7Pct == nil || *c.D7Pct != 100.0 {
+				t.Fatalf("day-10 D7 retention should be mature 100%%, got %+v", c)
+			}
+			if c.D30Mature || c.D30Pct != nil {
+				t.Fatalf("day-10 D30 retention MUST be immature/nil (never 0%%!), got %+v", c)
+			}
+		}
+		if c.CohortDay == todayStr {
+			foundToday = true
+			if c.D1Mature || c.D1Pct != nil || c.D7Pct != nil || c.D30Pct != nil {
+				t.Fatalf("today cohort MUST have all retention cells nil/immature, got %+v", c)
+			}
+		}
+	}
+	if !foundDay10 || !foundToday {
+		t.Fatalf("missing expected cohorts day10=%v today=%v", foundDay10, foundToday)
+	}
+
+	// Verify Missing Header anti-skew ordering: RealNeed.h (3 unique users) MUST beat SingleSpam.h (1 user, 8 failures)!
+	libs, err := store2.QueryLibraries(ctx, dr30, analytics.FilterRealOnly, "all", "")
+	if err != nil {
+		t.Fatalf("QueryLibraries: %v", err)
+	}
+	if len(libs.MissingHeaders) < 2 || libs.MissingHeaders[0].Header != "RealNeed.h" || libs.MissingHeaders[0].UniqueUsers != 3 {
+		t.Fatalf("expected RealNeed.h (3 unique users) ranked #1 above SingleSpam.h, got %+v", libs.MissingHeaders)
+	}
+	if libs.MissingHeaders[1].Header != "SingleSpam.h" || libs.MissingHeaders[1].TotalFailures != 8 || libs.MissingHeaders[1].UniqueUsers != 1 || libs.MissingHeaders[1].UniqueBuilds != 1 {
+		t.Fatalf("expected SingleSpam.h to expose 8 failures / 1 unique user / 1 unique build, got %+v", libs.MissingHeaders[1])
+	}
+
+	// Verify Worker sample survived restart!
+	sysops, err := store2.QuerySysOpsHistory(ctx, dr30, analytics.FilterAll)
+	if err != nil {
+		t.Fatalf("QuerySysOpsHistory: %v", err)
+	}
+	if len(sysops.WorkerHistory) == 0 || sysops.WorkerHistory[0].WorkerID != "w-before-restart" {
+		t.Fatalf("expected worker history to survive restart, got %+v", sysops.WorkerHistory)
+	}
+}

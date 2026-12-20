@@ -24,6 +24,9 @@ var surveyMigrationSQL string
 //go:embed migrations/003_ops_sessions.sql
 var opsMigrationSQL string
 
+//go:embed migrations/004_product_ops_analytics.sql
+var analyticsMigrationSQL string
+
 // PostgresRepository implements durable distributed job state management on PostgreSQL using pgx/v5.
 type PostgresRepository struct {
 	pool *pgxpool.Pool
@@ -193,6 +196,15 @@ func (p *PostgresRepository) runNotifyListener(ctx context.Context) {
 	}
 }
 
+// Pool returns the underlying PostgreSQL connection pool for co-located internal subsystems
+// such as durable product analytics without opening duplicate connection pools.
+func (p *PostgresRepository) Pool() *pgxpool.Pool {
+	if p == nil {
+		return nil
+	}
+	return p.pool
+}
+
 // Ping verifies live connectivity to PostgreSQL for /readyz probes.
 func (p *PostgresRepository) Ping(ctx context.Context) error {
 	if p.pool == nil {
@@ -211,6 +223,9 @@ func (p *PostgresRepository) Migrate(ctx context.Context) error {
 	}
 	if _, err := p.pool.Exec(ctx, opsMigrationSQL); err != nil {
 		return fmt.Errorf("jobs: apply ops migration: %w", err)
+	}
+	if _, err := p.pool.Exec(ctx, analyticsMigrationSQL); err != nil {
+		return fmt.Errorf("jobs: apply analytics migration: %w", err)
 	}
 	return nil
 }
