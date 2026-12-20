@@ -1,5 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js';
+import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=1';
 import {
   getSerialTransportCapabilities,
   requestCompatSerialPort,
@@ -14,7 +15,7 @@ import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs?v=2';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=1';
-import { createProjectUI } from '/static/project-ui.mjs?v=1';
+import { createProjectUI } from '/static/project-ui.mjs?v=2';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 
@@ -1854,6 +1855,7 @@ function populateTemplates() {
   const applyTemplateById = (tplId) => {
     const tpl = TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
+    trackEvent('example_load', { boardFqbn: tpl.fqbn, meta: { template: tpl.id } });
     projects.create({
       name: tpl.name, fqbn: tpl.fqbn, boardOptions: tpl.options,
       files: tpl.files, activeFile: 'sketch.ino',
@@ -2379,6 +2381,11 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
     state.serial.port = newPort;
     updateSerialUI();
     const { detail } = describeSerialPort(newPort);
+    trackEvent('device_connect', {
+      boardFqbn: state.fqbn,
+      coreVersion: state.coreVersion,
+      meta: { transport: newPort.isWebUSB ? 'webusb' : 'webserial' },
+    });
     showToast(`已选择串口：${detail}`);
     appendBuildLog(`[串口] 已选择设备：${detail}`, 'log-line-info');
     if (wasConnected && reconnectIfConnected) {
@@ -2388,6 +2395,11 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
   } catch (err) {
     if (err?.name === 'NotFoundError') return null; // user cancelled picker
     const msg = err?.message || String(err);
+    trackEvent('device_connect_fail', {
+      boardFqbn: state.fqbn,
+      coreVersion: state.coreVersion,
+      meta: { transport: preferredMode || 'auto', error_code: normalizeClientErrorCode(err) },
+    });
     showToast(`选择串口失败：${msg}`);
     appendBuildLog(`[串口错误] ${msg}`, 'log-line-err');
     return null;
@@ -2638,7 +2650,20 @@ async function flashFirmwareToHardware(fw) {
     port = await requestCompatSerialPort();
     state.serial.port = port;
     updateSerialUI();
+    trackEvent('device_connect', {
+      boardFqbn: fw.baseFqbn || state.fqbn,
+      coreVersion: fw.coreVersion || state.coreVersion,
+      jobId: fw.jobId || '',
+      meta: { transport: port.isWebUSB ? 'webusb' : 'webserial' },
+    });
   }
+  const flashTransport = port.isWebUSB ? 'webusb' : 'webserial';
+  trackEvent('flash_start', {
+    boardFqbn: fw.baseFqbn || state.fqbn,
+    coreVersion: fw.coreVersion || state.coreVersion,
+    jobId: fw.jobId || '',
+    meta: { transport: flashTransport, erase_all: Boolean($('eraseAllChk')?.checked) },
+  });
   if (port.isWebUSB) {
     appendBuildLog(`[OTG] 使用 WebUSB 驱动直连烧录：${describeSerialPort(port).detail}`, 'log-line-info');
   }
@@ -2724,12 +2749,24 @@ async function flashFirmwareToHardware(fw) {
     }
   } catch (err) {
     setPipeline('flash', 'error');
+    trackEvent('flash_failed', {
+      boardFqbn: fw.baseFqbn || state.fqbn,
+      coreVersion: fw.coreVersion || state.coreVersion,
+      jobId: fw.jobId || '',
+      meta: { transport: flashTransport, error_code: normalizeClientErrorCode(err) },
+    });
     throw err;
   }
 
   setPipeline('flash', 'done');
   setStage('烧录完成', 'pill-green');
   setProgress(100, false);
+  trackEvent('flash_succeeded', {
+    boardFqbn: fw.baseFqbn || state.fqbn,
+    coreVersion: fw.coreVersion || state.coreVersion,
+    jobId: fw.jobId || '',
+    meta: { transport: flashTransport },
+  });
   showToast('固件烧录成功！');
 
   if (wasConnected) {
@@ -2913,6 +2950,9 @@ async function sendSerialLine() {
 
 function switchConsoleTab(tab) {
   const isBuild = tab === 'build';
+  if (!isBuild) {
+    trackEvent('serial_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
+  }
   $('tabBuildBtn').classList.toggle('active', isBuild);
   $('tabSerialBtn').classList.toggle('active', !isBuild);
   $('buildPane').classList.toggle('hidden', !isBuild);
@@ -3061,6 +3101,7 @@ function wireEvents() {
     renderHighlightAndGutter();
     updateCursorInfo();
     savePersisted();
+    trackCodeEditOnce(state.fqbn, state.coreVersion);
   };
 
   editor.addEventListener('input', () => {
@@ -3159,7 +3200,11 @@ function wireEvents() {
   }));
 
   $('boardSelect').onchange = () => {
+    const prevBoard = state.fqbn;
     state.fqbn = $('boardSelect').value;
+    if (prevBoard !== state.fqbn) {
+      trackEvent('board_select', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { from_board: prevBoard } });
+    }
     dropdownRegistry.get('board')?.setValue(state.fqbn);
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
@@ -3433,12 +3478,14 @@ function wireEvents() {
 }
 
 async function init() {
+  initTelemetry();
   loadTheme();
   await projects.init();
   populateTemplates();
   wireEvents();
   syncEditorFromState();
   $('codeEditor').disabled = false;
+  trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   connectQueueStream(true);
   updateSerialUI();

@@ -1,0 +1,244 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
+)
+
+const (
+	maxTelemetryBodyBytes = 16 * 1024
+	maxTelemetryBatchSize = 25
+)
+
+type telemetryBatchPayload struct {
+	SessionID         string                   `json:"session_id"`
+	UTMSource         string                   `json:"utm_source"`
+	UTMMedium         string                   `json:"utm_medium"`
+	UTMCampaign       string                   `json:"utm_campaign"`
+	UTMContent        string                   `json:"utm_content"`
+	Referrer          string                   `json:"referrer"`
+	SupportsWebSerial *bool                    `json:"supports_webserial,omitempty"`
+	SupportsWebUSB    *bool                    `json:"supports_webusb,omitempty"`
+	Events            []telemetryEventPayload  `json:"events"`
+}
+
+type telemetryEventPayload struct {
+	EventID          string         `json:"event_id"`
+	EventName        string         `json:"event_name"`
+	BoardFQBN        string         `json:"board_fqbn,omitempty"`
+	CoreVersion      string         `json:"core_version,omitempty"`
+	JobID            string         `json:"job_id,omitempty"`
+	DurationDeltaSec int            `json:"duration_delta_sec,omitempty"`
+	Meta             map[string]any `json:"meta,omitempty"`
+}
+
+// ensureVisitorCookie reads or mints the first-party anonymous browser visitor ID (acbe_vid).
+// Uses an opaque random ID (never invasive device fingerprinting).
+func (s *Server) ensureVisitorCookie(w http.ResponseWriter, r *http.Request, mintIfMissing bool) string {
+	if c, err := r.Cookie(analytics.VisitorCookieName); err == nil {
+		if vid := analytics.SanitizeVisitorID(c.Value); vid != "" {
+			return vid
+		}
+	}
+	if !mintIfMissing {
+		return ""
+	}
+	vid := analytics.NewAnonymousID("vid_")
+	http.SetCookie(w, &http.Cookie{
+		Name:     analytics.VisitorCookieName,
+		Value:    vid,
+		Path:     "/",
+		MaxAge:   180 * 86400,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return vid
+}
+
+func (s *Server) currentOwnerHash(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		if sid, ok := s.verifySessionToken(c.Value); ok {
+			return analytics.HashOwner(s.sessionKey, "sess:"+sid)
+		}
+	}
+	return ""
+}
+
+// handleTelemetry receives lightweight batched behavioral events from the Web IDE.
+// Hardened with strict size limit (16KB), batch limit (25), IP/visitor rate limits,
+// event/meta allowlists, server-side traffic classification, and non-blocking async enqueue.
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.cfg.Analytics == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	clientIP := extractClientIP(r, s.cfg.TrustProxy)
+	if s.telemetryIPLimiter != nil {
+		if allowed, retrySec := s.telemetryIPLimiter.Allow(clientIP); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			writeJSONError(w, http.StatusTooManyRequests, "telemetry rate limited")
+			return
+		}
+	}
+
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTelemetryBodyBytes))
+	if err != nil {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "telemetry payload too large")
+		return
+	}
+	var batch telemetryBatchPayload
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&batch); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid telemetry payload")
+		return
+	}
+	if len(batch.Events) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if len(batch.Events) > maxTelemetryBatchSize {
+		batch.Events = batch.Events[:maxTelemetryBatchSize]
+	}
+
+	vid := s.ensureVisitorCookie(w, r, true)
+	if s.telemetryVisLimiter != nil {
+		if allowed, _ := s.telemetryVisLimiter.Allow(vid); !allowed {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	now := s.now()
+	tc := analytics.ClassifyHTTPRequest(r, s.sessionKey, false, false, now)
+	dev := analytics.ParseUserAgent(r.UserAgent(), r.Header.Get("Sec-CH-UA-Platform"))
+	attr := analytics.ClassifyAttribution(
+		batch.UTMSource, batch.UTMMedium, batch.UTMCampaign, batch.UTMContent,
+		batch.Referrer, r.UserAgent(), r.Host, true,
+	)
+	sessID := analytics.SanitizeVisitorID(batch.SessionID)
+	if sessID == "" {
+		sessID = "ses_" + vid + "_" + analytics.BJDayString(now)
+	}
+	ownerHash := s.currentOwnerHash(r)
+
+	for _, item := range batch.Events {
+		name := strings.TrimSpace(item.EventName)
+		if !analytics.AllowedEventNames[name] {
+			continue
+		}
+		// Never trust client-reported authoritative server events (compile results & firmware downloads).
+		if name == "firmware_download" || name == "compile_succeeded" || name == "compile_failed" || name == "compile_submit" {
+			continue
+		}
+		evID := analytics.SanitizeVisitorID(item.EventID)
+		if evID == "" {
+			evID = analytics.NewAnonymousID("web_")
+		}
+		s.cfg.Analytics.EnqueueEvent(analytics.TelemetryEvent{
+			EventID:           evID,
+			OccurredAt:        now,
+			VisitorID:         vid,
+			SessionID:         sessID,
+			OwnerHash:         ownerHash,
+			TrafficClass:      tc,
+			Source:            "web",
+			EventName:         name,
+			BoardFQBN:         item.BoardFQBN,
+			CoreVersion:       item.CoreVersion,
+			JobID:             item.JobID,
+			Device:            dev,
+			Attribution:       attr,
+			SupportsWebSerial: batch.SupportsWebSerial,
+			SupportsWebUSB:    batch.SupportsWebUSB,
+			DurationDeltaSec:  item.DurationDeltaSec,
+			Meta:              item.Meta,
+		})
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// recordJobSubmitAnalytics tags build_jobs metadata and enqueues an authoritative compile_submit event
+// completely asynchronously so analytics failure or latency NEVER blocks build admission.
+func (s *Server) recordJobSubmitAnalytics(r *http.Request, principal Principal, jobID, baseFQBN, coreVer string) {
+	if s.cfg.Analytics == nil || jobID == "" {
+		return
+	}
+	now := s.now()
+	tc := analytics.ClassifyHTTPRequest(r, s.sessionKey, principal.IsAdmin && principal.IsAPIKey, false, now)
+	dev := analytics.ParseUserAgent(r.UserAgent(), r.Header.Get("Sec-CH-UA-Platform"))
+	attr := analytics.ClassifyAttribution("", "", "", "", r.Referer(), r.UserAgent(), r.Host, false)
+	vid := ""
+	if c, err := r.Cookie(analytics.VisitorCookieName); err == nil {
+		vid = analytics.SanitizeVisitorID(c.Value)
+	}
+	ownerHash := analytics.HashOwner(s.sessionKey, principal.OwnerID)
+
+	// Best-effort tightly bounded synchronous tag so the Worker immediately sees server-verified
+	// traffic_class (e.g. admin_internal / automated_test) when claiming the job. Never blocks or fails submit.
+	tagCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	_ = s.cfg.Analytics.TagBuildJobMeta(tagCtx, jobID, tc, vid, attr.Channel, dev)
+	cancel()
+
+	s.cfg.Analytics.EnqueueEvent(analytics.TelemetryEvent{
+		EventID:      "sub_" + jobID,
+		OccurredAt:   now,
+		VisitorID:    vid,
+		OwnerHash:    ownerHash,
+		TrafficClass: tc,
+		Source:       "api",
+		EventName:    "compile_submit",
+		BoardFQBN:    baseFQBN,
+		CoreVersion:  coreVer,
+		JobID:        jobID,
+		Device:       dev,
+		Attribution:  attr,
+	})
+}
+
+// recordFirmwareDownloadAnalytics records an authoritative firmware download ONLY after full
+// artifact SHA-256 verification succeeds on HTTP GET (never on button click or corrupt fetch).
+func (s *Server) recordFirmwareDownloadAnalytics(r *http.Request, principal Principal, jobID, baseFQBN, coreVer string) {
+	if s.cfg.Analytics == nil || r.Method != http.MethodGet || jobID == "" {
+		return
+	}
+	now := s.now()
+	tc := analytics.ClassifyHTTPRequest(r, s.sessionKey, principal.IsAdmin && principal.IsAPIKey, false, now)
+	dev := analytics.ParseUserAgent(r.UserAgent(), r.Header.Get("Sec-CH-UA-Platform"))
+	vid := ""
+	if c, err := r.Cookie(analytics.VisitorCookieName); err == nil {
+		vid = analytics.SanitizeVisitorID(c.Value)
+	}
+	ownerHash := analytics.HashOwner(s.sessionKey, principal.OwnerID)
+	// Deduplicate rapid duplicate fetches for the same job+owner within the same minute
+	evID := "dl_" + jobID + "_" + strconv.FormatInt(now.Unix()/60, 10)
+	s.cfg.Analytics.EnqueueEvent(analytics.TelemetryEvent{
+		EventID:      evID,
+		OccurredAt:   now,
+		VisitorID:    vid,
+		OwnerHash:    ownerHash,
+		TrafficClass: tc,
+		Source:       "api",
+		EventName:    "firmware_download",
+		BoardFQBN:    baseFQBN,
+		CoreVersion:  coreVer,
+		JobID:        jobID,
+		Device:       dev,
+	})
+}

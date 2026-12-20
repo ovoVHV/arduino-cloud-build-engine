@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
@@ -353,14 +354,19 @@ func main() {
 
 	reg := metrics.NewRegistry()
 
+	analyticsStore := analytics.NewStore(pgRepo.Pool(), []byte(os.Getenv("ACBE_SESSION_SECRET")))
+	defer analyticsStore.Close()
+
 	monitor := ops.New(pgRepo)
+	monitor.SetAnalytics(analyticsStore)
 	if *adaptive {
 		go watchCapacity(ctx, gate, capCompiles, monitor, reg)
 	}
 	localDashboard(ctx, *opsAddr, monitor)
 	if *cacheMode != "off" && *enableFastPath {
-		go manage(ctx, allRunners, *cacheMode == "apply", *budget, monitor, reg)
+		go manage(ctx, allRunners, *cacheMode == "apply", *budget, monitor, reg, analyticsStore)
 	}
+	startAnalyticsLoops(ctx, analyticsStore, pgRepo, nb, monitor, gate, *workerID, capCompiles, *tmpBase)
 	var ready atomic.Int32
 	if *metricsAddr != "" {
 		mux := http.NewServeMux()
@@ -418,6 +424,7 @@ func main() {
 			LeaseDuration: *leaseDur,
 			CompileGate:   gate,
 			Monitor:       monitor,
+			Analytics:     analyticsStore,
 			DrainTimeout:  60 * time.Second,
 			Repo:          pgRepo,
 			Broker:        nb,

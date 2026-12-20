@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,8 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 )
 
@@ -91,6 +94,28 @@ func (s *Server) handleSurvey(w http.ResponseWriter, r *http.Request) {
 		if err := store.SubmitSurvey(r.Context(), key, a); err != nil {
 			writeJSONError(w, 503, "暂时无法保存，请稍后重试")
 			return
+		}
+		if s.cfg.Analytics != nil {
+			now := s.now()
+			tc := analytics.ClassifyHTTPRequest(r, s.sessionKey, p.IsAdmin && p.IsAPIKey, false, now)
+			dev := analytics.ParseUserAgent(r.UserAgent(), r.Header.Get("Sec-CH-UA-Platform"))
+			vid := s.ensureVisitorCookie(w, r, false)
+			ownerHash := analytics.HashOwner(s.sessionKey, p.OwnerID)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = s.cfg.Analytics.TagSurveyTrafficClass(ctx, key, tc)
+			}()
+			s.cfg.Analytics.EnqueueEvent(analytics.TelemetryEvent{
+				EventID:      "srv_" + key[:min(24, len(key))],
+				OccurredAt:   now,
+				VisitorID:    vid,
+				OwnerHash:    ownerHash,
+				TrafficClass: tc,
+				Source:       "api",
+				EventName:    "survey_submit",
+				Device:       dev,
+			})
 		}
 		answered = true
 	}

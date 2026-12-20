@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
@@ -44,6 +45,7 @@ type RuntimeTarget struct {
 // Config configures a decoupled, single-architecture-pool Worker Agent.
 type Config struct {
 	Monitor           *ops.Monitor
+	Analytics         *analytics.Store // optional durable product analytics store (non-blocking)
 	DrainTimeout      time.Duration
 	WorkerID          string
 	ArchPool          boards.ArchPool
@@ -604,10 +606,19 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	if snap != nil {
 		if err := bom.VerifyEnvironmentDrift(snap, env); err != nil {
 			stopHeartbeat()
+			errStr := "worker toolchain environment drift detected (restart worker to re-audit BoM): " + err.Error()
 			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
-				ErrorMessage: "worker toolchain environment drift detected (restart worker to re-audit BoM): " + err.Error(),
+				ErrorMessage: errStr,
 				Retryable:    false,
 			})
+			a.emitBuildFact(job, trace, "failed", false, "standard", 0, 0, 0, 0, errStr, "")
+			if a.cfg.Analytics != nil {
+				go func() {
+					ec, ecCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer ecCancel()
+					_ = a.cfg.Analytics.RecordSystemEvent(ec, "error", "worker", "env_drift", errStr, map[string]any{"board": job.BaseFQBN, "worker": a.cfg.WorkerID})
+				}()
+			}
 			_ = del.Ack()
 			return nil
 		}
@@ -738,6 +749,11 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					trace.Reason = "artifact"
 					trace.Status = "cache"
 					a.recordTerminalSuccessMetrics(job, 0)
+					lm := cacheEntry.LinkMode
+					if lm == "" {
+						lm = "cache"
+					}
+					a.emitBuildFact(job, trace, "succeeded", true, lm, 0, int(cacheEntry.FirmwareSize), int(cacheEntry.FlashBytes), int(cacheEntry.RAMBytes), "", "")
 				}
 				_ = del.Ack()
 				return nil
@@ -753,6 +769,16 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					"build_hash": bm.BuildHash,
 					"reason":     res.Reason,
 				})
+				if a.cfg.Analytics != nil {
+					reasonCopy := res.Reason
+					go func() {
+						ec, ecCancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer ecCancel()
+						_ = a.cfg.Analytics.RecordSystemEvent(ec, "warn", "worker", "cache_invalidated",
+							fmt.Sprintf("缓存对象校验失败已自动作废并触发重建: %s (%s)", job.BaseFQBN, reasonCopy),
+							map[string]any{"board": job.BaseFQBN, "reason": reasonCopy})
+					}()
+				}
 			} else {
 				a.cfg.Metrics.IncCounter("acbe_cache_lookups_total", map[string]string{
 					"arch_pool": string(job.ArchPool),
@@ -881,7 +907,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			failRes.LogTruncated = out.LogTruncated
 			failRes.CompileMS = out.CompileTime.Milliseconds()
 		}
-		a.failAndSettle(job, claim.LeaseToken, del, failRes)
+		a.failAndSettleWithTrace(job, claim.LeaseToken, del, failRes, trace)
 		return nil
 	}
 
@@ -1061,6 +1087,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 	trace.Status = "ok"
 	a.recordTerminalSuccessMetrics(job, out.CompileTime.Seconds())
+	a.emitBuildFact(job, trace, "succeeded", false, linkMode, int(out.CompileTime.Milliseconds()), int(out.FirmwareSize), int(out.Usage.FlashBytes), int(out.Usage.RAMBytes), "", out.Logs)
 	_ = del.Ack()
 	return nil
 }
@@ -1081,6 +1108,10 @@ func (a *Agent) commitPublished(id, token string, res jobs.CompletionResult) (bo
 }
 
 func (a *Agent) failAndSettle(job *jobs.Job, leaseToken string, del queue.Delivery, res jobs.FailureResult) {
+	a.failAndSettleWithTrace(job, leaseToken, del, res, ops.Trace{})
+}
+
+func (a *Agent) failAndSettleWithTrace(job *jobs.Job, leaseToken string, del queue.Delivery, res jobs.FailureResult, trace ops.Trace) {
 	updated, err := a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, leaseToken, res)
 	if err != nil {
 		_ = del.Ack()
@@ -1095,7 +1126,68 @@ func (a *Agent) failAndSettle(job *jobs.Job, leaseToken string, del queue.Delive
 		"board":     job.BaseFQBN,
 		"status":    string(jobs.StatusFailed),
 	}, 1)
+	a.emitBuildFact(job, trace, "failed", false, "standard", int(res.CompileMS), 0, 0, 0, res.ErrorMessage, res.LogTail)
 	_ = del.Ack()
+}
+
+// emitBuildFact non-blockingly enqueues a permanent de-identified BuildFact into PostgreSQL analytics.
+// Never retains user source code or full logs, and never blocks or fails compilation.
+func (a *Agent) emitBuildFact(job *jobs.Job, trace ops.Trace, status string, cacheHit bool, linkMode string, compileMS, fwSize, flashB, ramB int, errMsg, logTail string) {
+	if a.cfg.Analytics == nil || job == nil {
+		return
+	}
+	now := time.Now().UTC()
+	e2eMS := int(now.Sub(job.CreatedAt).Milliseconds())
+	if e2eMS < 0 {
+		e2eMS = 0
+	}
+	libs := trace.Libraries
+	if len(libs) == 0 {
+		libs = analytics.ExtractLibrariesFromSourcesOrLogs(job.SourceFiles, logTail)
+	}
+	var failCat, missHdr, errFP string
+	if status == "failed" {
+		diag := analytics.ClassifyBuildFailure(job.BaseFQBN, job.CoreVersion, errMsg, logTail, job.RequestHash)
+		failCat = diag.Category
+		missHdr = diag.MissingHeader
+		errFP = diag.Fingerprint
+	}
+	if cacheHit {
+		linkMode = "cache"
+	} else if linkMode == "" {
+		linkMode = "standard"
+	}
+	a.cfg.Analytics.EnqueueBuildFact(analytics.BuildFact{
+		JobID:            job.JobID,
+		CreatedAt:        job.CreatedAt,
+		FinishedAt:       &now,
+		OwnerHash:        analytics.HashOwner(a.cfg.Analytics.Secret(), job.OwnerID),
+		BaseFQBN:         job.BaseFQBN,
+		FullFQBN:         job.FullFQBN,
+		ArchPool:         string(job.ArchPool),
+		CoreVersion:      job.CoreVersion,
+		OptionsSummary:   analytics.FormatOptionsSummary(job.BoardOptions),
+		Status:           status,
+		NoCache:          job.NoCache,
+		CacheHit:         cacheHit,
+		StandardLink:     job.StandardLink,
+		LinkMode:         linkMode,
+		LinkReason:       trace.Reason,
+		PCHClass:         trace.PCH,
+		CompileMS:        compileMS,
+		QueueMS:          int(trace.Queue),
+		E2EMS:            e2eMS,
+		PrepareMS:        int(trace.Prepare),
+		GateMS:           int(trace.Gate),
+		PublishMS:        int(trace.Publish),
+		FirmwareSize:     fwSize,
+		FlashBytes:       flashB,
+		RAMBytes:         ramB,
+		Libraries:        libs,
+		FailureCategory:  failCat,
+		MissingHeader:    missHdr,
+		ErrorFingerprint: errFP,
+	})
 }
 
 func (a *Agent) recordTerminalSuccessMetrics(job *jobs.Job, compileSec float64) {

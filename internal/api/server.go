@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
@@ -34,6 +35,7 @@ type Config struct {
 	Storage                storage.Store
 	BoMStore               *bom.Store // optional local BoM store; falls back to Storage(BoMObjectKey)
 	Metrics                *metrics.Registry
+	Analytics              *analytics.Store // optional durable product analytics store (non-blocking)
 	SpoolDir               string
 	SSEPollInterval        time.Duration
 	SSEKeepalive           time.Duration
@@ -67,9 +69,11 @@ type Server struct {
 	ownerLimiter       *rateLimiter
 	ipLimiter          *rateLimiter
 	libReqOwnerLimiter *rateLimiter
-	libReqIPLimiter    *rateLimiter
-	surveyIPLimiter    *rateLimiter
-	esp32Cores         []boards.CoreOption
+	libReqIPLimiter     *rateLimiter
+	surveyIPLimiter     *rateLimiter
+	telemetryIPLimiter  *rateLimiter
+	telemetryVisLimiter *rateLimiter
+	esp32Cores          []boards.CoreOption
 	esp32CoreAllow     map[string]bool
 	defaultESP32Core   string
 
@@ -88,6 +92,9 @@ type Server struct {
 func (s *Server) Close() {
 	if s.queueHub != nil {
 		s.queueHub.Close()
+	}
+	if s.cfg.Analytics != nil {
+		s.cfg.Analytics.Close()
 	}
 }
 
@@ -234,9 +241,11 @@ func NewServer(cfg Config) (*Server, error) {
 		ownerLimiter:       newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
 		ipLimiter:          newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
 		libReqOwnerLimiter: newRateLimiter(2, 5),
-		libReqIPLimiter:    newRateLimiter(6, 15),
-		surveyIPLimiter:    newRateLimiter(30, 60),
-		esp32Cores:         esp32Cores,
+		libReqIPLimiter:     newRateLimiter(6, 15),
+		surveyIPLimiter:     newRateLimiter(30, 60),
+		telemetryIPLimiter:  newRateLimiter(120, 60),
+		telemetryVisLimiter: newRateLimiter(60, 30),
+		esp32Cores:          esp32Cores,
 		esp32CoreAllow:     esp32CoreAllow,
 		defaultESP32Core:   defaultESP32Core,
 	}
@@ -250,6 +259,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
 	s.mux.HandleFunc("/v1/library-requests", s.handleLibraryRequests)
 	s.mux.HandleFunc("/v1/survey", s.handleSurvey)
+	s.mux.HandleFunc("/v1/telemetry", s.handleTelemetry)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)
@@ -260,6 +270,7 @@ func NewServer(cfg Config) (*Server, error) {
 		s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 				s.ensureBrowserSessionCookie(w, r)
+				s.ensureVisitorCookie(w, r, true)
 			}
 			cfg.WebHandler.ServeHTTP(w, r)
 		})
@@ -674,6 +685,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isNew {
+		s.recordJobSubmitAnalytics(r, principal, created.JobID, created.BaseFQBN, created.CoreVersion)
 		ob, hasOutbox := s.cfg.Repo.(jobs.OutboxStore)
 		pubCtx := r.Context()
 		var pubCancel context.CancelFunc
@@ -1216,6 +1228,7 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		"board":     j.BaseFQBN,
 	}, float64(j.FirmwareSize))
 	s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "download_firmware", "class": "2xx"}, 1)
+	s.recordFirmwareDownloadAnalytics(r, principal, j.JobID, j.BaseFQBN, j.CoreVersion)
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", fwName))

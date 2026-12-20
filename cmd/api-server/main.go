@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/api"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
@@ -97,6 +98,7 @@ func main() {
 	defer cancel()
 
 	var repo jobs.Repository
+	var analyticsStore *analytics.Store
 	if *pgDSN != "" {
 		pgRepo, err := jobs.NewPostgresRepository(ctx, *pgDSN, true)
 		if err != nil {
@@ -104,7 +106,9 @@ func main() {
 		}
 		defer pgRepo.Close()
 		repo = pgRepo
-		log.Printf("connected to PostgreSQL and applied Phase-3A schema")
+		analyticsStore = analytics.NewStore(pgRepo.Pool(), []byte(*sessionSecret))
+		defer analyticsStore.Close()
+		log.Printf("connected to PostgreSQL and applied Phase-3A + Product Operations schema")
 	} else {
 		repo = jobs.NewMemoryRepository()
 		log.Printf("WARNING: running with in-memory job repository (set -postgres / ACBE_POSTGRES_DSN for production)")
@@ -183,6 +187,7 @@ func main() {
 		Storage:                store,
 		BoMStore:               bomStore,
 		Metrics:                reg,
+		Analytics:              analyticsStore,
 		CORSOrigin:             *corsOrigin,
 		MaxQueueDepth:          *maxQueueDepth,
 		LibrariesDir:           *librariesDir,

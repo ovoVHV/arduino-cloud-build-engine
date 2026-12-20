@@ -1,6 +1,7 @@
 import {
   LEGACY_KEY, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
 } from './projects.mjs?v=1';
+import { trackEvent } from './telemetry.mjs?v=1';
 
 const $ = id => document.getElementById(id);
 const RECOVERY_PREFIX = 'ck-project-pending:';
@@ -116,7 +117,10 @@ export function createProjectUI({ state, apply, toast }) {
   }
 
   async function manualSave() {
-    if (await save()) toast('已保存到本机浏览器 · ' + current.name);
+    if (await save()) {
+      trackEvent('project_save', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: Object.keys(state.files || {}).length } });
+      toast('已保存到本机浏览器 · ' + current.name);
+    }
     else if (error) toast(error);
   }
 
@@ -145,7 +149,10 @@ export function createProjectUI({ state, apply, toast }) {
         const open = document.createElement('button');
         open.className = 'btn';
         open.textContent = '打开';
-        open.onclick = () => change(() => db.select(row.id));
+        open.onclick = () => {
+          trackEvent('project_open', { boardFqbn: row.fqbn, meta: { file_count: row.count || 1 } });
+          change(() => db.select(row.id));
+        };
         const remove = document.createElement('button');
         remove.className = 'btn project-delete';
         remove.textContent = '删除';
@@ -218,7 +225,10 @@ export function createProjectUI({ state, apply, toast }) {
           !board.options?.some(o => o.key === k && o.choices.some(c => c.value === v))))
           throw new Error('项目包含当前开发板不支持的配置，未导入');
       }
-      if (dialog.open) await create(data);
+      if (dialog.open) {
+        await create(data);
+        trackEvent('project_import', { boardFqbn: data.fqbn, meta: { file_count: Object.keys(data.files || {}).length } });
+      }
     } catch (err) { message('导入失败 · ' + err.message, true); }
   }
 
@@ -261,11 +271,13 @@ export function createProjectUI({ state, apply, toast }) {
       try {
         const data = read(title.value);
         download(data.name + '.ckproj.json', encodeProject(data), 'application/json;charset=utf-8');
+        trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: Object.keys(data.files || {}).length } });
         message('已请求下载完整项目，请检查浏览器下载记录');
       } catch (err) { message(err.message, true); }
     };
     $('exportSource').onclick = () => {
       download(state.activeFile, state.files[state.activeFile], 'text/plain;charset=utf-8');
+      trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: 1 } });
       message('已请求下载 ' + state.activeFile + '，仅含当前文件');
     };
     $('importProject').onclick = () => $('projectInput').click();

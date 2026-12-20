@@ -434,6 +434,7 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z"/><path d="M8 9h8M8 13h5"/></svg>
           <span>使用反馈</span>
         </button>
+        <button type="button" id="privacyBtn" class="sb-tag" style="background:transparent;border:none;color:inherit;cursor:pointer;padding:0 4px;" aria-haspopup="dialog" title="查看匿名使用统计说明与退出开关">隐私与统计</button>
         <span class="sb-tag sb-alpha" title="Alpha 测试版 · 欢迎在 GitHub 反馈问题">Alpha</span>
       </div>
     </footer>
@@ -596,8 +597,22 @@
       <button type="button" id="surveyReturn">返回编辑器</button>
     </section>
   </dialog>
+  <dialog id="privacyDialog" aria-labelledby="privacyTitle" style="max-width:440px;width:92vw;border:1px solid var(--border);border-radius:12px;background:var(--bg-elevated);color:var(--text);padding:18px 20px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+      <h2 id="privacyTitle" style="margin:0;font-size:16px;">隐私与匿名体验统计</h2>
+      <button type="button" id="privacyCloseBtn" class="btn btn-icon btn-xs" aria-label="关闭">×</button>
+    </div>
+    <p style="font-size:13px;line-height:1.65;color:var(--text-muted);margin:0 0 12px;">
+      为持续优化开发板与第三方库兼容性，本站仅采集去标识化的基础产品行为事件（页面访问、开发板选择、编译/烧录成功与失败分类）。
+      <strong>绝不收集</strong>你的源代码内容、串口收发数据、密码、密钥或完整 IP 地址用于运营统计。
+    </p>
+    <label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;font-size:13px;">
+      <input type="checkbox" id="telemetryOptOutChk" checked />
+      <span id="telemetryOptStatus">已开启匿名体验统计（不收集源码与串口数据）</span>
+    </label>
+  </dialog>
   <div class="toast" id="toast"></div>
-  <script type="module" src="/static/app.js?v=34"></script>
+  <script type="module" src="/static/app.js?v=35"></script>
   <script type="module" src="/static/survey.mjs?v=1"></script>
 </body>
 </html>

@@ -1,14 +1,17 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 )
 
@@ -127,6 +130,32 @@ func (s *Server) handleCreateLibraryRequest(w http.ResponseWriter, r *http.Reque
 	}
 
 	log.Printf("[library-request] id=%d board=%q core=%q", created.ID, boardFQBN, coreVer)
+	if s.cfg.Analytics != nil {
+		now := s.now()
+		tc := analytics.ClassifyHTTPRequest(r, s.sessionKey, principal.IsAdmin && principal.IsAPIKey, false, now)
+		dev := analytics.ParseUserAgent(r.UserAgent(), r.Header.Get("Sec-CH-UA-Platform"))
+		vid := s.ensureVisitorCookie(w, r, false)
+		ownerHash := analytics.HashOwner(s.sessionKey, principal.OwnerID)
+		reqID := created.ID
+		normKey := analytics.NormalizeLibraryKey(libName)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = s.cfg.Analytics.TagLibraryRequestMeta(ctx, reqID, normKey, tc)
+		}()
+		s.cfg.Analytics.EnqueueEvent(analytics.TelemetryEvent{
+			EventID:      fmt.Sprintf("libreq_%d", reqID),
+			OccurredAt:   now,
+			VisitorID:    vid,
+			OwnerHash:    ownerHash,
+			TrafficClass: tc,
+			Source:       "api",
+			EventName:    "lib_request_submit",
+			BoardFQBN:    boardFQBN,
+			CoreVersion:  coreVer,
+			Device:       dev,
+		})
+	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":           created.ID,

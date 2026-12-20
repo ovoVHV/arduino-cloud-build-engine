@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
 
@@ -22,9 +23,12 @@ type gcConfig struct {
 	PostgresDSN  string
 	StorageDir   string
 	BoMDir       string
-	JobTTL       time.Duration
-	CacheTTL     time.Duration
-	MaxStorageMB int64
+	JobTTL          time.Duration
+	CacheTTL        time.Duration
+	EventTTL        time.Duration
+	SessionTTL      time.Duration
+	WorkerSampleTTL time.Duration
+	MaxStorageMB    int64
 	MinAge       time.Duration
 	DryRun       bool
 }
@@ -39,6 +43,9 @@ type gcStats struct {
 	JobsDeleted      int64
 	CacheTTLDeleted  int64
 	CacheCapDeleted  int64
+	EventsDeleted    int64
+	SessionsDeleted  int64
+	SamplesDeleted   int64
 	TmpFilesDeleted  int64
 	ArtifactsDeleted int64
 	MetaDeleted      int64
@@ -81,6 +88,9 @@ func main() {
 
 	defaultJobTTL := envDurationHours("ACBE_GC_JOB_TTL", envDurationHours("ACBE_GC_JOB_TTL_DAYS", 7*24*time.Hour))
 	defaultCacheTTL := envDurationHours("ACBE_GC_CACHE_TTL", envDurationHours("ACBE_GC_CACHE_TTL_DAYS", 7*24*time.Hour))
+	defaultEventTTL := envDurationHours("ACBE_GC_EVENT_TTL", envDurationHours("ACBE_GC_EVENT_TTL_DAYS", 90*24*time.Hour))
+	defaultSessionTTL := envDurationHours("ACBE_GC_SESSION_TTL", envDurationHours("ACBE_GC_SESSION_TTL_DAYS", 90*24*time.Hour))
+	defaultSampleTTL := envDurationHours("ACBE_GC_WORKER_SAMPLE_TTL", envDurationHours("ACBE_GC_WORKER_SAMPLE_TTL_DAYS", 180*24*time.Hour))
 	defaultMaxMB := envInt64("ACBE_GC_MAX_STORAGE_MB", 4096)
 
 	var cfg gcConfig
@@ -89,6 +99,9 @@ func main() {
 	flag.StringVar(&cfg.BoMDir, "bom-dir", strings.TrimSpace(os.Getenv("ACBE_BOM_DIR")), "Optional BoM store directory to prune stale non-env manifests (defaults to ACBE_BOM_DIR)")
 	flag.DurationVar(&cfg.JobTTL, "job-ttl", defaultJobTTL, "Retention TTL for terminal build_jobs rows (cascades build_job_events)")
 	flag.DurationVar(&cfg.CacheTTL, "cache-ttl", defaultCacheTTL, "Retention TTL for artifact_cache_index rows")
+	flag.DurationVar(&cfg.EventTTL, "event-ttl", defaultEventTTL, "Retention TTL for raw analytics_events rows (permanent rollups & build facts are NEVER deleted)")
+	flag.DurationVar(&cfg.SessionTTL, "session-ttl", defaultSessionTTL, "Retention TTL for raw analytics_sessions rows")
+	flag.DurationVar(&cfg.WorkerSampleTTL, "worker-sample-ttl", defaultSampleTTL, "Retention TTL for analytics_worker_samples rows")
 	flag.Int64Var(&cfg.MaxStorageMB, "max-storage-mb", defaultMaxMB, "Maximum total cached firmware size in MiB (0 disables size cap)")
 	flag.DurationVar(&cfg.MinAge, "min-age", 15*time.Minute, "Safety grace period; files/rows newer than this are never deleted")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Report what would be reclaimed without modifying DB or files")
@@ -123,9 +136,31 @@ func main() {
 	}
 	stats := &gcStats{}
 	now := time.Now()
+
+	// Ensure EVERY terminal build_jobs row is durably synced into permanent analytics_build_facts
+	// and daily rollups BEFORE deleting expired build_jobs!
+	analyticsStore := analytics.NewStore(pool, []byte(os.Getenv("ACBE_SESSION_SECRET")))
+	defer analyticsStore.Close()
+	if !cfg.DryRun {
+		if sum, berr := analyticsStore.BackfillFromBuildJobs(ctx, time.Time{}); berr != nil {
+			log.Printf("warn: pre-GC analytics sync failed (continuing safely): %v", berr)
+		} else if sum.InsertedFacts > 0 {
+			log.Printf("pre-GC analytics sync preserved %d build fact(s) before job expiration", sum.InsertedFacts)
+		}
+	}
+
 	refs, err := prunePostgresAndCollectLiveRefs(ctx, pool, cfg, now, stats)
 	if err != nil {
 		log.Fatalf("db gc: %v", err)
+	}
+
+	// Prune limited-retention raw behavioral events/sessions/samples (keeping permanent rollups & facts intact!)
+	if evDel, sessDel, sampDel, perr := analyticsStore.PruneRawTelemetry(ctx, cfg.EventTTL, cfg.SessionTTL, cfg.WorkerSampleTTL, cfg.DryRun); perr != nil {
+		log.Printf("warn: prune raw analytics telemetry: %v", perr)
+	} else {
+		stats.EventsDeleted = evDel
+		stats.SessionsDeleted = sessDel
+		stats.SamplesDeleted = sampDel
 	}
 
 	if err := sweepLocalStore(cfg.StorageDir, refs, now.Add(-cfg.MinAge), cfg.DryRun, stats); err != nil {
@@ -140,13 +175,31 @@ func main() {
 		}
 	}
 
+	dur := time.Since(t0)
+	_ = analyticsStore.RecordGCRun(ctx, analytics.GCRunRecord{
+		RanAt:           time.Now().UTC(),
+		Source:          "acbe-gc",
+		DryRun:          cfg.DryRun,
+		JobsDeleted:     stats.JobsDeleted,
+		CacheDeleted:    stats.CacheTTLDeleted + stats.CacheCapDeleted,
+		EventsDeleted:   stats.EventsDeleted,
+		SessionsDeleted: stats.SessionsDeleted,
+		BytesReclaimed:  stats.BytesReclaimed,
+		KeptBytes:       stats.KeptBytes,
+		DurationMS:      int(dur.Milliseconds()),
+		Notes:           fmt.Sprintf("artifacts=%d boms=%d samples=%d", stats.ArtifactsDeleted, stats.BoMsDeleted, stats.SamplesDeleted),
+	})
+
 	log.Printf(
-		"done in %s | dry_run=%v jobs_del=%d cache_ttl_del=%d cache_cap_del=%d tmp_del=%d artifacts_del=%d boms_del=%d meta_del=%d dirs_del=%d reclaimed=%.2fMiB kept_objects=%d kept=%.2fMiB",
-		time.Since(t0).Round(time.Millisecond),
+		"done in %s | dry_run=%v jobs_del=%d cache_ttl_del=%d cache_cap_del=%d events_del=%d sessions_del=%d samples_del=%d tmp_del=%d artifacts_del=%d boms_del=%d meta_del=%d dirs_del=%d reclaimed=%.2fMiB kept_objects=%d kept=%.2fMiB",
+		dur.Round(time.Millisecond),
 		cfg.DryRun,
 		stats.JobsDeleted,
 		stats.CacheTTLDeleted,
 		stats.CacheCapDeleted,
+		stats.EventsDeleted,
+		stats.SessionsDeleted,
+		stats.SamplesDeleted,
 		stats.TmpFilesDeleted,
 		stats.ArtifactsDeleted,
 		stats.BoMsDeleted,
