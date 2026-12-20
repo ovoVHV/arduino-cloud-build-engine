@@ -72,10 +72,12 @@ export function renderLineChart(container, { labels = [], series = [], height = 
 
   const labelStep = Math.max(1, Math.ceil(labels.length / 8));
   let xLabelsSVG = '';
+  let lastTickIdx = -999;
   for (let i = 0; i < labels.length; i += labelStep) {
     xLabelsSVG += `<text x="${xAt(i)}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">${esc(labels[i])}</text>`;
+    lastTickIdx = i;
   }
-  if ((labels.length - 1) % labelStep !== 0 && labels.length > 1) {
+  if (labels.length > 1 && (labels.length - 1 - lastTickIdx) >= Math.max(2, Math.ceil(labelStep * 0.6))) {
     xLabelsSVG += `<text x="${xAt(labels.length - 1)}" y="${H - 6}" text-anchor="end" font-size="10.5" fill="var(--text-soft)">${esc(labels[labels.length - 1])}</text>`;
   }
 

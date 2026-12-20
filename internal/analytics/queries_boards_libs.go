@@ -93,9 +93,9 @@ func FriendlyArchPool(arch string) string {
 	switch strings.ToLower(arch) {
 	case "avr":
 		return "AVR (Uno / Nano / Mega)"
-	case "xtensa":
+	case "xtensa", "esp32_xtensa":
 		return "Xtensa (ESP32 / S2 / S3)"
-	case "riscv":
+	case "riscv", "esp32_riscv":
 		return "RISC-V (ESP32-C3 / C5 / C6)"
 	default:
 		if arch == "" {

@@ -1,7 +1,7 @@
 import {
   PALETTE, esc, fmtNum, fmtBytes, fmtSec, fmtMS,
   renderLineChart, renderBarChart, renderHBarList, renderDonutChart, renderDataTable,
-} from './charts.js?v=1';
+} from './charts.js?v=2';
 
 const VIEW_TITLES = {
   overview: '经营总览',
