@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/cache"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 )
@@ -37,10 +38,11 @@ type Monitor struct {
 	sweep      time.Time
 	totalFreed int64
 	ready      map[string]bool
-	repo       interface {
+	repo interface {
 		Overview(context.Context) (jobs.Snapshot, error)
 	}
-	dbMu   sync.Mutex
+	analytics *analytics.Store
+	dbMu      sync.Mutex
 	db     jobs.Snapshot
 	survey *surveyReport
 	until  time.Time
@@ -48,6 +50,30 @@ type Monitor struct {
 
 func New(repo *jobs.PostgresRepository) *Monitor {
 	return &Monitor{repo: repo, ready: map[string]bool{}}
+}
+func (m *Monitor) SetAnalytics(s *analytics.Store) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.analytics = s
+	m.mu.Unlock()
+}
+func (m *Monitor) Analytics() *analytics.Store {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.analytics
+}
+func (m *Monitor) LiveTelemetrySnapshot() (Capacity, int64, int64) {
+	if m == nil {
+		return Capacity{}, 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current, m.last.Bytes, m.totalFreed
 }
 func (m *Monitor) Capacity(c Capacity) { m.mu.Lock(); defer m.mu.Unlock(); m.current = c }
 func (m *Monitor) Ready(name string)   { m.mu.Lock(); defer m.mu.Unlock(); m.ready[name] = true }

@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CK Arduino Studio · 产品运营中心</title>
+  <link rel="stylesheet" href="/ops/assets/ops.css?v=1" />
+</head>
+<body>
+  <div class="ops-shell">
+    <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+    <aside class="sidebar" id="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6"/>
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title">CK Studio</div>
+          <div class="brand-sub">产品运营中心</div>
+        </div>
+        <button type="button" class="icon-btn mobile-only" id="closeSidebarBtn" aria-label="关闭菜单">×</button>
+      </div>
+
+      <nav class="nav-groups" id="navMenu">
+        <div class="nav-group-label">核心经营</div>
+        <button type="button" class="nav-item active" data-view="overview">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>经营总览</span>
+        </button>
+        <button type="button" class="nav-item" data-view="growth">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 6-7"/></svg>
+          <span>用户增长与留存</span>
+        </button>
+        <button type="button" class="nav-item" data-view="sources">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M2 12h20M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+          <span>流量来源与推广</span>
+        </button>
+        <button type="button" class="nav-item" data-view="devices">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="14" height="10" rx="1.5"/><path d="M6 18h6M9 14v4"/><rect x="17" y="8" width="5" height="12" rx="1"/></svg>
+          <span>用户设备画像</span>
+        </button>
+
+        <div class="nav-group-label">产品与生态</div>
+        <button type="button" class="nav-item" data-view="boards">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
+          <span>开发板分析</span>
+        </button>
+        <button type="button" class="nav-item" data-view="libraries">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>库生态与缺失库</span>
+          <span class="nav-badge" id="navLibBadge" hidden>0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="funnel">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 4h18l-7 8v7l-4 2v-9L3 4z"/></svg>
+          <span>产品转化漏斗</span>
+        </button>
+        <button type="button" class="nav-item" data-view="feedback">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>问卷与需求中心</span>
+          <span class="nav-badge" id="navDemandBadge" hidden>0</span>
+        </button>
+
+        <div class="nav-group-label">商业与运维</div>
+        <button type="button" class="nav-item" data-view="commercial">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M9 8h6M9 12h6M12 8v8"/></svg>
+          <span>商业分析中心</span>
+        </button>
+        <button type="button" class="nav-item" data-view="sysops">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          <span>系统运维中心</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="tz-note">统一口径：北京时间 (UTC+8)</div>
+        <div class="sidebar-account">
+          <span class="user-pill" id="userLabel">admin</span>
+          <form method="post" action="/ops/logout" class="logout-form">
+            <button type="submit" name="logout" value="yes" class="btn btn-sm btn-ghost">退出登录</button>
+          </form>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="打开导航菜单">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <h1 class="page-title" id="pageTitle">经营总览</h1>
+        </div>
+
+        <div class="topbar-controls">
+          <div class="ctrl-group">
+            <select id="presetSelect" class="ctrl-select" aria-label="时间区间">
+              <option value="today">今日</option>
+              <option value="yesterday">昨日</option>
+              <option value="7d">近 7 天</option>
+              <option value="30d" selected>近 30 天</option>
+              <option value="90d">近 90 天</option>
+              <option value="ytd">今年以来</option>
+              <option value="all">全部历史</option>
+              <option value="custom">自定义日期...</option>
+            </select>
+            <div class="custom-dates" id="customDates" hidden>
+              <input type="date" id="startDateInput" class="ctrl-input" aria-label="开始日期" />
+              <span class="date-sep">至</span>
+              <input type="date" id="endDateInput" class="ctrl-input" aria-label="结束日期" />
+              <button type="button" id="applyCustomDateBtn" class="btn btn-sm btn-primary">应用</button>
+            </div>
+          </div>
+
+          <select id="compareSelect" class="ctrl-select" aria-label="对比周期">
+            <option value="previous">环比上一周期</option>
+            <option value="last_week">对比上周同期</option>
+            <option value="last_month">对比上月同期</option>
+          </select>
+
+          <select id="trafficSelect" class="ctrl-select" aria-label="流量过滤">
+            <option value="external">仅真实外部流量 (默认)</option>
+            <option value="external_historical">真实 + 历史不确定</option>
+            <option value="all">全部流量 (含测试)</option>
+            <option value="internal_test">仅内部与测试流量</option>
+          </select>
+
+          <button type="button" class="btn btn-sm btn-pill" id="internalMarkerBtn" title="开启后本浏览器访问 IDE 自动归类为管理员内部测试，避免污染经营统计">
+            <span class="dot" id="internalMarkerDot"></span>
+            <span id="internalMarkerText">内部标记</span>
+          </button>
+
+          <div class="export-menu-wrap">
+            <button type="button" class="btn btn-sm btn-ghost" id="exportToggleBtn">导出 ▾</button>
+            <div class="dropdown-menu" id="exportMenu" hidden>
+              <button type="button" data-export="csv">导出当前视图 CSV</button>
+              <button type="button" data-export="xlsx">导出当前视图 Excel (.xlsx)</button>
+              <button type="button" data-export="xlsx-all">导出全部 10 模块多表 Excel</button>
+            </div>
+          </div>
+
+          <button type="button" class="btn btn-sm btn-ghost" id="glossaryBtn" title="查看核心指标计算口径">口径说明</button>
+          <button type="button" class="icon-btn" id="themeBtn" title="切换深色 / 浅色模式" aria-label="切换主题">◐</button>
+          <button type="button" class="icon-btn" id="refreshBtn" title="刷新当前数据" aria-label="刷新">↻</button>
+        </div>
+      </header>
+
+      <main class="content" id="mainContent">
+        <div class="loading-box">正在加载运营数据...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-over Drilldown / Metric Glossary Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside class="drawer" id="sideDrawer" hidden aria-label="详情下钻">
+    <div class="drawer-head">
+      <h2 id="drawerTitle">详情下钻</h2>
+      <button type="button" class="icon-btn" id="drawerCloseBtn" aria-label="关闭抽屉">×</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/ops/assets/ops.js?v=1"></script>
+</body>
+</html>

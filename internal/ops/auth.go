@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -147,6 +148,20 @@ func (p *portal) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, sessionCookie(token, age))
+	if st := p.monitor.Analytics(); st != nil && len(st.Secret()) > 0 {
+		// Automatically mark the authenticated administrator's browser as admin_internal
+		// so their own IDE visits/builds do not pollute external business analytics.
+		marker := analytics.SignInternalMarker(st.Secret(), p.user, time.Now().Add(lifetime))
+		http.SetCookie(w, &http.Cookie{
+			Name:     analytics.InternalMarkerCookieName,
+			Value:    marker,
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   age,
+		})
+	}
 	http.Redirect(w, r, nextPage(r.FormValue("next")), http.StatusSeeOther)
 }
 
@@ -169,33 +184,44 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 	path := r.URL.Path
 	if path == "/" && r.Method == "GET" {
 		w.Write([]byte("ok\n"))
 		return
 	}
-	if path != "/ops/" && path != "/ops/login" && path != "/ops/logout" && path != "/ops/requests" && path != "/ops/failures" && path != "/ops/survey" {
+	isAPI := strings.HasPrefix(path, "/ops/api/")
+	isExport := strings.HasPrefix(path, "/ops/export/")
+	isAsset := strings.HasPrefix(path, "/ops/assets/")
+	isLegacy := path == "/ops/requests" || path == "/ops/failures" || path == "/ops/survey"
+	if path != "/ops/" && path != "/ops/login" && path != "/ops/logout" && !isLegacy && !isAPI && !isExport && !isAsset {
 		http.NotFound(w, r)
 		return
 	}
 	if r.Method == "POST" {
-		// Only same-origin HTML form submissions may change state, including login.
+		// Only same-origin submissions (HTML forms or authenticated JSON API) may change state.
 		site := r.Header.Get("Sec-Fetch-Site")
 		if r.Header.Get("Origin") != p.origin || (site != "" && site != "same-origin") {
 			http.Error(w, "请求来源无效", 403)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		if err := r.ParseForm(); err != nil || len(r.PostForm) == 0 {
-			http.Error(w, "表单无效", 400)
-			return
+		if !isAPI {
+			if err := r.ParseForm(); err != nil || len(r.PostForm) == 0 {
+				http.Error(w, "表单无效", 400)
+				return
+			}
 		}
 	} else if r.Method != "GET" {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	ctx, stop := context.WithTimeout(r.Context(), 4*time.Second)
+	reqTimeout := 4 * time.Second
+	if isAPI || isExport {
+		reqTimeout = 15 * time.Second
+	}
+	ctx, stop := context.WithTimeout(r.Context(), reqTimeout)
 	defer stop()
 	r = r.WithContext(ctx)
 	if path == "/ops/login" && r.Method == "POST" {
@@ -217,14 +243,20 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			loginPage(w, 200, "", r.URL.Query().Get("next"))
 			return
 		}
-		if r.Method != "GET" {
-			http.Error(w, "登录已失效，请重新登录。", 401)
+		if isAPI || isExport || r.Method != "GET" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"登录已失效，请重新登录。"}`))
 			return
 		}
 		http.Redirect(w, r, "/ops/login?next="+url.QueryEscape(nextPage(path)), 303)
 		return
 	}
 	if r.Method == "POST" {
+		if isAPI {
+			p.handleAPI(w, r)
+			return
+		}
 		switch path {
 		case "/ops/logout":
 			if err := p.repo.EndOpsSession(ctx, key); err != nil {
@@ -232,6 +264,10 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			http.SetCookie(w, sessionCookie("", -1))
+			http.SetCookie(w, &http.Cookie{
+				Name: analytics.InternalMarkerCookieName, Value: "", Path: "/",
+				Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1,
+			})
 			http.Redirect(w, r, "/ops/login", 303)
 		case "/ops/requests":
 			p.update(w, r)
@@ -246,6 +282,22 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "/ops/logout" {
 		http.Error(w, "method not allowed", 405)
+		return
+	}
+	if isAsset {
+		p.serveAsset(w, r)
+		return
+	}
+	if isAPI {
+		p.handleAPI(w, r)
+		return
+	}
+	if isExport {
+		p.handleExport(w, r)
+		return
+	}
+	if path == "/ops/" && p.monitor.Analytics() != nil {
+		p.serveCenterHTML(w, r)
 		return
 	}
 	p.render(w, r)
