@@ -1,0 +1,125 @@
+{{define "brand"}}<span class="logo"><svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg>CK Studio</span>{{end}}
+
+{{define "style"}}
+<style>
+*{box-sizing:border-box}
+body{font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;color:#1a3138;background:#f5f7f8;margin:0}
+a{color:#006f65;text-underline-offset:3px}button,input,select{font:inherit;border:1px solid #c9d6d7;border-radius:6px;padding:8px 12px;max-width:100%;color:inherit;background:white}
+button{font-weight:600;cursor:pointer;background:#006f64;border-color:#006f64;color:white}button:hover{background:#00554d}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #40b8a7;outline-offset:2px}
+h1{font-size:21px;margin:0}h2{font-size:16px}p,small{color:#53666d}small{font-size:12px}
+.logo,.bar,nav,.tools,.account,.tags,.summary{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.logo{font-size:18px;gap:9px;font-weight:700;white-space:nowrap}.logo svg{color:#00776a}
+header{background:white;color:inherit;border-bottom:1px solid #d8e2e5;padding:0 3%;gap:20px}
+nav{margin-right:auto;gap:20px}nav a,.summary a,.tags a{display:block;text-decoration:none;color:#486069}
+nav a{padding:18px 3px;border-bottom:3px solid transparent;white-space:nowrap}
+nav a[aria-current],nav a:hover,.tags [aria-current]{color:#006d60;font-weight:650;border-color:#00776a}
+.account{gap:8px;color:#53666d;font-size:13px}.account button{background:white;color:#2a5155;border-color:#ccd9dc;padding:5px 10px}
+.account button:hover,.tags a:hover{background:#e8f5f1}
+main{max-width:1320px;margin:24px auto;width:94%}
+.bar{justify-content:space-between;margin-bottom:14px}.bar h2{margin:0}
+.summary{align-items:stretch;gap:0;border-block:1px solid #d6e1e4;margin:0 0 18px}
+.summary a{padding:14px 18px;flex:1;min-width:0;overflow-wrap:anywhere;border-right:1px solid #d6e1e4}
+.summary a:first-child{padding-left:4px}.summary a:last-child{border:none}
+.summary a:hover{background:#e8f5f1}.summary span{display:block;color:#263e45;font-weight:600}
+.summary span:after{content:'↗';color:#00776a;margin-left:7px}
+.summary b{font-size:30px}.warn{color:#b3491b}
+section,article{border-radius:7px}section{box-shadow:none}
+.tools{margin:12px 0}.tools input[type=search]{flex:1;min-width:140px;max-width:370px}
+.tags{gap:6px}.tags a{padding:5px 10px;border-bottom:2px solid transparent}
+.notice,.empty{padding:18px 0;color:#4c646b}
+.notice{color:#006555}.empty{text-align:center;padding:32px 0}
+.list{border-block:1px solid #d6e1e4;background:white;margin:16px 0 24px}
+.item{display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,2fr) minmax(110px,auto);gap:12px;padding:16px;border-bottom:1px solid #dee6e8;overflow-wrap:anywhere}
+.item:last-child{border:none}.item p{white-space:pre-wrap}.item .tools{align-self:start;margin:0}
+.item strong{font-weight:650}.item small{display:block}.item code{font-size:13px;overflow-wrap:anywhere;white-space:normal}
+.label{font-size:12px;color:#006254;background:#e6f5ef;padding:3px 7px;border-radius:4px;display:inline-block}
+.login{min-height:100vh;display:grid;place-items:center;background:#f5f8f9;padding:16px}
+.login main{width:100%;max-width:384px;background:#fff;border:1px solid #d8e2e5;border-radius:8px;padding:30px;box-shadow:0 8px 24px #193b450b}
+.login h1{margin:20px 0}.login label{display:block;margin:14px 0 6px;font-weight:550}
+.login input:not([type=checkbox]),.login button{width:100%;padding:11px 12px;font-size:16px}
+.login .remember{display:flex;align-items:center;gap:8px;font-weight:400;margin:18px 0;color:#435c63}
+.remember input{margin:0;width:16px;height:16px;accent-color:#006f64}.login p{color:#ac372b}
+@media(max-width:830px){
+header{gap:0;padding:12px 3% 0}.account{margin-left:auto}nav{order:3;width:100%;gap:6px;justify-content:space-between}
+nav a{font-size:13px;padding:12px 0}.item{grid-template-columns:1fr;gap:8px}.summary a{padding:10px}
+.summary b{font-size:24px}.summary span{font-size:13px}.summary span:after{display:none}
+main{margin:16px auto}.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.grid.two{grid-template-columns:minmax(0,1fr)}
+article{padding:10px}.tools{gap:6px}.tags{gap:2px}.tags a{padding:5px}.tools input[type=search]{width:100%}
+}
+@media(max-width:380px){.account>span{display:none}.login main{padding:20px}.summary a{padding:6px}.tools input[type=search]{flex-basis:100%}}
+</style>
+{{end}}
+
+{{define "login"}}<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · CK Studio 运维后台</title>{{template "style"}}</head>
+<body class="login"><main>{{template "brand"}}
+<h1>登录运维后台</h1>
+{{if .Message}}<p role="alert">{{.Message}}</p>{{end}}
+<form action="/ops/login" method="post" autocomplete="on">
+<input type="hidden" name="next" value="{{.Next}}">
+<label for="username">管理员账号</label>
+<input name="username" id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+<label for="password">密码</label>
+<input name="password" id="password" type="password" autocomplete="current-password" required>
+<label class="remember"><input type="checkbox" name="remember" value="yes">在此设备上保持登录 30 天</label>
+<button type="submit">登录</button>
+</form></main></body></html>{{end}}
+
+{{define "nav"}}
+<header>{{template "brand"}}
+<nav aria-label="运维">
+<a href="/ops/" {{if eq .Path "/ops/"}}aria-current="page"{{end}}>概览</a>
+<a href="/ops/requests" {{if eq .Path "/ops/requests"}}aria-current="page"{{end}}>库申请{{if .Counts.Pending}} ({{.Counts.Pending}}){{end}}</a>
+<a href="/ops/failures" {{if eq .Path "/ops/failures"}}aria-current="page"{{end}}>失败诊断</a>
+<a href="/ops/survey" {{if eq .Path "/ops/survey"}}aria-current="page"{{end}}>用户问卷</a>
+</nav>
+<div class="account"><span>{{.User}}</span><form method="post" action="/ops/logout"><button name="logout" value="yes">退出登录</button></form></div>
+</header>{{end}}
+
+{{define "requests"}}
+<div class="bar"><h1>库兼容申请</h1><small>全部 {{.Counts.Total}} · 待处理 {{.Counts.Pending}} · 验证中 {{.Counts.Reviewing}} · 已支持 {{.Counts.Supported}} · 暂不支持 {{.Counts.Declined}}</small></div>
+<form class="tools" action="/ops/requests" method="get">
+<input type="search" name="q" placeholder="库名或板型" aria-label="库名或板型" value="{{.Search}}" maxlength="120">
+<select name="status" aria-label="处理状态"><option value="">全部状态</option>{{template "choices" .Filter}}</select>
+<button>筛选</button><a href="/ops/requests">重置</a></form>
+{{if .Saved}}<p class="notice" role="status">处理状态已保存。</p>{{end}}
+{{if .Conflict}}<p class="warn" role="alert">申请已变更或不存在，请核对当前状态。</p>{{end}}
+<div class="list">
+{{range .Requests}}
+<div class="item">
+<div><strong>{{.LibraryName}}</strong> <span class="label">{{status .Status}}</span>
+<small>#{{.ID}} · {{local .CreatedAt}}</small><small>{{.BoardFQBN}} {{.CoreVersion}}</small></div>
+<div>{{if .RepoURL}}<a href="{{.RepoURL}}" target="_blank" rel="noopener noreferrer nofollow">{{.RepoURL}}</a>{{end}}
+{{if .Notes}}<p>{{.Notes}}</p>{{end}}{{if .Contact}}<p>联系方式　{{.Contact}}</p>{{end}}</div>
+<form method="post" class="tools"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="previous" value="{{.Status}}">
+<select name="new_status" aria-label="申请 {{.ID}} 的状态">{{template "choices" .Status}}</select><button>保存</button></form>
+</div>
+{{else}}<div class="empty">{{if or .Filter .Search .Prev}}没有符合条件的申请。{{else}}尚未收到库兼容申请。{{end}}</div>{{end}}
+</div>
+<div class="bar">{{if .Prev}}<a href="{{.Prev}}">上一页</a>{{end}}{{if .Next}}<a href="{{.Next}}">下一页</a>{{end}}</div>
+<div class="bar"><h2>缺少头文件的构建</h2><a href="/ops/failures?days=7">查看失败任务</a></div>
+<p>来自近 7 天最近 100 次失败，包含重复提交和测试任务。缺少头文件也可能与选板或外接硬件有关。</p>
+<div class="list">{{range .Hints}}<div class="item"><div><strong>{{.Header}}</strong><small>{{.Board}}</small></div><p>{{.Advice}}</p><strong>{{.Count}} 次</strong></div>
+{{else}}<div class="empty">暂未发现缺少头文件的记录。</div>{{end}}</div>
+{{end}}
+
+{{define "choices"}}
+<option value="pending" {{if eq . "pending"}}selected{{end}}>待处理</option>
+<option value="reviewing" {{if eq . "reviewing"}}selected{{end}}>验证中</option>
+<option value="supported" {{if eq . "supported"}}selected{{end}}>已支持</option>
+<option value="declined" {{if eq . "declined"}}selected{{end}}>暂不支持</option>
+{{end}}
+
+{{define "failures"}}
+<div class="bar"><h1>失败诊断</h1><div class="tags">
+<a href="/ops/failures" {{if eq .Days 1}}aria-current="page"{{end}}>近 24 小时</a>
+<a href="/ops/failures?days=7" {{if eq .Days 7}}aria-current="page"{{end}}>近 7 天</a></div></div>
+<p>按日志初步归类 · 最近 {{len .Issues}} 条，最多 100 条 · 北京时间</p>
+<div class="list">{{range .Issues}}
+<div class="item"><div><strong>{{local .CreatedAt}}</strong><small>{{.Board}} {{.Core}}</small><small>{{.ID}}</small></div>
+<div><span class="label">{{.Category}}</span> {{if .Header}}<code>{{.Header}}</code>{{end}}<p>{{.Advice}}</p></div>
+<small>编译 {{.CompileMS}} ms</small></div>
+{{else}}<div class="empty">此时段内没有失败任务。</div>{{end}}</div>
+{{end}}

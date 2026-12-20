@@ -122,6 +122,7 @@ func (r ranks) list(slow bool) []rank {
 }
 
 type view struct {
+	AdminData
 	Survey   *surveyReport
 	Capacity Capacity
 	jobs.Snapshot
@@ -198,20 +199,26 @@ func (m *Monitor) snapshot(ctx context.Context) (view, error) {
 //go:embed index.html
 var page string
 var dashboard = template.Must(template.New("ops").Funcs(template.FuncMap{
-	"mb": func(n int64) string { return fmt.Sprintf("%.1f", float64(n)/(1<<20)) },
+	"status": func(s string) string { return statusNames[s] },
+	"local":  func(t time.Time) string { return t.UTC().Add(8 * time.Hour).Format("01-02 15:04:05") },
+	"mb":     func(n int64) string { return fmt.Sprintf("%.1f", float64(n)/(1<<20)) },
 	"pct": func(n, d int) string {
 		if d == 0 {
 			return "—"
 		}
 		return fmt.Sprintf("%.1f%%", float64(n)*100/float64(d))
 	},
-}).Parse(page))
+}).Parse(page + portalPages))
 
-func (m *Monitor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func localRequest(r *http.Request) bool {
 	host, _, _ := net.SplitHostPort(r.Host)
 	peer, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if r.URL.Path != "/" || r.Method != "GET" || !net.ParseIP(peer).IsLoopback() ||
-		(host != "localhost" && !net.ParseIP(host).IsLoopback()) || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	return net.ParseIP(peer).IsLoopback() && (host == "localhost" || net.ParseIP(host).IsLoopback()) &&
+		r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("Forwarded") == ""
+}
+
+func (m *Monitor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" || r.Method != "GET" || !localRequest(r) || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
 		http.NotFound(w, r)
 		return
 	}

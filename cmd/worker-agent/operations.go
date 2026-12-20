@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
@@ -25,7 +26,13 @@ func localDashboard(ctx context.Context, addr string, monitor *ops.Monitor) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := &http.Server{Handler: monitor, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 6 * time.Second, IdleTimeout: 30 * time.Second}
+	handler, err := monitor.WithLogin(os.Getenv("ACBE_OPS_AUTH_FILE"))
+	if err != nil {
+		ln.Close()
+		log.Printf("ops listener disabled: %v", err)
+		return
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() { <-ctx.Done(); _ = srv.Close() }()
 	go func() {
 		if e := srv.Serve(ln); e != nil && e != http.ErrServerClosed {

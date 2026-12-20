@@ -1,32 +1,31 @@
 # Import inside a TLS-only site that uses handle blocks.
-# Set the two environment variables on the Caddy service before validation.
-# ACBE_OPS_BCRYPT must contain a precomputed password hash.
+# Enable ACBE_OPS_AUTH_FILE on the loopback Worker before switching.
+# File mode 0600, single line: HTTPS_ORIGIN USERNAME BCRYPT_HASH.
+# Preserve /ops/ so an old Worker will reject these routes.
 	# ACBE private dashboard. Mounted only in the explicit HTTPS site.
 	handle /ops {
 		redir * /ops/ 308
 	}
-	handle /ops/ {
+	handle /ops/* {
 		route {
 			header {
 				X-Robots-Tag "noindex, nofollow, noarchive"
 				Cache-Control "private, no-store"
-				Referrer-Policy "no-referrer"
+				Referrer-Policy "same-origin"
 				X-Content-Type-Options "nosniff"
 				X-Frame-Options "DENY"
 			}
 			@cross expression `{http.request.header.Sec-Fetch-Site} == "cross-site" && {http.request.header.Sec-Fetch-Mode} != "navigate"`
 			respond @cross 403
-			basic_auth bcrypt ACBE {
-				{$ACBE_OPS_USER} {$ACBE_OPS_BCRYPT}
+			request_body {
+				max_size 4KB
 			}
-			rewrite * /
 			reverse_proxy 127.0.0.1:9092 {
 				header_up Host 127.0.0.1:9092
 				header_up -Authorization
-				header_up -Cookie
+				header_up X-Real-IP {remote_host}
 				header_up -X-Forwarded-For
 				header_up -Forwarded
-				header_up -Sec-Fetch-Site
 			}
 		}
 	}

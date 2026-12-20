@@ -126,8 +126,7 @@ func (s *Server) handleCreateLibraryRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	log.Printf("[library-request] id=%d lib=%q board=%q core=%q url=%q contact=%q notes=%q",
-		created.ID, libName, boardFQBN, coreVer, repoURL, contact, sanitizeSingleLine(notes))
+	log.Printf("[library-request] id=%d board=%q core=%q", created.ID, boardFQBN, coreVer)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":           created.ID,
