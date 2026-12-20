@@ -215,7 +215,7 @@ func main() {
 			}
 		}
 		r, err := compiler.NewRunner(compiler.RunnerConfig{
-			Incremental: *incremental, PresetDir: *presetDir, BaseDir: runnerBaseDir, Idle: gate.WarmupAllowed, Stopping: ctx.Done(), ManagedCache: *cacheMode != "off",
+			Incremental: *incremental, PresetDir: *presetDir, BaseDir: runnerBaseDir, Idle: gate.WarmupAllowed, Load: gate.Load, Stopping: ctx.Done(), ManagedCache: *cacheMode != "off",
 			TmpBase:                   tDir,
 			RequireTmpfs:              *requireTmpfs,
 			EnableFastPath:            *enableFastPath,

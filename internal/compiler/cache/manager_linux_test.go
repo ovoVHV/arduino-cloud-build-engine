@@ -93,3 +93,58 @@ func TestSweepBoundsEntryChurn(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
+
+func TestSweepEvictsPCHBeforeOlderLibs(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "precompiled-cores", "fastpath-runtime")
+	add := func(rel string, size int, age time.Duration) string {
+		dir := filepath.Join(root, rel)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		meta := filepath.Join(dir, "meta.json")
+		if err := os.WriteFile(meta, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		blob := filepath.Join(dir, "blob.bin")
+		if err := os.WriteFile(blob, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(-age)
+		for _, p := range []string{meta, blob, dir} {
+			_ = os.Chtimes(p, ts, ts)
+		}
+		return dir
+	}
+
+	// Lib archive is OLDER (6h) and tiny (2 KiB); PCH is NEWER (2h) and large (64 KiB).
+	// Budget allows keeping libs if PCH is evicted first.
+	oldLib := add("libs/esp32_ESP8266Audio_0123456789abcdef", 2048, 6*time.Hour)
+	newerPCH := add("pch/esp32_core_U8g2_fedcba9876543210", 65536, 2*time.Hour)
+
+	pol := Policy{Budget: 8192, Apply: true}
+	rep, err := Sweep([]string{root}, pol)
+	if err != nil {
+		t.Fatalf("Sweep failed: %v", err)
+	}
+	if rep.Files != 1 || rep.Reclaimed < 65536 {
+		t.Fatalf("expected only PCH reclaimed, got %+v", rep)
+	}
+	if _, err := os.Stat(newerPCH); !os.IsNotExist(err) {
+		t.Fatalf("expected PCH evicted, stat err=%v", err)
+	}
+	if _, err := os.Stat(oldLib); err != nil {
+		t.Fatalf("expected older shared lib archive preserved, stat err=%v", err)
+	}
+}
+
+func TestSweepFreshPCHDoesNotBlockOldLibEmergencyTrim(t *testing.T) {
+	now := time.Now()
+	entries := []entry{
+		{group: "pch", modified: now.Add(-5 * time.Minute), bytes: 100 << 20},
+		{group: "libs", modified: now.Add(-4 * time.Hour), bytes: 4 << 20},
+	}
+	r, err := trim(entries, Policy{}, Report{UsedPercent: 86, Sizes: map[string]int64{}}, 4<<20, now)
+	if err != nil || r.Files != 1 || r.Planned != 4<<20 {
+		t.Fatalf("expected old lib trimmed when fresh PCH is inside grace window, got %+v err=%v", r, err)
+	}
+}

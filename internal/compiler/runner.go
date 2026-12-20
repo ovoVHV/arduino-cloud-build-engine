@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -23,6 +24,7 @@ type RunnerConfig struct {
 	Incremental               bool
 	PresetDir                 string // private store outside the runtime cache, empty disables
 	Idle                      func() bool
+	Load                      func() int // active + queued foreground builds (optional; enables load-aware sub-parallelism)
 	Stopping                  <-chan struct{}
 	ManagedCache              bool
 	BaseDir                   string          // read-only arduino-cli / data / user / precompiled-cores root
@@ -79,10 +81,11 @@ type CompileOutput struct {
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
-	units       unitStore
-	environment sync.Map
-	cfg         RunnerConfig
-	bgWG        sync.WaitGroup
+	units           unitStore
+	environment     sync.Map
+	cfg             RunnerConfig
+	bgWG            sync.WaitGroup
+	activeSubBuilds atomic.Int32
 }
 
 var safeJobIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)

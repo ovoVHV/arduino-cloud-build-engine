@@ -118,6 +118,25 @@ func Sweep(roots []string, policy Policy) (Report, error) {
 	return trim(all, policy, report, excess, time.Now())
 }
 
+// evictPriority orders regenerable cache tiers from largest/cheapest-to-rebuild first
+// to tiny/expensive shared library archives last:
+//
+//	0: override-libs (per-sketch custom configs) & pch (50-188 MiB .gch rebuilt asynchronously)
+//	1: profiles (dynamic board-option profiles)
+//	2: libs (tiny 0.1-4 MiB shared .a archives costing 10-80s of blocking foreground compile)
+func evictPriority(kind string) int {
+	switch kind {
+	case "override-libs", "pch":
+		return 0
+	case "profiles":
+		return 1
+	case "libs":
+		return 2
+	default:
+		return 1
+	}
+}
+
 func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report, error) {
 	groups := map[string]int64{}
 	for _, e := range all {
@@ -137,11 +156,21 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		age = 15 * time.Minute
 		limit = 2048 << 20
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].modified.Before(all[j].modified) })
+	sort.Slice(all, func(i, j int) bool {
+		pi := evictPriority(filepath.Base(all[i].group))
+		pj := evictPriority(filepath.Base(all[j].group))
+		if pi != pj {
+			return pi < pj
+		}
+		return all[i].modified.Before(all[j].modified)
+	})
 	for _, e := range all {
 		// Bound churn even when the cache contains thousands of tiny libraries.
-		if r.Files >= 96 || r.Planned >= limit || e.modified.After(now.Add(-age)) {
+		if r.Files >= 96 || r.Planned >= limit {
 			break
+		}
+		if e.modified.After(now.Add(-age)) {
+			continue
 		}
 		kind := filepath.Base(e.group)
 		over := (kind == "pch" && p.PCHLimit > 0 && groups[e.group] > p.PCHLimit) || (kind == "override-libs" && p.OverrideLimit > 0 && groups[e.group] > p.OverrideLimit)

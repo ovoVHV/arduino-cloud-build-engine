@@ -225,6 +225,14 @@ func (g *PriorityCompileGate) WarmupAllowed() bool {
 	return g.limit == g.capacity && g.inflight == 0 && len(g.waiters) == 0
 }
 
+// Load returns the total active + queued foreground builds sharing this gate so
+// multi-file sub-compilers can burst across all cores when solo and scale down under contention.
+func (g *PriorityCompileGate) Load() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inflight + len(g.waiters)
+}
+
 // TryReserveWarmup never queues ahead of a build or takes the last slot.
 // While the slot is held, quiet reports whether any foreground work arrived.
 func (g *PriorityCompileGate) TryReserveWarmup() (release func(), quiet func() bool, ok bool) {

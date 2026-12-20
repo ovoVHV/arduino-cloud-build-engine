@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -912,7 +913,26 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	isDynProfile := len(compileOpts) > 0 && prof != baseProf
 	allowIncrementalLibDerive := isDynProfile && canIncrementalDeriveLibraries(validated.Spec, compileOpts)
 	libArts := make(map[string]*CompiledLibraryArtifact, len(resolved.Libs))
-	for _, lib := range resolved.Libs {
+
+	type libBuildSlot struct {
+		idx         int
+		lib         *LibraryInfo
+		ownInc      []string
+		ownDepHash  string
+		depErr      error
+		art         *CompiledLibraryArtifact
+		inherited   bool
+		err         error
+		overridden  bool
+		overrideHit bool
+	}
+	slots := make([]libBuildSlot, len(resolved.Libs))
+	var lightCold []int
+	var heavyCold []int
+
+	// Pass 1 (synchronous, <1ms): classify overrides and instant cache hits without spawning goroutines.
+	for i, lib := range resolved.Libs {
+		slots[i] = libBuildSlot{idx: i, lib: lib}
 		// Libraries customized via sketch-local config headers (e.g. TFT_eSPI + User_Setup.h /
 		// User_Setup_Select.h / tft_setup.h) must NOT reuse the shared default precompiled cache.
 		// Check content-addressed per-config override cache first (0ms hit when only sketch.ino
@@ -923,60 +943,161 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				sketchHdrHash = computeSketchHeadersHash(validated.Files)
 			}
 			if art, hit := r.lookupOverrideLibCache(prof, lib, sketchDepHash, sketchHdrHash); hit {
-				overrideCacheHits++
-				libsCached++
-				libArts[lib.Key] = art
-				addROBind(art.ExtraROBind)
-				if art.ArchivePath != "" {
-					libObjs = append(libObjs, art.ArchivePath)
-				}
-				libObjs = append(libObjs, art.ObjFiles...)
-				precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
+				slots[i].art = art
+				slots[i].overrideHit = true
 				continue
 			}
-			overriddenLibs = append(overriddenLibs, lib)
-			libsOverridden++
+			slots[i].overridden = true
 			continue
 		}
-		var art *CompiledLibraryArtifact
-		var err error
-		inherited := false
-		if ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg); depErr == nil {
+		if lib.PrecompiledFull || len(lib.SourceFiles) == 0 {
+			art, err := r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, nil, "")
+			slots[i].art = art
+			slots[i].err = err
+			continue
+		}
+		ownInc, ownDepHash, depErr := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg)
+		slots[i].ownInc = ownInc
+		slots[i].ownDepHash = ownDepHash
+		slots[i].depErr = depErr
+		if depErr == nil {
 			if allowIncrementalLibDerive {
-				art, inherited, err = r.EnsureLibraryCompiledIncremental(ctx, baseProf, prof, validated.Spec, compileOpts, lib, ownInc, ownDepHash, reg)
-				if err != nil && inherited {
-					inherited = false
-					art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+				if art, ok := r.lookupCachedLibraryArtifact(prof, lib, ownDepHash); ok {
+					slots[i].art = art
+					continue
 				}
 			} else {
 				targetProf := prof
+				inherited := false
 				if r.cfg.EnableHeuristicLibInherit && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, reg) {
 					targetProf = baseProf
 					inherited = true
 				}
-				art, err = r.EnsureLibraryCompiled(ctx, targetProf, validated.Spec, lib, ownInc, ownDepHash)
-				if err != nil && inherited {
-					// Fail-closed retry with the exact dynamic profile flags if base inheritance failed.
-					inherited = false
-					art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, ownInc, ownDepHash)
+				if art, ok := r.lookupCachedLibraryArtifact(targetProf, lib, ownDepHash); ok {
+					slots[i].art = art
+					slots[i].inherited = inherited
+					continue
 				}
 			}
+		}
+		if len(lib.SourceFiles) <= 8 {
+			lightCold = append(lightCold, i)
 		} else {
-			err = depErr
+			heavyCold = append(heavyCold, i)
 		}
-		if err != nil {
-			// Fallback for exotic libraries that implicitly rely on headers from another sketch-level library
-			inherited = false
-			art, err = r.EnsureLibraryCompiled(ctx, prof, validated.Spec, lib, resolved.IncludeFlags, sketchDepHash)
+	}
+
+	// Pass 2: compile cold libraries — light libraries (<=8 files) run concurrently across cores,
+	// while heavy libraries (>8 files) run one-by-one using the full load-aware LPT sliding pool
+	// inside each sandbox so 4C4G RAM is never oversubscribed.
+	if len(lightCold) > 0 || len(heavyCold) > 0 {
+		libCtx, cancelLibs := context.WithCancel(ctx)
+		defer cancelLibs()
+
+		compileSlot := func(idx int) {
+			sl := &slots[idx]
+			if libCtx.Err() != nil {
+				sl.err = libCtx.Err()
+				return
+			}
+			lib := sl.lib
+			var art *CompiledLibraryArtifact
+			var err error
+			inherited := false
+			if sl.depErr == nil {
+				if allowIncrementalLibDerive {
+					art, inherited, err = r.EnsureLibraryCompiledIncremental(libCtx, baseProf, prof, validated.Spec, compileOpts, lib, sl.ownInc, sl.ownDepHash, reg)
+					if err != nil && inherited && libCtx.Err() == nil {
+						inherited = false
+						art, err = r.EnsureLibraryCompiled(libCtx, prof, validated.Spec, lib, sl.ownInc, sl.ownDepHash)
+					}
+				} else {
+					targetProf := prof
+					if r.cfg.EnableHeuristicLibInherit && isDynProfile && canInheritBaseThirdPartyLib(baseProf, prof, validated.Spec, compileOpts, lib, sl.ownInc, reg) {
+						targetProf = baseProf
+						inherited = true
+					}
+					art, err = r.EnsureLibraryCompiled(libCtx, targetProf, validated.Spec, lib, sl.ownInc, sl.ownDepHash)
+					if err != nil && inherited && libCtx.Err() == nil {
+						// Fail-closed retry with the exact dynamic profile flags if base inheritance failed.
+						inherited = false
+						art, err = r.EnsureLibraryCompiled(libCtx, prof, validated.Spec, lib, sl.ownInc, sl.ownDepHash)
+					}
+				}
+			} else {
+				err = sl.depErr
+			}
+			if err != nil && libCtx.Err() == nil {
+				// Fallback for exotic libraries that implicitly rely on headers from another sketch-level library
+				inherited = false
+				art, err = r.EnsureLibraryCompiled(libCtx, prof, validated.Spec, lib, resolved.IncludeFlags, sketchDepHash)
+			}
+			sl.art = art
+			sl.inherited = inherited
+			sl.err = err
+			if err != nil {
+				cancelLibs()
+			}
 		}
-		if err != nil {
+
+		if len(lightCold) == 1 {
+			compileSlot(lightCold[0])
+		} else if len(lightCold) > 1 {
+			conc, _ := r.parallelCompileBudget(len(lightCold))
+			if conc > 3 {
+				conc = 3
+			}
+			if conc < 1 {
+				conc = 1
+			}
+			sem := make(chan struct{}, conc)
+			var wg sync.WaitGroup
+			for _, idx := range lightCold {
+				if libCtx.Err() != nil {
+					break
+				}
+				wg.Add(1)
+				sem <- struct{}{}
+				r.activeSubBuilds.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					defer r.activeSubBuilds.Add(-1)
+					defer func() { <-sem }()
+					compileSlot(i)
+				}(idx)
+			}
+			wg.Wait()
+		}
+
+		for _, idx := range heavyCold {
+			if libCtx.Err() != nil {
+				break
+			}
+			compileSlot(idx)
+		}
+	}
+
+	// Pass 3 (synchronous deterministic assembly in exact resolved.Libs order for bit-exact link parity).
+	for i := range slots {
+		sl := &slots[i]
+		lib := sl.lib
+		if sl.err != nil {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
 			if in.OnLogLine != nil {
 				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (lib=%s)", lib.DirName))
 			}
 			return nil, false, fpRetryNone, nil
 		}
-		if inherited {
+		if sl.overridden {
+			overriddenLibs = append(overriddenLibs, lib)
+			libsOverridden++
+			continue
+		}
+		art := sl.art
+		if sl.overrideHit {
+			overrideCacheHits++
+			libsCached++
+		} else if sl.inherited {
 			libsInherited++
 		} else if art.FromCache {
 			libsCached++
@@ -1055,6 +1176,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// 4.0 Compile any sketch-customized libraries (e.g. TFT_eSPI with sketch User_Setup.h /
 	// User_Setup_Select.h / tft_setup.h) directly inside this job sandbox with -I<workSketchDir>
 	// placed strictly ahead of -I<lib.IncludeDir> so both library and sketch share exact ABI/macros.
+	var overrideUnits []compileUnitCmd
 	for _, lib := range overriddenLibs {
 		ownInc, _, _ := ResolveLibraryOwnDeps(lib, prof, validated.Spec, reg)
 		incFlags := buildOverriddenLibIncludeFlags(workSketchDir, lib, ownInc, resolved.IncludeFlags)
@@ -1105,8 +1227,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			if ext != ".s" {
 				cleanedArgs = prependPipeFlag(cleanedArgs)
 			}
-			script.WriteString(formatShellCmd(bin, cleanedArgs))
-			script.WriteByte('\n')
+			overrideUnits = append(overrideUnits, compileUnitCmd{
+				SourcePath: srcPath,
+				Command:    formatShellCmd(bin, cleanedArgs),
+			})
 		}
 		art := &CompiledLibraryArtifact{
 			Library:             lib,
@@ -1127,8 +1251,19 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			relObjNames:  relObjNames,
 		})
 	}
+	fastPathCPUQuota := 0
+	if len(overrideUnits) > 0 {
+		ovWorkers, ovCPU := r.parallelCompileBudget(len(overrideUnits))
+		if ovCPU > fastPathCPUQuota {
+			fastPathCPUQuota = ovCPU
+		}
+		if err := emitParallelCompileCommands(&script, jobDir, workRoot, "ov", overrideUnits, ovWorkers); err != nil {
+			return nil, false, fpRetryNone, nil
+		}
+	}
 
 	var sketchObjs []string
+	var userUnits []compileUnitCmd
 
 	// 4a. Compile sketch.ino.cpp
 	sketchObjWork := workOutDir + "/sketch.ino.cpp.o"
@@ -1186,8 +1321,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if libsOverridden > 0 || overrideCacheHits > 0 {
 		libsDiag = fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d,override:%d,ovcache:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold, libsOverridden, overrideCacheHits)
 	}
-	script.WriteString(formatShellCmd(prof.CompilerBin, compArgs))
-	script.WriteByte('\n')
+	userUnits = append(userUnits, compileUnitCmd{
+		SourcePath: cppHostPath,
+		Command:    formatShellCmd(prof.CompilerBin, compArgs),
+	})
 
 	unitCount := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
 	units := r.beginUnits(in, jobDir, unitCount)
@@ -1209,8 +1346,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
 		args = prependPipeFlag(args)
-		script.WriteString(units.command(prof.CompilerBin, args))
-		script.WriteByte('\n')
+		userUnits = append(userUnits, compileUnitCmd{
+			SourcePath: filepath.Join(sketchDir, cppName),
+			Command:    units.command(prof.CompilerBin, args),
+		})
 	}
 
 	// 4c. Compile extra user .c files
@@ -1234,8 +1373,18 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			args = ensureSketchDirFirst(args, workSketchDir)
 		}
 		args = prependPipeFlag(args)
-		script.WriteString(units.command(prof.CCompilerBin, args))
-		script.WriteByte('\n')
+		userUnits = append(userUnits, compileUnitCmd{
+			SourcePath: filepath.Join(sketchDir, cName),
+			Command:    units.command(prof.CCompilerBin, args),
+		})
+	}
+
+	userWorkers, userCPU := r.parallelCompileBudget(len(userUnits))
+	if userCPU > fastPathCPUQuota {
+		fastPathCPUQuota = userCPU
+	}
+	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
+		return nil, false, fpRetryNone, nil
 	}
 
 	// 4d. Link: when A10 Split-Link is active, attempt ultra-fast (~20ms) overlay link first
@@ -1325,6 +1474,12 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 	// 5. Execute inside single bwrap + cgroup v2 sandbox
 	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
+	if fastPathCPUQuota > 0 && limits.CPUQuotaPct < fastPathCPUQuota {
+		limits.CPUQuotaPct = fastPathCPUQuota
+	}
+	if len(overrideUnits) > 2 && limits.MemoryMaxMB < 2048 {
+		limits.MemoryMaxMB = 2048
+	}
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:        in.JobID,
 		JobDir:       jobDir,

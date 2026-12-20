@@ -1317,7 +1317,7 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 	workRoot := r.cfg.Sandbox.WorkRoot(workJobDir)
 	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
 
-	var compileCmds []string
+	var compileUnits []compileUnitCmd
 	var objPaths []string
 	for _, srcPath := range affected {
 		baseName := filepath.Base(srcPath)
@@ -1364,37 +1364,17 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 			args = append(args, v)
 		}
 		args = prependPipeFlag(args)
-		compileCmds = append(compileCmds, formatShellCmd(bin, args))
+		compileUnits = append(compileUnits, compileUnitCmd{
+			SourcePath: srcPath,
+			Command:    formatShellCmd(bin, args),
+		})
 	}
 
-	maxPar := runtime.NumCPU()
-	if maxPar < 2 {
-		maxPar = 2
-	}
-	if maxPar > 4 {
-		maxPar = 4
-	}
+	deriveWorkers, deriveCPUQuota := r.parallelCompileBudget(len(compileUnits))
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\nset -e\n")
-	for i := 0; i < len(compileCmds); i += maxPar {
-		end := i + maxPar
-		if end > len(compileCmds) {
-			end = len(compileCmds)
-		}
-		batch := compileCmds[i:end]
-		if len(batch) == 1 {
-			script.WriteString(batch[0])
-			script.WriteByte('\n')
-			continue
-		}
-		script.WriteString("FAIL=0\n")
-		for bi, cmdStr := range batch {
-			fmt.Fprintf(&script, "%s &\nP%d=$!\n", cmdStr, bi)
-		}
-		for bi := range batch {
-			fmt.Fprintf(&script, "wait \"$P%d\" || FAIL=1\n", bi)
-		}
-		script.WriteString("[ \"$FAIL\" -eq 0 ]\n")
+	if err := emitParallelCompileCommands(&script, workJobDir, workRoot, "core", compileUnits, deriveWorkers); err != nil {
+		return nil, false
 	}
 	workCoreA := workOutDir + "/core.a"
 	fmt.Fprintf(&script, "cp %s %s\nchmod 644 %s\n", shellSingleQuote(parentCoreA), shellSingleQuote(workCoreA), shellSingleQuote(workCoreA))
@@ -1407,9 +1387,9 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 		return nil, false
 	}
 
-	cpuQuota := 200
-	if runtime.NumCPU() >= 4 {
-		cpuQuota = 300
+	cpuQuota := deriveCPUQuota
+	if cpuQuota < 200 {
+		cpuQuota = 200
 	}
 	limits := resolveLimits(validated.Spec, sandbox.Limits{
 		CPUQuotaPct: cpuQuota,

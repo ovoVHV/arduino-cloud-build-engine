@@ -38,6 +38,7 @@ type unitSession struct {
 	store *unitStore
 	scope [32]byte
 	dir   string
+	seq   int
 }
 
 func (s *unitStore) load(key [32]byte) *unitEntry {
@@ -101,7 +102,7 @@ func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSess
 	if os.Mkdir(dir, 0700) != nil {
 		return nil
 	}
-	u := &unitSession{&r.units, key, dir}
+	u := &unitSession{store: &r.units, scope: key, dir: dir}
 	if e := r.units.load(key); e != nil {
 		for name, v := range e.files {
 			if !recordName.MatchString(name) || sha256.Sum256(v.data) != v.digest {
@@ -121,10 +122,13 @@ func (u *unitSession) command(bin string, args []string) string {
 	if u == nil {
 		return raw
 	}
+	u.seq++
 	dir := "/work/" + filepath.Base(u.dir)
 	// Force preprocessing on each lookup, including changes to transitive
 	// headers and compiler-defined macros. Do not relax PCH or timestamp checks.
-	return "env -u CCACHE_DISABLE CCACHE_CONFIGPATH=/dev/null CCACHE_NODIRECT=1 CCACHE_DIR=" + dir + " CCACHE_TEMPDIR=/tmp CCACHE_STATSLOG=" + dir + "/hits /usr/bin/ccache " + raw
+	// Use a per-unit statslog file so parallel multi-file compilations never contend on hits.
+	return fmt.Sprintf("env -u CCACHE_DISABLE CCACHE_CONFIGPATH=/dev/null CCACHE_NODIRECT=1 CCACHE_DIR=%s CCACHE_TEMPDIR=/tmp CCACHE_STATSLOG=%s/hits.%d /usr/bin/ccache %s",
+		dir, dir, u.seq, raw)
 }
 
 func (u *unitSession) commit() int {
@@ -153,6 +157,15 @@ func (u *unitSession) commit() int {
 		return nil
 	})
 	u.store.put(u.scope, e)
-	stats, _ := limitedRead(filepath.Join(u.dir, "hits"), 65536)
-	return strings.Count(string(stats), "preprocessed_cache_hit")
+	hits := 0
+	if matches, _ := filepath.Glob(filepath.Join(u.dir, "hits.*")); len(matches) > 0 {
+		for _, m := range matches {
+			stats, _ := limitedRead(m, 65536)
+			hits += strings.Count(string(stats), "preprocessed_cache_hit")
+		}
+	} else {
+		stats, _ := limitedRead(filepath.Join(u.dir, "hits"), 65536)
+		hits += strings.Count(string(stats), "preprocessed_cache_hit")
+	}
+	return hits
 }

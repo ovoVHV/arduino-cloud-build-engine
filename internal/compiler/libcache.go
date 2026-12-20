@@ -2134,7 +2134,7 @@ func (r *Runner) deriveIncrementalLibraryToCache(
 		addInc(f)
 	}
 
-	var compileCmds []string
+	var compileUnits []compileUnitCmd
 	var rebuiltWorkObjs []string
 	for _, tgt := range targets {
 		ext := strings.ToLower(filepath.Ext(tgt.srcPath))
@@ -2176,31 +2176,17 @@ func (r *Runner) deriveIncrementalLibraryToCache(
 		if ext != ".s" {
 			cleanedArgs = prependPipeFlag(cleanedArgs)
 		}
-		compileCmds = append(compileCmds, formatShellCmd(bin, cleanedArgs))
+		compileUnits = append(compileUnits, compileUnitCmd{
+			SourcePath: tgt.srcPath,
+			Command:    formatShellCmd(bin, cleanedArgs),
+		})
 	}
 
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\nset -e\n")
-	const batchWidth = 3
-	for i := 0; i < len(compileCmds); i += batchWidth {
-		end := i + batchWidth
-		if end > len(compileCmds) {
-			end = len(compileCmds)
-		}
-		batch := compileCmds[i:end]
-		if len(batch) == 1 {
-			script.WriteString(batch[0])
-			script.WriteByte('\n')
-			continue
-		}
-		script.WriteString("FAIL=0\n")
-		for bi, cmdStr := range batch {
-			fmt.Fprintf(&script, "%s &\nP%d=$!\n", cmdStr, bi)
-		}
-		for bi := range batch {
-			fmt.Fprintf(&script, "wait \"$P%d\" || FAIL=1\n", bi)
-		}
-		script.WriteString("[ \"$FAIL\" -eq 0 ]\n")
+	incWorkers, incCPUQuota := r.parallelCompileBudget(len(compileUnits))
+	if err := emitParallelCompileCommands(&script, workJobDir, workRoot, "inc", compileUnits, incWorkers); err != nil {
+		return nil, false
 	}
 
 	useArchive := (isParentArchive || lib.DotALinkage || len(parentMembers) > 4) && prof.ARBin != ""
@@ -2234,8 +2220,11 @@ func (r *Runner) deriveIncrementalLibraryToCache(
 	}
 
 	limits := resolveLimits(spec, sandbox.Limits{}, r.cfg.MaxLogBytes)
-	if len(compileCmds) > 1 && limits.CPUQuotaPct < 300 {
-		limits.CPUQuotaPct = 300
+	if incCPUQuota > 0 && limits.CPUQuotaPct < incCPUQuota {
+		limits.CPUQuotaPct = incCPUQuota
+	}
+	if len(compileUnits) > 2 && limits.MemoryMaxMB < 2048 {
+		limits.MemoryMaxMB = 2048
 	}
 	var extraBinds []string
 	seenB := make(map[string]bool)
@@ -2368,7 +2357,7 @@ func (r *Runner) compileLibraryToCache(
 	script.WriteString("#!/bin/sh\nset -e\n")
 	var relObjNames []string
 	var workObjPaths []string
-	var compileCmds []string
+	var compileUnits []compileUnitCmd
 
 	for idx, srcPath := range lib.SourceFiles {
 		ext := strings.ToLower(filepath.Ext(srcPath))
@@ -2415,38 +2404,18 @@ func (r *Runner) compileLibraryToCache(
 		if ext != ".s" {
 			cleanedArgs = prependPipeFlag(cleanedArgs)
 		}
-		compileCmds = append(compileCmds, formatShellCmd(bin, cleanedArgs))
+		compileUnits = append(compileUnits, compileUnitCmd{
+			SourcePath: srcPath,
+			Command:    formatShellCmd(bin, cleanedArgs),
+		})
 	}
 
-	// Parallelize large third-party libraries (e.g. FastLED, U8g2, NimBLE) in 3-way POSIX batches
-	// so one-time singleflight compilation finishes ~3x faster without hitting per-job timeouts.
-	const batchWidth = 3
-	if len(compileCmds) <= 2 {
-		for _, cmd := range compileCmds {
-			script.WriteString(cmd)
-			script.WriteByte('\n')
-		}
-	} else {
-		for i := 0; i < len(compileCmds); i += batchWidth {
-			end := i + batchWidth
-			if end > len(compileCmds) {
-				end = len(compileCmds)
-			}
-			if end-i == 1 {
-				script.WriteString(compileCmds[i])
-				script.WriteByte('\n')
-				continue
-			}
-			var pids []string
-			for j := i; j < end; j++ {
-				pvar := fmt.Sprintf("p%d", j-i)
-				fmt.Fprintf(&script, "%s & %s=$!\n", compileCmds[j], pvar)
-				pids = append(pids, "$"+pvar)
-			}
-			for _, pv := range pids {
-				fmt.Fprintf(&script, "wait %s\n", pv)
-			}
-		}
+	// Schedule third-party library units in LPT order (largest translation units first) across
+	// a load-aware zero-bubble sliding worker pool so cold compilations saturate available cores
+	// without wave-barrier stalls or OOM under concurrent classroom traffic.
+	libWorkers, libCPUQuota := r.parallelCompileBudget(len(compileUnits))
+	if err := emitParallelCompileCommands(&script, workJobDir, workRoot, "lib", compileUnits, libWorkers); err != nil {
+		return nil, err
 	}
 
 	// Automatically pack large multi-object third-party libraries (e.g. U8g2 with 134 drivers/fonts,
@@ -2467,10 +2436,10 @@ func (r *Runner) compileLibraryToCache(
 	}
 
 	limits := resolveLimits(spec, sandbox.Limits{}, r.cfg.MaxLogBytes)
-	if len(compileCmds) > 2 {
-		if limits.CPUQuotaPct < 300 {
-			limits.CPUQuotaPct = 300
-		}
+	if libCPUQuota > 0 && limits.CPUQuotaPct < libCPUQuota {
+		limits.CPUQuotaPct = libCPUQuota
+	}
+	if len(compileUnits) > 2 {
 		if limits.MemoryMaxMB < 2048 {
 			limits.MemoryMaxMB = 2048
 		}
