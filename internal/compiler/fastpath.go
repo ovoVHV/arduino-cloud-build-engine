@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -376,14 +377,10 @@ func allCompileErrorsInUserFiles(logs string, userFiles map[string]string) bool 
 			continue
 		}
 		errLines++
-		inUser := false
-		for fn := range userFiles {
-			if strings.Contains(line, fn+":") {
-				inUser = true
-				break
-			}
-		}
-		if !inUser {
+		// #line uses bare tab names; other user units are passed to GCC
+		// under /work/sketch. A library may have the same basename.
+		path, _, _ := strings.Cut(line, ":")
+		if _, ok := userFiles[strings.TrimPrefix(path, "/work/sketch/")]; !ok {
 			return false
 		}
 	}
@@ -443,6 +440,51 @@ func hasSafeUndeclaredIdentifierError(logs string, userFiles map[string]string) 
 	return true
 }
 
+const sketchLocation = `^(?:/work/sketch/)?([^/\\:\s]+\.(?i:ino)):([1-9][0-9]*):(?:[0-9]+:)? `
+const entrySignature = `['\x{2018}]void (setup|loop)\(\)['\x{2019}]`
+
+var (
+	entryRedefinition = regexp.MustCompile(sketchLocation + "error: redefinition of " + entrySignature + "$")
+	entryPrevious     = regexp.MustCompile(sketchLocation + "note: " + entrySignature + " previously defined here$")
+	entryBody         = regexp.MustCompile(`^[ \t]*void[ \t]+(setup|loop)\s*\(\s*(?:void\s*)?\)\s*\{`)
+)
+
+func matchesEntryBody(src, line, name string) bool {
+	n, err := strconv.Atoi(line)
+	lines := strings.Split(stripCComments(src), "\n")
+	if err != nil || n < 1 || n > len(lines) || isInsidePreprocessorBlock(lines, n-1) {
+		return false
+	}
+	body := entryBody.FindStringSubmatch(strings.Join(lines[n-1:], "\n"))
+	return body != nil && body[1] == name
+}
+
+// Unlike generated prototypes, two unconditional entry-point bodies cannot be
+// fixed by removing a PCH. Check GCC's paired locations against the original tabs.
+func hasDuplicateSketchEntry(logs string, files map[string]string) bool {
+	if !allCompileErrorsInUserFiles(logs, files) {
+		return false
+	}
+	var current []string
+	for _, line := range strings.Split(logs, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.Contains(line, ": error:") {
+			current = entryRedefinition.FindStringSubmatch(line)
+			continue
+		}
+		if current == nil {
+			continue
+		}
+		prev := entryPrevious.FindStringSubmatch(line)
+		if prev == nil || prev[3] != current[3] || (prev[1] == current[1] && prev[2] == current[2]) {
+			continue
+		}
+		return matchesEntryBody(files[current[1]], current[2], current[3]) &&
+			matchesEntryBody(files[prev[1]], prev[2], prev[3])
+	}
+	return false
+}
+
 // isDefinitiveUserCompileError returns true ONLY when compiler diagnostics from a clean
 // v2 fast-path compile phase unambiguously indicate a genuine user C/C++ syntax, type,
 // or undeclared-identifier error (never a missing header, missing prototype, PCH issue,
@@ -483,6 +525,10 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allo
 		return true
 	}
 
+	if strings.Contains(logs, "error: redefinition of ") && hasDuplicateSketchEntry(logs, userFiles) {
+		return true
+	}
+
 	// Remaining ambiguous diagnostics (e.g. ctags forward-prototype clashes or missing types) -> fall back!
 	fallbackSignals := []string{
 		"default argument given for parameter",
@@ -511,7 +557,10 @@ func isDefinitiveUserCompileError(logs string, userFiles map[string]string, allo
 	// originates strictly inside user files with zero missing-header/linker/ctags-ambiguous signals
 	// above, any remaining C/C++ error (overload mismatch, wrong member, invalid types, break outside
 	// loop, void value not ignored, etc.) is guaranteed to fail identically in arduino-cli.
-	if allowUndeclared && allCompileErrorsInUserFiles(logs, userFiles) {
+	if !allCompileErrorsInUserFiles(logs, userFiles) {
+		return false
+	}
+	if allowUndeclared {
 		return true
 	}
 
@@ -765,7 +814,6 @@ type fpRetryReason uint8
 const (
 	fpRetryNone fpRetryReason = iota
 	fpRetryFullLink
-	fpRetryNoDynPCH
 	fpRetryNoPCH
 )
 
@@ -782,10 +830,9 @@ func (r *Runner) AllowsSplitLink(fqbn string) bool {
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	overallT0 := time.Now()
 	allowSplit := !in.StandardLink && r.AllowsSplitLink(validated.Spec.BaseFQBN)
-	allowDynPCH := true
-	allowStaticPCH := true
-	for attempt := 0; attempt < 4; attempt++ {
-		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, overallT0, allowSplit, allowDynPCH, allowStaticPCH)
+	allowPCH := true
+	for attempt := 0; attempt < 3; attempt++ {
+		out, handled, retry, err := r.tryCompileFastPathMode(ctx, in, validated, jobDir, sketchDir, outDir, overallT0, allowSplit, allowPCH)
 		if handled {
 			return out, true, err
 		}
@@ -798,17 +845,11 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 				return nil, false, nil
 			}
 			allowSplit = false
-		case fpRetryNoDynPCH:
-			if !allowDynPCH {
-				return nil, false, nil
-			}
-			allowDynPCH = false
 		case fpRetryNoPCH:
-			if !allowDynPCH && !allowStaticPCH {
+			if !allowPCH {
 				return nil, false, nil
 			}
-			allowDynPCH = false
-			allowStaticPCH = false
+			allowPCH = false
 		}
 		_ = os.RemoveAll(outDir)
 		if mkErr := os.MkdirAll(outDir, 0o755); mkErr != nil {
@@ -818,7 +859,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 	return nil, false, nil
 }
 
-func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, t0 time.Time, allowSplitLink, allowDynPCH, allowStaticPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
+func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, t0 time.Time, allowSplitLink, allowPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
@@ -987,10 +1028,227 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 
-	// Pass 2: compile cold libraries — light libraries (<=8 files) run concurrently across cores,
-	// while heavy libraries (>8 files) run one-by-one using the full load-aware LPT sliding pool
-	// inside each sandbox so 4C4G RAM is never oversubscribed.
+	// Collect asynchronous background warmups (Dynamic Split-Link first, then Dynamic PCH) and
+	// trigger them ONLY AFTER the foreground compile+pack succeeds so background compilers never
+	// compete with the user's own Request #1 for CPU/RAM/IO (and syntax errors never waste CPU).
+	var splitWarmup func()
+	var postSuccessWarmups []func()
+	addPostWarmup := func(fn func()) {
+		if fn != nil {
+			postSuccessWarmups = append(postSuccessWarmups, fn)
+		}
+	}
+	firePostSuccessWarmups := func() {
+		if splitWarmup != nil {
+			splitWarmup()
+		}
+		for _, fn := range postSuccessWarmups {
+			fn()
+		}
+	}
+
+	// Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
+	prep, err := PreprocessSketchFiles(ctx, validated.Files, prof.CTagsBin, jobDir)
+	if err != nil {
+		return nil, false, fpRetryNone, nil
+	}
+	cppHostPath := filepath.Join(sketchDir, "sketch.ino.cpp")
+	if err := os.WriteFile(cppHostPath, []byte(prep.SketchCPPContent), 0o644); err != nil {
+		return nil, false, fpRetryNone, nil
+	}
+
+	workRoot := r.cfg.Sandbox.WorkRoot(jobDir)
+	workSketchDir := filepath.ToSlash(filepath.Join(workRoot, "sketch"))
+	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
+	phaseFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_phase"))
+
+	var script strings.Builder
+	startScript := func() {
+		script.Reset()
+		script.WriteString("#!/bin/sh\nset -e\n")
+		fmt.Fprintf(&script, "echo compile > %s\n", shellSingleQuote(phaseFileWork))
+	}
+	startScript()
+
+	var sketchObjs []string
+	var userUnits []compileUnitCmd
+
+	// Compile sketch.ino.cpp
+	sketchObjWork := workOutDir + "/sketch.ino.cpp.o"
+	sketchObjs = append(sketchObjs, sketchObjWork)
+	sketchRepl := map[string]string{
+		"{{SKETCH_DIR}}": workSketchDir,
+		"{{OUT_DIR}}":    workOutDir,
+		"{{SKETCH_CPP}}": workSketchDir + "/sketch.ino.cpp",
+		"{{SRC_FILE}}":   workSketchDir + "/sketch.ino.cpp",
+		"{{SKETCH_OBJ}}": sketchObjWork,
+		"{{OBJ_FILE}}":   sketchObjWork,
+	}
+	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
+	compArgs = append(compArgs, resolved.IncludeFlags...)
+	if hasAnyOverriddenLib {
+		compArgs = ensureSketchDirFirst(compArgs, workSketchDir)
+	}
+	compArgs = prependPipeFlag(compArgs)
+	skipPCH, pchSkipReason := checkPreIncludePCHConflict(prep, reg, resolved)
+	if !allowPCH {
+		skipPCH = true
+		if pchSkipReason == "" {
+			pchSkipReason = "retry_no_pch"
+		}
+	}
+	pchHdr := ""
+	usedDynPCH := false
+	heavyPCHWarmupScheduled := false
+	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
+	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
+	if !skipPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
+		var dynHdr, dynBind string
+		dynHdr, dynBind, heavyPCHWarmupScheduled = r.EnsureDynamicHeavyPCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, addPostWarmup)
+		if dynHdr != "" {
+			pchHdr = dynHdr
+			usedDynPCH = true
+			addROBind(dynBind)
+		}
+	}
+	if !skipPCH && pchHdr == "" {
+		pchHdr = selectBestPCH(prof, validated.Files, resolved, false)
+	}
+	if !skipPCH && pchHdr == "" && prof.CorePCHHeader == "" && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
+		if dynBaseHdr, dynBaseBind := r.EnsureDynamicBasePCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, heavyPCHWarmupScheduled, addPostWarmup); dynBaseHdr != "" {
+			pchHdr = dynBaseHdr
+			usedDynPCH = true
+			addROBind(dynBaseBind)
+		}
+	}
+	if pchHdr != "" {
+		compArgs = append([]string{"-include", pchHdr}, compArgs...)
+	}
+	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
+	userUnits = append(userUnits, compileUnitCmd{
+		SourcePath: cppHostPath,
+		Command:    formatShellCmd(prof.CompilerBin, compArgs),
+	})
+
+	unitCount := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
+	units := r.beginUnits(in, jobDir, unitCount)
+	// Compile extra user .cpp files
+	for _, cppName := range prep.ExtraCPPFiles {
+		objWork := workOutDir + "/" + cppName + ".o"
+		sketchObjs = append(sketchObjs, objWork)
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": workSketchDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": workSketchDir + "/" + cppName,
+			"{{SRC_FILE}}":   workSketchDir + "/" + cppName,
+			"{{SKETCH_OBJ}}": objWork,
+			"{{OBJ_FILE}}":   objWork,
+		}
+		args := expandProfileArgs(prof.CompileArgs, repl)
+		args = append(args, resolved.IncludeFlags...)
+		if hasAnyOverriddenLib {
+			args = ensureSketchDirFirst(args, workSketchDir)
+		}
+		args = prependPipeFlag(args)
+		userUnits = append(userUnits, compileUnitCmd{
+			SourcePath: filepath.Join(sketchDir, cppName),
+			Command:    units.command(prof.CompilerBin, args),
+		})
+	}
+
+	// Compile extra user .c files
+	for _, cName := range prep.ExtraCFiles {
+		if prof.CCompilerBin == "" || len(prof.CCompileArgs) == 0 {
+			return nil, false, fpRetryNone, nil
+		}
+		objWork := workOutDir + "/" + cName + ".o"
+		sketchObjs = append(sketchObjs, objWork)
+		repl := map[string]string{
+			"{{SKETCH_DIR}}": workSketchDir,
+			"{{OUT_DIR}}":    workOutDir,
+			"{{SKETCH_CPP}}": workSketchDir + "/" + cName,
+			"{{SRC_FILE}}":   workSketchDir + "/" + cName,
+			"{{SKETCH_OBJ}}": objWork,
+			"{{OBJ_FILE}}":   objWork,
+		}
+		args := expandProfileArgs(prof.CCompileArgs, repl)
+		args = append(args, resolved.IncludeFlags...)
+		if hasAnyOverriddenLib {
+			args = ensureSketchDirFirst(args, workSketchDir)
+		}
+		args = prependPipeFlag(args)
+		userUnits = append(userUnits, compileUnitCmd{
+			SourcePath: filepath.Join(sketchDir, cName),
+			Command:    units.command(prof.CCompilerBin, args),
+		})
+	}
+
+	userWorkers, userCPU := r.parallelCompileBudget(len(userUnits))
+	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
+	limits.CPUQuotaPct = max(limits.CPUQuotaPct, userCPU)
+	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
+		return nil, false, fpRetryNone, nil
+	}
+
+	runScript := func(id string) (sandbox.ExecResult, error) {
+		if err := os.WriteFile(filepath.Join(jobDir, "fastpath.sh"), []byte(script.String()), 0o755); err != nil {
+			return sandbox.ExecResult{}, err
+		}
+		return r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
+			JobID:        id,
+			JobDir:       jobDir,
+			Binary:       "/bin/sh",
+			Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "fastpath.sh"))},
+			ExtraROBinds: extraROBinds,
+			Limits:       limits,
+			OnLogLine:    in.OnLogLine,
+		}), nil
+	}
+	failure := func(res sandbox.ExecResult) (*CompileOutput, bool, fpRetryReason, error) {
+		phaseRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_phase"))
+		phase := strings.TrimSpace(string(phaseRaw))
+		knownCompile := phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown
+		sensitivePCH := pchHdr != "" && (usedDynPCH || len(prep.PreIncludeMacros) > 0 || prep.HasLocalHeaderBeforeInclude)
+		terminal := res.TimedOut || ctx.Err() != nil ||
+			(knownCompile && !res.LogTruncated && isDefinitiveUserCompileError(res.Logs, validated.Files, !sensitivePCH))
+		// Skip a second PCH variant: only a clean compile can settle a PCH-sensitive error.
+		if !terminal && phase == "compile" && (sensitivePCH || (pchHdr != "" && hasAnyOverriddenLib)) {
+			return nil, false, fpRetryNoPCH, nil
+		}
+		// Stock CLI ignores sketch-local library overrides. Preserve their direct diagnostics.
+		if !terminal && !(knownCompile && hasAnyOverriddenLib) {
+			if in.OnLogLine != nil {
+				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (phase=%s)", phase))
+			}
+			return nil, false, fpRetryNone, nil
+		}
+		return &CompileOutput{
+			JobID:         in.JobID,
+			FQBN:          validated.FullFQBN,
+			CompileTime:   time.Since(t0),
+			Logs:          res.Logs,
+			LogTotalBytes: res.LogTotalBytes,
+			LogTruncated:  res.LogTruncated,
+			FastPath:      true,
+		}, true, fpRetryNone, res.Err
+	}
+
+	// The sketch needs library headers, not compiled library objects. Keep
+	// successful user objects for linking; on a warm hit use one sandbox as usual.
+	var userResult sandbox.ExecResult
 	if len(lightCold) > 0 || len(heavyCold) > 0 {
+		userResult, err = runScript("user-" + in.JobID)
+		if err != nil {
+			return nil, false, fpRetryNone, nil
+		}
+		if userResult.Err != nil {
+			return failure(userResult)
+		}
+		limits.Timeout = max(time.Nanosecond, limits.Timeout-userResult.Duration)
+		startScript()
+
+		// Pass 2: build light libraries concurrently. Heavy libraries use their
+		// own load-aware pool and run one at a time to bound peak memory.
 		libCtx, cancelLibs := context.WithCancel(ctx)
 		defer cancelLibs()
 
@@ -1113,19 +1371,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		precompiledLinkArgs = append(precompiledLinkArgs, art.PrecompiledLinkArgs...)
 	}
 
-	// Collect asynchronous background warmups (Dynamic Split-Link first, then Dynamic PCH) and
-	// trigger them ONLY AFTER the foreground compile+pack succeeds so background compilers never
-	// compete with the user's own Request #1 for CPU/RAM/IO (and syntax errors never waste CPU).
-	var postSuccessWarmups []func()
-	addPostWarmup := func(fn func()) {
-		if fn != nil {
-			postSuccessWarmups = append(postSuccessWarmups, fn)
-		}
-	}
-	firePostSuccessWarmups := func() {
-		for _, fn := range postSuccessWarmups {
-			fn()
-		}
+	libsDiag := fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold)
+	if libsOverridden > 0 || overrideCacheHits > 0 {
+		libsDiag = fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d,override:%d,ovcache:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold, libsOverridden, overrideCacheHits)
 	}
 
 	// Check if A10 Split-Link Base+Overlay is enabled and covers all heavy core libs
@@ -1143,9 +1391,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				if canBuildDynamicSplitLink(validated.Spec, compileOpts, desiredTier) {
 					if _, statErr := loadSplitLinkBaseEntryFromDir(dynSplitRoot, validated.Spec.Chip, desiredTier); statErr != nil {
 						tierCopy := desiredTier
-						addPostWarmup(func() {
+						splitWarmup = func() {
 							r.TriggerDynamicSplitLinkWarmup(baseProf, prof, validated.Spec, compileOpts, tierCopy, reg)
-						})
+						}
 						splitSkipReason = "warmup:dyn:" + desiredTier
 					}
 				}
@@ -1153,27 +1401,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 
-	// 3. Preprocess multi-.ino concatenation + arduino-ctags forward prototypes (~5ms)
-	prep, err := PreprocessSketchFiles(ctx, validated.Files, prof.CTagsBin, jobDir)
-	if err != nil {
-		return nil, false, fpRetryNone, nil
-	}
-	cppHostPath := filepath.Join(sketchDir, "sketch.ino.cpp")
-	if err := os.WriteFile(cppHostPath, []byte(prep.SketchCPPContent), 0o644); err != nil {
-		return nil, false, fpRetryNone, nil
-	}
-
-	// 4. Build single-sandbox fastpath.sh covering sketch.ino.cpp + extra .cpp/.c + link (+ avr objcopy)
-	workRoot := r.cfg.Sandbox.WorkRoot(jobDir)
-	workSketchDir := filepath.ToSlash(filepath.Join(workRoot, "sketch"))
-	workOutDir := filepath.ToSlash(filepath.Join(workRoot, "out"))
-	phaseFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_phase"))
-
-	var script strings.Builder
-	script.WriteString("#!/bin/sh\nset -e\n")
-	fmt.Fprintf(&script, "echo compile > %s\n", shellSingleQuote(phaseFileWork))
-
-	// 4.0 Compile any sketch-customized libraries (e.g. TFT_eSPI with sketch User_Setup.h /
+	// Compile any sketch-customized libraries (e.g. TFT_eSPI with sketch User_Setup.h /
 	// User_Setup_Select.h / tft_setup.h) directly inside this job sandbox with -I<workSketchDir>
 	// placed strictly ahead of -I<lib.IncludeDir> so both library and sketch share exact ABI/macros.
 	var overrideUnits []compileUnitCmd
@@ -1251,144 +1479,19 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			relObjNames:  relObjNames,
 		})
 	}
-	fastPathCPUQuota := 0
 	if len(overrideUnits) > 0 {
 		ovWorkers, ovCPU := r.parallelCompileBudget(len(overrideUnits))
-		if ovCPU > fastPathCPUQuota {
-			fastPathCPUQuota = ovCPU
+		limits.CPUQuotaPct = max(limits.CPUQuotaPct, ovCPU)
+		if len(overrideUnits) > 2 {
+			limits.MemoryMaxMB = max(limits.MemoryMaxMB, 2048)
 		}
 		if err := emitParallelCompileCommands(&script, jobDir, workRoot, "ov", overrideUnits, ovWorkers); err != nil {
 			return nil, false, fpRetryNone, nil
 		}
 	}
 
-	var sketchObjs []string
-	var userUnits []compileUnitCmd
-
-	// 4a. Compile sketch.ino.cpp
-	sketchObjWork := workOutDir + "/sketch.ino.cpp.o"
-	sketchObjs = append(sketchObjs, sketchObjWork)
-	sketchRepl := map[string]string{
-		"{{SKETCH_DIR}}": workSketchDir,
-		"{{OUT_DIR}}":    workOutDir,
-		"{{SKETCH_CPP}}": workSketchDir + "/sketch.ino.cpp",
-		"{{SRC_FILE}}":   workSketchDir + "/sketch.ino.cpp",
-		"{{SKETCH_OBJ}}": sketchObjWork,
-		"{{OBJ_FILE}}":   sketchObjWork,
-	}
-	compArgs := expandProfileArgs(prof.CompileArgs, sketchRepl)
-	compArgs = append(compArgs, resolved.IncludeFlags...)
-	if hasAnyOverriddenLib {
-		compArgs = ensureSketchDirFirst(compArgs, workSketchDir)
-	}
-	compArgs = prependPipeFlag(compArgs)
-	skipPCH, pchSkipReason := checkPreIncludePCHConflict(prep, reg, resolved)
-	if !allowStaticPCH {
-		skipPCH = true
-		if pchSkipReason == "" {
-			pchSkipReason = "retry_no_pch"
-		}
-	}
-	pchHdr := ""
-	usedDynPCH := false
-	heavyPCHWarmupScheduled := false
-	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
-	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
-	if !skipPCH && allowDynPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
-		var dynHdr, dynBind string
-		dynHdr, dynBind, heavyPCHWarmupScheduled = r.EnsureDynamicHeavyPCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, addPostWarmup)
-		if dynHdr != "" {
-			pchHdr = dynHdr
-			usedDynPCH = true
-			addROBind(dynBind)
-		}
-	}
-	if !skipPCH && pchHdr == "" && allowStaticPCH {
-		pchHdr = selectBestPCH(prof, validated.Files, resolved, false)
-	}
-	if !skipPCH && pchHdr == "" && allowDynPCH && prof.CorePCHHeader == "" && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
-		if dynBaseHdr, dynBaseBind := r.EnsureDynamicBasePCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, heavyPCHWarmupScheduled, addPostWarmup); dynBaseHdr != "" {
-			pchHdr = dynBaseHdr
-			usedDynPCH = true
-			addROBind(dynBaseBind)
-		}
-	}
-	if pchHdr != "" {
-		compArgs = append([]string{"-include", pchHdr}, compArgs...)
-	}
-	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
-	libsDiag := fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold)
-	if libsOverridden > 0 || overrideCacheHits > 0 {
-		libsDiag = fmt.Sprintf("%d(cache:%d,inherit:%d,cold:%d,override:%d,ovcache:%d)", len(resolved.Libs), libsCached, libsInherited, libsCold, libsOverridden, overrideCacheHits)
-	}
-	userUnits = append(userUnits, compileUnitCmd{
-		SourcePath: cppHostPath,
-		Command:    formatShellCmd(prof.CompilerBin, compArgs),
-	})
-
-	unitCount := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
-	units := r.beginUnits(in, jobDir, unitCount)
-	// 4b. Compile extra user .cpp files
-	for _, cppName := range prep.ExtraCPPFiles {
-		objWork := workOutDir + "/" + cppName + ".o"
-		sketchObjs = append(sketchObjs, objWork)
-		repl := map[string]string{
-			"{{SKETCH_DIR}}": workSketchDir,
-			"{{OUT_DIR}}":    workOutDir,
-			"{{SKETCH_CPP}}": workSketchDir + "/" + cppName,
-			"{{SRC_FILE}}":   workSketchDir + "/" + cppName,
-			"{{SKETCH_OBJ}}": objWork,
-			"{{OBJ_FILE}}":   objWork,
-		}
-		args := expandProfileArgs(prof.CompileArgs, repl)
-		args = append(args, resolved.IncludeFlags...)
-		if hasAnyOverriddenLib {
-			args = ensureSketchDirFirst(args, workSketchDir)
-		}
-		args = prependPipeFlag(args)
-		userUnits = append(userUnits, compileUnitCmd{
-			SourcePath: filepath.Join(sketchDir, cppName),
-			Command:    units.command(prof.CompilerBin, args),
-		})
-	}
-
-	// 4c. Compile extra user .c files
-	for _, cName := range prep.ExtraCFiles {
-		if prof.CCompilerBin == "" || len(prof.CCompileArgs) == 0 {
-			return nil, false, fpRetryNone, nil
-		}
-		objWork := workOutDir + "/" + cName + ".o"
-		sketchObjs = append(sketchObjs, objWork)
-		repl := map[string]string{
-			"{{SKETCH_DIR}}": workSketchDir,
-			"{{OUT_DIR}}":    workOutDir,
-			"{{SKETCH_CPP}}": workSketchDir + "/" + cName,
-			"{{SRC_FILE}}":   workSketchDir + "/" + cName,
-			"{{SKETCH_OBJ}}": objWork,
-			"{{OBJ_FILE}}":   objWork,
-		}
-		args := expandProfileArgs(prof.CCompileArgs, repl)
-		args = append(args, resolved.IncludeFlags...)
-		if hasAnyOverriddenLib {
-			args = ensureSketchDirFirst(args, workSketchDir)
-		}
-		args = prependPipeFlag(args)
-		userUnits = append(userUnits, compileUnitCmd{
-			SourcePath: filepath.Join(sketchDir, cName),
-			Command:    units.command(prof.CCompilerBin, args),
-		})
-	}
-
-	userWorkers, userCPU := r.parallelCompileBudget(len(userUnits))
-	if userCPU > fastPathCPUQuota {
-		fastPathCPUQuota = userCPU
-	}
-	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
-		return nil, false, fpRetryNone, nil
-	}
-
-	// 4d. Link: when A10 Split-Link is active, attempt ultra-fast (~20ms) overlay link first
-	// inside the SAME sandbox; if any symbol is missing (e.g. BLE/Matter) or section is
+	// Link: when A10 Split-Link is active, attempt ultra-fast (~20ms) overlay link first
+	// inside the link sandbox; if any symbol is missing (e.g. BLE/Matter) or section is
 	// disallowed (e.g. IRAM_ATTR), seamlessly run A9 full-link on the ALREADY-compiled .o files!
 	fmt.Fprintf(&script, "echo link > %s\n", shellSingleQuote(phaseFileWork))
 	modeFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_mode"))
@@ -1459,7 +1562,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		script.WriteByte('\n')
 	}
 
-	// 4e. AVR objcopy -> .hex
+	// AVR objcopy -> .hex
 	if boards.IsAVRChip(validated.Spec.Chip) && prof.ObjcopyBin != "" {
 		fmt.Fprintf(&script, "echo objcopy > %s\n", shellSingleQuote(phaseFileWork))
 		ocArgs := expandProfileArgs(prof.ObjcopyArgs, linkScalarRepl)
@@ -1467,86 +1570,18 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		script.WriteByte('\n')
 	}
 
-	scriptHostPath := filepath.Join(jobDir, "fastpath.sh")
-	if err := os.WriteFile(scriptHostPath, []byte(script.String()), 0o755); err != nil {
+	execRes, err := runScript(in.JobID)
+	if err != nil {
 		return nil, false, fpRetryNone, nil
 	}
-
-	// 5. Execute inside single bwrap + cgroup v2 sandbox
-	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
-	if fastPathCPUQuota > 0 && limits.CPUQuotaPct < fastPathCPUQuota {
-		limits.CPUQuotaPct = fastPathCPUQuota
+	if userResult.LogTotalBytes > 0 {
+		room := max(0, limits.MaxLogBytes-len(userResult.Logs))
+		execRes.LogTruncated = execRes.LogTruncated || userResult.LogTruncated || len(execRes.Logs) > room
+		execRes.Logs = userResult.Logs + execRes.Logs[:min(room, len(execRes.Logs))]
+		execRes.LogTotalBytes += userResult.LogTotalBytes
 	}
-	if len(overrideUnits) > 2 && limits.MemoryMaxMB < 2048 {
-		limits.MemoryMaxMB = 2048
-	}
-	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
-		JobID:        in.JobID,
-		JobDir:       jobDir,
-		Binary:       "/bin/sh",
-		Args:         []string{filepath.ToSlash(filepath.Join(workRoot, "fastpath.sh"))},
-		ExtraROBinds: extraROBinds,
-		Limits:       limits,
-		OnLogLine:    in.OnLogLine,
-	})
 	if execRes.Err != nil {
-		if execRes.TimedOut || ctx.Err() != nil {
-			return &CompileOutput{
-				JobID:         in.JobID,
-				FQBN:          validated.FullFQBN,
-				CompileTime:   time.Since(t0),
-				Logs:          execRes.Logs,
-				LogTotalBytes: execRes.LogTotalBytes,
-				LogTruncated:  execRes.LogTruncated,
-				FastPath:      true,
-			}, true, fpRetryNone, execRes.Err
-		}
-		// Smart fast-path error reporting: return definitive user syntax/type/undeclared-identifier
-		// errors immediately (< 1s) without burning 20s+ re-running arduino-cli!
-		// When pchHdr == "" (no PCH was injected at all), g++ already compiled the raw user code
-		// with exact #include ordering, so pre-include macros/local headers cannot cause a PCH artifact.
-		phaseRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_phase"))
-		phase := strings.TrimSpace(string(phaseRaw))
-		allowUndeclaredFastFail := pchHdr == "" || (!usedDynPCH && len(prep.PreIncludeMacros) == 0 && !prep.HasLocalHeaderBeforeInclude)
-		if phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown &&
-			isDefinitiveUserCompileError(execRes.Logs, validated.Files, allowUndeclaredFastFail) {
-			return &CompileOutput{
-				JobID:         in.JobID,
-				FQBN:          validated.FullFQBN,
-				CompileTime:   time.Since(t0),
-				Logs:          execRes.Logs,
-				LogTotalBytes: execRes.LogTotalBytes,
-				LogTruncated:  execRes.LogTruncated,
-				FastPath:      true,
-			}, true, fpRetryNone, execRes.Err
-		}
-		if usedDynPCH && phase == "compile" {
-			// Ambiguous failure under dynamic PCH -> retry cleanly with offline static PCH!
-			return nil, false, fpRetryNoDynPCH, nil
-		}
-		if pchHdr != "" && (len(prep.PreIncludeMacros) > 0 || hasAnyOverriddenLib) && phase == "compile" {
-			// Ambiguous failure when pre-include macros or sketch library config overrides kept PCH active -> retry cleanly without PCH!
-			return nil, false, fpRetryNoPCH, nil
-		}
-		if hasAnyOverriddenLib && phase == "compile" && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown {
-			// Sketch-local library config overrides (e.g. User_Setup.h / tft_setup.h for TFT_eSPI)
-			// are NOT applied by stock arduino-cli when compiling library sources; returning the
-			// direct compiler diagnostic prevents silently discarding the user's custom setup!
-			return &CompileOutput{
-				JobID:         in.JobID,
-				FQBN:          validated.FullFQBN,
-				CompileTime:   time.Since(t0),
-				Logs:          execRes.Logs,
-				LogTotalBytes: execRes.LogTotalBytes,
-				LogTruncated:  execRes.LogTruncated,
-				FastPath:      true,
-			}, true, fpRetryNone, execRes.Err
-		}
-		// Ambiguous compile/link failure -> transparent fallback to full arduino-cli
-		if in.OnLogLine != nil {
-			in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (phase=%s)", phase))
-		}
-		return nil, false, fpRetryNone, nil
+		return failure(execRes)
 	}
 
 	// Promote any freshly compiled sketch-overridden library objects into the bounded LRU cache

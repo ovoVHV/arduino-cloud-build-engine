@@ -286,6 +286,14 @@ func TestIsDefinitiveUserCompileError(t *testing.T) {
 	if isDefinitiveUserCompileError(libErrLog, esp32Files, true) {
 		t.Fatal("undeclared error inside library header MUST fall back")
 	}
+	for _, allow := range []bool{false, true} {
+		if isDefinitiveUserCompileError("/user/libraries/Foo/sketch.ino:1:2: error: expected ';'\n", files, allow) {
+			t.Fatal("same basename outside the sketch is not a user diagnostic")
+		}
+		if !isDefinitiveUserCompileError("/work/sketch/sketch.ino:1:2: error: expected ';'\n", files, allow) {
+			t.Fatal("sandbox path must be recognized")
+		}
+	}
 
 	// 6. Qualified C++ name not matching simple identifier -> fail-closed fallback!
 	if isDefinitiveUserCompileError("sketch.ino:2:5: error: 'ns::foo' was not declared in this scope\n", esp32Files, true) {
@@ -327,6 +335,132 @@ In file included from sketch.ino:1:
 	// Conflicting declaration in sketch (could be ctags prototype signature clash) MUST still fall back!
 	if isDefinitiveUserCompileError("sketch.ino:4:5: error: conflicting declaration 'int foo(int)'\n", esp32Files, true) {
 		t.Fatal("conflicting declaration inside sketch MUST fall back to arduino-cli")
+	}
+}
+
+func TestDuplicateSketchEntryPoint(t *testing.T) {
+	const duplicate = "sketch.ino:3:6: error: redefinition of 'void setup()'\n"
+	const previous = "sketch.ino:1:6: note: 'void setup()' previously defined here\n"
+	const source = "void setup() {}\nvoid loop() {}\nvoid setup() {}\n"
+	const member = "sketch.ino:2:17: error: 'struct Device' has no member named 'missing'\n"
+	for _, tc := range []struct {
+		name, sketch, logs string
+		want               bool
+	}{
+		{"mixed errors", source, member + duplicate + previous, true},
+		{"extra tab", "void setup() {}\nvoid loop() {}\n", "extra.ino:1:6: error: redefinition of 'void loop()'\nsketch.ino:2:6: note: 'void loop()' previously defined here\n", true},
+		{"curly quotes", source, strings.NewReplacer("'void", "\u2018void", ")'", ")\u2019").Replace(duplicate + previous), true},
+		{"missing note", source, duplicate, false},
+		{"wrong symbol", source, duplicate + strings.Replace(previous, "setup", "loop", 1), false},
+		{"same location", source, duplicate + strings.Replace(previous, ":1:", ":3:", 1), false},
+		{"external note", source, duplicate + "/user/libraries/Foo/" + previous, false},
+		{"external definition", source, "/user/libraries/Foo/" + duplicate + previous, false},
+		{"mixed library error", source, duplicate + previous + "Foo.h:1:1: error: invalid type\n", false},
+		{"same library basename", source, duplicate + previous + "/user/libraries/Foo/" + member, false},
+		{"blank line", "\nvoid setup() {}\nvoid setup() {}\n", duplicate + previous, false},
+		{"prototype", "void setup();\nvoid loop() {}\nvoid setup() {}\n", duplicate + previous, false},
+		{"conditional", "#if FEATURE\nvoid loop() {}\nvoid setup() {}\n#endif\nvoid setup() {}\n", duplicate + strings.Replace(previous, ":1:", ":5:", 1), false},
+		{"comment", "// void setup() {}\nvoid loop() {}\nvoid setup() {}\n", duplicate + previous, false},
+		{"out of range", "void setup() {}\n", duplicate + previous, false},
+		{"missing header", source, duplicate + previous + "sketch.ino:4:1: fatal error: Foo.h: No such file or directory\n", false},
+		{"invalid PCH", source, duplicate + previous + "warning: invalid-pch\n", false},
+		{"link error", source, duplicate + previous + "collect2: error: ld returned 1 exit status\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"sketch.ino": tc.sketch, "extra.ino": "void loop(void) /* body */\r\n{\r\n}\r\n"}
+			for _, allow := range []bool{false, true} {
+				if got := isDefinitiveUserCompileError(tc.logs, files, allow); got != tc.want {
+					t.Errorf("allowUndeclared=%v: got %v, want %v", allow, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveFirstError(t *testing.T) {
+	base := os.Getenv("ACBE_LIVE_BASE")
+	if base == "" || os.Getenv("ACBE_LIVE_FIRST_ERROR") != "1" {
+		t.Skip("ACBE_LIVE_BASE / ACBE_LIVE_FIRST_ERROR not set")
+	}
+	tmp, err := os.MkdirTemp("/dev/shm", "acbe-first-error-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	runner, err := NewRunner(RunnerConfig{
+		BaseDir: base, TmpBase: tmp, RequireTmpfs: true, EnableFastPath: true,
+		Sandbox: sandbox.Config{BaseDir: base, EnableBwrap: true, EnableCgroupV2: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.WaitPendingMaterializations()
+
+	valid := "#define TEST_SKETCH 1\n#include <Arduino.h>\nstruct Device {};\nvoid setup() {}\nvoid loop() {}\n"
+	// Only enable with an isolated, initially empty fastpath-runtime mount.
+	cold := os.Getenv("ACBE_LIVE_FIRST_ERROR_COLD") == "1"
+	if cold {
+		valid = "#include <Adafruit_NeoPixel.h>\nAdafruit_NeoPixel pixels(1, 4);\n" + valid
+	}
+	const member = "void run() { Device d; d.missing(); }\n"
+	for _, tc := range []struct {
+		name, sketch   string
+		wantDuplicates int32
+		maxMembers     int32
+	}{
+		{"duplicate", valid + member + "void setup() {}\nvoid loop() {}\n", 2, 1},
+		{"member", valid + member, 0, 2},
+		{"fixed", valid, 0, 0},
+		{"warm", valid, 0, 0},
+	} {
+		if !cold && tc.name == "warm" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := boards.ValidateAndNormalize("esp32:esp32:esp32s3", nil, tc.sketch, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var duplicates, members, fallbacks atomic.Int32
+			out, err := runner.Compile(context.Background(), CompileInput{
+				JobID: fmt.Sprintf("first-error-%d-%s", os.Getpid(), tc.name), Input: input,
+				OnLogLine: func(line string) {
+					if strings.Contains(line, "error: redefinition of") {
+						duplicates.Add(1)
+					}
+					if strings.Contains(line, "has no member named") {
+						members.Add(1)
+					}
+					if strings.Contains(line, "fallback to arduino-cli") {
+						fallbacks.Add(1)
+					}
+				},
+			})
+			if out == nil {
+				t.Fatalf("no output: %v", err)
+			}
+			t.Logf("fast=%v elapsed=%v duplicates=%d members=%d fallbacks=%d firmware=%d", out.FastPath, out.CompileTime, duplicates.Load(), members.Load(), fallbacks.Load(), out.FirmwareSize)
+			wantErrors := tc.maxMembers > 0
+			if !out.FastPath || fallbacks.Load() != 0 || (err != nil) != wantErrors {
+				t.Fatalf("unexpected result: %v\n%s", err, out.Logs)
+			}
+			if wantErrors {
+				if duplicates.Load() != tc.wantDuplicates || members.Load() < 1 || members.Load() > tc.maxMembers ||
+					!strings.Contains(out.Logs, "has no member named") || (tc.wantDuplicates > 0 && !strings.Contains(out.Logs, "previously defined here")) {
+					t.Fatalf("unexpected repeated or missing user diagnostics:\n%s", out.Logs)
+				}
+			} else if out.FirmwareSize == 0 {
+				t.Fatal("fixed sketch produced no firmware")
+			} else if cold {
+				want := "libs=1(cache:0,inherit:0,cold:1)"
+				if tc.name == "warm" {
+					want = "libs=1(cache:1,inherit:0,cold:0)"
+				}
+				if !strings.Contains(out.Logs, want) {
+					t.Fatalf("want %s:\n%s", want, out.Logs)
+				}
+			}
+		})
 	}
 }
 
