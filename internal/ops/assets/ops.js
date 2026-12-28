@@ -1,7 +1,7 @@
 import {
-  PALETTE, TRAFFIC_COLORS, esc, fmtNum, fmtBytes, fmtSec, fmtMS,
+  PALETTE, TRAFFIC_COLORS, esc, fmtNum, fmtBytes, fmtSec, fmtMS, sparklineHTML,
   renderLineChart, renderBarChart, renderProportionBar, renderHBarList, renderDonutChart, renderDataTable,
-} from './charts.js?v=3';
+} from './charts.js?v=4';
 
 const VIEW_TITLES = {
   overview: '经营总览',
@@ -369,13 +369,14 @@ async function apiPost(path, payload) {
   return data;
 }
 
-function renderDelta(delta, suffix = '', invertGood = false) {
-  if (!delta) return '';
+function renderDelta(delta, suffix = '', invertGood = false, zeroBaseHint = '') {
+  if (!delta) return zeroBaseHint ? `<span class="soft">${zeroBaseHint}</span>` : '';
   if (delta.change_pct === null || delta.change_pct === undefined) {
+    if (zeroBaseHint) return `<span class="soft">${zeroBaseHint}</span>`;
     if (delta.current > 0 && delta.previous === 0) {
-      return `<span class="delta-pill delta-up">新增</span><span class="soft">基期 0</span>`;
+      return `<span class="soft">较上期 +${fmtNum(delta.current)}${esc(suffix)}</span>`;
     }
-    return `<span class="delta-pill delta-flat">基期无数据</span>`;
+    return `<span class="soft">无对比基期</span>`;
   }
   const pct = Number(delta.change_pct);
   let cls = 'delta-flat';
@@ -411,14 +412,20 @@ function updateTopbarMeta(rangeObj = null) {
     if (rangeObj?.start_day && rangeObj?.end_day) {
       chip.textContent = rangeObj.start_day === rangeObj.end_day
         ? rangeObj.start_day
-        : `${rangeObj.start_day} ~ ${rangeObj.end_day}`;
+        : `${rangeObj.start_day.slice(5)} ~ ${rangeObj.end_day.slice(5)}`;
     } else {
       chip.textContent = PRESET_LABELS[state.preset] || state.preset;
     }
   }
-  const ts = $('trafficSelect');
-  if (ts) {
-    ts.classList.toggle('is-test-mode', ['ai_test', 'ai_and_auto', 'internal_test'].includes(state.traffic));
+  const ps = $('presetSelect');
+  if (ps && ps.value !== state.preset) ps.value = state.preset;
+  document.querySelectorAll('#quickPresetGroup .seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.preset === state.preset);
+  });
+  const wrap = $('trafficPillWrap');
+  if (wrap) {
+    wrap.classList.toggle('is-test', ['ai_test', 'ai_and_auto', 'internal_test'].includes(state.traffic));
+    wrap.classList.toggle('is-all', ['all', 'external_historical'].includes(state.traffic));
   }
 }
 
@@ -515,6 +522,9 @@ async function renderOverview(root, forceRefresh = false) {
   const histEntry = tb.find((x) => x.traffic_class === 'historical_uncertain');
   const showHistPrompt = state.traffic === 'external' && histEntry && histEntry.builds > 0 && d.kpis.builds.current === 0;
   const totalPending = (d.pending_lib_requests || 0) + (d.pending_demands || 0);
+  const trend = d.trend || [];
+  const uvPerPV = d.kpis.uv.current > 0 ? (d.kpis.pv.current / d.kpis.uv.current).toFixed(1) : '0.0';
+  const dlRate = d.kpis.builds.current > 0 ? ((d.kpis.downloads.current / d.kpis.builds.current) * 100).toFixed(0) : '0';
 
   root.innerHTML = `
     ${showHistPrompt ? `
@@ -527,63 +537,83 @@ async function renderOverview(root, forceRefresh = false) {
       </div>
     ` : ''}
 
-    <!-- Compact Live Pulse Strip (replaces old stacked 4-card top row & gray banners) -->
+    <!-- Sleek Single-Line Live Pulse Strip -->
     <div class="live-strip">
       <div class="live-strip-items">
-        <span class="live-kv"><span class="dot-live"></span>近15分活跃 <strong>${fmtNum(d.current_active_users)}</strong></span>
+        <span class="live-kv"><span class="dot-live"></span>活跃 <strong>${fmtNum(d.current_active_users)}</strong></span>
         <span class="live-sep"></span>
         <span class="live-kv">今日 UV <strong>${fmtNum(d.today_uv)}</strong> · PV ${fmtNum(d.today_pv)}</span>
         <span class="live-sep"></span>
-        <span class="live-kv">今日编译 <strong>${fmtNum(d.today_builds)}</strong> <span class="soft">/ 累计 ${fmtNum(d.cumulative_builds)}</span></span>
+        <span class="live-kv">编译 <strong>${fmtNum(d.today_builds)}</strong><span class="soft">/${fmtNum(d.cumulative_builds)}</span></span>
         <span class="live-sep"></span>
-        <span class="live-kv">AI/自动化测试 <strong style="color:var(--purple)">${fmtNum(aiCount)}</strong> 次</span>
-        ${totalPending > 0 ? `<span class="live-sep"></span><span class="live-kv">待办 <strong style="color:var(--amber)">${fmtNum(totalPending)}</strong> <span class="soft">(库${fmtNum(d.pending_lib_requests)}·需${fmtNum(d.pending_demands)})</span></span>` : ''}
+        <span class="live-kv">AI/测试 <strong style="color:var(--purple)">${fmtNum(aiCount)}</strong></span>
+        ${totalPending > 0 ? `<span class="live-sep"></span><span class="live-kv">待办 <strong style="color:var(--amber)">${fmtNum(totalPending)}</strong></span>` : ''}
       </div>
-      <button type="button" class="btn btn-xs btn-ghost" id="ovGoAuditBtn">编译与 AI 审计 →</button>
+      <button type="button" class="btn btn-xs btn-ghost" id="ovGoAuditBtn">AI 审计 →</button>
     </div>
 
-    <!-- Symmetric 4×2 KPI Grid -->
+    <!-- Bento 4×2 KPI Grid (2-col compact on phones, sparkline-accented on desktop) -->
     <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">区间去重 UV ${tip('uv')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.uv.current)}</div>
-        <div class="kpi-sub">${renderDelta(d.kpis.uv)}</div>
+      <div class="kpi-card is-accent-teal">
+        <div class="kpi-label"><span class="kpi-label-l">去重访客 UV ${tip('uv')}</span></div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.uv.current)}</div>
+          ${sparklineHTML(trend.map((x) => x.uv), '#0d9488')}
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.uv, '', false, `今日 ${fmtNum(d.today_uv)} · 累计 ${fmtNum(d.cumulative_users)}`)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label"><span class="kpi-label-l">页面访问 PV ${tip('pv')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.pv.current)}</div>
-        <div class="kpi-sub">${renderDelta(d.kpis.pv)}</div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.pv.current)}</div>
+          ${sparklineHTML(trend.map((x) => x.pv), '#d97706')}
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.pv, '', false, `今日 ${fmtNum(d.today_pv)} · 人均 ${uvPerPV} 页`)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label"><span class="kpi-label-l">新增 / 回访 ${tip('new_returning')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.new_users.current)} <small>/ ${fmtNum(d.kpis.returning_users.current)}</small></div>
-        <div class="kpi-sub">${renderDelta(d.kpis.new_users)}</div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.new_users.current)} <small>/ ${fmtNum(d.kpis.returning_users.current)}</small></div>
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.new_users, '', false, `今日新增 ${fmtNum(d.today_new_users)} · 回访 ${fmtNum(d.today_returning_users)}`)}</div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">区间编译次数 ${tip('builds')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.builds.current)}</div>
-        <div class="kpi-sub">${renderDelta(d.kpis.builds)}</div>
+      <div class="kpi-card is-accent-blue">
+        <div class="kpi-label"><span class="kpi-label-l">区间编译 ${tip('builds')}</span></div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.builds.current)}</div>
+          ${sparklineHTML(trend.map((x) => x.builds), '#2563eb')}
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.builds, '', false, `人均 ${Number(d.kpis.avg_builds_per_user.current).toFixed(1)} 次 · 累计 ${fmtNum(d.cumulative_builds)}`)}</div>
       </div>
 
-      <div class="kpi-card">
+      <div class="kpi-card is-accent-green">
         <div class="kpi-label"><span class="kpi-label-l">编译成功率 ${tip('success_rate')}</span></div>
-        <div class="kpi-val">${Number(d.kpis.build_success_rate.current).toFixed(1)}<small>%</small></div>
-        <div class="kpi-sub">${renderDelta(d.kpis.build_success_rate, '%')}</div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${Number(d.kpis.build_success_rate.current).toFixed(1)}<small>%</small></div>
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.build_success_rate, '%', false, `缓存秒出率 ${Number(d.range_cache_hit_rate).toFixed(0)}%`)}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label"><span class="kpi-label-l">固件下载 ${tip('downloads')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.downloads.current)}</div>
-        <div class="kpi-sub">${renderDelta(d.kpis.downloads)}</div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.downloads.current)}</div>
+          ${sparklineHTML(trend.map((x) => x.downloads), '#2563eb')}
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.downloads, '', false, `下载/编译比 ${dlRate}% · 今日 ${fmtNum(d.today_downloads)}`)}</div>
+      </div>
+      <div class="kpi-card is-accent-purple">
+        <div class="kpi-label"><span class="kpi-label-l">真机烧录 ${tip('flashes')}</span></div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtNum(d.kpis.flash_successes.current)}</div>
+        </div>
+        <div class="kpi-sub">${renderDelta(d.kpis.flash_successes, '', false, `今日烧录 ${fmtNum(d.today_flash_successes)} 次`)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">真机烧录成功 ${tip('flashes')}</span></div>
-        <div class="kpi-val">${fmtNum(d.kpis.flash_successes.current)}</div>
-        <div class="kpi-sub">${renderDelta(d.kpis.flash_successes)}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">冷编 P95 ${tip('p95')} / 缓存秒出 ${tip('cache_hit')}</span></div>
-        <div class="kpi-val">${fmtMS(d.range_p95_compile_ms)} <small>· ${Number(d.range_cache_hit_rate).toFixed(0)}%</small></div>
-        <div class="kpi-sub">人均编译 ${Number(d.kpis.avg_builds_per_user.current).toFixed(1)} 次 · 问卷 ${fmtNum(d.kpis.new_surveys.current)} 份</div>
+        <div class="kpi-label"><span class="kpi-label-l">冷编 P95 ${tip('p95')} / 缓存 ${tip('cache_hit')}</span></div>
+        <div class="kpi-body-row">
+          <div class="kpi-val">${fmtMS(d.range_p95_compile_ms)} <small>· ${Number(d.range_cache_hit_rate).toFixed(0)}%</small></div>
+        </div>
+        <div class="kpi-sub">问卷 ${fmtNum(d.kpis.new_surveys.current)} 份 · 库申请 ${fmtNum(d.pending_lib_requests)} 待审</div>
       </div>
     </div>
 
@@ -682,7 +712,6 @@ async function renderOverview(root, forceRefresh = false) {
     emptyText: '所选时间段暂无流量记录',
   });
 
-  const trend = d.trend || [];
   renderLineChart($('ovBuildChart'), {
     labels: trend.map((x) => x.label),
     series: [
@@ -865,25 +894,25 @@ async function renderBuildsAudit(root) {
   root.innerHTML = `
     <!-- 4-Card Summary Strip -->
     <div class="kpi-grid">
-      <div class="kpi-card">
+      <div class="kpi-card is-accent-teal">
         <div class="kpi-label"><span class="kpi-label-l">真实外部用户编译 ${tip('traffic_external')}</span></div>
         <div class="kpi-val">${fmtNum(d.real_builds)}</div>
-        <div class="kpi-sub">占全站编译 ${pctOf(d.real_builds)}%（共 ${fmtNum(d.total_all_builds)} 次）</div>
+        <div class="kpi-sub">占全站 ${pctOf(d.real_builds)}% · 共 ${fmtNum(d.total_all_builds)} 次</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card is-accent-purple">
         <div class="kpi-label"><span class="kpi-label-l">AI 测试编译 ${tip('traffic_ai')}</span><span class="tag tag-purple">AI</span></div>
         <div class="kpi-val" style="color:var(--purple)">${fmtNum(d.ai_test_builds)}</div>
-        <div class="kpi-sub">占全站编译 ${pctOf(d.ai_test_builds)}% · 自动排除出经营统计</div>
+        <div class="kpi-sub">占全站 ${pctOf(d.ai_test_builds)}% · 自动排除经营</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card is-accent-blue">
         <div class="kpi-label"><span class="kpi-label-l">自动化回归 / 压测 ${tip('traffic_auto')}</span><span class="tag tag-blue">CI</span></div>
         <div class="kpi-val" style="color:var(--blue)">${fmtNum(d.auto_test_builds)}</div>
-        <div class="kpi-sub">管理员内测/预热另计 ${fmtNum(d.internal_builds)} 次</div>
+        <div class="kpi-sub">内测/预热另计 ${fmtNum(d.internal_builds)} 次</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">测试与内测算力占比 ${tip('test_compute')}</span></div>
+        <div class="kpi-label"><span class="kpi-label-l">测试算力占比 ${tip('test_compute')}</span></div>
         <div class="kpi-val">${Number(d.test_compute_pct || 0).toFixed(1)}<small>%</small></div>
-        <div class="kpi-sub">全站区间编译算力总计 ${fmtSec(d.total_compute_sec)}</div>
+        <div class="kpi-sub">区间总算力 ${fmtSec(d.total_compute_sec)}</div>
       </div>
     </div>
 
@@ -2931,6 +2960,15 @@ async function init() {
   const hashView = window.location.hash.replace(/^#/, '');
   if (VIEW_TITLES[hashView]) state.view = hashView;
 
+  window.addEventListener('hashchange', () => {
+    const nextView = window.location.hash.replace(/^#/, '');
+    if (VIEW_TITLES[nextView] && nextView !== state.view) {
+      state.view = nextView;
+      closeMobileNav();
+      loadCurrentView();
+    }
+  });
+
   $('navMenu').querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.view = btn.dataset.view;
@@ -2951,16 +2989,23 @@ async function init() {
   $('glossaryBtn').addEventListener('click', openGlossary);
   $('refreshBtn').addEventListener('click', () => loadCurrentView(true));
 
-  $('presetSelect').addEventListener('change', () => {
-    state.preset = $('presetSelect').value;
-    $('customDates').hidden = state.preset !== 'custom';
-    if (state.preset !== 'custom') loadCurrentView();
+  const selectPreset = (val) => {
+    state.preset = val;
+    $('presetSelect').value = val;
+    $('customDates').hidden = val !== 'custom';
+    updateTopbarMeta();
+    if (val !== 'custom') loadCurrentView();
+  };
+  $('presetSelect').addEventListener('change', () => selectPreset($('presetSelect').value));
+  document.querySelectorAll('#quickPresetGroup .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => selectPreset(btn.dataset.preset));
   });
   $('applyCustomDateBtn').addEventListener('click', () => {
     state.start = $('startDateInput').value;
     state.end = $('endDateInput').value;
     if (!state.start || !state.end) { showToast('请选择完整起止日期'); return; }
     state.preset = 'custom';
+    $('customDates').hidden = true;
     loadCurrentView();
   });
   $('compareSelect').addEventListener('change', () => { state.compare = $('compareSelect').value; loadCurrentView(); });
