@@ -2307,6 +2307,24 @@ input[type="text"].tab-pop-search:focus {
   flex-shrink: 0;
 }
 
+.console-pane.compact {
+  height: 31px !important;
+  min-height: 31px !important;
+}
+
+.console-pane.compact .progress-strip,
+.console-pane.compact .console-body {
+  display: none !important;
+}
+
+.console-fold-btn svg {
+  transition: transform 0.16s var(--ease);
+}
+
+.console-pane.compact .console-fold-btn svg {
+  transform: rotate(180deg);
+}
+
 .console-header {
   display: flex;
   align-items: center;
@@ -3441,7 +3459,7 @@ input[type="text"].tab-pop-search:focus {
   #serialPane { overflow: hidden; }
   #serialLog { min-height: 0; }
   #flashNotice { padding: 3px 8px; font-size: 11.5px; }
-  .console-pane.compact { height: 36px !important; min-height: 36px; }
+  .console-pane.compact { height: 31px !important; min-height: 31px !important; }
   .main-col:has(.console-pane.compact) .resizer { height: 0; }
 }
 @media (max-width: 820px) and (max-height: 530px) {
@@ -3533,40 +3551,109 @@ input[type="text"].tab-pop-search:focus {
   display: none;
 }
 
-/* Floating glassmorphic canvas toolbar (0px vertical layout height!) */
-.blocks-float-bar {
-  position: absolute;
-  top: 8px;
-  right: 10px;
-  z-index: 100;
-  display: inline-flex;
+/* Ultra-slim 30px dedicated canvas strip ABOVE #blocklyDiv:
+   NEVER overlaps Blockly toolbox, trashcan flyout, category flyouts, or code preview drawer! */
+.blocks-canvas-bar {
+  display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   height: 30px;
-  padding: 0 4px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--chrome-bg) 92%, transparent);
-  border: 1px solid var(--border-strong);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  padding: 0 8px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  min-width: 0;
 }
 
-:root[data-theme="light"] .blocks-float-bar {
-  background: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 2px 12px rgba(15, 23, 42, 0.1);
-}
-
-.blocks-float-bar .btn {
+.blocks-canvas-bar .btn {
   width: 24px;
   height: 24px;
   border: none;
   background: transparent;
 }
 
-.blocks-float-bar .btn svg {
+.blocks-canvas-bar .btn svg {
   width: 13px;
   height: 13px;
+}
+
+.bf-right-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.bf-draft-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: var(--amber-dim);
+  color: var(--amber-bright);
+  font: 600 11px var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.bf-draft-pill svg {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.bf-draft-pill:hover {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: var(--amber-bright);
+}
+
+:root[data-theme="light"] .bf-draft-pill {
+  color: #b45309;
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+.blocks-draft-popover {
+  width: min(296px, calc(100vw - 16px));
+  padding: 10px 12px 11px;
+  z-index: 170;
+}
+
+.bdp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.bdp-head strong {
+  font-size: 12px;
+  color: var(--amber-bright);
+}
+
+:root[data-theme="light"] .bdp-head strong {
+  color: #b45309;
+}
+
+.bdp-text {
+  margin: 0 0 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
+.bdp-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .bf-sep {
@@ -3611,12 +3698,14 @@ input[type="text"].tab-pop-search:focus {
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 178px;
+  width: 184px;
+  flex-shrink: 1;
+  min-width: 80px;
   transition: width 0.16s var(--ease);
 }
 
 .bf-search-wrap:focus-within {
-  width: 214px;
+  width: 220px;
 }
 
 .bf-search-ico {
@@ -3676,46 +3765,35 @@ input[type="text"].bf-search:focus {
   border-color: var(--border);
 }
 
-@media (max-width: 640px) {
-  .blocks-float-bar {
-    top: 8px;
-    right: 8px;
-    height: 28px;
-    padding: 0 3px;
+@media (max-width: 660px) {
+  .blocks-canvas-bar {
+    height: 30px;
+    padding: 0 5px;
+    gap: 4px;
   }
-  .bf-search-wrap { width: 106px; }
-  .bf-search-wrap:focus-within { width: 134px; }
-  .bf-eject { display: none; }
+  .bf-search-wrap,
+  .bf-search-wrap:focus-within {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 70px;
+  }
+  .bf-draft-pill {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+  .bf-sep,
+  .bf-eject {
+    display: none;
+  }
+  .blocks-canvas-bar .btn {
+    width: 22px;
+    height: 22px;
+  }
+  .bf-btn {
+    padding: 0 6px;
+    font-size: 11px;
+  }
 }
-
-.blocks-unsynced-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 5px 12px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  color: var(--amber-bright);
-  font-size: 11.5px;
-  line-height: 1.45;
-  flex-shrink: 0;
-}
-
-.blocks-banner-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.blocks-adopt-btn {
-  color: var(--accent) !important;
-  font-weight: 600;
-}
-
-.blocks-unsynced-banner.hidden { display: none; }
 
 .blocks-body {
   flex: 1 1 0;
@@ -3868,14 +3946,14 @@ input[type="text"].bf-search:focus {
 
 /* Tablet & Mobile responsive polish for Block Mode (OTG tablets & phones) */
 @media (max-width: 960px) {
-  /* Dock overlay code preview BELOW the floating toolbar so toolbar buttons are NEVER obscured */
+  /* Inside .blocks-body (already below .blocks-canvas-bar), overlay code drawer NEVER obscures toolbar! */
   .blocks-code-pane {
     position: absolute;
-    top: 44px;
-    right: 8px;
-    bottom: 8px;
-    width: min(calc(100% - 16px), 390px);
-    max-width: calc(100% - 16px);
+    top: 6px;
+    right: 6px;
+    bottom: 6px;
+    width: min(calc(100% - 12px), 390px);
+    max-width: calc(100% - 12px);
     z-index: 95;
     border: 1px solid var(--border-strong);
     border-radius: 10px;
@@ -3883,6 +3961,24 @@ input[type="text"].bf-search:focus {
     box-shadow: var(--shadow-pop);
   }
   .blocks-board-badge { display: none; }
+}
+
+@media (max-width: 660px) {
+  .blockly-host .blocklyToolbox,
+  .blockly-host .blocklyToolboxDiv {
+    padding: 4px 2px !important;
+  }
+  .blockly-host .blocklyToolboxCategory,
+  .blockly-host .blocklyTreeRow {
+    height: 27px !important;
+    line-height: 27px !important;
+    padding: 0 6px 0 5px !important;
+    margin: 1px 2px !important;
+  }
+  .blockly-host .blocklyToolboxCategoryLabel,
+  .blockly-host .blocklyTreeLabel {
+    font-size: 11px !important;
+  }
 }
 
 /* ================= Mobile Overflow Popover & Native Dialogs (Mode Switch / Quick Guide) ================= */

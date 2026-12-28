@@ -117,6 +117,21 @@ function repositionOpenPopovers() {
   if (pPop && !pPop.classList.contains('hidden')) positionAnchoredPopover(pPop, $('selectPortBtn'));
   const mPop = $('mobileMorePopover');
   if (mPop && !mPop.classList.contains('hidden')) positionAnchoredPopover(mPop, $('mobileMoreBtn'));
+  const dPop = $('blocksDraftPopover');
+  if (dPop && !dPop.classList.contains('hidden')) positionDraftPopover();
+}
+
+function positionDraftPopover() {
+  const pop = $('blocksDraftPopover');
+  const anchor = $('blocksUnsyncedBanner');
+  if (!pop || !anchor) return;
+  const r = anchor.getBoundingClientRect();
+  const popW = pop.offsetWidth || 290;
+  const left = Math.max(8, Math.min(window.innerWidth - popW - 8, Math.round(r.left)));
+  const top = Math.max(44, Math.round(r.bottom + 6));
+  pop.style.left = `${left}px`;
+  pop.style.right = 'auto';
+  pop.style.top = `${top}px`;
 }
 
 function closeTopPopovers(except = null) {
@@ -124,6 +139,7 @@ function closeTopPopovers(except = null) {
   if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
   if (except !== 'port') $('portPopover')?.classList.add('hidden');
   if (except !== 'mobileMore') $('mobileMorePopover')?.classList.add('hidden');
+  if (except !== 'draft') $('blocksDraftPopover')?.classList.add('hidden');
   if (except !== 'tabs') closeTabPopover();
 }
 
@@ -324,12 +340,23 @@ window.addEventListener('resize', () => {
   closeTabPopover();
   repositionOpenPopovers();
   syncResponsivePlaceholders();
+  if (window.innerWidth <= 960) {
+    const cp = $('blocksCodePane');
+    if (cp && !cp.classList.contains('is-collapsed')) {
+      cp.classList.add('is-collapsed');
+      $('blocksCodeToggleBtn')?.classList.remove('is-active');
+    }
+  }
 });
 
 function syncResponsivePlaceholders() {
   const blkSearch = $('blocksSearchInput');
   if (blkSearch) {
-    blkSearch.placeholder = window.innerWidth <= 640 ? '搜积木…' : '搜积木 (舵机/OLED/WiFi)';
+    blkSearch.placeholder = window.innerWidth <= 660 ? '搜积木…' : '搜积木 (舵机/OLED/WiFi)';
+  }
+  const draftLbl = $('blocksDraftLabel');
+  if (draftLbl) {
+    draftLbl.textContent = window.innerWidth <= 660 ? '护码' : '已保原码';
   }
 }
 
@@ -498,14 +525,24 @@ function promptModeSwitchDialog({
 }
 
 function updateBlocksProtectionBanner() {
-  const banner = $('blocksUnsyncedBanner');
+  const pill = $('blocksUnsyncedBanner');
   const txt = $('blocksUnsyncedText');
-  if (!banner) return;
-  banner.classList.toggle('hidden', !state.blocksProtectedCode);
+  const lbl = $('blocksDraftLabel');
+  if (!pill) return;
+  pill.classList.toggle('hidden', !state.blocksProtectedCode);
+  if (!state.blocksProtectedCode) {
+    $('blocksDraftPopover')?.classList.add('hidden');
+  }
+  if (lbl) {
+    const narrow = window.innerWidth <= 660;
+    lbl.textContent = state.blocksEditedSinceEnter
+      ? (narrow ? '草稿*' : '草稿已改')
+      : (narrow ? '护码' : '已保原码');
+  }
   if (txt && state.blocksProtectedCode) {
     txt.textContent = state.blocksEditedSinceEnter
-      ? '积木草稿已修改（原手写 sketch.ino 仍安全保留）· 直接编译将使用当前积木'
-      : '已保护原有手写代码（sketch.ino 不会被自动改写）· 直接切回「代码」可无损恢复';
+      ? '积木草稿已修改（原手写 sketch.ino 仍安全保留）；直接编译将使用当前积木，切回「代码」时可二选一。'
+      : '原手写 sketch.ino 不会被自动改写；直接点「代码」可无损恢复，直接编译将使用当前积木。';
   }
 }
 
@@ -514,7 +551,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=8');
+      const mod = await import('/static/blocks-studio.mjs?v=9');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -671,6 +708,14 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   syncCoreControls();
   renderOptionsDrawer();
   if (window.innerWidth <= 1100) setSidebarOpen(false);
+  // Maximize precious mobile canvas height: fold console pane into 31px strip in Block Mode on phones
+  if (window.innerWidth <= 660 && !state.busy) {
+    $('consolePane')?.classList.add('compact');
+  }
+  if (window.innerWidth <= 960) {
+    $('blocksCodePane')?.classList.add('is-collapsed');
+    $('blocksCodeToggleBtn')?.classList.remove('is-active');
+  }
 
   try {
     const targetWorkspace = state.blocksWorkspace;
@@ -695,7 +740,7 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
       showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + state.coreVersion);
     } else if (!silent) {
       showToast(preserveExistingCode
-        ? '已进入积木模式（原手写 sketch.ino 已自动保护，切回代码无损保留）'
+        ? '已保护原手写 sketch.ino · 点「护码」浮窗可替换或返回'
         : '已切换至图形化积木模式 · 拖拽积木即可云端秒编');
     }
   } catch {
@@ -3950,8 +3995,26 @@ function wireEvents() {
   $('blocksCleanBtn')?.addEventListener('click', () => blocksStudio?.cleanUp());
   $('blocksFitBtn')?.addEventListener('click', () => blocksStudio?.zoomToFit());
   $('blocksEjectBtn')?.addEventListener('click', () => blocksStudio?.ejectToCode());
-  $('blocksKeepCodeBtn')?.addEventListener('click', () => setEditorMode('code', { forceKeepCode: true, silent: false }));
+  $('blocksUnsyncedBanner')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('blocksDraftPopover');
+    if (!pop) return;
+    const opening = pop.classList.contains('hidden');
+    closeAllDropdowns();
+    closeTopPopovers(opening ? 'draft' : null);
+    pop.classList.toggle('hidden', !opening);
+    if (opening) {
+      updateBlocksProtectionBanner();
+      positionDraftPopover();
+    }
+  });
+  $('closeDraftPopBtn')?.addEventListener('click', () => $('blocksDraftPopover')?.classList.add('hidden'));
+  $('blocksKeepCodeBtn')?.addEventListener('click', () => {
+    $('blocksDraftPopover')?.classList.add('hidden');
+    setEditorMode('code', { forceKeepCode: true, silent: false });
+  });
   $('blocksAdoptBtn')?.addEventListener('click', async () => {
+    $('blocksDraftPopover')?.classList.add('hidden');
     const choice = await promptModeSwitchDialog({
       title: '用积木代码替换 sketch.ino？',
       desc: '确认后，当前积木画布生成的 Arduino C++ 代码将写入并覆盖 sketch.ino（之后积木编辑会自动同步到 sketch.ino）。',
@@ -4300,6 +4363,10 @@ function wireEvents() {
     if (mPop && !mPop.classList.contains('hidden') && !inside($('mobileMoreBtn')) && !inside(mPop)) {
       mPop.classList.add('hidden');
     }
+    const dPop = $('blocksDraftPopover');
+    if (dPop && !dPop.classList.contains('hidden') && !inside($('blocksUnsyncedBanner')) && !inside(dPop)) {
+      dPop.classList.add('hidden');
+    }
     const tWrap = $('tabOverflowAnchor');
     const tPop = $('tabListPopover');
     if (tWrap && tPop && !tPop.classList.contains('hidden') && !inside(tWrap)) {
@@ -4317,6 +4384,12 @@ function wireEvents() {
   };
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
   $('tabSerialBtn').onclick = () => switchConsoleTab('serial');
+  $('toggleConsoleBtn')?.addEventListener('click', () => {
+    const pane = $('consolePane');
+    if (!pane) return;
+    pane.classList.toggle('compact');
+    requestAnimationFrame(() => blocksStudio?.resize());
+  });
 
   $('selectPortBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();

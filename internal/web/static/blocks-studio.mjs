@@ -3,7 +3,7 @@
 
 import { getBoardProfile } from './blocks-boards.mjs?v=1';
 import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=4';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=4';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=5';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -263,8 +263,8 @@ export async function createBlocksStudio({
       const xy = b.getRelativeToSurfaceXY?.();
       if (xy && xy.y < minY) minY = xy.y;
     }
-    if (Number.isFinite(minY) && minY < 56) {
-      const dy = Math.round(58 - minY);
+    if (Number.isFinite(minY) && minY < 16) {
+      const dy = Math.round(20 - minY);
       const prevSuppress = suppressChange;
       suppressChange = true;
       Blockly.Events.disable();

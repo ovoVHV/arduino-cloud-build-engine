@@ -7,9 +7,9 @@ const num = (n) => ({ block: { type: 'math_number', fields: { NUM: n } } });
 const txt = (s) => ({ block: { type: 'text', fields: { TEXT: s } } });
 
 function wrapBlocks(blocks, variables = []) {
-  // Reserve ~58px top breathing room so the floating canvas bar never overlaps the top setup block.
+  // Now that the slim canvas bar sits above #blocklyDiv, keep a crisp 20px top margin.
   const minY = blocks.reduce((m, b) => (typeof b.y === 'number' && b.y < m ? b.y : m), Infinity);
-  const dy = Number.isFinite(minY) && minY < 58 ? (58 - minY) : 0;
+  const dy = Number.isFinite(minY) && minY < 20 ? (20 - minY) : 0;
   const shifted = dy > 0 ? blocks.map((b) => (typeof b.y === 'number' ? { ...b, y: b.y + dy } : b)) : blocks;
   const out = { blocks: { languageVersion: 0, blocks: shifted } };
   if (variables.length) out.variables = variables;

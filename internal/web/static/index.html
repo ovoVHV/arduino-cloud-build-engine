@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=44" />
+  <link rel="stylesheet" href="/static/styles.css?v=45" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -240,45 +240,43 @@
         </div>
 
         <section class="blocks-area hidden" id="blocksArea" aria-label="图形化积木编程工作区">
-          <div class="blocks-unsynced-banner hidden" id="blocksUnsyncedBanner" role="status">
-            <span id="blocksUnsyncedText">已保护原有手写代码（sketch.ino 不会被自动改写）· 直接切回「代码」可无损恢复</span>
-            <div class="blocks-banner-actions">
-              <button type="button" class="link-btn" id="blocksKeepCodeBtn">返回原代码</button>
-              <button type="button" class="link-btn blocks-adopt-btn" id="blocksAdoptBtn">用积木替换 sketch.ino</button>
+          <div class="blocks-canvas-bar" id="blocksCanvasBar" role="toolbar" aria-label="积木画布快捷工具">
+            <div class="bf-search-wrap">
+              <svg class="bf-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="text" id="blocksSearchInput" class="bf-search" placeholder="搜积木 (舵机/OLED/WiFi)" aria-label="搜索积木块" autocomplete="off" spellcheck="false" />
+              <button type="button" id="blocksSearchClear" class="bf-search-clear hidden" aria-label="清空搜索" title="清空">×</button>
+            </div>
+            <button type="button" class="bf-draft-pill hidden" id="blocksUnsyncedBanner" aria-haspopup="dialog" title="原手写 sketch.ino 已安全保护，点击查看操作">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <span id="blocksDraftLabel">已保原码</span>
+            </button>
+            <div class="bf-right-group">
+              <button type="button" class="btn btn-icon btn-xs" id="blocksUndoBtn" title="撤销 (Ctrl+Z)" aria-label="撤销">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+              </button>
+              <button type="button" class="btn btn-icon btn-xs" id="blocksRedoBtn" title="重做 (Ctrl+Y)" aria-label="重做">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+              </button>
+              <span class="bf-sep"></span>
+              <button type="button" class="btn btn-icon btn-xs" id="blocksCleanBtn" title="自动整理积木排版" aria-label="整理积木">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+              </button>
+              <button type="button" class="btn btn-icon btn-xs" id="blocksFitBtn" title="缩放并居中全部积木" aria-label="居中缩放">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              </button>
+              <span class="bf-sep"></span>
+              <button type="button" class="bf-btn" id="blocksCodeToggleBtn" title="显示或隐藏实时生成的 Arduino C++ 预览">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                <span>代码</span>
+              </button>
+              <button type="button" class="bf-btn bf-eject" id="blocksEjectBtn" title="把当前积木生成的代码转入代码编辑器继续自由手写">
+                <span>转手写</span>
+              </button>
             </div>
           </div>
 
           <div class="blocks-body">
             <div class="blocks-canvas-wrap">
-              <div class="blocks-float-bar" role="toolbar" aria-label="积木画布快捷工具">
-                <div class="bf-search-wrap">
-                  <svg class="bf-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                  <input type="text" id="blocksSearchInput" class="bf-search" placeholder="搜积木 (舵机/OLED/WiFi)" aria-label="搜索积木块" autocomplete="off" spellcheck="false" />
-                  <button type="button" id="blocksSearchClear" class="bf-search-clear hidden" aria-label="清空搜索" title="清空">×</button>
-                </div>
-                <span class="bf-sep"></span>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksUndoBtn" title="撤销 (Ctrl+Z)" aria-label="撤销">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
-                </button>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksRedoBtn" title="重做 (Ctrl+Y)" aria-label="重做">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
-                </button>
-                <span class="bf-sep"></span>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksCleanBtn" title="自动整理积木排版" aria-label="整理积木">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-                </button>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksFitBtn" title="缩放并居中全部积木" aria-label="居中缩放">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-                </button>
-                <span class="bf-sep"></span>
-                <button type="button" class="bf-btn" id="blocksCodeToggleBtn" title="显示或隐藏实时生成的 Arduino C++ 预览">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                  <span>代码</span>
-                </button>
-                <button type="button" class="bf-btn bf-eject" id="blocksEjectBtn" title="把当前积木生成的代码转入代码编辑器继续自由手写">
-                  <span>转手写</span>
-                </button>
-              </div>
               <div class="blocks-loading hidden" id="blocksLoading">正在加载图形化积木引擎…</div>
               <div id="blocklyDiv" class="blockly-host"></div>
             </div>
@@ -328,6 +326,9 @@
             <div class="console-right-ctrls">
               <span class="pill" id="stagePill">就绪</span>
               <button type="button" class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
+              <button type="button" class="btn btn-icon btn-xs console-fold-btn" id="toggleConsoleBtn" title="折叠或展开底部终端" aria-label="折叠或展开底部终端">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
             </div>
           </div>
 
@@ -524,6 +525,18 @@
       </div>
     </div>
   </section>
+
+  <div class="float-panel blocks-draft-popover hidden" id="blocksDraftPopover" role="dialog" aria-label="原手写代码保护说明">
+    <div class="bdp-head">
+      <strong>已保护原有手写代码</strong>
+      <button type="button" class="btn btn-icon btn-xs" id="closeDraftPopBtn" aria-label="关闭">×</button>
+    </div>
+    <p class="bdp-text" id="blocksUnsyncedText">原手写 sketch.ino 不会被自动改写；直接点「代码」可无损恢复，直接编译将使用当前积木。</p>
+    <div class="bdp-actions">
+      <button type="button" class="btn btn-ghost btn-xs" id="blocksKeepCodeBtn">返回原代码</button>
+      <button type="button" class="btn btn-compile btn-xs" id="blocksAdoptBtn">用积木替换 sketch.ino</button>
+    </div>
+  </div>
 
   <div class="float-panel mobile-more-popover hidden" id="mobileMorePopover" role="dialog" aria-label="更多项目与工具操作">
     <div class="fp-head">
@@ -826,7 +839,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=48"></script>
+  <script type="module" src="/static/app.js?v=50"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>
