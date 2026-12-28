@@ -19,6 +19,12 @@ const boards = { boards: [
 ] };
 await context.route('**/*', async r => {
   const { origin, pathname } = new URL(r.request().url());
+  // The editor sends a separate analytics beacon on page close. Never let it
+  // leave the test context, and ensure it doesn't contain project sources.
+  if (origin === 'https://studio.test' && pathname === '/v1/telemetry' && r.request().method() === 'POST') {
+    if (/"(files|source_code|sketch\.ino)"\s*:/.test(r.request().postData() || '')) errors.push('project data in telemetry');
+    return r.fulfill({status:204});
+  }
   if (origin !== 'https://studio.test' || r.request().method() !== 'GET') {
     errors.push('Unexpected request ' + pathname);
     return r.abort();

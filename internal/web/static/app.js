@@ -17,6 +17,8 @@ import { waitForJob, deliveryTiming, transportDetail } from '/static/job-deliver
 import { SOURCE_NAME } from '/static/projects.mjs?v=1';
 import { createProjectUI } from '/static/project-ui.mjs?v=2';
 
+import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources } from './resources.mjs?v=1';
+
 const THEME_KEY = 'acbe_cloud_ide_theme';
 
 const state = {
@@ -35,9 +37,8 @@ const state = {
   maxSourceFiles: 20,
   maxSourceBytes: 512 * 1024,
   fileFilter: '',
-  filesCollapsed: false,
-  libsCollapsed: false,
-  filesPaneHeight: null,
+  resource: 'files',
+  libraryStatus: 'loading',
   renamingFile: null,
   tabPopKbIndex: -1,
   busy: false,
@@ -319,6 +320,7 @@ function applyProject(data, initial = false) {
   dropdownRegistry.get('board')?.setValue(state.fqbn);
   closeInlineNewFile();
   closeTabPopover();
+  setResource('files', false);
   clearBuildLog();
   hideBuildBadges();
   setProgress(0);
@@ -525,6 +527,7 @@ function appendBuildLog(text, cls = '', diag = null) {
 
 function clearBuildLog() {
   $('buildLog').innerHTML = '';
+  $('headerRecovery').classList.add('hidden');
 }
 
 function setPipeline(activeStep, status = 'active') {
@@ -637,12 +640,9 @@ function updateFileQuotaUI() {
   const popQuota = $('tabPopQuota');
   if (popQuota) popQuota.textContent = `${count} / ${max}`;
   $('clearExtraFilesBtn')?.classList.toggle('hidden', count <= 1);
-  const addBtn = $('addFileBtn');
-  if (addBtn) {
-    addBtn.title = count >= max
-      ? `已达单次编译上限（${max} 个文件），请先清理多余文件`
-      : '新建 .h / .cpp / .c / .ino 文件';
-  }
+  $('addFileBtn').title = count >= max
+    ? `已达单次编译上限（${max} 个文件），请先清理多余文件`
+    : '新建 .h / .hpp / .cpp / .c / .ino 文件';
 }
 
 function bumpFileQuotaBadge() {
@@ -653,160 +653,179 @@ function bumpFileQuotaBadge() {
   badge.classList.add('is-bump');
 }
 
-function syncSidebarSectionLayout() {
-  const filesSec = $('filesSection');
-  const libsSec = $('libsSection');
-  const splitter = $('sidebarSplitter');
-  const toggleFiles = $('toggleFilesSecBtn');
-  const toggleLibs = $('toggleLibsSecBtn');
-  if (!filesSec || !libsSec) return;
-
-  filesSec.classList.toggle('is-collapsed', state.filesCollapsed);
-  libsSec.classList.toggle('is-collapsed', state.libsCollapsed);
-  toggleFiles?.setAttribute('aria-expanded', String(!state.filesCollapsed));
-  toggleLibs?.setAttribute('aria-expanded', String(!state.libsCollapsed));
-
-  const filesFullHeight = !state.filesCollapsed && state.libsCollapsed;
-  filesSec.classList.toggle('is-full-height', filesFullHeight);
-
-  const showSplitter = !state.filesCollapsed && !state.libsCollapsed;
-  splitter?.classList.toggle('hidden', !showSplitter);
-
-  if (showSplitter && state.filesPaneHeight) {
-    filesSec.style.height = `${state.filesPaneHeight}px`;
-    filesSec.style.maxHeight = 'none';
-  } else {
-    filesSec.style.height = '';
-    filesSec.style.maxHeight = '';
+function setResource(resource, reveal = true) {
+  const sidebar = $('sidebar');
+  const files = resource === 'files';
+  const changed = state.resource !== resource;
+  state.resource = resource;
+  if (reveal) {
+    sidebar.classList.remove('collapsed');
+    const mobile = window.innerWidth <= 820;
+    sidebar.classList.toggle('mobile-open', mobile);
+    $('sidebarBackdrop').classList.toggle('hidden', !mobile);
   }
+  $('filesSection').classList.toggle('hidden', !files);
+  $('libsSection').classList.toggle('hidden', files);
+  if (changed) {
+    $('libSearch').value = '';
+    state.libCategory = 'all';
+  }
+  if (!files) {
+    renderLibraryCategories();
+    renderLibraries($('libSearch').value);
+  }
+  syncResourceNavigation();
 }
 
-function setupSidebarSplitter() {
-  const splitter = $('sidebarSplitter');
-  const filesSec = $('filesSection');
+function syncResourceNavigation() {
   const sidebar = $('sidebar');
-  if (!splitter || !filesSec || !sidebar) return;
-
-  let dragging = false;
-  let startY = 0;
-  let startH = 0;
-
-  const beginDrag = (clientY) => {
-    if (state.filesCollapsed || state.libsCollapsed) return;
-    dragging = true;
-    startY = clientY;
-    startH = filesSec.getBoundingClientRect().height;
-    splitter.classList.add('dragging');
-    document.body.style.userSelect = 'none';
-  };
-
-  const moveDrag = (clientY) => {
-    if (!dragging) return;
-    const sbH = sidebar.getBoundingClientRect().height || window.innerHeight;
-    const maxH = Math.max(120, sbH - 110);
-    const nextH = Math.round(Math.max(84, Math.min(maxH, startH + (clientY - startY))));
-    state.filesPaneHeight = nextH;
-    filesSec.style.height = `${nextH}px`;
-    filesSec.style.maxHeight = 'none';
-  };
-
-  const endDrag = () => {
-    if (!dragging) return;
-    dragging = false;
-    splitter.classList.remove('dragging');
-    document.body.style.userSelect = '';
-  };
-
-  splitter.addEventListener('mousedown', (e) => beginDrag(e.clientY));
-  window.addEventListener('mousemove', (e) => moveDrag(e.clientY));
-  window.addEventListener('mouseup', endDrag);
-
-  splitter.addEventListener('touchstart', (e) => {
-    if (e.touches[0]) beginDrag(e.touches[0].clientY);
-  }, { passive: true });
-  window.addEventListener('touchmove', (e) => {
-    if (dragging && e.touches[0]) moveDrag(e.touches[0].clientY);
-  }, { passive: true });
-  window.addEventListener('touchend', endDrag);
-
-  splitter.addEventListener('dblclick', () => {
-    state.filesPaneHeight = null;
-    syncSidebarSectionLayout();
-    showToast('已恢复侧边栏默认高度');
+  const visible = window.innerWidth <= 820 ? sidebar.classList.contains('mobile-open') : !sidebar.classList.contains('collapsed');
+  $('toggleSidebarBtn').setAttribute('aria-expanded', String(visible));
+  sidebar.inert = !visible;
+  document.querySelectorAll('[data-resource]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(visible && state.resource === btn.dataset.resource));
   });
 }
 
-function openInlineNewFile() {
-  const count = Object.keys(state.files).length;
-  const max = state.maxSourceFiles || 20;
-  if (count >= max) {
-    bumpFileQuotaBadge();
-    showToast(`最多支持 ${max} 个工程文件，请先清理不需要的文件`);
+function searchLibrary(name, resource = 'third') {
+  setResource(resource);
+  state.libCategory = 'all';
+  $('libSearch').value = name;
+  renderLibraryCategories();
+  renderLibraries(name);
+}
+
+function insertHeader(name, local) {
+  const main = 'sketch.ino';
+  state.files[state.activeFile] = $('codeEditor').value;
+  const src = state.files[main];
+  const existing = includesIn(src).get(name);
+  const inc = local ? '#include "' + name + '"' : '#include <' + name + '>';
+  if (existing) {
+    showToast(main + ' 已引用 ' + name);
     return;
   }
-  if (state.filesCollapsed) {
-    state.filesCollapsed = false;
-    syncSidebarSectionLayout();
+  state.files[main] = inc + '\n' + src;
+  state.activeFile = main;
+  state.activeLine = 1;
+  syncEditorFromState();
+  savePersisted();
+  closeMobileSidebar();
+  showToast('已在 sketch.ino 中添加 ' + inc);
+}
+
+function sourceAction(text, fn) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'source-action';
+  btn.textContent = text;
+  btn.onclick = fn;
+  return btn;
+}
+
+function fileActions(container, name) {
+  if (isHeader(name)) {
+    if (Object.hasOwn(state.files, name)) {
+      container.append(sourceAction('打开项目文件', () => { setResource('files'); switchActiveFile(name); }));
+    } else {
+      container.append(sourceAction('导入本地文件', () => $('sourceInput').click()),
+        sourceAction('新建 ' + name, () => openInlineNewFile(name)));
+    }
+  }
+  container.append(sourceAction('申请新库', () => openLibReqModal(name)));
+}
+
+function showHeaderRecovery(name) {
+  const box = $('headerRecovery');
+  box.replaceChildren();
+  box.dataset.header = name;
+  const label = document.createElement('strong');
+  label.textContent = '找不到 ' + name;
+  box.append(label);
+  fileActions(box, name);
+  box.append(sourceAction('查找库', () => searchLibrary(name, boardLibraries(state.fqbn).some(lib => lib.header === name) ? 'builtin' : 'third')));
+  box.classList.remove('hidden');
+}
+
+function renderLocalHeaders() {
+  const box = $('localHeaders');
+  box.replaceChildren();
+  const includes = includesIn(state.files['sketch.ino']);
+  const recovery = $('headerRecovery');
+  if (Object.hasOwn(state.files, recovery.dataset.header)) recovery.classList.add('hidden');
+  for (const [name, kind] of includes) {
+    if (kind !== 'local' || !isHeader(name) || Object.hasOwn(state.files, name)) continue;
+    if ([...boardLibraries(state.fqbn), ...state.libraries].some(lib => lib.header === name)) continue;
+    const row = document.createElement('div');
+    row.className = 'header-needed';
+    const label = document.createElement('span');
+    label.textContent = name + ' 不在项目中';
+    row.append(label, sourceAction('导入文件', () => $('sourceInput').click()),
+      sourceAction('新建同名文件', () => openInlineNewFile(name)));
+    box.append(row);
+  }
+}
+
+function addSources(entries) {
+  state.files[state.activeFile] = $('codeEditor').value;
+  Object.assign(state.files, entries);
+  state.activeFile = Object.keys(entries)[0];
+  state.activeLine = 1;
+  state.renamingFile = null;
+  state.fileFilter = $('fileSearch').value = '';
+  closeInlineNewFile();
+  setResource('files', false);
+  syncEditorFromState();
+  savePersisted();
+  closeMobileSidebar();
+  $('codeEditor').focus();
+}
+
+async function importSources(batch) {
+  if (!batch.length) return;
+  try {
+    const entries = await readSources(batch, state);
+    addSources(entries);
+    showToast(batch.length === 1 ? '已导入 ' + batch[0].name : '已导入 ' + batch.length + ' 个文件');
+  } catch (err) {
+    showToast(err.message || '文件读取失败，请重新选择');
+  }
+}
+
+function openInlineNewFile(name = '') {
+  setResource('files');
+  if (Object.keys(state.files).length >= state.maxSourceFiles) {
+    bumpFileQuotaBadge();
+    showToast('文件数量已达上限，请先清理不需要的文件');
+    return;
   }
   state.renamingFile = null;
-  const row = $('inlineNewFileRow');
   const inp = $('inlineNewFileInput');
-  if (!row || !inp) return;
-  row.classList.remove('hidden');
-  inp.value = '';
+  $('inlineNewFileRow').classList.remove('hidden');
+  inp.value = name;
   inp.focus();
+  inp.setSelectionRange(0, name.lastIndexOf('.') > 0 ? name.lastIndexOf('.') : name.length);
 }
 
 function closeInlineNewFile() {
-  const row = $('inlineNewFileRow');
-  const inp = $('inlineNewFileInput');
-  if (row) row.classList.add('hidden');
-  if (inp) inp.value = '';
+  $('inlineNewFileRow').classList.add('hidden');
+  $('inlineNewFileInput').value = '';
 }
 
 function confirmInlineNewFile() {
   const inp = $('inlineNewFileInput');
-  if (!inp) return;
   const clean = inp.value.trim();
-  if (!clean) {
-    closeInlineNewFile();
-    return;
-  }
-  const count = Object.keys(state.files).length;
-  const max = state.maxSourceFiles || 20;
-  if (count >= max) {
-    bumpFileQuotaBadge();
-    showToast(`最多支持 ${max} 个工程文件，请先清理不需要的文件`);
-    closeInlineNewFile();
-    return;
-  }
-  if (!FILE_NAME_RE.test(clean)) {
-    showToast('文件名不合法：需以字母/数字开头，后缀为 .h / .hpp / .cpp / .c / .ino');
+  if (!clean) return closeInlineNewFile();
+  try {
+    checkSourceNames(state.files, [clean], state.maxSourceFiles);
+  } catch (err) {
+    showToast(err.message);
     inp.focus();
     inp.select();
     return;
   }
-  if (hasFileCaseInsensitive(clean)) {
-    showToast(`文件 ${clean} 已存在`);
-    inp.focus();
-    inp.select();
-    return;
-  }
-  state.files[state.activeFile] = $('codeEditor').value;
-  state.files[clean] = (clean.toLowerCase().endsWith('.h') || clean.toLowerCase().endsWith('.hpp'))
-    ? '#pragma once\n'
-    : '';
-  state.activeFile = clean;
-  state.activeLine = 1;
-  if (state.fileFilter && !clean.toLowerCase().includes(state.fileFilter.toLowerCase())) {
-    state.fileFilter = '';
-    const fs = $('fileSearch');
-    if (fs) fs.value = '';
-  }
-  closeInlineNewFile();
-  syncEditorFromState();
-  savePersisted();
-  showToast(`已新建 ${clean}`);
+  addSources({ [clean]: isHeader(clean) ? '#pragma once\n' : '' });
+  showToast('已新建 ' + clean);
 }
 
 function commitRenameFile(oldName, rawNewName) {
@@ -816,7 +835,7 @@ function commitRenameFile(oldName, rawNewName) {
     renderFileListAndTabs();
     return;
   }
-  if (!FILE_NAME_RE.test(clean)) {
+  if (!FILE_NAME_RE.test(clean) || clean.length > 64) {
     showToast('文件名不合法：需以字母/数字开头，后缀为 .h / .hpp / .cpp / .c / .ino');
     renderFileListAndTabs();
     return;
@@ -869,12 +888,10 @@ function clearExtraFiles() {
   state.activeLine = 1;
   state.renamingFile = null;
   state.fileFilter = '';
-  state.filesPaneHeight = null;
   const fs = $('fileSearch');
   if (fs) fs.value = '';
   closeInlineNewFile();
   closeTabPopover();
-  syncSidebarSectionLayout();
   syncEditorFromState();
   savePersisted();
   showToast(`已清理 ${extras.length} 个多余文件`);
@@ -993,6 +1010,8 @@ function renderFileListAndTabs() {
   tabs.innerHTML = '';
 
   const allNames = sortedFileNames();
+  const mainHeaders = includesIn(state.files['sketch.ino']);
+  renderLocalHeaders();
   const totalCount = allNames.length;
   const q = state.fileFilter.trim().toLowerCase();
 
@@ -1069,6 +1088,17 @@ function renderFileListAndTabs() {
       left.appendChild(nameSpan);
       row.appendChild(left);
       row.onclick = () => switchActiveFile(name);
+      if (isHeader(name)) {
+        const used = mainHeaders.has(name);
+        const btn = sourceAction(used ? '已引入' : '引入', e => {
+          e.stopPropagation();
+          insertHeader(name, true);
+        });
+        btn.title = 'sketch.ino: #include "' + name + '"';
+        btn.disabled = used;
+        btn.dataset.header = name;
+        row.appendChild(btn);
+      }
 
       if (errCount > 0) {
         const eb = document.createElement('span');
@@ -1374,7 +1404,8 @@ const LIB_CAT_GROUPS = [
 
 function renderLibraryCategories() {
   const wrap = $('libCats');
-  if (!wrap) return;
+  wrap.classList.toggle('hidden', state.resource !== 'third');
+  if (state.resource !== 'third') return;
   wrap.innerHTML = '';
   for (const g of LIB_CAT_GROUPS) {
     const cnt = state.libraries.filter((l) => g.match((l.category || '').toLowerCase())).length;
@@ -1396,32 +1427,35 @@ function renderLibraries(filter = '') {
   const catGroup = LIB_CAT_GROUPS.find((g) => g.id === state.libCategory) || LIB_CAT_GROUPS[0];
   const list = $('libList');
   list.innerHTML = '';
-  const items = state.libraries.filter((lib) => {
-    if (!catGroup.match((lib.category || '').toLowerCase())) return false;
-    if (!q) return true;
-    return (
-      lib.name.toLowerCase().includes(q) ||
-      lib.header.toLowerCase().includes(q) ||
-      (lib.sentence || '').toLowerCase().includes(q) ||
-      (lib.category || '').toLowerCase().includes(q)
-    );
-  });
-  $('libCount').textContent = String(state.libraries.length);
+  const builtin = state.resource === 'builtin';
+  const catalog = builtin ? boardLibraries(state.fqbn) : state.libraries;
+  const matches = lib => [lib.name, lib.header, lib.sentence, lib.category].some(value => value?.toLowerCase().includes(q));
+  const items = catalog.filter(lib => catGroup.match((lib.category || '').toLowerCase()) && (!q || matches(lib)));
+  const mainHeaders = includesIn(state.files['sketch.ino']);
+  $('libSource').textContent = builtin ? (state.fqbn.startsWith('arduino:avr:') ? 'AVR 常用自带库' : 'ESP32 常用自带库') : '预装第三方库';
+  $('libCount').textContent = items.length === catalog.length ? catalog.length : items.length + ' / ' + catalog.length;
   if (items.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'lib-empty-wrap';
     const msg = document.createElement('span');
-    msg.textContent = state.libraries.length === 0
-      ? '暂无预装第三方库'
-      : (q ? `暂未收录「${filter.trim()}」` : '当前分类暂无预装库');
     empty.appendChild(msg);
-    if (q) {
-      const reqBtn = document.createElement('button');
-      reqBtn.type = 'button';
-      reqBtn.className = 'lib-empty-cta';
-      reqBtn.textContent = '申请作者兼容此库 →';
-      reqBtn.onclick = () => openLibReqModal(filter.trim());
-      empty.appendChild(reqBtn);
+    if (!builtin && state.libraryStatus === 'loading') {
+      msg.textContent = '正在读取库目录…';
+    } else if (!builtin && state.libraryStatus === 'error') {
+      msg.textContent = '未能加载第三方库目录';
+      empty.append(sourceAction('重新加载', fetchLibraries));
+    } else if (q) {
+      msg.textContent = '当前目录未找到「' + filter.trim() + '」';
+      const other = builtin ? state.libraries : boardLibraries(state.fqbn);
+      if (catalog.some(matches)) {
+        empty.append(sourceAction('在所有分类中搜索', () => searchLibrary(filter.trim())));
+      } else if (other.some(matches)) {
+        empty.append(sourceAction(builtin ? '查看第三方库' : '查看开发板自带库',
+          () => searchLibrary(filter.trim(), builtin ? 'third' : 'builtin')));
+      }
+      fileActions(empty, filter.trim());
+    } else {
+      msg.textContent = '当前目录暂无可用库';
     }
     list.appendChild(empty);
     return;
@@ -1441,37 +1475,26 @@ function renderLibraries(filter = '') {
     card.title = lib.sentence ? `${lib.name} — ${lib.sentence}` : lib.name;
     card.innerHTML = `
       <div class="lib-card-top">
-        <span class="lib-name">${lib.name}</span>
-        <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
-          ${archBadge}
-          <span class="lib-ver">${lib.version ? 'v' + lib.version : ''}</span>
-        </div>
+        <span class="lib-name"></span>
+        ${archBadge}
+        <span class="lib-ver"></span>
       </div>
       <div class="lib-card-sub">
-        <span class="lib-hdr">&lt;${lib.header}&gt;</span>
-        <button class="lib-insert-btn" type="button">+ 引入</button>
+        <span class="lib-hdr"></span>
+        <button class="lib-insert-btn" type="button"></button>
       </div>
     `;
-    const insertLib = () => {
-      const inc = `#include <${lib.header}>`;
-      const cur = state.files['sketch.ino'] || '';
-      if (cur.includes(inc)) {
-        showToast(`sketch.ino 已包含 <${lib.header}>`);
-        return;
-      }
-      state.files[state.activeFile] = $('codeEditor').value;
-      state.files['sketch.ino'] = `${inc}\n${cur}`;
-      state.activeFile = 'sketch.ino';
-      syncEditorFromState();
-      savePersisted();
-      closeMobileSidebar();
-      showToast(`已插入 #include <${lib.header}>`);
+    card.querySelector('.lib-name').textContent = lib.name;
+    card.querySelector('.lib-ver').textContent = lib.version ? 'v' + lib.version : '';
+    card.querySelector('.lib-hdr').textContent = '<' + lib.header + '>';
+    const button = card.querySelector('.lib-insert-btn');
+    button.disabled = mainHeaders.has(lib.header);
+    button.textContent = button.disabled ? '已引入' : '+ 引入';
+    button.title = 'sketch.ino: #include <' + lib.header + '>';
+    button.onclick = () => {
+      insertHeader(lib.header, false);
+      renderLibraries(filter);
     };
-    card.querySelector('.lib-insert-btn').onclick = (e) => {
-      e.stopPropagation();
-      insertLib();
-    };
-    card.onclick = insertLib;
     list.appendChild(card);
   }
 }
@@ -1834,14 +1857,23 @@ async function refreshBoards(initial = false) {
 }
 
 async function fetchLibraries() {
+  state.libraryStatus = 'loading';
+  if (state.resource === 'third') renderLibraries($('libSearch').value);
   try {
     const resp = await fetch('/v1/libraries');
-    if (!resp.ok) return;
+    if (!resp.ok) throw new Error();
     const data = await resp.json();
-    state.libraries = data.libraries || [];
+    if (!Array.isArray(data.libraries)) throw new Error();
+    state.libraries = data.libraries;
+    state.libraryStatus = 'ready';
+    renderLocalHeaders();
+  } catch {
+    state.libraryStatus = 'error';
+  }
+  if (state.resource === 'third') {
     renderLibraryCategories();
     renderLibraries($('libSearch').value);
-  } catch (_) {}
+  }
 }
 
 function populateTemplates() {
@@ -2172,6 +2204,9 @@ async function runCompile(withFlash = false) {
         }
       }
     }
+    const header = missingHeader(job.log_tail || '') || missingHeader(job.error_message || '') ||
+      missingHeader([...streamedLogLines].join('\n'));
+    if (header && job.status === 'failed') showHeaderRecovery(header);
     throw new Error(job.error_message || `编译失败 (${job.status})`);
   }
 
@@ -3002,6 +3037,7 @@ function setupConsoleResizer() {
 function closeMobileSidebar() {
   $('sidebar')?.classList.remove('mobile-open');
   $('sidebarBackdrop')?.classList.add('hidden');
+  syncResourceNavigation();
 }
 
 function openLibReqModal(prefillName = '') {
@@ -3017,11 +3053,13 @@ function openLibReqModal(prefillName = '') {
   }
   const tag = $('libReqBoardTag');
   if (tag) {
-    const coreTxt = state.coreVersion ? ` · Core ${state.coreVersion}` : '';
+    const core = activeCoreVersionForBoard(currentBoard());
+    const coreTxt = core ? ` · Core ${core}` : '';
     tag.textContent = `当前环境：${state.fqbn}${coreTxt}`;
   }
   const nameInput = $('libReqName');
-  if (nameInput && prefillName) {
+  if (nameInput && prefillName && (!nameInput.value || nameInput.value === nameInput.dataset.prefill)) {
+    nameInput.dataset.prefill = prefillName;
     nameInput.value = prefillName;
   }
   modal.classList.remove('hidden');
@@ -3062,7 +3100,7 @@ async function submitLibRequest(e) {
       body: JSON.stringify({
         library_name: libraryName,
         board_fqbn: state.fqbn,
-        core_version: state.coreVersion || '',
+        core_version: activeCoreVersionForBoard(currentBoard()),
         repo_url: repoUrl,
         contact,
         notes,
@@ -3081,7 +3119,7 @@ async function submitLibRequest(e) {
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = '提交到服务器';
+      btn.textContent = '提交申请';
     }
   }
 }
@@ -3096,7 +3134,19 @@ function wireEvents() {
     updateFqbnPreview();
   });
   let suppressInput = false;
+  let outlineTimer;
   const commitEdit = () => {
+    clearTimeout(outlineTimer);
+    outlineTimer = setTimeout(() => {
+      if (state.activeFile !== 'sketch.ino') return;
+      renderLocalHeaders();
+      const includes = includesIn(state.files['sketch.ino']);
+      for (const btn of $('fileList').querySelectorAll('[data-header]')) {
+        btn.disabled = includes.has(btn.dataset.header);
+        btn.textContent = btn.disabled ? '已引入' : '引入';
+      }
+      if (state.resource !== 'files') renderLibraries($('libSearch').value);
+    }, 350);
     state.files[state.activeFile] = editor.value;
     renderHighlightAndGutter();
     updateCursorInfo();
@@ -3152,14 +3202,20 @@ function wireEvents() {
   });
 
   $('toggleSidebarBtn').onclick = () => {
-    if (window.innerWidth <= 820) {
-      const opening = !$('sidebar').classList.contains('mobile-open');
-      $('sidebar').classList.toggle('mobile-open', opening);
-      $('sidebarBackdrop')?.classList.toggle('hidden', !opening);
-    } else {
-      $('sidebar').classList.toggle('collapsed');
+    const open = $('toggleSidebarBtn').getAttribute('aria-expanded') === 'true';
+    if (!open) setResource(state.resource);
+    else {
+      if (window.innerWidth > 820) $('sidebar').classList.add('collapsed');
+      closeMobileSidebar();
     }
   };
+  document.querySelectorAll('[data-resource]').forEach(btn => {
+    btn.onclick = () => {
+      if ($('sidebar').classList.contains('mobile-open') && state.resource === btn.dataset.resource) closeMobileSidebar();
+      else setResource(btn.dataset.resource);
+    };
+  });
+  window.matchMedia('(max-width: 820px)').addEventListener('change', closeMobileSidebar);
   $('sidebarBackdrop')?.addEventListener('click', closeMobileSidebar);
   $('themeBtn').onclick = () => {
     const cur = document.documentElement.getAttribute('data-theme');
@@ -3206,6 +3262,8 @@ function wireEvents() {
       trackEvent('board_select', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { from_board: prevBoard } });
     }
     dropdownRegistry.get('board')?.setValue(state.fqbn);
+    if (state.resource === 'builtin') renderLibraries($('libSearch').value);
+    renderLocalHeaders();
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
     updateFqbnPreview();
@@ -3262,14 +3320,25 @@ function wireEvents() {
     state.fileFilter = e.target.value;
     renderFileListAndTabs();
   });
-  $('toggleFilesSecBtn')?.addEventListener('click', () => {
-    state.filesCollapsed = !state.filesCollapsed;
-    syncSidebarSectionLayout();
-  });
-  $('toggleLibsSecBtn')?.addEventListener('click', () => {
-    state.libsCollapsed = !state.libsCollapsed;
-    syncSidebarSectionLayout();
-  });
+  $('addHeaderBtn').onclick = () => openInlineNewFile('helper.h');
+  $('importSourceBtn').onclick = () => $('sourceInput').click();
+  $('sourceInput').onchange = e => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    importSources(files);
+  };
+  const drop = $('filesSection');
+  drop.ondragover = e => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    drop.classList.add('drop-active');
+  };
+  drop.ondragleave = e => { if (!drop.contains(e.relatedTarget)) drop.classList.remove('drop-active'); };
+  drop.ondrop = e => {
+    e.preventDefault();
+    drop.classList.remove('drop-active');
+    importSources([...e.dataTransfer.files]);
+  };
 
   // Mouse wheel horizontal scrolling for overflowing editor tabs
   $('editorTabs')?.addEventListener('wheel', (e) => {
@@ -3321,7 +3390,7 @@ function wireEvents() {
   });
 
   $('libSearch').oninput = (e) => renderLibraries(e.target.value);
-  $('openLibReqBtn')?.addEventListener('click', () => openLibReqModal(($('libSearch')?.value || '').trim()));
+  $('openLibReqBtn').onclick = () => openLibReqModal(state.resource === 'files' ? '' : $('libSearch').value.trim());
   $('closeLibReqBtn')?.addEventListener('click', closeLibReqModal);
   $('cancelLibReqBtn')?.addEventListener('click', closeLibReqModal);
   $('libReqModal')?.addEventListener('click', (e) => {
@@ -3473,8 +3542,7 @@ function wireEvents() {
   });
 
   setupConsoleResizer();
-  setupSidebarSplitter();
-  syncSidebarSectionLayout();
+  setResource('files', false);
 }
 
 async function init() {

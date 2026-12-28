@@ -56,12 +56,12 @@ async function request(answer) {
 function setup() {
   const byID = id => document.getElementById('survey' + id);
   const dialog = byID('Dialog');
-  if (!dialog?.showModal || read() === 'done') return;
+  if (!dialog?.showModal) return;
   const button = byID('Btn'), form = byID('Form'), alert = byID('Alert');
   const next = byID('Next'), back = byID('Back'), skip = byID('Skip');
   const first = byID('Experience'), second = byID('Features'), title = byID('Title');
   const scroll = form.querySelector('.sv-scroll');
-  let busy = false, done = false;
+  let busy = false, done = read() === 'done';
   form.querySelectorAll('fieldset').forEach(addChoices);
   button.hidden = false;
 
@@ -77,11 +77,7 @@ function setup() {
     title.focus();
   }
 
-  function complete(thank) {
-    done = button.hidden = true;
-    write('done');
-    if (!dialog.open) return;
-    if (!thank) { dialog.close(); return; }
+  function showContact() {
     form.hidden = true;
     const thanks = byID('Thanks');
     thanks.hidden = false;
@@ -89,7 +85,16 @@ function setup() {
     heading.id = 'surveyThanksTitle';
     dialog.setAttribute('aria-labelledby', heading.id);
     dialog.removeAttribute('aria-describedby');
+    if (!dialog.open) dialog.showModal();
     heading.focus();
+  }
+
+  function complete(thank) {
+    done = true;
+    button.querySelector('span').textContent = '联系反馈';
+    if (read() !== 'done') write('done');
+    if (thank && dialog.open) showContact();
+    else if (dialog.open) dialog.close();
   }
 
   function dismiss() {
@@ -113,14 +118,36 @@ function setup() {
   window.addEventListener('storage', e => {
     if (e.key === key && e.newValue === 'done' && !done) complete(false);
   });
-  form.onchange = () => {
+  const model = byID('Model');
+  const details = { boards: byID('ModelWrap'), blocks: byID('BlocksWrap'), simulation: byID('SimWrap') };
+  form.onchange = e => {
     alert.textContent = '';
-    byID('ModelWrap').hidden = form.elements.boards.value !== '需要';
+    const wrap = details[e.target.name];
+    if (!wrap) return;
+    const reveal = e.target.value === '需要';
+    wrap.hidden = !reveal;
+    wrap.querySelector('input').disabled = !reveal;
+    model.required = !details.boards.hidden;
+    if (reveal) wrap.scrollIntoView({ block: 'nearest' });
+  };
+  for (const preset of dialog.querySelectorAll('.sv-presets button')) {
+    preset.onclick = () => {
+      model.value = preset.textContent;
+      alert.textContent = '';
+      model.focus();
+    };
+  }
+  const checkModel = () => {
+    if (!model.required || model.value.trim()) return true;
+    alert.textContent = '请填写想用的开发板，也可以直接选一个系列。';
+    model.focus();
+    return false;
   };
   form.onsubmit = async e => {
     e.preventDefault();
     if (busy || done) return;
     const current = first.hidden ? second : first;
+    if (current === second && !checkModel()) return;
     const missing = [...current.querySelectorAll('fieldset')].find(f => !f.querySelector(':checked'));
     if (missing) {
       alert.textContent = '请回答「' + missing.querySelector('legend').firstChild.textContent + '」';
@@ -132,6 +159,21 @@ function setup() {
     const answer = Object.fromEntries(new FormData(form));
     answer.rating = Number(answer.rating);
     if (answer.boards !== '需要') delete answer.board_model;
+    else answer.board_model = model.value.trim();
+    // Keep the existing searchable dashboard and CSV format. Never submit
+    // hidden answers or silently truncate the user's free-form feedback.
+    const notes = [];
+    for (const [key, label, input] of [['blocks', '积木', byID('Blocks')], ['simulation', '仿真', byID('Sim')]]) {
+      if (answer[key] === '需要' && input.value.trim()) notes.push(label + '：' + input.value.trim());
+    }
+    if (answer.suggestion.trim()) notes.push(answer.suggestion.trim());
+    answer.suggestion = notes.join('\n');
+    const excess = [...answer.suggestion].length - 500;
+    if (excess > 0) {
+      alert.textContent = '具体需求和建议合计超过 500 字，请精简 ' + excess + ' 字。';
+      byID('Suggestion').focus();
+      return;
+    }
     busy = next.disabled = back.disabled = true;
     next.textContent = '提交中…';
     alert.textContent = '';
@@ -153,14 +195,16 @@ function setup() {
   const nav = performance.getEntriesByType?.('navigation')[0]?.type || 'navigate';
   button.onclick = async () => {
     active = true;
-    if (busy || done) return;
+    if (busy) return;
+    if (done || read() === 'done') { showContact(); return; }
     button.disabled = true;
     try {
-      if (await request()) { complete(false); return; }
+      if (await request()) { complete(false); showContact(); return; }
     } catch { /* Allow manual retry from the form. */ }
     finally { button.disabled = false; }
     open();
   };
+  if (done) { complete(false); return; }
   if (state === null) { write('seen'); return; }
   if (!shouldInvite(state, nav, Date.now()) || window.self !== window.top || document.hidden) return;
   interactions.forEach(type => window.addEventListener(type, noteActivity, { capture: true, once: true }));

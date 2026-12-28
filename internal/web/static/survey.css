@@ -1,19 +1,25 @@
-#surveyBtn:not([hidden]) + .sb-alpha { display: none; }
-#surveyBtn:not([hidden]) {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 6px;
-  flex-shrink: 0;
-  font: inherit;
-  color: var(--text-dim);
-  background: none;
-  border: 0;
-  border-radius: 5px;
-  cursor: pointer;
+.sv-model:not([hidden]) {
+  padding: 12px;
+  border-radius: 8px;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-dim);
 }
-#surveyBtn:hover { background: var(--accent-dim); color: var(--accent); }
-#surveyBtn svg, #surveyDialog .sv-brand, #surveyThanks svg { color: var(--accent); }
+.sv-model label { display: block; margin-bottom: 8px; font-weight: 600; }
+.sv-presets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+#surveyDialog .sv-presets button {
+  font: 12px var(--mono);
+  padding: 7px;
+  color: var(--accent);
+  background: var(--sidebar-bg);
+  border: 1px solid var(--accent-ring);
+  border-radius: 5px;
+}
+#surveyDialog .sv-presets button:hover { border-color: var(--accent); }
+.sv-contact { color: var(--text-dim); margin-top: 16px; }
+.sv-contact a, .sv-quick-contact a { color: var(--accent); }
+.sv-quick-contact { margin-bottom: 12px; font-size: 13px; color: var(--text-dim); }
+.sv-quick-contact summary { color: var(--accent); cursor: pointer; padding: 4px 0; }
+.sv-brand, #surveyThanks svg { color: var(--accent); }
 
 #surveyDialog:not([open]) { display: none; }
 :root[data-theme="light"] #surveyDialog { --accent: #08756b; }

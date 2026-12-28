@@ -1,0 +1,67 @@
+import { SOURCE_NAME } from './projects.mjs?v=1';
+
+// The public catalog contains third-party libraries only. Keep a small set
+// of common headers shared by the supported versions of each board family.
+export function boardLibraries(fqbn) {
+  const common = ['Wire', 'SPI', 'EEPROM'];
+  const names = fqbn.startsWith('arduino:avr:') ? [...common, 'SoftwareSerial', 'HID']
+    : fqbn.startsWith('esp32:esp32:') ? [
+      'WiFi', 'WebServer', 'HTTPClient', 'Preferences', ...common, 'LittleFS',
+      'SD', 'SD_MMC', 'SPIFFS', 'FS', 'FFat', 'Ticker', 'Network', 'NetworkClientSecure',
+      'WiFiClientSecure', 'ArduinoOTA', 'ESPmDNS', 'DNSServer', 'AsyncUDP',
+      'HTTPUpdate', 'HTTPUpdateServer', 'Update', 'ETH', 'ESP32_NOW', 'ESP_I2S',
+      ...(fqbn === 'esp32:esp32:esp32' ? ['BluetoothSerial'] : []),
+    ] : [];
+  return names.map(name => ({ name, header: name + '.h' }));
+}
+
+export const isHeader = name => SOURCE_NAME.test(name) && /\.(?:h|hpp)$/i.test(name);
+
+export function includesIn(source) {
+  const result = new Map();
+  const lines = source.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  for (const match of lines.matchAll(/^[ \t]*#[ \t]*include[ \t]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)/gm)) {
+    result.set(match[1] || match[2], match[1] ? 'local' : 'library');
+  }
+  return result;
+}
+
+export function missingHeader(log) {
+  return /(?:fatal )?error:\s*([a-z0-9_.+/-]+\.(?:h|hpp)):\s*No such file or directory/i.exec(log)?.[1] || '';
+}
+
+export function checkSourceNames(files, names, limit) {
+  if (Object.keys(files).length + names.length > limit) throw new Error('每个项目最多 ' + limit + ' 个文件');
+  const seen = new Set(Object.keys(files).map(name => name.toLowerCase()));
+  for (const name of names) {
+    if (!SOURCE_NAME.test(name) || name.length > 64) throw new Error('请使用 64 字符以内的英文文件名，支持 .h、.hpp、.cpp、.c 和 .ino');
+    if (seen.has(name.toLowerCase())) throw new Error(name + ' 重名，未覆盖任何文件');
+    seen.add(name.toLowerCase());
+  }
+}
+
+// Read the entire batch before modifying the project. Revalidate after
+// asynchronous reads in case the active project or its contents changed.
+export async function readSources(batch, state) {
+  const project = state.files;
+  const names = batch.map(file => file.name);
+  const check = () => {
+    if (state.files !== project) throw new Error('项目已切换，请重新导入');
+    checkSourceNames(project, names, state.maxSourceFiles);
+    const encoder = new TextEncoder();
+    const used = Object.values(project).reduce((n, text) => n + encoder.encode(text).length, 0);
+    const total = batch.reduce((n, file) => n + file.size, used);
+    if (total > state.maxSourceBytes) throw new Error('项目总大小超过 ' + Math.floor(state.maxSourceBytes / 1024) + ' KB，未导入');
+  };
+  check();
+  const entries = await Promise.all(batch.map(async file => {
+    const bytes = await file.arrayBuffer();
+    let source;
+    try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { throw new Error('请将 ' + file.name + ' 转成 UTF-8 文本后重试'); }
+    if (source.includes('\0')) throw new Error(file.name + ' 不是文本源码');
+    return [file.name, source];
+  }));
+  check();
+  return Object.fromEntries(entries);
+}
