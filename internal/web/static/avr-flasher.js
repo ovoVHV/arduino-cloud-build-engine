@@ -15,7 +15,13 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function parseIntelHex(hexText) {
+const cpus = {
+  atmega328: { signature: '1e 95 0f', pageSize: 128, capacity: 32768 },
+  atmega168: { signature: '1e 94 06', pageSize: 128, capacity: 16384 },
+  atmega1280: { signature: '1e 97 03', pageSize: 256, capacity: 131072 },
+};
+
+export function parseIntelHex(hexText, pageSize = 128, capacity = 131072) {
   const lines = hexText.split(/\r?\n/);
   const chunks = [];
   let extLinear = 0;
@@ -45,6 +51,7 @@ export function parseIntelHex(hexText) {
 
     if (recType === 0x00) {
       const fullAddr = extLinear + extSeg + addr;
+      if (fullAddr < 0 || fullAddr + byteCount > capacity) throw new Error('固件超出目标芯片的 Flash 容量');
       chunks.push({ addr: fullAddr, data });
       if (fullAddr + byteCount > maxEnd) maxEnd = fullAddr + byteCount;
     } else if (recType === 0x01) {
@@ -57,7 +64,6 @@ export function parseIntelHex(hexText) {
   }
 
   if (maxEnd === 0) throw new Error('Intel HEX contains no flash data');
-  const pageSize = 128; // ATmega328P flash page size
   const paddedLen = Math.ceil(maxEnd / pageSize) * pageSize;
   const image = new Uint8Array(paddedLen);
   image.fill(0xff);
@@ -113,9 +119,12 @@ class BufferedReader {
   }
 }
 
-export async function flashAvrUno({ port, hexBytes, baudRate = 115200, boardName = 'Arduino AVR', onLog = () => {}, onProgress = () => {} }) {
+export async function flashAvrUno({ port, hexBytes, cpu = 'atmega328', baudRate = 115200, boardName = 'Arduino AVR',
+  beforeWrite, onLog = () => {}, onProgress = () => {} }) {
+  const target = cpus[cpu === 'atmega328old' ? 'atmega328' : cpu];
+  if (!target?.signature) throw new Error('无法确认目标 AVR 芯片，已停止烧录。');
   const hexText = new TextDecoder('utf-8').decode(hexBytes);
-  const { image, actualBytes, pageSize } = parseIntelHex(hexText);
+  const { image, actualBytes, pageSize } = parseIntelHex(hexText, target.pageSize, target.capacity);
   onLog(`[AVR] 解析 Intel HEX 成功：有效代码 ${actualBytes} 字节，对齐 ${image.length / pageSize} 页 (${image.length} B)`);
 
   await port.open({ baudRate });
@@ -158,15 +167,21 @@ export async function flashAvrUno({ port, hexBytes, baudRate = 115200, boardName
     }
     onLog('[AVR] Optiboot 同步成功！');
 
-    // Read device signature
+    // Fail closed before entering programming mode, even on a short or missing reply.
+    let sig;
     try {
       await send([STK_READ_SIGN, CRC_EOP]);
-      const sig = await br.readExact(5, 600);
-      if (sig[0] === STK_INSYNC && sig[4] === STK_OK) {
-        const hexSig = Array.from(sig.slice(1, 4)).map((b) => b.toString(16).padStart(2, '0')).join(' ');
-        onLog(`[AVR] 读取芯片签名: 0x${hexSig}`);
-      }
-    } catch (_) {}
+      sig = await br.readExact(5, 600);
+    } catch {
+      throw new Error('无法读取 AVR 芯片签名，已停止烧录。请检查串口和引导程序。');
+    }
+    if (sig[0] !== STK_INSYNC || sig[4] !== STK_OK) throw new Error('芯片签名响应无效，已停止烧录。');
+    const hexSig = Array.from(sig.slice(1, 4), b => b.toString(16).padStart(2, '0')).join(' ');
+    onLog('[AVR] 芯片签名: ' + hexSig);
+    if (hexSig !== target.signature) {
+      throw new Error('芯片不匹配：预期 ' + cpu + ' (' + target.signature + ')，实际 ' + hexSig + '。请核对板型及处理器。');
+    }
+    beforeWrite();
 
     // Enter programming mode
     await send([STK_ENTER_PROGMODE, CRC_EOP]);
@@ -207,7 +222,7 @@ export async function flashAvrUno({ port, hexBytes, baudRate = 115200, boardName
     try {
       await br.readExact(2, 600);
     } catch (_) {}
-    onLog('[AVR] 烧录完成！设备已重启运行新固件。');
+    onLog('[AVR] 写入完成，已请求退出编程模式。');
   } finally {
     if (br) await br.release();
     if (writer) {

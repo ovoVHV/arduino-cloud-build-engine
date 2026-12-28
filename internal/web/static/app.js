@@ -1,5 +1,5 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
-import { flashAvrUno } from '/static/avr-flasher.js';
+import { flashAvrUno } from '/static/avr-flasher.js?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=1';
 import {
   getSerialTransportCapabilities,
@@ -8,16 +8,17 @@ import {
   inspectUSBDevice,
   isSameCompatPort,
 } from '/static/webusb-serial.js?v=2';
-import { TEMPLATES } from '/static/templates.js?v=6';
+import { TEMPLATES } from '/static/templates.js?v=7';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { ensureFirmware, snapshotTarget } from '/static/firmware.mjs?v=2';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from '/static/firmware.mjs?v=3';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=1';
-import { createProjectUI } from '/static/project-ui.mjs?v=2';
+import { createProjectUI } from '/static/project-ui.mjs?v=3';
 
-import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources } from './resources.mjs?v=1';
+import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources,
+  matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=2';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 
@@ -42,6 +43,7 @@ const state = {
   renamingFile: null,
   tabPopKbIndex: -1,
   busy: false,
+  writing: false,
   lastFirmware: null,
   serial: {
     port: null,
@@ -112,12 +114,13 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
 
   const positionMenu = () => {
     const r = trigger.getBoundingClientRect();
-    const minW = Math.max(menuMinWidth, r.width);
+    const minW = Math.min(window.innerWidth - 16, Math.max(menuMinWidth, r.width));
     menu.style.minWidth = `${minW}px`;
     const menuH = Math.min(320, menu.scrollHeight || 220);
     const spaceBelow = window.innerHeight - r.bottom - 10;
     const spaceAbove = r.top - 10;
     const showAbove = openUp ? (spaceAbove >= 100 || spaceAbove > spaceBelow) : (spaceBelow < menuH && spaceAbove > spaceBelow);
+    menu.style.maxHeight = Math.min(320, showAbove ? spaceAbove : spaceBelow) + 'px';
     if (showAbove) {
       menu.style.top = `${Math.max(8, r.top - menuH - 5)}px`;
     } else {
@@ -298,9 +301,55 @@ function loadTheme() {
 }
 
 const projects = createProjectUI({ state, apply: applyProject, toast: showToast });
-const savePersisted = projects.save;
+function currentInputs() {
+  const board = currentBoard();
+  return buildInputs(state, activeCoreVersionForBoard(board), board?.arch_pool !== 'avr' && $('standardLinkChk').checked);
+}
+
+function savePersisted() {
+  if (state.lastFirmware && !sameBuild(state.lastFirmware.inputs, currentInputs())) invalidateFirmware();
+  return projects.save();
+}
+
+function invalidateFirmware() {
+  state.lastFirmware = null;
+  $('downloadBtn').disabled = true;
+  $('queueCard').classList.add('hidden');
+  $('headerRecovery').classList.add('hidden');
+  hideBuildBadges();
+  setPipeline(null);
+  setProgress(0, false);
+  setStage('已修改，请重新编译', 'pill-amber');
+}
+
+function clearErase() {
+  if (!$('eraseAllChk').checked) return;
+  $('eraseAllChk').checked = false;
+  updateFqbnPreview();
+}
+
+function chooseDevice(port) {
+  if (port !== state.serial.port) clearErase();
+  state.serial.port = port;
+}
+
+function flashLimit() {
+  return flashRestriction(state.fqbn, state.boardOptions, getSerialTransportCapabilities());
+}
+
+function refreshFlashAction() {
+  const reason = flashLimit();
+  const btn = $('flashBtn');
+  const ext = currentBoard()?.arch_pool === 'avr' ? 'HEX' : 'BIN';
+  btn.querySelector('span').textContent = reason ? '下载 ' + ext : '烧录';
+  btn.title = reason || '校验固件并烧录到所选设备';
+  btn.classList.toggle('download-only', !!reason);
+  $('flashNotice').textContent = reason || ($('eraseAllChk').checked ? '本次烧录将整片擦除，清除旧分区和设备数据' : '');
+  $('flashNotice').classList.toggle('hidden', !$('flashNotice').textContent);
+}
 
 function applyProject(data, initial = false) {
+  clearErase();
   state.fqbn = data.fqbn;
   state.coreVersion = data.coreVersion;
   state.boardOptions = { ...data.boardOptions };
@@ -322,6 +371,7 @@ function applyProject(data, initial = false) {
   closeTabPopover();
   setResource('files', false);
   clearBuildLog();
+  $('queueCard').classList.add('hidden');
   hideBuildBadges();
   setProgress(0);
   setStage('就绪', '');
@@ -332,7 +382,7 @@ function applyProject(data, initial = false) {
 }
 
 function currentBoard() {
-  return state.boards.find((b) => b.base_fqbn === state.fqbn) || state.boards[0] || null;
+  return state.boards.find((b) => b.base_fqbn === state.fqbn) || null;
 }
 
 function activeCoreVersionForBoard(b) {
@@ -681,7 +731,7 @@ function syncResourceNavigation() {
   const sidebar = $('sidebar');
   const visible = window.innerWidth <= 820 ? sidebar.classList.contains('mobile-open') : !sidebar.classList.contains('collapsed');
   $('toggleSidebarBtn').setAttribute('aria-expanded', String(visible));
-  sidebar.inert = !visible;
+  sidebar.inert = state.writing || !visible;
   document.querySelectorAll('[data-resource]').forEach(btn => {
     btn.setAttribute('aria-pressed', String(visible && state.resource === btn.dataset.resource));
   });
@@ -695,23 +745,71 @@ function searchLibrary(name, resource = 'third') {
   renderLibraries(name);
 }
 
+function changeInclude(filename, start, length, text) {
+  switchActiveFile(filename);
+  const editor = $('codeEditor');
+  const delta = text.length - length;
+  const adjust = pos => pos < start ? pos : Math.max(start, pos + delta);
+  const scroll = editor.scrollTop;
+  applyEditorEdit(editor, { replaceStart: start, replaceEnd: start + length, insertText: text,
+    selStart: adjust(editor.selectionStart), selEnd: adjust(editor.selectionEnd) });
+  if (state.files[filename] !== editor.value) editor.dispatchEvent(new Event('input'));
+  editor.scrollTop = scroll + (scroll > 0 && text.endsWith('\n') ? 22 : 0);
+  syncScroll();
+  renderFileListAndTabs();
+  updateCursorInfo();
+}
+
 function insertHeader(name, local) {
-  const main = 'sketch.ino';
-  state.files[state.activeFile] = $('codeEditor').value;
-  const src = state.files[main];
-  const existing = includesIn(src).get(name);
+  const target = local ? 'sketch.ino' : state.activeFile;
+  const src = state.files[target];
+  if (includesIn(src).has(name)) return showToast(target + ' 已引用 ' + name);
   const inc = local ? '#include "' + name + '"' : '#include <' + name + '>';
-  if (existing) {
-    showToast(main + ' 已引用 ' + name);
-    return;
+  const offset = /^#pragma[ \t]+once[ \t]*\r?\n/.exec(src)?.[0].length || 0;
+  changeInclude(target, offset, 0, inc + '\n');
+  showToast('已在 ' + target + ' 中添加 ' + inc);
+}
+
+function syncHeaderButton(btn, headers) {
+  const name = btn.dataset.header;
+  const used = headers.has(name);
+  const wrongCase = !used && [...headers.keys()].find(h => h.toLowerCase() === name.toLowerCase());
+  btn.disabled = used;
+  btn.textContent = used ? '已引入' : wrongCase ? '修正引用' : '引入';
+  return wrongCase;
+}
+
+function caseRepair(container, name) {
+  const actual = Object.keys(state.files).find(key => key.toLowerCase() === name.toLowerCase());
+  if (!actual || name === actual) return false;
+  const file = Object.keys(state.files).find(key => includesIn(state.files[key]).has(name));
+  if (!file) return false;
+  container.append('大小写不一致：' + name + ' / ' + actual,
+    sourceAction('修正引用', () => fixHeaderCase(file, name, actual)));
+  return true;
+}
+
+function fixHeaderCase(file, name, actual) {
+  const source = state.files[file];
+  const directives = source.replace(/\/\*[\s\S]*?\*\//g, s => s.replace(/[^\n]/g, ' '));
+  const line = [...directives.matchAll(/^([ \t]*#[ \t]*include[ \t]*["<])([^">\n]+)[">]/gm)].find(m => m[2] === name);
+  if (line && Object.hasOwn(state.files, actual)) {
+    changeInclude(file, line.index + line[1].length, name.length, actual);
+    $('headerRecovery').classList.add('hidden');
+    showToast('已修正为 ' + actual);
   }
-  state.files[main] = inc + '\n' + src;
-  state.activeFile = main;
-  state.activeLine = 1;
-  syncEditorFromState();
-  savePersisted();
-  closeMobileSidebar();
-  showToast('已在 sketch.ino 中添加 ' + inc);
+}
+
+function boardRepair(container, name) {
+  if (!state.fqbn.startsWith('arduino:avr:') || !['WiFi.h', 'WebServer.h', 'Preferences.h', 'ESP32Servo.h'].includes(name)) return false;
+  const board = currentBoard()?.display_name || 'AVR';
+  container.append(board + ' 不含此 ESP32 库：' + name, sourceAction('另开入门示例', () => {
+    const id = state.fqbn === 'arduino:avr:uno' ? 'uno_blink_serial' : 'serial_heartbeat';
+    const example = TEMPLATES.find(t => t.id === id);
+    closeMobileSidebar();
+    projects.openSources(example.name, example.files);
+  }));
+  return true;
 }
 
 function sourceAction(text, fn) {
@@ -724,9 +822,13 @@ function sourceAction(text, fn) {
 }
 
 function fileActions(container, name) {
+  if (caseRepair(container, name) || boardRepair(container, name)) return;
   if (isHeader(name)) {
     if (Object.hasOwn(state.files, name)) {
       container.append(sourceAction('打开项目文件', () => { setResource('files'); switchActiveFile(name); }));
+    } else if (name.toLowerCase() === 'gif_frames.h') {
+      container.append('通常是 GIF 帧数据文件，请使用原工程或生成工具提供的文件。',
+        sourceAction('导入本地文件', () => $('sourceInput').click()));
     } else {
       container.append(sourceAction('导入本地文件', () => $('sourceInput').click()),
         sourceAction('新建 ' + name, () => openInlineNewFile(name)));
@@ -742,9 +844,10 @@ function showHeaderRecovery(name) {
   const label = document.createElement('strong');
   label.textContent = '找不到 ' + name;
   box.append(label);
+  box.classList.remove('hidden');
+  if (caseRepair(box, name) || boardRepair(box, name)) return;
   fileActions(box, name);
   box.append(sourceAction('查找库', () => searchLibrary(name, boardLibraries(state.fqbn).some(lib => lib.header === name) ? 'builtin' : 'third')));
-  box.classList.remove('hidden');
 }
 
 function renderLocalHeaders() {
@@ -754,14 +857,19 @@ function renderLocalHeaders() {
   const recovery = $('headerRecovery');
   if (Object.hasOwn(state.files, recovery.dataset.header)) recovery.classList.add('hidden');
   for (const [name, kind] of includes) {
-    if (kind !== 'local' || !isHeader(name) || Object.hasOwn(state.files, name)) continue;
+    if (!isHeader(name) || Object.hasOwn(state.files, name)) continue;
     if ([...boardLibraries(state.fqbn), ...state.libraries].some(lib => lib.header === name)) continue;
     const row = document.createElement('div');
     row.className = 'header-needed';
+    if (caseRepair(row, name) || boardRepair(row, name)) {
+      box.append(row);
+      continue;
+    }
+    if (kind !== 'local') continue;
     const label = document.createElement('span');
     label.textContent = name + ' 不在项目中';
-    row.append(label, sourceAction('导入文件', () => $('sourceInput').click()),
-      sourceAction('新建同名文件', () => openInlineNewFile(name)));
+    row.append(label, sourceAction('导入文件', () => $('sourceInput').click()));
+    if (name.toLowerCase() !== 'gif_frames.h') row.append(sourceAction('新建同名文件', () => openInlineNewFile(name)));
     box.append(row);
   }
 }
@@ -782,9 +890,33 @@ function addSources(entries) {
 }
 
 async function importSources(batch) {
-  if (!batch.length) return;
+  if (!batch.length || $('importChoice').open) return;
   try {
-    const entries = await readSources(batch, state);
+    const original = state.files;
+    const hasSketch = batch.some(file => /\.ino$/i.test(file.name));
+    let entries = await readSources(batch, state, hasSketch);
+    if (hasSketch) {
+      const entry = sketchEntry(entries);
+      if (entry) {
+        const dialog = $('importChoice');
+        const conflict = Object.keys(entries).some(name => hasFileCaseInsensitive(name));
+        $('appendSource').disabled = conflict;
+        $('importDetail').textContent = entry + ' · ' + batch.length + ' 个文件。新项目会保留原工程。' +
+          (conflict ? '当前项目存在同名文件，无法追加。' : '追加可能导致 setup 或 loop 重复定义。');
+        dialog.returnValue = 'cancel';
+        const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
+        dialog.showModal();
+        const choice = await decision;
+        if (original !== state.files) throw new Error('项目已切换，请重新导入');
+        if (choice === 'new') {
+          closeMobileSidebar();
+          await projects.openSources(entry.slice(0, -4), asSketch(entries, entry));
+          return;
+        }
+        if (choice !== 'append') return;
+      }
+      entries = await readSources(batch, state);
+    }
     addSources(entries);
     showToast(batch.length === 1 ? '已导入 ' + batch[0].name : '已导入 ' + batch.length + ' 个文件');
   } catch (err) {
@@ -1089,14 +1221,15 @@ function renderFileListAndTabs() {
       row.appendChild(left);
       row.onclick = () => switchActiveFile(name);
       if (isHeader(name)) {
-        const used = mainHeaders.has(name);
-        const btn = sourceAction(used ? '已引入' : '引入', e => {
+        const btn = sourceAction('', e => {
           e.stopPropagation();
+          const wrongCase = syncHeaderButton(btn, includesIn(state.files['sketch.ino']));
+          if (wrongCase) return fixHeaderCase('sketch.ino', wrongCase, name);
           insertHeader(name, true);
         });
         btn.title = 'sketch.ino: #include "' + name + '"';
-        btn.disabled = used;
         btn.dataset.header = name;
+        syncHeaderButton(btn, mainHeaders);
         row.appendChild(btn);
       }
 
@@ -1200,6 +1333,7 @@ function syncEditorFromState() {
   const editor = $('codeEditor');
   editor.value = state.files[state.activeFile] || '';
   renderFileListAndTabs();
+  if (state.resource !== 'files') renderLibraries($('libSearch').value);
   renderHighlightAndGutter();
   updateCursorInfo();
   updateFqbnPreview();
@@ -1229,6 +1363,7 @@ function updateUploadOptionHighlights() {
 function updateFqbnPreview() {
   const b = currentBoard();
   if (!b) return;
+  refreshFlashAction();
   const entries = Object.entries(state.boardOptions).sort((a, c) => a[0].localeCompare(c[0]));
   const fqbnStr = entries.length
     ? `${b.base_fqbn}:${entries.map(([k, v]) => `${k}=${v}`).join(',')}`
@@ -1429,9 +1564,11 @@ function renderLibraries(filter = '') {
   list.innerHTML = '';
   const builtin = state.resource === 'builtin';
   const catalog = builtin ? boardLibraries(state.fqbn) : state.libraries;
-  const matches = lib => [lib.name, lib.header, lib.sentence, lib.category].some(value => value?.toLowerCase().includes(q));
+  const matches = lib => matchesLibrary(lib, q);
   const items = catalog.filter(lib => catGroup.match((lib.category || '').toLowerCase()) && (!q || matches(lib)));
-  const mainHeaders = includesIn(state.files['sketch.ino']);
+  items.sort((a, b) => Number(compatible(b, state.fqbn)) - Number(compatible(a, state.fqbn)));
+  const targetHeaders = includesIn(state.files[state.activeFile]);
+  $('libTarget').textContent = '引入到 ' + state.activeFile;
   $('libSource').textContent = builtin ? (state.fqbn.startsWith('arduino:avr:') ? 'AVR 常用自带库' : 'ESP32 常用自带库') : '预装第三方库';
   $('libCount').textContent = items.length === catalog.length ? catalog.length : items.length + ' / ' + catalog.length;
   if (items.length === 0) {
@@ -1488,9 +1625,17 @@ function renderLibraries(filter = '') {
     card.querySelector('.lib-ver').textContent = lib.version ? 'v' + lib.version : '';
     card.querySelector('.lib-hdr').textContent = '<' + lib.header + '>';
     const button = card.querySelector('.lib-insert-btn');
-    button.disabled = mainHeaders.has(lib.header);
-    button.textContent = button.disabled ? '已引入' : '+ 引入';
-    button.title = 'sketch.ino: #include <' + lib.header + '>';
+    const supported = compatible(lib, state.fqbn);
+    button.disabled = !supported || targetHeaders.has(lib.header);
+    button.textContent = !supported ? '不兼容' : button.disabled ? '已引入' : '+ 引入';
+    button.title = state.activeFile + ': #include <' + lib.header + '>';
+    if (!supported) {
+      const note = document.createElement('div');
+      note.className = 'lib-warning';
+      note.textContent = '不支持当前板型，适用架构：' + archs.join(' / ');
+      if (/servo/i.test(lib.name)) note.append(sourceAction('查看其他舵机库', () => searchLibrary('舵机')));
+      card.append(note);
+    }
     button.onclick = () => {
       insertHeader(lib.header, false);
       renderLibraries(filter);
@@ -1762,6 +1907,7 @@ function updateQueueCard({ mode = 'queue', title = '', sub = '', eta = '', pct =
   else if (mode === 'err') card.classList.add('mode-err');
   $('qcTitle').textContent = title;
   $('qcSub').textContent = sub;
+  $('qcSub').title = sub;
   $('qcEta').textContent = eta;
   $('qcFill').style.width = `${Math.max(0, Math.min(100, pct))}%`;
   $('qcMeta').textContent = meta;
@@ -1887,8 +2033,10 @@ function populateTemplates() {
   const applyTemplateById = (tplId) => {
     const tpl = TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
-    trackEvent('example_load', { boardFqbn: tpl.fqbn, meta: { template: tpl.id } });
-    projects.create({
+    const universal = tpl.id === 'serial_heartbeat';
+    trackEvent('example_load', { boardFqbn: universal ? state.fqbn : tpl.fqbn, meta: { template: tpl.id } });
+    if (universal) projects.openSources(tpl.name, tpl.files);
+    else projects.create({
       name: tpl.name, fqbn: tpl.fqbn, boardOptions: tpl.options,
       files: tpl.files, activeFile: 'sketch.ino',
     });
@@ -1906,7 +2054,7 @@ function populateTemplates() {
     TEMPLATES.map((t) => ({
       value: t.id,
       label: t.name,
-      sub: t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
+      sub: t.id === 'serial_heartbeat' ? '当前板型' : t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
     })),
     '',
   );
@@ -1916,6 +2064,7 @@ function populateTemplates() {
 function verifyDownload(fw) {
   return ensureFirmware(fw, phase => {
     if (state.lastFirmware !== fw) return;
+    if (!sameBuild(fw.inputs, currentInputs())) return invalidateFirmware();
     const done = phase === 'done';
     const failed = phase === 'error';
     if (done && fw.delivery) {
@@ -1927,6 +2076,7 @@ function verifyDownload(fw) {
     const color = done ? 'pill-green' : failed ? 'pill-red' : 'pill-blue';
     setPipeline('verify', phase);
     setStage(title, color);
+    if (done && !state.busy) document.dispatchEvent(new Event('studio:success'));
     setProgress(done ? 100 : failed ? 0 : 95, false);
     const badge = $('shaPill');
     badge.textContent = done ? `SHA-256 ✓ ${fw.sha256.slice(0, 10)}` : failed ? '未通过校验' : 'SHA-256 校验中';
@@ -1968,12 +2118,14 @@ async function runCompile(withFlash = false) {
   const board = currentBoard();
   if (!board) throw new Error('尚未加载开发板列表');
   const target = snapshotTarget(board, state.boardOptions);
+  const inputs = currentInputs();
 
   switchConsoleTab('build');
   clearBuildLog();
   clearErrors();
   hideBuildBadges();
   $('downloadBtn').disabled = true;
+  $('queueCard').classList.add('hidden');
   state.lastFirmware = null;
 
   const t0 = performance.now();
@@ -1988,7 +2140,7 @@ async function runCompile(withFlash = false) {
     fqbn: target.baseFqbn,
     core_version: coreVer || undefined,
     board_options: Object.keys(target.boardOptions).length ? target.boardOptions : undefined,
-    files: state.files,
+    files: inputs.files,
     no_cache: $('noCacheChk').checked,
     standard_link: stdLink || undefined,
   };
@@ -1999,7 +2151,11 @@ async function runCompile(withFlash = false) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const submitData = await submitResp.json();
+  const submitData = await submitResp.json().catch(() => null);
+  if (!submitData || submitResp.status >= 500) {
+    setPipeline('submit', 'error');
+    throw new Error('编译服务暂时不可用（HTTP ' + submitResp.status + '），请稍后重试。');
+  }
   const submitMs = performance.now() - t0;
   if (!submitResp.ok) {
     setPipeline('submit', 'error');
@@ -2170,6 +2326,10 @@ async function runCompile(withFlash = false) {
     stopActiveJobTimer();
   }
   }
+  if (!sameBuild(inputs, currentInputs())) {
+    invalidateFirmware();
+    throw new Error('编译期间源码或板卡配置已变化，请重新编译。');
+  }
   if (job.status !== 'succeeded') {
     const endS = ((performance.now() - t0) / 1000).toFixed(1);
     setPipeline(job.status === 'cancelled' ? 'queue' : 'compile', 'error');
@@ -2207,7 +2367,16 @@ async function runCompile(withFlash = false) {
     const header = missingHeader(job.log_tail || '') || missingHeader(job.error_message || '') ||
       missingHeader([...streamedLogLines].join('\n'));
     if (header && job.status === 'failed') showHeaderRecovery(header);
-    throw new Error(job.error_message || `编译失败 (${job.status})`);
+    if (!header && /redefinition of .*\b(setup|loop)\b/i.test(job.log_tail || '')) {
+      const entry = Object.keys(state.files).find(name => name !== 'sketch.ino' && sketchEntry({ [name]: state.files[name] }));
+      if (entry) showResultActions('程序入口重复：' + entry + ' 和 sketch.ino', sourceAction('另开 ' + entry, () => {
+        const files = Object.fromEntries(Object.entries(state.files).filter(([name]) => !/\.ino$/i.test(name) || name === entry));
+        projects.openSources(entry.slice(0, -4), asSketch(files, entry));
+      }));
+    }
+    const message = header ? '找不到 ' + header : job.error_message;
+    throw new Error(job.status === 'cancelled' ? '编译已取消' :
+      (!message || /^exit status/.test(message) ? '编译失败，请检查标红的代码行。' : message));
   }
 
   const totalMs = performance.now() - t0;
@@ -2226,11 +2395,12 @@ async function runCompile(withFlash = false) {
   const compileMs = job.cache_hit ? 0 : job.compile_ms;
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
   const fwRecord = {
-    ...target, jobId,
+    ...target, jobId, inputs, coreVersion: coreVer,
     size: job.firmware_size,
     name: job.firmware_name || `firmware${target.ext}`,
     sha256: job.firmware_sha256,
   };
+  fwRecord.name = firmwareFilename($('projectName').textContent, fwRecord);
   state.lastFirmware = fwRecord;
   $('downloadBtn').disabled = withFlash;
 
@@ -2241,6 +2411,7 @@ async function runCompile(withFlash = false) {
 
   const sizePill = $('sizePill');
   sizePill.textContent = `${fwRecord.name} (${formatBytes(fwRecord.size)})`;
+  sizePill.title = sizePill.textContent;
   sizePill.className = 'pill pill-blue';
   sizePill.classList.remove('hidden');
 
@@ -2283,7 +2454,7 @@ async function runCompile(withFlash = false) {
     try {
       await verification;
     } finally {
-      $('downloadBtn').disabled = false;
+      $('downloadBtn').disabled = state.lastFirmware !== fwRecord;
     }
   } else {
     verification.catch(err => {
@@ -2388,8 +2559,8 @@ function updatePortUI() {
   }
 }
 
-async function selectSerialPort(reconnectIfConnected = true, preferredMode = null) {
-  if (state.busy) {
+async function selectSerialPort(reconnectIfConnected = true, preferredMode = null, forUpload = false) {
+  if (state.busy && !forUpload) {
     showToast('当前正在编译或烧录，请完成后再切换串口');
     return null;
   }
@@ -2413,7 +2584,7 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
     if (wasConnected) {
       await disconnectSerial(false);
     }
-    state.serial.port = newPort;
+    chooseDevice(newPort);
     updateSerialUI();
     const { detail } = describeSerialPort(newPort);
     trackEvent('device_connect', {
@@ -2428,7 +2599,12 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
     }
     return newPort;
   } catch (err) {
-    if (err?.name === 'NotFoundError') return null; // user cancelled picker
+    if (err?.name === 'NotFoundError') {
+      const note = forUpload ? '已取消选择串口，未开始烧录' : '已取消选择串口';
+      showToast(note);
+      appendBuildLog('[串口] ' + note, 'log-line-info');
+      return null;
+    }
     const msg = err?.message || String(err);
     trackEvent('device_connect_fail', {
       boardFqbn: state.fqbn,
@@ -2535,7 +2711,7 @@ async function runUsbDiagScan(mode) {
       appendUsbDiagLog(`接口描述符: ${info.interfaces.join(' | ') || '无'}`);
       if (info.canUse) {
         appendUsbDiagLog(`✓ 匹配驱动: ${info.matchedDriver}（已自动设为当前烧录/串口设备）`);
-        state.serial.port = port;
+        chooseDevice(port);
         updateSerialUI();
       } else {
         appendUsbDiagLog(`✕ 未匹配串口驱动: ${info.driverError}`);
@@ -2543,7 +2719,7 @@ async function runUsbDiagScan(mode) {
     } else {
       const { detail } = describeSerialPort(port);
       appendUsbDiagLog(`✓ WebSerial 选中设备: ${detail}（已自动设为当前串口）`);
-      state.serial.port = port;
+      chooseDevice(port);
       updateSerialUI();
     }
     await renderUsbDiagCapabilities();
@@ -2629,7 +2805,7 @@ async function resetBoardHardware(fromSerialTab = false) {
     let port = state.serial.port;
     if (!port) {
       port = await requestCompatSerialPort();
-      state.serial.port = port;
+      chooseDevice(port);
       updateSerialUI();
     }
     if (state.serial.connected) {
@@ -2647,9 +2823,9 @@ async function resetBoardHardware(fromSerialTab = false) {
           try { await port.close(); } catch (_) {}
         }
       }
-      appendBuildLog(`[复位] 开发板已完成硬件复位 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'})，正在运行固件。`, 'log-line-ok');
+      appendBuildLog(`[复位] 已发送复位信号 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'})，可通过串口查看运行输出。`, 'log-line-ok');
     }
-    showToast('开发板已复位重启！');
+    showToast('已发送复位信号');
   } catch (err) {
     if (err?.name === 'NotFoundError') return; // user cancelled port picker
     const msg = err?.message || String(err);
@@ -2661,62 +2837,60 @@ async function resetBoardHardware(fromSerialTab = false) {
   }
 }
 
-async function flashFirmwareToHardware(fw) {
-  const caps = getSerialTransportCapabilities();
-  if (!caps.supported) {
-    setPipeline('flash', 'error');
-    throw new Error(
-      caps.ios
-        ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；请使用安卓 OTG 或电脑 Chrome / Edge'
-        : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS 环境）'
-    );
+function assertFlashTarget(fw, { port, eraseAll }) {
+  if (!port || port !== state.serial.port) throw new Error('串口已改变或断开，请重新选择设备。');
+  if (eraseAll && !$('eraseAllChk').checked) throw new Error('整片擦除确认已失效，请重新核对目标。');
+  if (!fw.bytes || state.lastFirmware !== fw || !sameBuild(fw.inputs, currentInputs())) {
+    throw new Error('工程或板型已变化，请重新编译。');
   }
+  if (flashLimit()) throw new Error(flashLimit());
+}
 
-  let port = state.serial.port;
+function setWriteLock(locked) {
+  state.writing = locked;
+  for (const el of document.querySelectorAll('.top-center, .studio-bar, .editor-area, #toggleSidebarBtn, #coreStatusPill')) {
+    el.inert = locked;
+  }
+  syncResourceNavigation();
+}
+
+async function flashFirmwareToHardware(fw, request) {
+  const { port, eraseAll, baudrate } = request;
   const wasConnected = state.serial.connected;
-  if (wasConnected) {
-    appendBuildLog('[串口] 正在暂停串口监视器以切换烧录通道...', 'log-line-info');
-    await disconnectSerial(false);
-  }
-
+  assertFlashTarget(fw, request);
+  if (wasConnected) await disconnectSerial(false);
+  assertFlashTarget(fw, request);
+  // After the handshake, freeze edits for the physical write. Never abort a write midway on an edit.
+  const beforeWrite = () => {
+    assertFlashTarget(fw, request);
+    closeAllDropdowns();
+    closeTopPopovers();
+    setWriteLock(true);
+    setStage('正在写入', 'pill-amber');
+  };
   setPipeline('flash', 'active');
-  if (!port) {
-    setStage('请在弹窗中选择串口...', 'pill-amber');
-    port = await requestCompatSerialPort();
-    state.serial.port = port;
-    updateSerialUI();
-    trackEvent('device_connect', {
-      boardFqbn: fw.baseFqbn || state.fqbn,
-      coreVersion: fw.coreVersion || state.coreVersion,
-      jobId: fw.jobId || '',
-      meta: { transport: port.isWebUSB ? 'webusb' : 'webserial' },
-    });
-  }
   const flashTransport = port.isWebUSB ? 'webusb' : 'webserial';
   trackEvent('flash_start', {
     boardFqbn: fw.baseFqbn || state.fqbn,
     coreVersion: fw.coreVersion || state.coreVersion,
     jobId: fw.jobId || '',
-    meta: { transport: flashTransport, erase_all: Boolean($('eraseAllChk')?.checked) },
+    meta: { transport: flashTransport, erase_all: eraseAll },
   });
   if (port.isWebUSB) {
     appendBuildLog(`[OTG] 使用 WebUSB 驱动直连烧录：${describeSerialPort(port).detail}`, 'log-line-info');
   }
 
-  setStage('WebSerial 烧录中...', 'pill-amber');
+  setStage('正在核对芯片', 'pill-amber');
   setProgress(0, false);
 
   try {
     if (fw.archPool === 'avr') {
-      const cpu = (fw.boardOptions && fw.boardOptions.cpu) || '';
-      if (fw.baseFqbn === 'arduino:avr:mega' && cpu !== 'atmega1280') {
-        throw new Error('Arduino Mega 2560 使用 STK500v2 (wiring) 烧录协议，内置浏览器烧录器当前支持 Uno / Nano / Mega1280 (STK500v1)；请点击“下载固件”获取 .hex 后使用 Arduino IDE / avrdude 烧录');
-      }
+      const cpu = fw.boardOptions.cpu || 'atmega328';
       let baudRate = 115200;
       if (cpu === 'atmega328old' || cpu === 'atmega1280') baudRate = 57600;
       else if (cpu === 'atmega168') baudRate = 19200;
       await flashAvrUno({
-        port,
+        port, cpu, beforeWrite,
         hexBytes: fw.bytes,
         baudRate,
         boardName: fw.displayName || 'Arduino AVR',
@@ -2728,8 +2902,6 @@ async function flashFirmwareToHardware(fw) {
         },
       });
     } else {
-      const baudrate = parseInt($('flashBaudSelect').value, 10) || 460800;
-      const eraseAll = $('eraseAllChk').checked;
       const transport = new Transport(port, false);
       const terminal = {
         clean() {},
@@ -2743,8 +2915,10 @@ async function flashFirmwareToHardware(fw) {
       try {
         appendBuildLog(`[ESP] 正在握手并加载烧录 Stub（目标波特率 ${baudrate}）...`, 'log-line-info');
         const chipName = await loader.main('default_reset');
+        checkEspChip(fw.baseFqbn, loader.chip?.CHIP_NAME);
         appendBuildLog(`[ESP] 已识别芯片: ${chipName}`, 'log-line-ok');
         const offset = parseInt(fw.flashOffset || '0x0', 16) || 0;
+        beforeWrite();
         await loader.writeFlash({
           fileArray: [{ data: fw.bytes, address: offset }],
           flashSize: 'keep',
@@ -2777,7 +2951,7 @@ async function flashFirmwareToHardware(fw) {
           appendBuildLog('[ESP] 正在拉低 EN/RTS 硬件复位芯片进入运行模式...', 'log-line-info');
           await hardResetPort(port, 'esp32');
         }
-        appendBuildLog(`[ESP] 烧录并${usedWdt ? '看门狗' : '硬件'}复位完成！新固件已运行。`, 'log-line-ok');
+        appendBuildLog(`[ESP] 写入和${usedWdt ? '看门狗' : '硬件'}复位完成。`, 'log-line-ok');
       } finally {
         try { await transport.disconnect(); } catch (_) {}
       }
@@ -2802,57 +2976,111 @@ async function flashFirmwareToHardware(fw) {
     jobId: fw.jobId || '',
     meta: { transport: flashTransport },
   });
-  showToast('固件烧录成功！');
+  showResultActions('已写入 ' + fw.displayName + '，运行状态待确认', sourceAction('查看串口输出', () => {
+    switchConsoleTab('serial');
+    if (!state.serial.connected && state.serial.port === port) connectSerial(port);
+  }));
 
   if (wasConnected) {
-    setTimeout(() => connectSerial(port), 500);
+    setTimeout(() => {
+      if (state.serial.port === port && !state.busy && !state.serial.connected) connectSerial(port);
+    }, 500);
   }
 }
 
-async function handleAction(withFlash) {
-  if (state.busy) return;
-  if (withFlash) {
-    const caps = getSerialTransportCapabilities();
-    if (!caps.supported) {
-      const msg = caps.ios
-        ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；你可以点「编译」后下载固件，或换安卓 OTG / 电脑直刷。'
-        : '当前浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS 环境）';
-      showToast(msg);
-      appendBuildLog(`[错误] ${msg}`, 'log-line-err');
-      return;
-    }
-    // Request serial port BEFORE cloud compile so browser user-gesture token never expires!
-    if (!state.serial.port) {
-      const picked = await selectSerialPort(false);
-      if (!picked) return;
-    }
+function serialError(err) {
+  if (err.name === 'NotFoundError') return '已取消选择串口';
+  if (/device has been lost|port.*closed|disconnected/i.test(String(err))) return '设备连接已断开，请检查 USB 数据线。';
+  if (/failed to open|access denied|busy|already open|networkerror/i.test(String(err))) {
+    return '无法打开串口，请关闭占用串口的程序，检查 USB 数据线后重新选口。';
   }
+  if (/timed? ?out|timeout|failed to connect/i.test(err.message)) return '设备响应超时，请核对板型、串口和启动模式。';
+  return err.message || String(err);
+}
+
+function showResultActions(message, ...buttons) {
+  const box = $('headerRecovery');
+  delete box.dataset.header;
+  box.replaceChildren(message, ...buttons);
+  box.classList.remove('hidden');
+}
+
+async function handleAction(withFlash) {
+  if (state.busy || !currentBoard()) {
+    if (!state.busy) showToast('开发板列表尚未就绪，请检查网络并刷新。');
+    return;
+  }
+  const downloadOnly = withFlash && !!flashLimit();
+  const upload = withFlash && !downloadOnly;
+  if (upload && state.serial.connecting) return showToast('串口正在连接，请连接完成后再烧录。');
+  const controls = ['compileBtn', 'flashBtn', 'resetBoardBtn', 'selectPortBtn', 'serialConnectBtn', 'serialSwitchPortBtn', 'eraseAllChk'];
+  const request = { eraseAll: upload && $('eraseAllChk').checked,
+    baudrate: Number($('flashBaudSelect').value) || 460800 };
+  const intended = currentInputs();
   state.busy = true;
-  $('compileBtn').disabled = true;
-  $('flashBtn').disabled = true;
-  if ($('resetBoardBtn')) $('resetBoardBtn').disabled = true;
-  if ($('selectPortBtn')) $('selectPortBtn').disabled = true;
+  for (const id of controls) $(id).disabled = true;
+  let flashing = false;
   try {
-    const fw = await runCompile(withFlash);
-    if (withFlash) {
-      await flashFirmwareToHardware(fw);
+    switchConsoleTab('build');
+    if (upload) {
+      // Ask while the user gesture is still active. Never silently re-pick a detached device.
+      request.port = state.serial.port || await selectSerialPort(false, null, true);
+      if (!request.port) return;
+      if (!sameBuild(intended, currentInputs())) throw new Error('项目已变化，请重新确认烧录目标。');
+      if (request.eraseAll && !confirm('确认仅本次整片擦除？\n' + currentBoard().display_name + ' · ' +
+        describeSerialPort(request.port).detail + '\n将永久清除全部分区、WiFi 配置、NVS 与文件系统数据，无法撤销。')) {
+        showToast('已取消，未擦除或写入');
+        return;
+      }
+      // Picking a new device clears the switch. Only the confirmation above can re-arm it.
+      if (request.eraseAll) {
+        $('eraseAllChk').checked = true;
+        updateFqbnPreview();
+      }
     }
+    let fw = state.lastFirmware;
+    if (withFlash && !$('noCacheChk').checked && fw && sameBuild(fw.inputs, currentInputs())) {
+      await verifyDownload(fw);
+    } else {
+      fw = await runCompile(withFlash);
+    }
+    if (downloadOnly) await downloadLastFirmware();
+    if (upload) {
+      flashing = true;
+      $('headerRecovery').classList.add('hidden');
+      $('queueCard').classList.add('hidden');
+      await flashFirmwareToHardware(fw, request);
+    }
+    if (fw.bytes && state.lastFirmware === fw) document.dispatchEvent(new Event('studio:success'));
   } catch (err) {
-    setStage('执行失败', 'pill-red');
+    const network = !flashing && /Failed to fetch|NetworkError|Load failed|not valid JSON|网络|编译服务暂时/.test(err.message);
+    const message = flashing ? serialError(err) : network ? '编译服务连接异常，请检查网络后重试。' : err.message;
+    const title = flashing ? (state.writing ? '写入可能中断' : '未写入设备') :
+      network ? '连接异常' : err.message === '编译已取消' ? '已取消' : '编译未完成';
+    setStage(title, 'pill-red');
     setProgress(0, false);
-    appendBuildLog(`[错误] ${err?.message || err}`, 'log-line-err');
+    if (flashing || network || !$('cancelJobBtn').classList.contains('hidden')) $('queueCard').classList.add('hidden');
+    if (flashing) {
+      setPipeline('flash', 'error');
+      showResultActions(message, sourceAction('重新选口', () => selectSerialPort()), sourceAction('USB 诊断', openUsbDiagModal));
+    } else if (network) {
+      setPipeline('submit', 'error');
+      showResultActions(message, sourceAction('重试编译', () => handleAction(false)));
+    }
+    appendBuildLog('[错误] ' + message, 'log-line-err');
   } finally {
+    if (state.writing) setWriteLock(false);
+    if (upload) clearErase();
     state.busy = false;
-    $('compileBtn').disabled = false;
-    $('flashBtn').disabled = false;
-    if ($('resetBoardBtn')) $('resetBoardBtn').disabled = false;
-    if ($('selectPortBtn')) $('selectPortBtn').disabled = false;
+    for (const id of controls) $(id).disabled = false;
+    updateSerialUI();
   }
 }
 
 async function downloadLastFirmware() {
   const fw = state.lastFirmware;
   if (!fw) return;
+  if (!sameBuild(fw.inputs, currentInputs())) return invalidateFirmware();
   try {
     await verifyDownload(fw);
   } catch (err) {
@@ -2863,6 +3091,7 @@ async function downloadLastFirmware() {
     return;
   }
   if (state.lastFirmware !== fw || !fw.bytes) return;
+  if (!sameBuild(fw.inputs, currentInputs())) return invalidateFirmware();
   const blob = new Blob([fw.bytes], { type: 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2909,6 +3138,7 @@ function updateSerialUI() {
 }
 
 async function connectSerial(existingPort = null) {
+  if (state.busy || state.serial.connecting || state.serial.connected) return;
   const caps = getSerialTransportCapabilities();
   if (!caps.supported) {
     const msg = caps.ios
@@ -2917,6 +3147,7 @@ async function connectSerial(existingPort = null) {
     appendSerialText(`[错误] ${msg}\n`);
     return;
   }
+  state.serial.connecting = true;
   try {
     const port = existingPort || await requestCompatSerialPort();
     const baud = parseInt($('serialBaudSelect').value, 10) || 115200;
@@ -2925,7 +3156,7 @@ async function connectSerial(existingPort = null) {
       // Ensure EN=HIGH & IO0=HIGH so opening Serial Monitor never holds ESP32 in reset/bootloader.
       try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     }
-    state.serial.port = port;
+    chooseDevice(port);
     state.serial.baud = baud;
     state.serial.connected = true;
     state.serial.keepReading = true;
@@ -2944,46 +3175,55 @@ async function connectSerial(existingPort = null) {
           if (value) appendSerialText(decoder.decode(value, { stream: true }));
         }
       } catch (err) {
-        if (state.serial.keepReading) appendSerialText(`\n[串口断开] ${err.message}\n`);
+        if (state.serial.reader === reader && state.serial.keepReading) appendSerialText('\n' + serialError(err) + '\n');
       } finally {
         try { reader.releaseLock(); } catch (_) {}
+        if (state.serial.reader === reader && state.serial.keepReading) {
+          state.serial.reader = null;
+          appendSerialText('\n[串口断开] 请检查连接后重新选口。\n');
+          await disconnectSerial(true);
+        }
       }
     })();
   } catch (err) {
-    appendSerialText(`[连接失败] ${err.message}\n`);
+    appendSerialText((err.name === 'NotFoundError' ? '[串口] ' : '[连接失败] ') + serialError(err) + '\n');
     state.serial.connected = false;
     updateSerialUI();
+  } finally {
+    state.serial.connecting = false;
   }
 }
 
 async function disconnectSerial(forgetPort = false) {
+  const { port, reader, writer } = state.serial;
   state.serial.keepReading = false;
-  if (state.serial.reader) {
-    try { await state.serial.reader.cancel(); } catch (_) {}
-    state.serial.reader = null;
-  }
-  if (state.serial.writer) {
-    try { state.serial.writer.releaseLock(); } catch (_) {}
-    state.serial.writer = null;
-  }
-  if (state.serial.port) {
-    try { await state.serial.port.close(); } catch (_) {}
-    if (forgetPort) state.serial.port = null;
-  }
+  state.serial.reader = state.serial.writer = null;
+  if (forgetPort) chooseDevice(null);
   state.serial.connected = false;
   updateSerialUI();
+  try { await reader?.cancel(); } catch (_) {}
+  try { writer?.releaseLock(); } catch (_) {}
+  try { await port?.close(); } catch (_) {}
 }
 
 async function sendSerialLine() {
   if (!state.serial.connected || !state.serial.writer) return;
   const input = $('serialInput');
   const txt = input.value;
-  input.value = '';
   const bytes = new TextEncoder().encode(txt + '\r\n');
-  await state.serial.writer.write(bytes);
+  const writer = state.serial.writer;
+  try {
+    await writer.write(bytes);
+    if (input.value === txt) input.value = '';
+  } catch (err) {
+    appendSerialText('[发送失败] ' + serialError(err) + '\n');
+    if (state.serial.writer === writer) await disconnectSerial(true);
+  }
 }
 
 function switchConsoleTab(tab) {
+  $('consolePane').classList.remove('compact');
+  if (document.activeElement === $('codeEditor')) $('codeEditor').blur();
   const isBuild = tab === 'build';
   if (!isBuild) {
     trackEvent('serial_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
@@ -3126,6 +3366,11 @@ async function submitLibRequest(e) {
 
 function wireEvents() {
   const editor = $('codeEditor');
+  const compactEditor = () => {
+    if (window.innerWidth <= 820 && !state.busy) $('consolePane').classList.add('compact');
+  };
+  editor.addEventListener('focus', compactEditor);
+  editor.addEventListener('click', compactEditor);
   $('standardLinkChk').addEventListener('change', () => {
     updateFqbnPreview();
     savePersisted();
@@ -3138,14 +3383,13 @@ function wireEvents() {
   const commitEdit = () => {
     clearTimeout(outlineTimer);
     outlineTimer = setTimeout(() => {
-      if (state.activeFile !== 'sketch.ino') return;
+      if (state.resource !== 'files') renderLibraries($('libSearch').value);
       renderLocalHeaders();
+      if (state.activeFile !== 'sketch.ino') return;
       const includes = includesIn(state.files['sketch.ino']);
       for (const btn of $('fileList').querySelectorAll('[data-header]')) {
-        btn.disabled = includes.has(btn.dataset.header);
-        btn.textContent = btn.disabled ? '已引入' : '引入';
+        syncHeaderButton(btn, includes);
       }
-      if (state.resource !== 'files') renderLibraries($('libSearch').value);
     }, 350);
     state.files[state.activeFile] = editor.value;
     renderHighlightAndGutter();
@@ -3259,10 +3503,11 @@ function wireEvents() {
     const prevBoard = state.fqbn;
     state.fqbn = $('boardSelect').value;
     if (prevBoard !== state.fqbn) {
+      clearErase();
       trackEvent('board_select', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { from_board: prevBoard } });
     }
     dropdownRegistry.get('board')?.setValue(state.fqbn);
-    if (state.resource === 'builtin') renderLibraries($('libSearch').value);
+    if (state.resource !== 'files') renderLibraries($('libSearch').value);
     renderLocalHeaders();
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
@@ -3480,7 +3725,11 @@ function wireEvents() {
   $('flashBtn').onclick = () => handleAction(true);
   if ($('resetBoardBtn')) $('resetBoardBtn').onclick = () => resetBoardHardware(false);
   $('downloadBtn').onclick = downloadLastFirmware;
-  $('clearLogBtn').onclick = () => { clearBuildLog(); clearErrors(); };
+  $('clearLogBtn').onclick = () => {
+    clearBuildLog();
+    clearErrors();
+    if (!state.busy) $('queueCard').classList.add('hidden');
+  };
   $('tabBuildBtn').onclick = () => switchConsoleTab('build');
   $('tabSerialBtn').onclick = () => switchConsoleTab('serial');
 
@@ -3553,6 +3802,7 @@ async function init() {
   wireEvents();
   syncEditorFromState();
   $('codeEditor').disabled = false;
+  appendBuildLog('项目已打开 · ' + $('projectName').textContent, 'log-line-info');
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   connectQueueStream(true);
@@ -3560,7 +3810,7 @@ async function init() {
 
   getGrantedCompatSerialPorts().then((ports) => {
     if (!state.serial.port && ports.length === 1) {
-      state.serial.port = ports[0];
+      chooseDevice(ports[0]);
       updateSerialUI();
     }
   }).catch(() => {});

@@ -62,7 +62,7 @@ export function createProjectUI({ state, apply, toast }) {
 
   function saved() {
     error = '';
-    status('saved', '已保存', '已保存到本机浏览器 · 点击或按 Ctrl / ⌘ + S 再次保存');
+    status('saved', '已存本机', '已保存到本机浏览器 · 点击或按 Ctrl / ⌘ + S 再次保存');
   }
 
   function failed(e) {
@@ -323,5 +323,9 @@ export function createProjectUI({ state, apply, toast }) {
     wire();
   }
 
-  return { init, save, create };
+  function openSources(name, files) {
+    return create({ ...read(name), files, activeFile: 'sketch.ino' });
+  }
+
+  return { init, save, create, openSources };
 }

@@ -17,6 +17,45 @@ export function boardLibraries(fqbn) {
 
 export const isHeader = name => SOURCE_NAME.test(name) && /\.(?:h|hpp)$/i.test(name);
 
+const keywords = [
+  [/neopixel|fastled/i, 'WS2812 WS2812B 灯带 彩灯 RGB 灯珠 全彩灯'],
+  [/servo/i, '舵机 SG90 MG996R'],
+  [/ssd1306|u8g2|sh1106/i, 'OLED 显示屏 屏幕'],
+  [/liquidcrystal/i, 'LCD 1602 液晶屏 显示屏'],
+  [/dht|bme280|sht3|aht/i, '温湿度 温度 湿度 传感器'],
+  [/dht sensor/i, 'DHT11 DHT22'],
+  [/dallastemperature/i, 'DS18B20 温度传感器'],
+  [/pubsubclient/i, 'MQTT 物联网'],
+  [/^wire$/i, 'I2C 总线'],
+  [/^wifi$/i, '无线 网络 联网'],
+];
+
+export function matchesLibrary(lib, query) {
+  const q = query.trim().toLowerCase();
+  return [lib.name, lib.header, lib.sentence, lib.category].some(value => value?.toLowerCase().includes(q)) ||
+    keywords.some(([pattern, words]) => pattern.test(lib.name) && words.toLowerCase().includes(q));
+}
+
+export function compatible(lib, fqbn) {
+  const architectures = lib.architectures?.map(a => a.trim().toLowerCase()).filter(Boolean);
+  return !architectures?.length || architectures.includes('*') || architectures.includes(fqbn.split(':')[1]);
+}
+
+export function sketchEntry(files) {
+  const names = Object.keys(files).filter(name => /\.ino$/i.test(name));
+  const roots = names.filter(name => /\bvoid\s+(?:setup|loop)\s*\(\s*(?:void\s*)?\)\s*\{/.test(
+    files[name].replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, ' ')));
+  return names.find(name => name.toLowerCase() === 'sketch.ino') || roots[0];
+}
+
+export function asSketch(files, entry) {
+  const result = { 'sketch.ino': files[entry] };
+  for (const [name, content] of Object.entries(files)) {
+    if (name !== entry) result[name] = content;
+  }
+  return result;
+}
+
 export function includesIn(source) {
   const result = new Map();
   const lines = source.replace(/\/\*[\s\S]*?\*\//g, ' ');
@@ -42,14 +81,15 @@ export function checkSourceNames(files, names, limit) {
 
 // Read the entire batch before modifying the project. Revalidate after
 // asynchronous reads in case the active project or its contents changed.
-export async function readSources(batch, state) {
+export async function readSources(batch, state, standalone = false) {
   const project = state.files;
+  const existing = standalone ? {} : project;
   const names = batch.map(file => file.name);
   const check = () => {
     if (state.files !== project) throw new Error('项目已切换，请重新导入');
-    checkSourceNames(project, names, state.maxSourceFiles);
+    checkSourceNames(existing, names, state.maxSourceFiles);
     const encoder = new TextEncoder();
-    const used = Object.values(project).reduce((n, text) => n + encoder.encode(text).length, 0);
+    const used = Object.values(existing).reduce((n, text) => n + encoder.encode(text).length, 0);
     const total = batch.reduce((n, file) => n + file.size, used);
     if (total > state.maxSourceBytes) throw new Error('项目总大小超过 ' + Math.floor(state.maxSourceBytes / 1024) + ' KB，未导入');
   };

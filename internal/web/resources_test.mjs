@@ -1,6 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boardLibraries, includesIn, readSources, missingHeader } from './static/resources.mjs';
+import { boardLibraries, includesIn, readSources, missingHeader, matchesLibrary, compatible, sketchEntry, asSketch } from './static/resources.mjs';
+
+test('hardware aliases and architecture metadata guide library selection', () => {
+  for (const q of ['灯带', '彩灯', 'ws2812']) assert(matchesLibrary({name:'Adafruit NeoPixel'}, q));
+  assert(matchesLibrary({name:'ESP32Servo'}, '舵机'));
+  assert(compatible({}, 'arduino:avr:uno'));
+  assert(compatible({architectures:['*']}, 'arduino:avr:uno'));
+  assert(!compatible({architectures:['esp32']}, 'arduino:avr:uno'));
+});
+
+test('a standalone sketch can reuse names and retains its accompanying files', async () => {
+  const f = (name, text) => Object.assign(new Blob([text]), {name});
+  const state = {files:{'sketch.ino':'untouched','led.h':'existing'},maxSourceFiles:2,maxSourceBytes:100};
+  const entries = await readSources([f('led.h','new'), f('Blink.ino','void setup(void) {}')], state, true);
+  assert.equal(sketchEntry({'part.ino':'// void setup() {}'}), undefined);
+  assert.deepEqual(asSketch(entries,sketchEntry(entries)), {'sketch.ino':'void setup(void) {}','led.h':'new'});
+  assert.equal(state.files['led.h'],'existing');
+});
 
 test('local and library includes, diagnostics and board families', () => {
   const includes = includesIn('// #include "old.h"\n# include "gif_frames.h"\n/*\n#include <X.h>\n*/\n#include<Wire.h>');

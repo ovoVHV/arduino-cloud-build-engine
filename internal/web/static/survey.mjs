@@ -1,4 +1,4 @@
-// A single invitation opportunity on a return visit. Never interrupt an active session.
+// Never open a modal automatically, even when a failed build is followed by reload.
 const key = 'ck.studio.survey.v1';
 const week = 7 * 86400000;
 const read = () => { try { return localStorage.getItem(key); } catch { return undefined; } };
@@ -91,6 +91,7 @@ function setup() {
 
   function complete(thank) {
     done = true;
+    button.classList.remove('invited');
     button.querySelector('span').textContent = '联系反馈';
     if (read() !== 'done') write('done');
     if (thank && dialog.open) showContact();
@@ -188,13 +189,10 @@ function setup() {
     }
   };
 
-  let active = navigator.userActivation?.hasBeenActive || false;
-  const noteActivity = () => { active = true; };
-  const interactions = ['pointerdown', 'keydown', 'input', 'wheel', 'touchstart', 'visibilitychange'];
   const state = read();
   const nav = performance.getEntriesByType?.('navigation')[0]?.type || 'navigate';
   button.onclick = async () => {
-    active = true;
+    button.classList.remove('invited');
     if (busy) return;
     if (done || read() === 'done') { showContact(); return; }
     button.disabled = true;
@@ -205,16 +203,17 @@ function setup() {
     open();
   };
   if (done) { complete(false); return; }
-  if (state === null) { write('seen'); return; }
+  if (state === null) write('seen');
+  document.addEventListener('studio:success', () => {
+    if (done || dialog.open || document.hidden || !shouldInvite(read(), nav, Date.now())) return;
+    button.classList.add('invited');
+    button.title = '首次成功，欢迎反馈使用体验';
+    write(String(Date.now() + week));
+  });
   if (!shouldInvite(state, nav, Date.now()) || window.self !== window.top || document.hidden) return;
-  interactions.forEach(type => window.addEventListener(type, noteActivity, { capture: true, once: true }));
   request().then(answered => {
-    if (answered) { complete(false); return; }
-    if (active || document.hidden || !shouldInvite(read(), nav, Date.now())) return;
-    if (document.querySelector('dialog[open], .modal-backdrop:not(.hidden), #compileBtn:disabled')) return;
-    open();
-  }).catch(() => { /* Status unavailable: no automatic prompt. */ })
-    .finally(() => interactions.forEach(type => window.removeEventListener(type, noteActivity, true)));
+    if (answered && !busy && !dialog.open) complete(false);
+  }).catch(() => { /* The manual button retries the status check. */ });
 }
 
 if (typeof document !== 'undefined') setup();

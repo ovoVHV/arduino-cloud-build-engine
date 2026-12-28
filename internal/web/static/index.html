@@ -2,10 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=31" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -192,6 +192,7 @@
           <button type="button" class="btn btn-flash" id="flashBtn" title="编译并通过 WebSerial / OTG 烧录到开发板 (Ctrl+Shift+Enter)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <span>烧录</span>
+            <svg class="download-glyph" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3m9 12v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></svg>
           </button>
         </div>
 
@@ -292,13 +293,15 @@
         </section>
         <section class="sidebar-section hidden" id="libsSection" aria-label="库目录">
           <div class="sidebar-title"><strong id="libSource"></strong><span class="sidebar-count" id="libCount"></span></div>
-          <input type="text" id="libSearch" class="lib-search" placeholder="搜索库名或头文件" aria-label="搜索库名或头文件" autocomplete="off" spellcheck="false" />
+          <input type="text" id="libSearch" class="lib-search" placeholder="搜器件、用途或库名，如 WS2812" aria-label="搜索器件、用途、库名或头文件" autocomplete="off" spellcheck="false" />
+          <div id="libTarget" class="lib-target"></div>
           <div class="lib-cats" id="libCats"></div>
           <div class="lib-list" id="libList"></div>
         </section>
       </aside>
 
       <main class="main-col">
+        <div id="flashNotice" class="hidden" role="status"></div>
         <div class="editor-area">
           <div class="editor-wrap">
             <div class="gutter" id="lineGutter"></div>
@@ -331,7 +334,7 @@
               <span class="pipe-arrow">›</span>
               <span class="pipe-step" data-step="compile">编译</span>
               <span class="pipe-arrow">›</span>
-              <span class="pipe-step" data-step="verify">验签</span>
+              <span class="pipe-step" data-step="verify">校验</span>
               <span class="pipe-arrow">›</span>
               <span class="pipe-step" data-step="flash">烧录</span>
             </div>
@@ -366,7 +369,7 @@
               <div class="qc-meta" id="qcMeta"></div>
             </div>
             <div id="headerRecovery" class="header-recovery hidden" role="status"></div>
-            <div class="log-output" id="buildLog"><div class="log-line log-line-info">CK Arduino Studio (Alpha 测试版) 就绪 — 支持电脑 WebSerial 与安卓手机/平板 OTG (WebUSB) 直连烧录及串口调试。</div><div class="log-line">快捷键：Ctrl+Enter 云端编译 · Ctrl+Shift+Enter 编译并烧录 · 点击报错行直跳对应行号。</div></div>
+            <div class="log-output" id="buildLog"></div>
           </div>
 
           <!-- Serial Monitor Tab -->
@@ -513,6 +516,13 @@
     </div>
   </div>
 
+  <dialog id="importChoice" aria-labelledby="importTitle">
+    <form method="dialog">
+      <div class="projects-header"><h2 id="importTitle">打开 Arduino 程序</h2><button class="btn btn-icon" value="cancel" aria-label="取消导入">×</button></div>
+      <p class="projects-note" id="importDetail"></p>
+      <div class="project-row"><button class="btn btn-primary" value="new" autofocus>作为新项目打开</button><button id="appendSource" class="btn" value="append">追加到当前项目</button></div>
+    </form>
+  </dialog>
   <dialog id="projectsDialog" aria-labelledby="projectsTitle">
     <div class="projects-header">
       <h2 id="projectsTitle">我的项目</h2>
@@ -617,7 +627,7 @@
     </label>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=36"></script>
-  <script type="module" src="/static/survey.mjs?v=2"></script>
+  <script type="module" src="/static/app.js?v=37"></script>
+  <script type="module" src="/static/survey.mjs?v=3"></script>
 </body>
 </html>

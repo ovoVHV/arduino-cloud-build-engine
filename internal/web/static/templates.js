@@ -2,6 +2,26 @@
 
 export const TEMPLATES = [
   {
+    id: 'serial_heartbeat',
+    name: '串口心跳 · 通用入门',
+    fqbn: 'esp32:esp32:esp32s3',
+    options: {},
+    files: {
+      'sketch.ino': `unsigned long tickCount = 0;
+
+void setup() {
+  Serial.begin(115200);
+}
+
+void loop() {
+  Serial.print("Tick #");
+  Serial.println(++tickCount);
+  delay(1000);
+}
+`,
+    },
+  },
+  {
     id: 'esp32_wifi_webserver',
     name: 'ESP32 WiFi + WebServer',
     fqbn: 'esp32:esp32:esp32s3',

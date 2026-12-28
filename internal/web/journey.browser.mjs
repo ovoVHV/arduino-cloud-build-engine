@@ -1,0 +1,204 @@
+// Run against the disposable loopback API used by resources.browser.mjs.
+// No real jobs, serial ports, USB devices or firmware writes.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chromium } from 'playwright-core';
+
+const port = Number(process.env.STUDIO_TEST_PORT);
+assert(Number.isInteger(port) && port > 1024 && port <= 65535);
+const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
+const hex = Buffer.from(':020000000000FE\n:00000001FF\n');
+const sha = createHash('sha256').update(hex).digest('hex');
+const errors = [];
+try {
+  const p = await browser.newPage({ viewport: {width:1366,height:768} });
+  p.on('pageerror', e => errors.push(e.message));
+  p.setDefaultTimeout(6000);
+  await p.addInitScript(() => {
+    let input;
+    const sim = window.sim = { writes: [], picks: 0, signature: [30,148,6], espWrites: [], chip: 'ESP32-C3',
+      unplug: () => input.error(new DOMException('The device has been lost.', 'NetworkError')) };
+    const fake = {
+      getInfo: () => ({usbVendorId:0x1a86, usbProductId:0x7523}),
+      async open() {
+        this.readable = new ReadableStream({ start(c) { input = c; } });
+        this.writable = new WritableStream({ write(pkt) {
+          sim.writes.push(pkt[0]);
+          if (pkt[0] === 117 && sim.signature === null) return;
+          input.enqueue(Uint8Array.from(pkt[0] === 117 ? [20,...sim.signature,16] : [20,16]));
+        } });
+      },
+      async setSignals() {}, async close() {},
+    };
+    navigator.serial.requestPort = async () => {
+      sim.picks++;
+      if (sim.cancel) throw new DOMException('Cancelled', 'NotFoundError');
+      return fake;
+    };
+    navigator.serial.getPorts = async () => [];
+  });
+  await p.route('**/static/esptool.bundle.js', r => r.fulfill({contentType:'text/javascript', body:`
+    export class Transport { async disconnect() {} }
+    export class ESPLoader {
+      async main() { this.chip = { CHIP_NAME: window.sim.chip }; return this.chip.CHIP_NAME; }
+      async writeFlash(opts) {
+        window.dispatchEvent(new Event('resize'));
+        window.sim.espWrites.push({ erase: opts.eraseAll,
+          locked: ['.editor-area','#sidebar','#coreStatusPill'].every(s => document.querySelector(s).inert) });
+      }
+    }
+  `}));
+  await p.route('**/v1/libraries', r => r.fulfill({json:{libraries:[
+    {name:'Adafruit NeoPixel', header:'Adafruit_NeoPixel.h', category:'Display'},
+    {name:'ESP32Servo', header:'ESP32Servo.h', architectures:['esp32']},
+  ]}}));
+  let builds = 0, hold, offline = false;
+  await p.route('**/v1/jobs**', async r => {
+    if (r.request().url().endsWith('/firmware')) return r.fulfill({body:hex});
+    if (offline) return r.fulfill({status:502,body:'<html>Bad Gateway</html>'});
+    builds++;
+    if (hold) await hold;
+    return r.fulfill({json:{job_id:'fixture',status:'succeeded',firmware_size:hex.length,
+      firmware_sha256:sha,firmware_name:'firmware.hex',compile_ms:50}});
+  });
+  const click = s => p.click(s);
+  const editor = p.locator('#codeEditor:enabled');
+  const board = name => p.selectOption('#boardSelect',name,{force:true});
+  const idle = () => p.waitForSelector('#compileBtn:enabled');
+  const flash = async () => { await click('#flashBtn'); await idle(); };
+  const file = (name,source) => ({name, mimeType:'text/plain', buffer:Buffer.from(source)});
+  const erase = async () => {
+    await click('#toggleOptsBtn');
+    await p.check('#eraseAllChk',{force:true});
+    await click('#closeOptsBtn');
+  };
+  await p.goto('http://127.0.0.1:' + port);
+  await editor.waitFor();
+  await p.waitForSelector('#boardSelect option',{state:'attached'});
+  assert.match(await editor.inputValue(), /Serial\.println/);
+  assert.doesNotMatch(await editor.inputValue(), /WiFi/);
+  await erase();
+  await click('#projectsBtn');
+  await click('#newProject');
+  await p.waitForSelector('#projectsDialog',{state:'hidden'});
+  assert(!await p.isChecked('#eraseAllChk'));
+  await erase();
+  p.once('dialog', d => d.dismiss());
+  await flash();
+  assert(!await p.isChecked('#eraseAllChk'));
+  assert.equal(builds,0);
+  await erase();
+  await board('arduino:avr:uno');
+  assert(!await p.isChecked('#eraseAllChk'));
+  const sketch = '#include "pins.h"\nvoid setup() {}\nvoid loop() {}';
+  await p.setInputFiles('#sourceInput',[file('Blink.ino',sketch),file('PINS.h','#pragma once\n')]);
+  await click('#importChoice button[value=new]');
+  await p.locator('.editor-tab',{hasText:'PINS.h'}).waitFor();
+  assert.equal(await editor.inputValue(),sketch);
+  assert.equal(await p.innerText('button[data-header="PINS.h"]'), '修正引用');
+  await click('#localHeaders button');
+  assert.match(await editor.inputValue(), /"PINS.h"/);
+  await p.locator('.editor-tab',{hasText:'PINS.h'}).click();
+  await click('[data-resource=third]');
+  await p.fill('#libSearch','ESP32Servo');
+  assert(await p.isDisabled('.lib-insert-btn'));
+  await p.fill('#libSearch','WS2812');
+  await click('.lib-insert-btn');
+  assert.equal(await editor.inputValue(), '#pragma once\n#include <Adafruit_NeoPixel.h>\n');
+  await editor.press('Control+z');
+  assert.equal(await editor.inputValue(),'#pragma once\n');
+  console.log('PASS erase isolation/cancel, standalone import, case repair, compatibility, active tab and undo');
+
+  await click('#compileBtn');
+  await p.locator('#stagePill',{hasText:'固件已就绪'}).waitFor();
+  const download = p.waitForEvent('download');
+  await click('#downloadBtn');
+  assert.equal((await download).suggestedFilename(),'Blink-uno.hex');
+  await flash();
+  assert.equal(builds,1);
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117]);
+  assert.match(await p.innerText('#headerRecovery'),/芯片不匹配/);
+  await p.evaluate(()=>{ sim.signature = null; sim.writes = []; });
+  await flash();
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117]);
+  await p.evaluate(()=>{ sim.signature = [30,149,15]; sim.writes = []; });
+  await flash();
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117,80,85,100,81]);
+  await click('#headerRecovery button');
+  await p.waitForSelector('#serialSendBtn:enabled');
+  await p.evaluate(()=>sim.unplug());
+  await p.waitForSelector('#serialSendBtn:disabled');
+  assert.equal(await p.innerText('#serialStatePill'),'未连接');
+  assert.doesNotMatch(await p.innerText('#serialLog'), /无法打开/);
+  await editor.fill('#pragma once\n#define PIN 8');
+  assert(await p.isDisabled('#downloadBtn'));
+  await p.evaluate(()=>{ sim.cancel = true; sim.writes = []; });
+  await flash();
+  assert.equal(builds,1);
+  await p.evaluate(()=>{ sim.cancel = false; });
+  let release;
+  hold = new Promise(resolve => { release = resolve; });
+  const sent = p.waitForRequest('**/v1/jobs?*');
+  await click('#flashBtn');
+  await sent;
+  await board('esp32:esp32:esp32s3');
+  release();
+  await idle();
+  assert(await p.isDisabled('#downloadBtn'));
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[]);
+  console.log('PASS verified reuse, mismatch, unreadable signature, matching device, stream loss, stale source/board');
+
+  await board('arduino:avr:mega');
+  assert.match(await p.innerText('#flashBtn'), /HEX/);
+  const picks = await p.evaluate(()=>sim.picks);
+  const fallback = p.waitForEvent('download');
+  await flash();
+  assert.equal((await fallback).suggestedFilename(),'Blink-mega.hex');
+  assert.equal(await p.evaluate(()=>sim.picks),picks);
+  await board('arduino:avr:uno');
+  assert(await p.isDisabled('#downloadBtn'));
+  offline = true;
+  await click('#compileBtn');
+  await idle();
+  assert.match(await p.innerText('#headerRecovery'), /重试编译/);
+  assert.doesNotMatch(await p.innerText('#buildLog'), /JSON/);
+  await p.reload();
+  await editor.waitFor();
+  assert(!await p.isVisible('#surveyDialog'));
+  assert.match(await editor.inputValue(), /PIN 8/);
+  console.log('PASS Mega download only, gateway outage, reload without interruption');
+
+  offline = false;
+  await board('esp32:esp32:esp32s3');
+  hold = new Promise(resolve => { release = resolve; });
+  const pending = p.waitForRequest('**/v1/jobs?*');
+  await erase();
+  p.once('dialog', d => d.accept());
+  await click('#flashBtn');
+  await pending;
+  await board('arduino:avr:uno');
+  await board('esp32:esp32:esp32s3');
+  release();
+  await idle();
+  assert(!await p.isChecked('#eraseAllChk'));
+  assert.match(await p.innerText('#headerRecovery'), /擦除确认已失效/);
+  assert.deepEqual(await p.evaluate(()=>sim.espWrites), []);
+  await erase();
+  p.once('dialog', d => d.accept());
+  await flash();
+  assert.match(await p.innerText('#headerRecovery'), /芯片不匹配/);
+  assert.deepEqual(await p.evaluate(()=>sim.espWrites), []);
+  assert(!await p.isChecked('#eraseAllChk'));
+  await p.evaluate(()=>{ sim.chip = 'ESP32-S3'; });
+  await erase();
+  p.once('dialog', d => d.accept());
+  await flash();
+  assert(!await p.isChecked('#eraseAllChk'));
+  await flash();
+  assert.deepEqual(await p.evaluate(()=>sim.espWrites), [{erase:true,locked:true},{erase:false,locked:true}]);
+  assert(!await p.locator('.editor-area').evaluate(el => el.inert));
+  assert.deepEqual(errors,[]);
+  console.log('PASS ESP mismatch blocks erase/write, confirmed erase is one-shot, write lock survives resize');
+} finally {
+  await browser.close();
+}

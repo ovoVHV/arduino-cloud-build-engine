@@ -1,10 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
-import { ensureFirmware, snapshotTarget } from './static/firmware.mjs';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from './static/firmware.mjs';
 
 const digest = body => createHash('sha256').update(body).digest('hex');
 const firmware = body => ({ jobId: 'demo', sha256: digest(body), size: body.length });
+
+test('firmware eligibility covers every file, board option, core and link mode', () => {
+  const state = { fqbn:'esp32:esp32:esp32s3', boardOptions:{a:1,b:2}, files:{'sketch.ino':'a','pins.h':'4'} };
+  const before = buildInputs(state, '3', false);
+  const matches = () => sameBuild(before, buildInputs(state, '3', false));
+  state.boardOptions = {b:2,a:1};
+  assert(matches());
+  assert(!sameBuild(before, buildInputs(state, '4', false)));
+  assert(!sameBuild(before, buildInputs(state, '3', true)));
+  state.files['pins.h'] = '8';
+  assert(!matches());
+  state.files = { ...before.files, 'another.h':'' };
+  assert(!matches());
+  delete state.files['another.h'];
+  state.boardOptions.b = 5;
+  assert(!matches());
+  state.boardOptions.b = 2;
+  state.fqbn = 'arduino:avr:uno';
+  assert(!matches());
+  assert.equal(firmwareFilename('my:demo', {baseFqbn:state.fqbn, archPool:'avr'}), 'my_demo-uno.hex');
+});
+
+test('explicit chip identity and ability to upload are required', () => {
+  for (const chip of ['ESP32','ESP32-C3','ESP32-C5','ESP32-C6','ESP32-S2','ESP32-S3']) {
+    const fqbn = 'esp32:esp32:' + chip.toLowerCase().replace('-', '');
+    checkEspChip(fqbn, chip);
+    assert.throws(() => checkEspChip(fqbn, undefined));
+    assert.throws(() => checkEspChip(fqbn, 'ESP32-S31'));
+  }
+  const mega = 'arduino:avr:mega';
+  assert.match(flashRestriction(mega, {}, {supported:true}), /HEX/);
+  assert.equal(flashRestriction(mega, {cpu:'atmega1280'}, {supported:true}), '');
+  assert.match(flashRestriction('arduino:avr:uno', {}, {ios:true}), /iPhone/);
+});
 
 test('board and CPU options are frozen at submit time', () => {
   const board = { base_fqbn: 'arduino:avr:nano', arch_pool: 'avr' };

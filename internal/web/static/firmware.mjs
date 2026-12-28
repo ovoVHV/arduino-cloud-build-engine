@@ -1,5 +1,46 @@
 const verified = new Map();
 
+// Snapshot the whole project, not just the active tab or its save timestamp.
+export function buildInputs(state, coreVersion, standardLink) {
+  return {
+    fqbn: state.fqbn, coreVersion, standardLink,
+    options: JSON.stringify(Object.entries(state.boardOptions).sort()), files: { ...state.files },
+  };
+}
+
+export function sameBuild(a, b) {
+  return a.fqbn === b.fqbn && a.coreVersion === b.coreVersion &&
+    a.standardLink === b.standardLink && a.options === b.options &&
+    Object.keys(a.files).length === Object.keys(b.files).length &&
+    Object.keys(a.files).every(name => a.files[name] === b.files[name]);
+}
+
+export function flashRestriction(fqbn, options, caps) {
+  if (fqbn === 'arduino:avr:mega' && options.cpu !== 'atmega1280') {
+    return 'Mega 2560 暂不支持浏览器直刷，请下载 HEX 并用 avrdude 烧录。';
+  }
+  if (!caps.supported) return caps.ios
+    ? 'iPhone / iPad 不支持 USB 直刷，可下载固件或换用电脑 Chrome / Edge。'
+    : '当前浏览器不支持 USB 直刷，可下载固件或换用 HTTPS 下的 Chrome / Edge。';
+  return '';
+}
+
+export function checkEspChip(fqbn, detected) {
+  const expected = fqbn.split(':')[2];
+  if (!detected || !/^ESP32(?:-[SC][0-9]+)?$/.test(detected)) {
+    throw new Error('无法确认 ESP 芯片型号，已停止烧录。请检查串口和开发板。');
+  }
+  if (detected.replace('-', '').toLowerCase() !== expected) {
+    throw new Error('芯片不匹配：检测到 ' + detected + '，目标为 ' + expected + '。请重新选择开发板。');
+  }
+}
+
+export function firmwareFilename(name, fw) {
+  const project = name.replace(/[\\/:*?"<>|]/g, '_');
+  const ext = fw.archPool === 'avr' ? '.hex' : (fw.name.endsWith('.merged.bin') ? '.merged.bin' : '.bin');
+  return project + '-' + fw.baseFqbn.split(':').pop() + ext;
+}
+
 export function snapshotTarget(board, options) {
   return Object.freeze({
     fqbn: board.base_fqbn,

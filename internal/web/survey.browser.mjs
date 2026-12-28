@@ -37,6 +37,12 @@ try {
   const p = await ctx.newPage();
   await start(p);
   await p.reload();
+  await show(p, '#codeEditor:enabled');
+  await hidden(p, '#surveyDialog');
+  await p.evaluate(() => document.dispatchEvent(new Event('studio:success')));
+  await show(p, '#surveyBtn.invited');
+  await hidden(p, '#surveyDialog');
+  await p.click('#surveyBtn');
   await show(p, '#surveyDialog');
   await capture(p, 'desktop');
   await p.click('#surveySkip');
@@ -107,6 +113,9 @@ try {
   mobile.on('pageerror',e => errors.push(e.message));
   await start(mobile);
   await mobile.reload();
+  await show(mobile, '#codeEditor:enabled');
+  await hidden(mobile, '#surveyDialog');
+  await mobile.click('#surveyBtn');
   await show(mobile, '#surveyDialog');
   await mobile.evaluate(() => document.documentElement.dataset.theme='light');
   await choose(mobile,'rating',3);
