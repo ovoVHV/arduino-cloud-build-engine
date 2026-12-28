@@ -5,16 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=31" />
+  <link rel="stylesheet" href="/static/styles.css?v=33" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
   <div class="app">
     <header class="topbar">
       <div class="top-left">
-        <button class="btn btn-icon" id="toggleSidebarBtn" title="显示/隐藏侧边栏" aria-controls="sidebar" aria-label="项目侧栏">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-        </button>
         <div class="brand-mark" aria-hidden="true">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
         </div>
@@ -221,50 +218,21 @@
       </div>
     </header>
 
-    <div class="studio-bar">
-      <nav class="resource-tabs" aria-label="项目资源">
-        <button type="button" data-resource="files" aria-controls="filesSection" aria-pressed="true"><svg aria-hidden="true" class="lucide lucide-folder-open" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /> </svg><span>我的文件</span></button>
-        <button type="button" data-resource="builtin" aria-controls="libsSection" aria-pressed="false"><svg aria-hidden="true" class="lucide lucide-cpu" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 20v2" /> <path d="M12 2v2" /> <path d="M17 20v2" /> <path d="M17 2v2" /> <path d="M2 12h2" /> <path d="M2 17h2" /> <path d="M2 7h2" /> <path d="M20 12h2" /> <path d="M20 17h2" /> <path d="M20 7h2" /> <path d="M7 20v2" /> <path d="M7 2v2" /> <rect x="4" y="4" width="16" height="16" rx="2" /> <rect x="8" y="8" width="8" height="8" rx="1" /> </svg><span>自带库</span></button>
-        <button type="button" data-resource="third" aria-controls="libsSection" aria-pressed="false"><svg aria-hidden="true" class="lucide lucide-library" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m16 6 4 14" /> <path d="M12 6v14" /> <path d="M8 8v12" /> <path d="M4 4v16" /> </svg><span>第三方库</span></button>
-      </nav>
-      <div class="editor-tabs-bar">
-        <div class="editor-tabs" id="editorTabs"></div>
-        <div class="editor-tab-actions">
-          <div class="project-tools">
-            <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
-              项目<span id="projectName"></span>
-            </button>
-            <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
-              <span id="saveState">读取中</span>
-            </button>
-          </div>
-          <div class="popover-anchor hidden" id="tabOverflowAnchor">
-            <button type="button" class="tab-overflow-btn" id="tabOverflowBtn" title="快速切换全部工程文件">
-              <span id="tabOverflowCount">0</span>
-              <svg class="caret-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-            </button>
-            <div class="float-panel tab-list-popover hidden" id="tabListPopover" role="dialog" aria-label="全部工程文件">
-              <div class="fp-head">
-                <strong>工程文件列表</strong>
-                <span class="qp-cap" id="tabPopQuota">1 / 20</span>
-              </div>
-              <input type="text" id="tabPopSearch" class="tab-pop-search" placeholder="筛选文件名 (↑↓ 回车跳转)..." autocomplete="off" spellcheck="false" />
-              <div class="tab-pop-list" id="tabPopList"></div>
-            </div>
-          </div>
-          <span class="pill" id="stagePill">就绪</span>
-        </div>
-      </div>
-      <div class="studio-actions">
-        <button type="button" id="openLibReqBtn" aria-haspopup="dialog" title="向平台申请添加第三方库"><svg aria-hidden="true" class="lucide lucide-package-plus" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 22V12" /> <path d="M16 17h6" /> <path d="M19 14v6" /> <path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955" /> <path d="M3.29 7 12 12l8.71-5" /> <path d="m7.5 4.27 8.997 5.148" /> </svg><span>申请新库</span></button>
-        <button type="button" id="surveyBtn" aria-haspopup="dialog" hidden><svg aria-hidden="true" class="lucide lucide-message-square-text" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /> </svg><span>反馈问卷</span></button>
-      </div>
-    </div>
-
     <div class="workspace">
-      <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+      <button type="button" class="btn btn-icon" id="toggleSidebarBtn" aria-controls="sidebar" aria-expanded="true" title="收起侧栏" aria-label="收起侧栏">
+        <svg class="lucide lucide-panel-left-close" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/>
+        </svg>
+        <svg class="lucide lucide-panel-left-open" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/>
+        </svg>
+      </button>
       <aside class="sidebar" id="sidebar" aria-label="项目资源面板">
+        <nav class="resource-tabs" aria-label="项目资源">
+          <button type="button" data-resource="files" aria-controls="filesSection" aria-pressed="true"><svg aria-hidden="true" class="lucide lucide-folder-open" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /> </svg><span>我的文件</span></button>
+          <button type="button" data-resource="builtin" aria-controls="libsSection" aria-pressed="false"><svg aria-hidden="true" class="lucide lucide-cpu" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 20v2" /> <path d="M12 2v2" /> <path d="M17 20v2" /> <path d="M17 2v2" /> <path d="M2 12h2" /> <path d="M2 17h2" /> <path d="M2 7h2" /> <path d="M20 12h2" /> <path d="M20 17h2" /> <path d="M20 7h2" /> <path d="M7 20v2" /> <path d="M7 2v2" /> <rect x="4" y="4" width="16" height="16" rx="2" /> <rect x="8" y="8" width="8" height="8" rx="1" /> </svg><span>自带库</span></button>
+          <button type="button" data-resource="third" aria-controls="libsSection" aria-pressed="false"><svg aria-hidden="true" class="lucide lucide-library" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m16 6 4 14" /> <path d="M12 6v14" /> <path d="M8 8v12" /> <path d="M4 4v16" /> </svg><span>第三方库</span></button>
+        </nav>
         <section class="sidebar-section" id="filesSection" aria-label="我的文件">
           <div class="sidebar-title">
             <strong>项目文件</strong>
@@ -301,6 +269,41 @@
       </aside>
 
       <main class="main-col">
+        <div class="studio-bar">
+          <div class="editor-tabs-bar">
+            <div class="editor-tabs" id="editorTabs"></div>
+            <div class="editor-tab-actions">
+              <div class="project-tools">
+                <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
+                  项目<span id="projectName"></span>
+                </button>
+                <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
+                  <span id="saveState">读取中</span>
+                </button>
+              </div>
+              <div class="popover-anchor hidden" id="tabOverflowAnchor">
+                <button type="button" class="tab-overflow-btn" id="tabOverflowBtn" title="快速切换全部工程文件">
+                  <span id="tabOverflowCount">0</span>
+                  <svg class="caret-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="float-panel tab-list-popover hidden" id="tabListPopover" role="dialog" aria-label="全部工程文件">
+                  <div class="fp-head">
+                    <strong>工程文件列表</strong>
+                    <span class="qp-cap" id="tabPopQuota">1 / 20</span>
+                  </div>
+                  <input type="text" id="tabPopSearch" class="tab-pop-search" placeholder="筛选文件名 (↑↓ 回车跳转)..." autocomplete="off" spellcheck="false" />
+                  <div class="tab-pop-list" id="tabPopList"></div>
+                </div>
+              </div>
+              <span class="pill" id="stagePill">就绪</span>
+            </div>
+          </div>
+          <div class="studio-actions">
+            <button type="button" id="openLibReqBtn" aria-haspopup="dialog" title="向平台申请添加第三方库"><svg aria-hidden="true" class="lucide lucide-package-plus" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 22V12" /> <path d="M16 17h6" /> <path d="M19 14v6" /> <path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955" /> <path d="M3.29 7 12 12l8.71-5" /> <path d="m7.5 4.27 8.997 5.148" /> </svg><span>申请新库</span></button>
+            <button type="button" id="surveyBtn" aria-haspopup="dialog" hidden><svg aria-hidden="true" class="lucide lucide-message-square-text" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /> </svg><span>反馈问卷</span></button>
+          </div>
+        </div>
         <div id="flashNotice" class="hidden" role="status"></div>
         <div class="editor-area">
           <div class="editor-wrap">
@@ -627,7 +630,7 @@
     </label>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=37"></script>
+  <script type="module" src="/static/app.js?v=39"></script>
   <script type="module" src="/static/survey.mjs?v=3"></script>
 </body>
 </html>

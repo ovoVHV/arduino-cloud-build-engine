@@ -21,6 +21,8 @@ import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, 
   matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=2';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
+const SIDEBAR_KEY = 'ck.studio.sidebar.collapsed';
+const mobileSidebar = window.matchMedia('(max-width: 820px)');
 
 const state = {
   boards: [],
@@ -265,13 +267,12 @@ document.addEventListener('keydown', (e) => {
     }
     closeLibReqModal();
     closeUsbDiagModal();
-    closeMobileSidebar();
+    if (mobileSidebar.matches && $('sidebar').contains(e.target)) setSidebarOpen(false);
   }
 });
 window.addEventListener('resize', () => {
   closeAllDropdowns();
   closeTabPopover();
-  updateTabOverflowVisibility();
 });
 
 let toastTimer = null;
@@ -598,6 +599,7 @@ function setPipeline(activeStep, status = 'active') {
 function setStage(text, pillClass = '') {
   const pill = $('stagePill');
   pill.textContent = text;
+  pill.title = text;
   pill.className = 'pill' + (pillClass ? ' ' + pillClass : '');
 }
 
@@ -703,17 +705,25 @@ function bumpFileQuotaBadge() {
   badge.classList.add('is-bump');
 }
 
+function restoreSidebar() {
+  let collapsed = false;
+  try { collapsed = localStorage.getItem(SIDEBAR_KEY) === 'true'; } catch (_) {}
+  $('sidebar').classList.toggle('collapsed', mobileSidebar.matches || collapsed);
+  syncResourceNavigation();
+}
+
+function setSidebarOpen(open) {
+  $('sidebar').classList.toggle('collapsed', !open);
+  if (!mobileSidebar.matches) {
+    try { localStorage.setItem(SIDEBAR_KEY, String(!open)); } catch (_) {}
+  }
+  syncResourceNavigation();
+}
+
 function setResource(resource, reveal = true) {
-  const sidebar = $('sidebar');
   const files = resource === 'files';
   const changed = state.resource !== resource;
   state.resource = resource;
-  if (reveal) {
-    sidebar.classList.remove('collapsed');
-    const mobile = window.innerWidth <= 820;
-    sidebar.classList.toggle('mobile-open', mobile);
-    $('sidebarBackdrop').classList.toggle('hidden', !mobile);
-  }
   $('filesSection').classList.toggle('hidden', !files);
   $('libsSection').classList.toggle('hidden', files);
   if (changed) {
@@ -724,13 +734,18 @@ function setResource(resource, reveal = true) {
     renderLibraryCategories();
     renderLibraries($('libSearch').value);
   }
-  syncResourceNavigation();
+  if (reveal) setSidebarOpen(true);
+  else syncResourceNavigation();
 }
 
 function syncResourceNavigation() {
   const sidebar = $('sidebar');
-  const visible = window.innerWidth <= 820 ? sidebar.classList.contains('mobile-open') : !sidebar.classList.contains('collapsed');
-  $('toggleSidebarBtn').setAttribute('aria-expanded', String(visible));
+  const visible = !sidebar.classList.contains('collapsed');
+  const toggle = $('toggleSidebarBtn');
+  toggle.setAttribute('aria-expanded', String(visible));
+  toggle.title = visible ? '收起侧栏' : '展开侧栏：我的文件、自带库、第三方库';
+  toggle.setAttribute('aria-label', toggle.title);
+  if (!visible && sidebar.contains(document.activeElement)) toggle.focus({ preventScroll: true });
   sidebar.inert = state.writing || !visible;
   document.querySelectorAll('[data-resource]').forEach(btn => {
     btn.setAttribute('aria-pressed', String(visible && state.resource === btn.dataset.resource));
@@ -806,7 +821,6 @@ function boardRepair(container, name) {
   container.append(board + ' 不含此 ESP32 库：' + name, sourceAction('另开入门示例', () => {
     const id = state.fqbn === 'arduino:avr:uno' ? 'uno_blink_serial' : 'serial_heartbeat';
     const example = TEMPLATES.find(t => t.id === id);
-    closeMobileSidebar();
     projects.openSources(example.name, example.files);
   }));
   return true;
@@ -885,7 +899,6 @@ function addSources(entries) {
   setResource('files', false);
   syncEditorFromState();
   savePersisted();
-  closeMobileSidebar();
   $('codeEditor').focus();
 }
 
@@ -909,7 +922,6 @@ async function importSources(batch) {
         const choice = await decision;
         if (original !== state.files) throw new Error('项目已切换，请重新导入');
         if (choice === 'new') {
-          closeMobileSidebar();
           await projects.openSources(entry.slice(0, -4), asSketch(entries, entry));
           return;
         }
@@ -1036,7 +1048,9 @@ function updateTabOverflowVisibility() {
   if (!tabs || !anchor) return;
   const total = Object.keys(state.files).length;
   if (countEl) countEl.textContent = String(total);
-  const overflowing = tabs.scrollWidth > tabs.clientWidth + 2;
+  // Include the space the overflow button itself would give back to the tabs.
+  const extra = anchor.offsetWidth ? anchor.offsetWidth + parseFloat(getComputedStyle(anchor.parentElement).columnGap) : 0;
+  const overflowing = tabs.scrollWidth > tabs.clientWidth + extra + 2;
   const show = total > 3 || overflowing;
   anchor.classList.toggle('hidden', !show);
   if (!show) closeTabPopover();
@@ -1320,7 +1334,6 @@ function renderFileListAndTabs() {
 }
 
 function switchActiveFile(name) {
-  closeMobileSidebar();
   if (name === state.activeFile) return;
   state.files[state.activeFile] = $('codeEditor').value;
   state.activeFile = name;
@@ -2663,7 +2676,6 @@ async function openUsbDiagModal() {
   if (!modal) return;
   closeAllDropdowns();
   closeTopPopovers();
-  closeMobileSidebar();
   await renderUsbDiagCapabilities();
   const logEl = $('usbDiagLog');
   if (logEl) {
@@ -3274,18 +3286,11 @@ function setupConsoleResizer() {
   window.addEventListener('touchend', endDrag);
 }
 
-function closeMobileSidebar() {
-  $('sidebar')?.classList.remove('mobile-open');
-  $('sidebarBackdrop')?.classList.add('hidden');
-  syncResourceNavigation();
-}
-
 function openLibReqModal(prefillName = '') {
   const modal = $('libReqModal');
   if (!modal) return;
   closeAllDropdowns();
   closeTopPopovers();
-  closeMobileSidebar();
   const fb = $('libReqFeedback');
   if (fb) {
     fb.className = 'lib-req-feedback hidden';
@@ -3447,20 +3452,19 @@ function wireEvents() {
 
   $('toggleSidebarBtn').onclick = () => {
     const open = $('toggleSidebarBtn').getAttribute('aria-expanded') === 'true';
-    if (!open) setResource(state.resource);
-    else {
-      if (window.innerWidth > 820) $('sidebar').classList.add('collapsed');
-      closeMobileSidebar();
-    }
+    closeTabPopover();
+    setSidebarOpen(!open);
   };
   document.querySelectorAll('[data-resource]').forEach(btn => {
-    btn.onclick = () => {
-      if ($('sidebar').classList.contains('mobile-open') && state.resource === btn.dataset.resource) closeMobileSidebar();
-      else setResource(btn.dataset.resource);
-    };
+    btn.onclick = () => setResource(btn.dataset.resource);
   });
-  window.matchMedia('(max-width: 820px)').addEventListener('change', closeMobileSidebar);
-  $('sidebarBackdrop')?.addEventListener('click', closeMobileSidebar);
+  mobileSidebar.addEventListener('change', restoreSidebar);
+  new ResizeObserver(() => {
+    requestAnimationFrame(() => {
+      updateTabOverflowVisibility();
+      $('editorTabs').querySelector('.active')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    });
+  }).observe($('editorTabs'));
   $('themeBtn').onclick = () => {
     const cur = document.documentElement.getAttribute('data-theme');
     applyTheme(cur === 'light' ? 'dark' : 'light');
@@ -3797,6 +3801,7 @@ function wireEvents() {
 async function init() {
   initTelemetry();
   loadTheme();
+  restoreSidebar();
   await projects.init();
   populateTemplates();
   wireEvents();

@@ -1354,6 +1354,10 @@ input[type="text"]:focus {
 
 /* ================= Full-Bleed Hairline Workspace ================= */
 .workspace {
+  position: relative;
+  isolation: isolate;
+  --sidebar-toggle: 40px;
+  --tab-height: 43px;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -1369,16 +1373,33 @@ input[type="text"]:focus {
   background: var(--chrome-bg);
   border-bottom: 1px solid var(--border);
 }
-.studio-bar .editor-tabs-bar { height: 43px; flex: 1; border: 0; }
+.studio-bar .editor-tabs-bar { height: var(--tab-height); flex: 1; border: 0; }
+#toggleSidebarBtn {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--sidebar-toggle);
+  height: var(--tab-height);
+  border: 0;
+  border-radius: 0;
+  z-index: 1;
+}
+#toggleSidebarBtn svg { width: 18px; height: 18px; }
+#toggleSidebarBtn[aria-expanded=true] .lucide-panel-left-open,
+#toggleSidebarBtn[aria-expanded=false] .lucide-panel-left-close { display: none; }
+#toggleSidebarBtn:focus-visible, .resource-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (min-width: 821px) {
+  .sidebar.collapsed ~ .main-col .studio-bar { padding-left: var(--sidebar-toggle); }
+}
 .resource-tabs, .studio-actions, .source-tools {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 .resource-tabs {
-  width: var(--resource-width);
-  padding: 0 5px;
-  border-right: 1px solid var(--border);
+  padding: 0 2px 0 var(--sidebar-toggle);
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
   flex: none;
   gap: 0;
 }
@@ -1399,10 +1420,11 @@ input[type="text"]:focus {
 }
 .studio-actions button[hidden] { display: none; }
 .resource-tabs button {
-  flex: 1 0 auto;
+  flex: 1 1 auto;
+  gap: 4px;
   border-radius: 0;
-  height: 43px;
-  padding: 0 4px;
+  height: var(--tab-height);
+  padding: 0 3px;
   border-width: 0 0 2px;
 }
 .resource-tabs button:hover, .source-tools button:hover, .studio-actions button:hover,
@@ -2833,14 +2855,6 @@ input[type="text"].tab-pop-search:focus {
   background: var(--surface-hover);
 }
 
-.sidebar-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(8, 11, 18, 0.52);
-  backdrop-filter: blur(2px);
-  z-index: 80;
-}
-
 /* ================= Tablet & Mobile Responsive Layout (Zero Hidden Features!) ================= */
 @media (max-width: 1240px) {
   .brand-name { display: none; }
@@ -2895,24 +2909,26 @@ input[type="text"].tab-pop-search:focus {
   .top-left { gap: 5px; }
   .alpha-badge { display: none; }
 
-  .studio-bar { flex-wrap: wrap; justify-content: space-between; }
-  .studio-bar .editor-tabs-bar { order: 3; flex-basis: 100%; height: 36px; border-top: 1px solid var(--border); }
-  .workspace { position: relative; }
-  .workspace .sidebar-backdrop { position: absolute; }
-  .sidebar {
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: min(306px, 90vw);
-    z-index: 90;
-    transform: translateX(-104%);
-    visibility: hidden;
+  /* Only split the editor row. Tools and output keep the full viewport width. */
+  .workspace {
+    --tab-height: 38px;
+    --resource-width: clamp(146px, 42vw, 248px);
+    --editor-min: 90px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(var(--editor-min), 1fr) auto minmax(0, auto);
   }
-  .sidebar.mobile-open {
-    display: flex;
-    transform: translateX(0);
-    visibility: visible;
-    box-shadow: var(--shadow-pop);
-  }
+  .main-col { display: contents; }
+  .studio-bar { grid-area: 1 / 1 / 2 / -1; padding-left: var(--sidebar-toggle); }
+  .studio-actions { height: var(--tab-height); border-left: 0; }
+  #flashNotice { grid-area: 2 / 1 / 3 / -1; }
+  .sidebar { grid-area: 3 / 1; min-height: 0; }
+  .editor-area { grid-area: 3 / 2; min-width: 0; min-height: var(--editor-min); }
+  .resizer { grid-area: 4 / 1 / 5 / -1; }
+  .console-pane { grid-area: 5 / 1 / 6 / -1; min-width: 0; max-height: 100%; }
+  .resource-tabs { padding: 0; }
+  .sidebar-section { overflow-y: auto; }
+  .sidebar-section .lib-list { min-height: 110px; }
   .sidebar .file-item { height: 39px; }
   .source-tools button, .sidebar .source-action, .sidebar .lib-insert-btn { min-height: 32px; }
   .sidebar .file-item-actions { display: inline-flex; }
@@ -2944,7 +2960,6 @@ input[type="text"].tab-pop-search:focus {
   /* Console & touch resizer */
   .console-pane { height: 215px; }
   .resizer { height: 8px; touch-action: none; }
-  .editor-area { min-height: 90px; }
   .tab-list-popover {
     position: fixed;
     left: 8px;
@@ -2993,16 +3008,41 @@ input[type="text"].tab-pop-search:focus {
   .sb-right .sb-tag:not(#cursorPos) { display: none; }
 }
 
-@media (min-width: 821px) and (max-width: 1040px) {
-  #projectName { display: none; }
-  #stagePill { max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 600px) {
+  .studio-bar {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    padding-left: 0;
+  }
+  .studio-bar .editor-tabs-bar { order: 3; flex-basis: 100%; height: 36px; border-top: 1px solid var(--border); }
+  .resource-tabs button { padding: 0 1px; }
+  .resource-tabs svg { display: none; }
+  .sidebar-title { padding: 4px 6px; gap: 4px; min-height: 34px; flex-wrap: wrap; font-size: 12px; }
+  .source-tools { padding: 0 5px 6px; gap: 4px; }
+  .source-tools button { padding: 0 3px; gap: 3px; }
+  .file-list { padding: 0 5px; min-height: 42px; }
+  .sidebar .file-item { flex-wrap: wrap; gap: 0 3px; padding: 4px 5px; height: auto; min-height: 38px; }
+  .file-item-left { flex-basis: 100%; min-height: 25px; gap: 4px; }
+  .file-item-actions { margin-left: auto; }
+  .file-item .source-action { padding-inline: 4px; margin: 0; }
+  #importSourceBtn { margin: 7px 5px; padding: 8px 4px; }
+  #importSourceBtn small { white-space: normal; }
+  .file-inline-new { padding-inline: 5px; }
+  .lib-cats { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-inline: 4px; }
+  .lib-cat-btn { white-space: normal; }
+  .lib-card { padding-inline: 3px; }
+  .lib-card-top, .lib-card-sub { flex-wrap: wrap; gap: 3px; }
+  .lib-name, .lib-hdr { white-space: normal; overflow-wrap: anywhere; }
+  .lib-insert-btn { margin-left: auto; }
+  .sidebar:not(.collapsed) ~ .main-col .gutter { width: 26px; min-width: 26px; padding-right: 4px; }
+  .sidebar:not(.collapsed) ~ .main-col :is(.code-input, .code-highlight) { padding-inline: 5px; }
 }
 @media (max-width: 520px) {
-  .resource-tabs { width: auto; flex: 1; padding: 0; }
-  .resource-tabs button { padding: 0 3px; height: 38px; }
   .studio-actions { padding: 0 5px; gap: 4px; border: none; }
   .studio-actions button { padding: 0 6px; }
-  .resource-tabs svg { display: none; }
+}
+@media (max-width: 400px) {
+  .source-tools svg { display: none; }
 }
 @media (max-width: 380px) {
   .studio-actions svg { display: none; }
@@ -3010,7 +3050,6 @@ input[type="text"].tab-pop-search:focus {
 }
 @media (max-width: 820px) and (max-height: 640px) {
   .console-pane { height: 160px; min-height: 80px; }
-  .sidebar-section { overflow: auto; }
   .local-headers { max-height: none; flex-shrink: 0; }
 }
 @media (max-width: 660px) {
@@ -3087,7 +3126,7 @@ input[type="text"].tab-pop-search:focus {
   .status-chip { padding: 0 7px; font-size: 11px; }
 }
 
-/* Project controls stay next to the tabs even when the file drawer is closed. */
+/* Project controls stay next to the tabs even when the sidebar is closed. */
 .project-tools {
   display: inline-flex;
   align-items: center;
@@ -3184,8 +3223,17 @@ input[type="text"].tab-pop-search:focus {
 .local-project strong { font-weight: 600; font-size: 14px; }
 .local-project small { color: var(--text-dim); margin-top: 3px; font-size: 11.5px; }
 .local-project [aria-current] { font-size: 12px; color: var(--accent); }
-@media (max-width: 820px) {
+@media (max-width: 1040px) {
   #projectName { display: none; }
+}
+@media (min-width: 821px) and (max-width: 1040px) {
+  .studio-actions { padding: 0 5px; gap: 4px; }
+  .studio-actions button { padding-inline: 4px; }
+  .project-tools button { padding-inline: 6px; }
+  .editor-tab-actions { gap: 4px; }
+  #stagePill { max-width: 78px; }
+}
+@media (max-width: 820px) {
   .editor-tabs-bar { height: 38px; padding-right: 5px; }
   .editor-tab-actions { padding-left: 3px; gap: 4px; }
   .project-tools button { height: 30px; padding: 0 6px; }
@@ -3203,15 +3251,13 @@ input[type="text"].tab-pop-search:focus {
   #flashNotice { padding: 3px 8px; font-size: 11.5px; }
   .console-pane.compact { height: 36px !important; min-height: 36px; }
   .main-col:has(.console-pane.compact) .resizer { height: 0; }
-  .console-pane { max-height: calc(100% - 90px); }
 }
 @media (max-width: 820px) and (max-height: 530px) {
   .statusbar { display: none; }
   .console-pane { height: clamp(80px, 26dvh, 150px); min-height: 36px; }
-  .editor-area { min-height: 40px; }
   .sidebar-section .lib-list { min-height: 134px; }
   .topbar { padding-block: 2px; gap: 3px; }
-  .studio-bar .editor-tabs-bar { height: 32px; }
+  .workspace { --tab-height: 32px; --editor-min: 40px; }
   .console-header { height: 30px; }
   #flashNotice { max-height: 35px; overflow-y: auto; }
   #buildPane .header-recovery { max-height: 80%; }

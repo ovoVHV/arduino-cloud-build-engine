@@ -7,7 +7,7 @@ assert(Number.isInteger(port) && port > 1024 && port <= 65535);
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
 const errors = [];
 try {
-  for (const width of [1366, 360]) {
+  for (const width of [1366, 768, 360]) {
     const p = await browser.newPage({ viewport: {width, height: 768}, hasTouch: width < 500 });
     p.setDefaultTimeout(5000);
     p.on('pageerror', e => errors.push(e.message));
@@ -27,18 +27,67 @@ try {
     await p.goto('http://127.0.0.1:' + port);
     const editor = p.locator('#codeEditor:enabled');
     await editor.fill(source);
+    const toggle = p.locator('#toggleSidebarBtn');
+    const sidebar = p.locator('#sidebar');
+    const tabs = p.locator('#editorTabs');
+    const editorArea = p.locator('.editor-area');
+    const assertCollapsed = async () => {
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      assert(await toggle.isVisible());
+      assert(!await sidebar.isVisible());
+      assert.equal(await p.locator('[data-resource]:visible').count(), 0);
+      assert.equal((await editorArea.boundingBox()).width, width);
+    };
+    const assertSplit = async () => {
+      const left = await sidebar.boundingBox();
+      const right = await editorArea.boundingBox();
+      assert.equal(left.x + left.width, right.x);
+      assert.equal(right.x + right.width, width);
+      assert(right.width >= width / 2);
+      assert.equal(await p.locator('#sidebarBackdrop').count(), 0);
+      assert(!await editor.evaluate(el => !!el.closest('[inert]')));
+      if (width <= 820) assert.equal((await p.locator('#consolePane').boundingBox()).width, width);
+    };
     const open = async name => {
+      if (!await sidebar.isVisible()) await toggle.click();
       const btn = p.locator('[data-resource=' + name + ']');
       if (await btn.getAttribute('aria-pressed') !== 'true') await btn.click();
     };
+    await open('files');
+    assert.equal(await sidebar.locator('[data-resource]:visible').count(), 3);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    await assertSplit();
+    await editor.click();
+    await editor.press('Control+End');
+    await editor.press('Space');
+    assert.equal(await editor.inputValue(), source + ' ');
+    await editor.press('Backspace');
+    await assertSplit();
+    await toggle.click();
+    await assertCollapsed();
+    if (width > 820) {
+      const icon = await toggle.boundingBox();
+      assert.equal((await tabs.boundingBox()).x, icon.x + icon.width);
+    } else {
+      await toggle.click();
+      await p.focus('[data-resource=files]');
+      await p.keyboard.press('Escape');
+      await assertCollapsed();
+    }
+    assert.equal(await editor.inputValue(), source);
     await open('files');
     await p.locator('#localHeaders .header-needed').waitFor();
     await open('third');
     assert(!await p.isVisible('#filesSection'));
     await p.fill('#libSearch', header);
+    await toggle.click();
+    await assertCollapsed();
+    await toggle.click();
+    assert.equal(await p.getAttribute('[data-resource=third]', 'aria-pressed'), 'true');
+    assert.equal(await p.inputValue('#libSearch'), header);
     await p.locator('#libList').getByText('申请新库').click();
     assert.equal(await p.inputValue('#libReqName'),header);
-    if (width > 500) {
+    if (width > 820) {
       const sent = p.waitForRequest('**/v1/library-requests');
       await p.click('#submitLibReqBtn');
       const request = (await sent).postDataJSON();
@@ -47,9 +96,11 @@ try {
       await p.locator('#libReqFeedback.is-ok').waitFor();
     }
     await p.click('#cancelLibReqBtn');
+    if (width <= 820) await open('files');
     await p.click('#compileBtn');
     const recovery = p.locator('#headerRecovery');
     await recovery.waitFor();
+    await assertSplit();
     assert.equal(submitted['sketch.ino'],source);
     const chooser = p.waitForEvent('filechooser');
     await recovery.getByText('导入本地文件').click();
@@ -75,11 +126,22 @@ try {
     await p.fill('#libSearch','Pixel');
     await p.click('.lib-insert-btn');
     assert((await editor.inputValue()).startsWith('#include <Adafruit_NeoPixel.h>\n#include <Wire.h>'));
+    await assertSplit();
     await p.click('#saveProjectBtn');
     await p.locator('#saveProjectBtn[data-state=saved]').waitFor();
+    if (await sidebar.isVisible()) await toggle.click();
     await p.evaluate(() => localStorage.setItem('ck.studio.survey.v1','done'));
     await p.reload();
     await editor.waitFor();
+    await assertCollapsed();
+    if (width > 820) {
+      await p.setViewportSize({width: 768, height: 768});
+      await toggle.click();
+      assert(await sidebar.isVisible());
+      await p.setViewportSize({width, height: 768});
+      await sidebar.waitFor({state:'hidden'});
+      await assertCollapsed();
+    }
     await p.click('#compileBtn');
     await recovery.waitFor();
     assert.equal(submitted[header],content);
