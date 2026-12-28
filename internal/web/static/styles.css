@@ -3633,6 +3633,16 @@ input[type="text"].bf-search:focus {
 .bf-search-clear.hidden { display: none; }
 .bf-search-clear:hover { color: var(--text); background: var(--surface-hover); }
 
+.core-seg-btn.is-locked {
+  opacity: 0.48;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+.core-seg-btn.is-locked:hover {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
 @media (max-width: 640px) {
   .blocks-float-bar {
     top: 8px;

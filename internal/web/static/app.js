@@ -415,7 +415,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=5');
+      const mod = await import('/static/blocks-studio.mjs?v=6');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -498,6 +498,8 @@ async function setEditorMode(mode, { fromProject = false, silent = false } = {})
   if (next === 'code') {
     state.editorMode = 'code';
     updateModeButtonsUI('code');
+    syncCoreControls();
+    renderOptionsDrawer();
     syncEditorFromState();
     if (!fromProject) savePersisted();
     return;
@@ -511,7 +513,10 @@ async function setEditorMode(mode, { fromProject = false, silent = false } = {})
   const preserveExistingCode = !hadSavedBlocks && !isDefaultTemplate && !isEmptyOrBlank;
 
   state.editorMode = 'blocks';
+  const switchedFromV4 = enforceCore3xForBlocks();
   updateModeButtonsUI('blocks');
+  syncCoreControls();
+  renderOptionsDrawer();
   if (window.innerWidth <= 1100) setSidebarOpen(false);
 
   try {
@@ -532,12 +537,35 @@ async function setEditorMode(mode, { fromProject = false, silent = false } = {})
         meta: { editor_mode: 'blocks' },
       });
     }
-    if (!silent) {
+    if (switchedFromV4) {
+      showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + state.coreVersion);
+    } else if (!silent) {
       showToast('已切换至图形化积木模式 · 拖拽积木即可云端秒编');
     }
   } catch {
     // Error already handled and reverted to code mode inside ensureBlocksStudio
   }
+}
+
+function defaultCore3xForBoard(b) {
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
+  const v3 = b.core_versions.find((c) => String(c.version || '').startsWith('3.'));
+  return v3 ? v3.version : (b.default_core_version || b.core_versions[0].version || '');
+}
+
+function enforceCore3xForBlocks() {
+  if (state.editorMode !== 'blocks') return false;
+  const b = currentBoard();
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return false;
+  const v3 = defaultCore3xForBoard(b);
+  if (v3 && state.coreVersion && !String(state.coreVersion).startsWith('3.')) {
+    state.coreVersion = v3;
+    sanitizeOptionsForBoard(b);
+    updateFqbnPreview();
+    return true;
+  }
+  if (v3 && !state.coreVersion) state.coreVersion = v3;
+  return false;
 }
 
 function currentBoard() {
@@ -546,6 +574,12 @@ function currentBoard() {
 
 function activeCoreVersionForBoard(b) {
   if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
+  if (state.editorMode === 'blocks') {
+    if (state.coreVersion && String(state.coreVersion).startsWith('3.') && b.core_versions.some((c) => c.version === state.coreVersion)) {
+      return state.coreVersion;
+    }
+    return defaultCore3xForBoard(b);
+  }
   if (state.coreVersion && b.core_versions.some((c) => c.version === state.coreVersion)) {
     return state.coreVersion;
   }
@@ -555,6 +589,13 @@ function activeCoreVersionForBoard(b) {
 function setActiveCoreVersion(ver, silent = false) {
   const b = currentBoard();
   if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return;
+  if (state.editorMode === 'blocks' && !String(ver || '').startsWith('3.')) {
+    syncCoreControls();
+    if (!silent) {
+      showToast('ESP32 积木模式仅支持 Core 3.x（如需 Core 4.0 请切到「代码」模式）');
+    }
+    return;
+  }
   const opt = b.core_versions.find((c) => c.version === ver);
   if (!opt) return;
   const changed = state.coreVersion !== opt.version;
@@ -586,10 +627,12 @@ function syncCoreControls() {
   if (picker) picker.dataset.coreTier = isV4 ? 'v4' : 'v3';
 
   if (hasMulti) {
+    const isBlocksMode = state.editorMode === 'blocks';
     const sel = $('coreSelect');
     if (sel) {
       sel.innerHTML = '';
       for (const c of cores) {
+        if (isBlocksMode && !String(c.version || '').startsWith('3.')) continue;
         const o = document.createElement('option');
         o.value = c.version;
         o.textContent = c.label;
@@ -599,13 +642,14 @@ function syncCoreControls() {
     }
     const coreCtrl = dropdownRegistry.get('core');
     if (coreCtrl) {
+      const visibleCores = isBlocksMode ? cores.filter((c) => String(c.version || '').startsWith('3.')) : cores;
       coreCtrl.setItems(
-        cores.map((c) => ({
+        visibleCores.map((c) => ({
           value: c.version,
           label: c.label,
           shortLabel: `v${c.version}`,
-          sub: c.summary || (c.is_default ? '默认' : ''),
-          group: 'ESP32 Arduino 内核（热切换 · 缓存隔离）',
+          sub: isBlocksMode ? 'ESP 积木仅支持 3.x' : (c.summary || (c.is_default ? '默认' : '')),
+          group: isBlocksMode ? 'ESP32 积木模式（仅支持 Core 3.x）' : 'ESP32 Arduino 内核（热切换 · 缓存隔离）',
         })),
         ver,
       );
@@ -635,9 +679,12 @@ function renderCoreSegmentedSection() {
   wrap.classList.remove('hidden');
   wrap.innerHTML = '';
 
+  const isBlocksMode = state.editorMode === 'blocks';
   const head = document.createElement('div');
   head.className = 'core-seg-head';
-  head.innerHTML = '<span class="core-seg-title">ESP32 内核版本</span><span class="core-seg-note">独立缓存 · 即切即用</span>';
+  head.innerHTML = isBlocksMode
+    ? '<span class="core-seg-title">ESP32 内核版本</span><span class="core-seg-note">积木模式仅支持 3.x</span>'
+    : '<span class="core-seg-title">ESP32 内核版本</span><span class="core-seg-note">独立缓存 · 即切即用</span>';
   wrap.appendChild(head);
 
   const grid = document.createElement('div');
@@ -645,16 +692,21 @@ function renderCoreSegmentedSection() {
   for (const c of cores) {
     const isActive = c.version === activeVer;
     const isV4 = c.version.startsWith('4.');
+    const lockedInBlocks = isBlocksMode && !String(c.version || '').startsWith('3.');
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'core-seg-btn' + (isActive ? ' active' : '') + (isV4 ? ' is-v4' : '');
-    const badgeText = c.is_default ? '默认推荐' : (isV4 ? 'IDF 6' : '可选');
+    btn.className = 'core-seg-btn' + (isActive ? ' active' : '') + (isV4 ? ' is-v4' : '') + (lockedInBlocks ? ' is-locked' : '');
+    if (lockedInBlocks) {
+      btn.disabled = true;
+      btn.title = 'ESP32 积木模式仅支持 Core 3.x，切换到代码模式即可使用 Core ' + c.version;
+    }
+    const badgeText = lockedInBlocks ? '仅代码模式' : (c.is_default ? '默认推荐' : (isV4 ? 'IDF 6' : '可选'));
     btn.innerHTML = `
       <span class="core-seg-top">
         <span class="core-seg-ver">v${c.version}</span>
         <span class="core-seg-tag">${badgeText}</span>
       </span>
-      <span class="core-seg-desc">${c.summary || c.label}</span>
+      <span class="core-seg-desc">${lockedInBlocks ? 'ESP 积木仅支持 3.x，切代码模式可用' : (c.summary || c.label)}</span>
     `;
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -3712,7 +3764,9 @@ function wireEvents() {
     dropdownRegistry.get('board')?.setValue(state.fqbn);
     if (state.resource !== 'files') renderLibraries($('libSearch').value);
     renderLocalHeaders();
+    enforceCore3xForBlocks();
     sanitizeOptionsForBoard(currentBoard());
+    syncCoreControls();
     renderOptionsDrawer();
     updateFqbnPreview();
     blocksStudio?.refreshBoard();

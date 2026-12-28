@@ -677,4 +677,108 @@ export const BLOCK_TEMPLATES = [
       },
     ]),
   },
+  {
+    id: 'blk_esp32_espnow',
+    name: 'ESP-NOW 免路由器无线收发与遥控控灯',
+    badge: 'ESP32 · 3.x',
+    fqbn: 'esp32:esp32:esp32',
+    options: {},
+    buildWorkspace: () => wrapBlocks([
+      {
+        type: 'ck_setup',
+        x: 28,
+        y: 28,
+        inputs: {
+          DO: {
+            block: {
+              type: 'ck_serial_begin',
+              fields: { BAUD: '115200' },
+              next: {
+                block: {
+                  type: 'ck_espnow_init',
+                  fields: { CH: '1' },
+                  next: {
+                    block: {
+                      type: 'ck_serial_print',
+                      fields: { MODE: 'println' },
+                      inputs: {
+                        TEXT: {
+                          block: {
+                            type: 'ck_text_join',
+                            inputs: { A: txt('本机 MAC: '), B: { block: { type: 'ck_espnow_mac' } } },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'ck_loop',
+        x: 28,
+        y: 240,
+        inputs: {
+          DO: {
+            block: {
+              type: 'ck_every_ms',
+              inputs: {
+                MS: num(2000),
+                DO: {
+                  block: {
+                    type: 'ck_espnow_send',
+                    inputs: { MAC: txt('FF:FF:FF:FF:FF:FF'), MSG: txt('PING') },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      {
+        type: 'ck_espnow_on_recv',
+        x: 28,
+        y: 380,
+        inputs: {
+          DO: {
+            block: {
+              type: 'ck_serial_print',
+              fields: { MODE: 'println' },
+              inputs: {
+                TEXT: {
+                  block: {
+                    type: 'ck_text_join',
+                    inputs: {
+                      A: { block: { type: 'ck_text_join', inputs: { A: { block: { type: 'ck_espnow_sender_mac' } }, B: txt(' -> ') } } },
+                      B: { block: { type: 'ck_espnow_msg' } },
+                    },
+                  },
+                },
+              },
+              next: {
+                block: {
+                  type: 'controls_if',
+                  extraState: { hasElse: true },
+                  inputs: {
+                    IF0: {
+                      block: {
+                        type: 'logic_compare',
+                        fields: { OP: 'EQ' },
+                        inputs: { A: { block: { type: 'ck_espnow_msg' } }, B: txt('ON') },
+                      },
+                    },
+                    DO0: { block: { type: 'ck_digital_write', fields: { PIN: '2', STATE: 'HIGH' } } },
+                    ELSE: { block: { type: 'ck_digital_write', fields: { PIN: '2', STATE: 'LOW' } } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ]),
+  },
 ];

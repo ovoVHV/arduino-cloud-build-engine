@@ -2,8 +2,8 @@
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
 import { getBoardProfile } from './blocks-boards.mjs?v=1';
-import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=3';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=2';
+import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=4';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=3';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;

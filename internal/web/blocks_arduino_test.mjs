@@ -42,6 +42,8 @@ test('board profiles adapt pins, servo headers, toolbox IoT visibility, and inst
   assert.ok(searchToolboxBlocks('arduino:avr:uno', '小车').some((b) => b.type === 'ck_car_move'));
   assert.equal(searchToolboxBlocks('arduino:avr:uno', 'mqtt').length, 0);
   assert.ok(searchToolboxBlocks('esp32:esp32:esp32s3', 'mqtt').length >= 3);
+  assert.ok(searchToolboxBlocks('esp32:esp32:esp32s3', 'espnow').length >= 6);
+  assert.equal(searchToolboxBlocks('arduino:avr:uno', 'espnow').length, 0);
   assert.ok(searchToolboxBlocks('esp32:esp32:esp32s3', '中断').some((b) => b.type === 'ck_attach_interrupt'));
 
   const opts = getPinOptionsForBoard('esp32:esp32:esp32c3', 'digital', '48');
@@ -59,8 +61,8 @@ test('sanitizeCppIdentifier handles Chinese names, reserved words, and uniquenes
   assert.notEqual(c, 'loop');
 });
 
-test('all 10 curated Mixly block templates generate clean, compilable Arduino C++', () => {
-  assert.equal(BLOCK_TEMPLATES.length, 10);
+test('all 11 curated Mixly block templates generate clean, compilable Arduino C++', () => {
+  assert.equal(BLOCK_TEMPLATES.length, 11);
   for (const tpl of BLOCK_TEMPLATES) {
     const fqbn = tpl.fqbn || 'esp32:esp32:esp32s3';
     const wsJson = tpl.buildWorkspace(fqbn);
@@ -92,6 +94,13 @@ test('all 10 curated Mixly block templates generate clean, compilable Arduino C+
   const mqttCode = generateFromJson(BLOCK_TEMPLATES[9].buildWorkspace('esp32:esp32:esp32c3'), 'esp32:esp32:esp32c3');
   assert.ok(mqttCode.includes('#include <PubSubClient.h>') && mqttCode.includes('#include <ArduinoJson.h>'));
   assert.ok(mqttCode.includes('void ckMqttCallback(') && mqttCode.includes('ckMqtt.subscribe("ck/demo/led")'));
+
+  // ESP-NOW template generates dual-core compatible callbacks & safe loop dispatch
+  const espNowCode = generateFromJson(BLOCK_TEMPLATES[10].buildWorkspace('esp32:esp32:esp32'), 'esp32:esp32:esp32');
+  assert.ok(espNowCode.includes('#include <esp_now.h>'));
+  assert.ok(espNowCode.includes('ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)'));
+  assert.ok(espNowCode.includes('ckEspNowSendText('));
+  assert.ok(espNowCode.includes('if (ckEspNowHasMsg)'));
 
   // Starter workspace maps LED_BUILTIN safely on ESP32-C3
   const c3Blink = generateFromJson(createStarterWorkspace('esp32:esp32:esp32c3'), 'esp32:esp32:esp32c3');

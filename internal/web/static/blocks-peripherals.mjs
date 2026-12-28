@@ -777,6 +777,62 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.esp32);
   });
+
+  // --- ESP-NOW 无路由器点对点/广播无线通信 ---
+  def('ck_espnow_init', function () {
+    this.appendDummyInput()
+      .appendField('初始化 ESP-NOW 无线通信  信道')
+      .appendField(new Blockly.FieldDropdown([
+        ['1 (默认)', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'],
+        ['6', '6'], ['7', '7'], ['8', '8'], ['9', '9'], ['10', '10'], ['11', '11'], ['12', '12'], ['13', '13'],
+      ]), 'CH');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(PERIPH_COLORS.esp32);
+    this.setTooltip('开启 ESP-NOW 免路由器高速无线通信（收发双方需设为相同信道，建议 Core 3.x）');
+  });
+
+  def('ck_espnow_mac', function () {
+    this.appendDummyInput().appendField('获取本机 WiFi MAC 地址');
+    this.setOutput(true, 'String'); this.setColour(PERIPH_COLORS.esp32);
+    this.setTooltip('返回形如 AA:BB:CC:DD:EE:FF 的本机 MAC 地址，用于 ESP-NOW 点对点配对');
+  });
+
+  def('ck_espnow_add_peer', function () {
+    this.appendValueInput('MAC').appendField('ESP-NOW 添加目标设备 MAC');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(PERIPH_COLORS.esp32);
+    this.setTooltip('添加目标 ESP32 的 MAC 地址（填 FF:FF:FF:FF:FF:FF 为全场广播）');
+  });
+
+  def('ck_espnow_send', function () {
+    this.appendValueInput('MAC').appendField('ESP-NOW 向 MAC');
+    this.appendValueInput('MSG').appendField('发送文本');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(PERIPH_COLORS.esp32);
+    this.setTooltip('向指定 MAC 或广播地址 FF:FF:FF:FF:FF:FF 发送无线文本消息（自动配对，最长 240 字节）');
+  });
+
+  def('ck_espnow_send_ok', function () {
+    this.appendDummyInput().appendField('上次 ESP-NOW 发送成功');
+    this.setOutput(true, 'Boolean'); this.setColour(PERIPH_COLORS.esp32);
+  });
+
+  def('ck_espnow_on_recv', function () {
+    this.appendDummyInput().appendField('📡 当收到 ESP-NOW 无线消息时');
+    this.appendStatementInput('DO').appendField('执行');
+    this.setColour(PERIPH_COLORS.esp32);
+    this.setTooltip('收到其他 ESP32 发来的 ESP-NOW 消息时触发（安全在 loop 中执行，内部可放心放 OLED / 舵机 / 延时）');
+  });
+
+  def('ck_espnow_msg', function () {
+    this.appendDummyInput().appendField('收到的 ESP-NOW 消息文本');
+    this.setOutput(true, 'String'); this.setColour(PERIPH_COLORS.esp32);
+  });
+
+  def('ck_espnow_sender_mac', function () {
+    this.appendDummyInput().appendField('ESP-NOW 发送方 MAC 地址');
+    this.setOutput(true, 'String'); this.setColour(PERIPH_COLORS.esp32);
+  });
 }
 
 // ==================== Code Generators for All Peripheral Blocks ====================
@@ -1423,6 +1479,151 @@ export function registerPeripheralGenerators(gen, { ORDER, resolvePinExpr, pinId
     return `esp_sleep_enable_timer_wakeup((uint64_t)(${sec}) * 1000000ULL);\nesp_deep_sleep_start();\n`;
   };
   fb['ck_esp_restart'] = (_b, g) => (!g._profile.isEsp32 ? '' : 'ESP.restart();\n');
+
+  // --- ESP-NOW (Universal Core 3.x / 4.x / 2.x #if guards + RTOS-safe loop dispatch) ---
+  const ensureEspNow = (g) => {
+    g.addInclude('WiFi.h');
+    g.addInclude('esp_now.h');
+    g.addInclude('esp_wifi.h');
+    g.addInclude('esp_idf_version.h');
+    g.addGlobal(
+      'espnow_state',
+      [
+        'volatile bool ckEspNowHasMsg = false;',
+        'volatile bool ckEspNowLastSendOk = false;',
+        'char ckEspNowRxBuf[251] = {0};',
+        'uint8_t ckEspNowRxMac[6] = {0};',
+        'uint8_t ckEspNowChannel = 1;',
+        'String ckEspNowLastMsg = "";',
+        'String ckEspNowLastMac = "";',
+      ].join('\n'),
+    );
+    g.addFunction(
+      'ckEspNowCallbacks',
+      [
+        'bool ckEspNowParseMac(const String& s, uint8_t out[6]) {',
+        '  unsigned int b[6] = {0};',
+        '  if (sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6) return false;',
+        '  for (int i = 0; i < 6; i++) out[i] = (uint8_t)b[i];',
+        '  return true;',
+        '}',
+        '',
+        'String ckEspNowFormatMac(const uint8_t mac[6]) {',
+        '  char buf[18];',
+        '  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);',
+        '  return String(buf);',
+        '}',
+        '',
+        'bool ckEspNowAddPeer(const String& macStr) {',
+        '  uint8_t mac[6];',
+        '  if (!ckEspNowParseMac(macStr, mac)) return false;',
+        '  if (esp_now_is_peer_exist(mac)) return true;',
+        '  esp_now_peer_info_t peer = {};',
+        '  memcpy(peer.peer_addr, mac, 6);',
+        '  peer.channel = ckEspNowChannel;',
+        '  peer.encrypt = false;',
+        '  return esp_now_add_peer(&peer) == ESP_OK;',
+        '}',
+        '',
+        '#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)',
+        'void ckOnEspNowSent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {',
+        '  (void)tx_info;',
+        '#else',
+        'void ckOnEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status) {',
+        '  (void)mac_addr;',
+        '#endif',
+        '  ckEspNowLastSendOk = (status == ESP_NOW_SEND_SUCCESS);',
+        '}',
+        '',
+        '#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)',
+        'void ckOnEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {',
+        '  const uint8_t *srcMac = info ? info->src_addr : nullptr;',
+        '#else',
+        'void ckOnEspNowRecv(const uint8_t *srcMac, const uint8_t *data, int len) {',
+        '#endif',
+        '  int n = len > 250 ? 250 : (len < 0 ? 0 : len);',
+        '  if (data && n > 0) memcpy(ckEspNowRxBuf, data, n);',
+        '  ckEspNowRxBuf[n] = \'\\0\';',
+        '  if (srcMac) memcpy(ckEspNowRxMac, srcMac, 6);',
+        '  ckEspNowHasMsg = true;',
+        '}',
+        '',
+        'bool ckEspNowSendText(const String& macStr, const String& msg) {',
+        '  uint8_t mac[6];',
+        '  if (!ckEspNowParseMac(macStr, mac)) return false;',
+        '  ckEspNowAddPeer(macStr);',
+        '  size_t n = msg.length() > 240 ? 240 : msg.length();',
+        '  return esp_now_send(mac, (const uint8_t*)msg.c_str(), n) == ESP_OK;',
+        '}',
+      ].join('\n'),
+    );
+  };
+
+  fb['ck_espnow_init'] = (b, g) => {
+    if (!g._profile.isEsp32) return '// [提示] ESP-NOW 仅支持 ESP32 系列\n';
+    ensureEspNow(g);
+    const ch = parseInt(b.getFieldValue('CH') || '1', 10) || 1;
+    g._hasEspNowInit = true;
+    return [
+      `ckEspNowChannel = ${ch};`,
+      'WiFi.mode(WIFI_STA);',
+      'WiFi.disconnect();',
+      `esp_wifi_set_channel(${ch}, WIFI_SECOND_CHAN_NONE);`,
+      'if (esp_now_init() == ESP_OK) {',
+      '  esp_now_register_send_cb(ckOnEspNowSent);',
+      '  esp_now_register_recv_cb(ckOnEspNowRecv);',
+      '}',
+      '',
+    ].join('\n');
+  };
+
+  fb['ck_espnow_mac'] = (_b, g) => {
+    if (!g._profile.isEsp32) return ['String("00:00:00:00:00:00")', ORDER.ATOMIC];
+    g.addInclude('WiFi.h');
+    g.addSetup('wifi_sta_mac', 'WiFi.mode(WIFI_STA);');
+    return ['WiFi.macAddress()', ORDER.ATOMIC];
+  };
+
+  fb['ck_espnow_add_peer'] = (b, g) => {
+    if (!g._profile.isEsp32) return '// [提示] ESP-NOW 仅支持 ESP32 系列\n';
+    ensureEspNow(g);
+    const mac = g.valueToCode(b, 'MAC', ORDER.NONE) || '"FF:FF:FF:FF:FF:FF"';
+    return `ckEspNowAddPeer(String(${mac}));\n`;
+  };
+
+  fb['ck_espnow_send'] = (b, g) => {
+    if (!g._profile.isEsp32) return '// [提示] ESP-NOW 仅支持 ESP32 系列\n';
+    ensureEspNow(g);
+    const mac = g.valueToCode(b, 'MAC', ORDER.NONE) || '"FF:FF:FF:FF:FF:FF"';
+    const msg = g.valueToCode(b, 'MSG', ORDER.NONE) || '""';
+    return `ckEspNowSendText(String(${mac}), String(${msg}));\n`;
+  };
+
+  fb['ck_espnow_send_ok'] = (_b, g) => {
+    if (!g._profile.isEsp32) return ['false', ORDER.ATOMIC];
+    ensureEspNow(g);
+    return ['ckEspNowLastSendOk', ORDER.ATOMIC];
+  };
+
+  fb['ck_espnow_on_recv'] = (b, g) => {
+    if (!g._profile.isEsp32) return '';
+    ensureEspNow(g);
+    const body = g.statementToCode(b, 'DO');
+    g._espNowRecvBodies.push(body);
+    return '';
+  };
+
+  fb['ck_espnow_msg'] = (_b, g) => {
+    if (!g._profile.isEsp32) return ['String("")', ORDER.ATOMIC];
+    ensureEspNow(g);
+    return ['ckEspNowLastMsg', ORDER.ATOMIC];
+  };
+
+  fb['ck_espnow_sender_mac'] = (_b, g) => {
+    if (!g._profile.isEsp32) return ['String("")', ORDER.ATOMIC];
+    ensureEspNow(g);
+    return ['ckEspNowLastMac', ORDER.ATOMIC];
+  };
 }
 
 // ==================== Toolbox Categories & Instant Search Entries ====================
@@ -1559,6 +1760,15 @@ export function buildPeripheralCategories(p) {
       name: 'ESP32 物联网',
       colour: PERIPH_COLORS.esp32,
       contents: [
+        { kind: 'label', text: '── ESP-NOW 无路由器无线通信 (Core 3.x) ──' },
+        { kind: 'block', type: 'ck_espnow_init', fields: { CH: '1' }, _kw: 'espnow esp-now 无线 遥控 初始化 信道 广播' },
+        { kind: 'block', type: 'ck_espnow_mac', _kw: 'espnow esp-now mac 地址 本机' },
+        { kind: 'block', type: 'ck_espnow_add_peer', inputs: { MAC: txtShadow('FF:FF:FF:FF:FF:FF') }, _kw: 'espnow esp-now 配对 添加 设备 peer mac' },
+        { kind: 'block', type: 'ck_espnow_send', inputs: { MAC: txtShadow('FF:FF:FF:FF:FF:FF'), MSG: txtShadow('ON') }, _kw: 'espnow esp-now 发送 广播 遥控 消息' },
+        { kind: 'block', type: 'ck_espnow_send_ok', _kw: 'espnow esp-now 发送 成功 状态' },
+        { kind: 'block', type: 'ck_espnow_on_recv', _kw: 'espnow esp-now 接收 收到 回调 无线' },
+        { kind: 'block', type: 'ck_espnow_msg', _kw: 'espnow esp-now 收到 消息 内容 文本' },
+        { kind: 'block', type: 'ck_espnow_sender_mac', _kw: 'espnow esp-now 发送方 mac 地址' },
         { kind: 'label', text: '── WiFi 联网与热点 ──' },
         { kind: 'block', type: 'ck_wifi_connect', inputs: { SSID: txtShadow('MyWiFi'), PASS: txtShadow('12345678') }, _kw: 'wifi 连接 无线 联网' },
         { kind: 'block', type: 'ck_wifi_ap', inputs: { SSID: txtShadow('CK-ESP32'), PASS: txtShadow('12345678') }, _kw: 'wifi 热点 ap' },

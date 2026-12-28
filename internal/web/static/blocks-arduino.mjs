@@ -6,7 +6,7 @@ import {
   registerPeripheralBlocks,
   registerPeripheralGenerators,
   buildPeripheralCategories,
-} from './blocks-peripherals.mjs?v=1';
+} from './blocks-peripherals.mjs?v=2';
 
 export const ORDER = {
   ATOMIC: 0,
@@ -546,6 +546,7 @@ const STRING_PRODUCERS = new Set([
   'text', 'ck_text_join', 'ck_to_string', 'ck_text_char_at', 'ck_text_substring', 'ck_text_replace', 'ck_text_case_trim',
   'ck_serial_read_string', 'ck_uart2_read_string', 'ck_json_make', 'ck_rfid_read_uid',
   'ck_wifi_ip', 'ck_http_get', 'ck_http_post', 'ck_mqtt_payload', 'ck_webserver_arg',
+  'ck_espnow_mac', 'ck_espnow_msg', 'ck_espnow_sender_mac',
 ]);
 const FLOAT_PRODUCERS = new Set([
   'ck_dht_read', 'ck_ultrasonic_cm', 'ck_ds18b20_read', 'ck_bme280_read', 'ck_aht20_read',
@@ -554,7 +555,8 @@ const FLOAT_PRODUCERS = new Set([
 ]);
 const BOOL_PRODUCERS = new Set([
   'logic_compare', 'logic_operation', 'logic_negate', 'logic_boolean', 'ck_text_starts_ends',
-  'ck_serial_available', 'ck_uart2_available', 'ck_ir_recv_available', 'ck_button_pressed', 'ck_wifi_connected',
+  'ck_serial_available', 'ck_uart2_available', 'ck_ir_recv_available', 'ck_button_pressed',
+  'ck_wifi_connected', 'ck_espnow_send_ok',
 ]);
 
 function inferExprType(block) {
@@ -607,6 +609,7 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     this._loopUser = [];
     this._rawTop = [];
     this._mqttRoutes = [];
+    this._espNowRecvBodies = [];
     this._varNames = new Map();
     this._varTypes = new Map();
     this._varDeclaredExplicit = new Set();
@@ -621,6 +624,7 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     this._hasDfPlayerInit = false;
     this._hasWebServer = false;
     this._hasMqttConnect = false;
+    this._hasEspNowInit = false;
 
     const allBlocks = workspace ? workspace.getAllBlocks(false) : [];
     const varMap = workspace && workspace.getVariableMap ? workspace.getVariableMap() : null;
@@ -711,6 +715,20 @@ export function createArduinoGenerator(Blockly, getFqbn) {
       for (let i = 0; i < this._mqttRoutes.length; i++) {
         this.addSetupPost(`mqtt_sub_${i}`, `if (ckMqtt.connected()) ckMqtt.subscribe(${escapeCppString(this._mqttRoutes[i].topic)});`);
       }
+    }
+
+    if (this._espNowRecvBodies.length > 0) {
+      if (!this._hasEspNowInit) {
+        this.addSetup(
+          'espnow_auto_init',
+          'WiFi.mode(WIFI_STA);\nWiFi.disconnect();\nesp_wifi_set_channel(ckEspNowChannel, WIFI_SECOND_CHAN_NONE);\nif (esp_now_init() == ESP_OK) {\n  esp_now_register_send_cb(ckOnEspNowSent);\n  esp_now_register_recv_cb(ckOnEspNowRecv);\n}',
+        );
+      }
+      const combined = this._espNowRecvBodies.map((b) => b.replace(/\n+$/, '')).filter(Boolean).join('\n');
+      this.addLoopAuto(
+        'espnow_dispatch',
+        `if (ckEspNowHasMsg) {\n  ckEspNowHasMsg = false;\n  ckEspNowLastMsg = String(ckEspNowRxBuf);\n  ckEspNowLastMac = ckEspNowFormatMac(ckEspNowRxMac);\n${indentLines(combined, 2)}\n}`,
+      );
     }
 
     const varDecls = [];
