@@ -39,14 +39,14 @@ func TestTelemetryEndpointHardeningAndNonBlockingCompile(t *testing.T) {
 	}
 	defer srv.Close()
 
-	// 1. Valid telemetry batch -> 204 No Content & sets acbe_vid cookie
+	// 1. Valid telemetry batch -> 200 OK & sets acbe_vid cookie
 	payload := `{"session_id":"ses_test_000000000001","utm_source":"xianyu","events":[{"event_id":"ev_0000000000000001","event_name":"page_view"},{"event_id":"ev_0000000000000002","event_name":"editor_open"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/telemetry", strings.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("expected 204, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 	var gotVid bool
 	for _, c := range w.Result().Cookies() {
@@ -130,8 +130,8 @@ func TestTelemetryEndpointHardeningAndNonBlockingCompile(t *testing.T) {
 	restoreReq.AddCookie(&http.Cookie{Name: visitorFreshCookieName, Value: "1"})
 	rw := httptest.NewRecorder()
 	srv.ServeHTTP(rw, restoreReq)
-	if rw.Code != http.StatusNoContent {
-		t.Fatalf("restore telemetry expected 204, got %d: %s", rw.Code, rw.Body.String())
+	if rw.Code != http.StatusOK {
+		t.Fatalf("restore telemetry expected 200, got %d: %s", rw.Code, rw.Body.String())
 	}
 	if got := rw.Header().Get("X-ACBE-Vid"); got != restoredVid {
 		t.Fatalf("expected restored X-ACBE-Vid=%q, got %q", restoredVid, got)

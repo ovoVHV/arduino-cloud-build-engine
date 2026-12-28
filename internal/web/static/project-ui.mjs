@@ -1,7 +1,7 @@
 import {
   LEGACY_KEY, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
 } from './projects.mjs?v=2';
-import { trackEvent } from './telemetry.mjs?v=2';
+import { trackEvent } from './telemetry.mjs?v=4';
 
 const $ = id => document.getElementById(id);
 const RECOVERY_PREFIX = 'ck-project-pending:';
@@ -43,7 +43,9 @@ export function createProjectUI({ state, apply, toast }) {
   let db, current, pending, saving, switching = false, error = '';
   let recoveryWritten = false;
   const read = (name = current.name) => snapshot(name, {
-    ...state, standardLink: $('standardLinkChk')?.checked,
+    ...state,
+    editorMode: state.blocksProtectedCode ? 'code' : state.editorMode,
+    standardLink: $('standardLinkChk')?.checked,
   });
 
   function message(text, failed = false) {

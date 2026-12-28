@@ -209,7 +209,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.Analytics == nil {
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
 
@@ -235,7 +235,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(batch.Events) == 0 {
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
 	if len(batch.Events) > maxTelemetryBatchSize {
@@ -245,7 +245,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	vid := s.resolveTelemetryVisitorID(w, r, batch.ClientVisitorID)
 	if s.telemetryVisLimiter != nil {
 		if allowed, _ := s.telemetryVisLimiter.Allow(vid); !allowed {
-			w.WriteHeader(http.StatusNoContent)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
 	}
@@ -297,7 +297,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // recordJobSubmitAnalytics tags build_jobs metadata and enqueues an authoritative compile_submit event

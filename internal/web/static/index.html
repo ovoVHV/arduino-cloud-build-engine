@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=42" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -33,23 +33,6 @@
             <span id="queueText">连接中</span>
             <svg class="caret-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <div class="float-panel queue-popover hidden" id="queuePopover" role="dialog" aria-label="实时排队进度表">
-            <div class="fp-head">
-              <span class="qp-title-wrap">
-                <strong>实时排队进度</strong>
-                <span class="qp-live-badge" id="qpLiveBadge">
-                  <span class="qp-live-dot"></span>
-                  <span id="qpLiveText">连接中</span>
-                </span>
-              </span>
-              <span class="qp-cap" id="qpCapText">0 / 500</span>
-            </div>
-            <div class="qp-rows" id="qpRows"></div>
-            <div class="qp-foot" id="qpFoot">
-              <span>优先级：AVR &gt; RISC-V &gt; Xtensa（等待超 15 秒防饥饿提权）</span>
-              <span class="qp-updated" id="qpUpdatedAt">--:--:--</span>
-            </div>
-          </div>
         </div>
 
         <div class="mode-switch" id="editorModeSwitch" role="tablist" aria-label="编程模式">
@@ -84,35 +67,6 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></svg>
               <span id="portBtnText">选串口</span>
             </button>
-            <div class="float-panel port-popover hidden" id="portPopover" role="dialog" aria-label="串口连接方式">
-              <div class="fp-head">
-                <strong>选择串口连接方式</strong>
-                <span class="qp-cap" id="portCurSummary">未选择</span>
-              </div>
-              <div class="port-menu-list">
-                <button type="button" class="port-menu-item" id="pickWebUSBBt">
-                  <div class="pm-top">
-                    <strong>USB OTG 直连（WebUSB）</strong>
-                    <span class="pm-tag pm-tag-otg" id="pmTagWebUSB">手机 / 平板 / 鸿蒙</span>
-                  </div>
-                  <span class="pm-desc">内置 CH340 / CP2102 / CH343 / FT232 / ESP32 / Uno 16U2 驱动</span>
-                </button>
-                <button type="button" class="port-menu-item" id="pickWebSerialBt">
-                  <div class="pm-top">
-                    <strong>系统串口（WebSerial）</strong>
-                    <span class="pm-tag" id="pmTagWebSerial">电脑推荐</span>
-                  </div>
-                  <span class="pm-desc">调用操作系统原生 COM / tty 串口（手机端通常仅支持蓝牙串口）</span>
-                </button>
-                <button type="button" class="port-menu-item port-menu-diag" id="openUsbDiagBtn">
-                  <div class="pm-top">
-                    <strong>USB / OTG 设备诊断</strong>
-                    <span class="pm-tag">排障工具</span>
-                  </div>
-                  <span class="pm-desc">检测 WebUSB / WebSerial、无过滤扫描芯片 VID/PID 并测试握手</span>
-                </button>
-              </div>
-            </div>
           </div>
 
           <span class="strip-sep"></span>
@@ -123,63 +77,6 @@
               <span>配置</span>
               <span class="count-badge hidden" id="optsCountBadge">0</span>
             </button>
-
-            <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡与烧录配置">
-              <div class="fp-head">
-                <strong>板卡与烧录配置</strong>
-                <div class="fp-head-actions">
-                  <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
-                  <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
-                </div>
-              </div>
-              <div class="options-scroll">
-                <div class="core-seg-section hidden" id="coreSegSection"></div>
-                <div class="preset-row" id="presetRow"></div>
-                <div class="options-list" id="optionsGrid"></div>
-                <div class="opt-upload-section" id="espFlashSection">
-                  <div class="opt-sec-title">烧录与链接</div>
-                  <div id="uploadModeSlot"></div>
-                  <div class="opt-row" id="espFlashOptsWrap">
-                    <span class="opt-label">
-                      <span class="opt-dot opt-dot-upload" title="仅影响浏览器串口烧录速度，不触发重新编译"></span>
-                      <span>烧录波特率</span>
-                    </span>
-                    <div class="csel" id="flashBaudPicker">
-                      <select id="flashBaudSelect" class="sr-select" aria-label="烧录波特率">
-                        <option value="921600">921600</option>
-                        <option value="460800" selected>460800 (推荐)</option>
-                        <option value="230400">230400</option>
-                        <option value="115200">115200</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="opt-row opt-switch-row" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash（清除原有 WiFi/NVS/文件系统数据）">
-                    <div class="opt-switch-meta">
-                      <span class="opt-label">
-                        <span class="opt-dot opt-dot-upload"></span>
-                        <span>烧录前整片擦除</span>
-                      </span>
-                      <span class="opt-foot-hint">Erase All Flash（清除 NVS 与旧分区数据）</span>
-                    </div>
-                    <label class="switch-wrap switch-sm">
-                      <input type="checkbox" id="eraseAllChk" />
-                    </label>
-                  </div>
-                  <div class="opt-row opt-switch-row" id="stdLinkWrap" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
-                    <div class="opt-switch-meta">
-                      <span class="opt-label">
-                        <span class="opt-dot opt-dot-dyn"></span>
-                        <span>标准链接模式</span>
-                      </span>
-                      <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
-                    </div>
-                    <label class="switch-wrap switch-sm">
-                      <input type="checkbox" id="standardLinkChk" />
-                    </label>
-                  </div>
-                </div>
-              </div>
-            </section>
           </div>
 
           <span class="strip-sep"></span>
@@ -201,6 +98,11 @@
               <span id="saveState">读取中</span>
             </button>
           </div>
+
+          <button type="button" class="btn btn-ghost strip-btn mobile-more-btn" id="mobileMoreBtn" aria-haspopup="dialog" aria-label="更多操作" title="示例、项目、工具与新手指南">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+            <span>更多</span>
+          </button>
         </div>
       </div>
 
@@ -244,6 +146,10 @@
           <button type="button" class="btn top-cta-btn top-cta-survey" id="surveyBtn" aria-haspopup="dialog" aria-label="反馈问卷" title="提交使用体验反馈或联系作者" hidden>
             <svg aria-hidden="true" class="lucide lucide-message-square-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M7 11h10"/><path d="M7 15h6"/><path d="M7 7h8"/></svg>
             <span>反馈</span>
+          </button>
+
+          <button type="button" class="btn btn-icon" id="openGuideBtn" aria-haspopup="dialog" aria-label="新手上手指南与常见 FAQ" title="30 秒快速上手指南 · WebSerial / 手机 OTG 与驱动 FAQ">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
           </button>
 
           <a class="btn btn-icon" id="githubLink" href="https://github.com/ovoVHV/arduino-cloud-build-engine" target="_blank" rel="noopener noreferrer" title="GitHub 仓库（个人与学校非商用免费，商用需联系作者授权）">
@@ -293,7 +199,7 @@
         </section>
         <section class="sidebar-section hidden" id="libsSection" aria-label="库目录">
           <div class="sidebar-title"><strong id="libSource"></strong><span class="sidebar-count" id="libCount"></span></div>
-          <input type="text" id="libSearch" class="lib-search" placeholder="搜器件、用途或库名，如 WS2812" aria-label="搜索器件、用途、库名或头文件" autocomplete="off" spellcheck="false" />
+          <input type="text" id="libSearch" class="lib-search" placeholder="搜库名 / 头文件 / 器件" aria-label="搜索库名、头文件或器件" autocomplete="off" spellcheck="false" />
           <div id="libTarget" class="lib-target"></div>
           <div class="lib-cats" id="libCats"></div>
           <div class="lib-list" id="libList"></div>
@@ -335,8 +241,11 @@
 
         <section class="blocks-area hidden" id="blocksArea" aria-label="图形化积木编程工作区">
           <div class="blocks-unsynced-banner hidden" id="blocksUnsyncedBanner" role="status">
-            <span>当前工程原为手写代码：尚未改动积木前，切回「代码」可无损保留原代码；拖拽积木或直接编译将采用当前积木生成代码。</span>
-            <button type="button" class="link-btn" id="blocksKeepCodeBtn">返回原代码</button>
+            <span id="blocksUnsyncedText">已保护原有手写代码（sketch.ino 不会被自动改写）· 直接切回「代码」可无损恢复</span>
+            <div class="blocks-banner-actions">
+              <button type="button" class="link-btn" id="blocksKeepCodeBtn">返回原代码</button>
+              <button type="button" class="link-btn blocks-adopt-btn" id="blocksAdoptBtn">用积木替换 sketch.ino</button>
+            </div>
           </div>
 
           <div class="blocks-body">
@@ -344,7 +253,7 @@
               <div class="blocks-float-bar" role="toolbar" aria-label="积木画布快捷工具">
                 <div class="bf-search-wrap">
                   <svg class="bf-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                  <input type="text" id="blocksSearchInput" class="bf-search" placeholder="搜积木 (舵机/OLED/MQTT…)" aria-label="搜索积木块" autocomplete="off" spellcheck="false" />
+                  <input type="text" id="blocksSearchInput" class="bf-search" placeholder="搜积木 (舵机/OLED/WiFi)" aria-label="搜索积木块" autocomplete="off" spellcheck="false" />
                   <button type="button" id="blocksSearchClear" class="bf-search-clear hidden" aria-label="清空搜索" title="清空">×</button>
                 </div>
                 <span class="bf-sep"></span>
@@ -501,13 +410,153 @@
       </div>
       <div class="sb-right">
         <span class="sb-tag" id="cursorPos">Ln 1, Col 1</span>
-        <span class="sb-tag">Spaces: 2</span>
-        <span class="sb-tag">UTF-8</span>
-        <span class="sb-tag">Arduino C++</span>
-        <button type="button" id="privacyBtn" class="sb-tag" style="background:transparent;border:none;color:inherit;cursor:pointer;padding:0 4px;" aria-haspopup="dialog" title="查看匿名使用统计说明与退出开关">隐私与统计</button>
+        <span class="sb-tag sb-tag-extra">Spaces: 2</span>
+        <span class="sb-tag sb-tag-extra">UTF-8</span>
+        <span class="sb-tag sb-tag-extra">Arduino C++</span>
+        <button type="button" id="privacyBtn" class="sb-tag sb-privacy-btn" aria-haspopup="dialog" title="查看匿名使用统计说明与退出开关">隐私与统计</button>
         <span class="sb-tag sb-alpha" title="Alpha 测试版 · 欢迎在 GitHub 反馈问题">Alpha</span>
       </div>
     </footer>
+  </div>
+
+  <!-- Top-level Portaled Popovers (immune to ancestor overflow/mask/stacking-context clipping) -->
+  <div class="float-panel queue-popover hidden" id="queuePopover" role="dialog" aria-label="实时排队进度表">
+    <div class="fp-head">
+      <span class="qp-title-wrap">
+        <strong>实时排队进度</strong>
+        <span class="qp-live-badge" id="qpLiveBadge">
+          <span class="qp-live-dot"></span>
+          <span id="qpLiveText">连接中</span>
+        </span>
+      </span>
+      <span class="qp-cap" id="qpCapText">0 / 500</span>
+    </div>
+    <div class="qp-rows" id="qpRows"></div>
+    <div class="qp-foot" id="qpFoot">
+      <span>优先级：AVR &gt; RISC-V &gt; Xtensa（等待超 15 秒防饥饿提权）</span>
+      <span class="qp-updated" id="qpUpdatedAt">--:--:--</span>
+    </div>
+  </div>
+
+  <div class="float-panel port-popover hidden" id="portPopover" role="dialog" aria-label="串口连接方式">
+    <div class="fp-head">
+      <strong>选择串口连接方式</strong>
+      <span class="qp-cap" id="portCurSummary">未选择</span>
+    </div>
+    <div class="port-menu-list">
+      <button type="button" class="port-menu-item" id="pickWebUSBBt">
+        <div class="pm-top">
+          <strong>USB OTG 直连（WebUSB）</strong>
+          <span class="pm-tag pm-tag-otg" id="pmTagWebUSB">手机 / 平板 / 鸿蒙</span>
+        </div>
+        <span class="pm-desc">内置 CH340 / CP2102 / CH343 / FT232 / ESP32 / Uno 16U2 驱动</span>
+      </button>
+      <button type="button" class="port-menu-item" id="pickWebSerialBt">
+        <div class="pm-top">
+          <strong>系统串口（WebSerial）</strong>
+          <span class="pm-tag" id="pmTagWebSerial">电脑推荐</span>
+        </div>
+        <span class="pm-desc">调用操作系统原生 COM / tty 串口（手机端通常仅支持蓝牙串口）</span>
+      </button>
+      <button type="button" class="port-menu-item port-menu-diag" id="openUsbDiagBtn">
+        <div class="pm-top">
+          <strong>USB / OTG 设备诊断</strong>
+          <span class="pm-tag">排障工具</span>
+        </div>
+        <span class="pm-desc">检测 WebUSB / WebSerial、无过滤扫描芯片 VID/PID 并测试握手</span>
+      </button>
+    </div>
+  </div>
+
+  <section class="float-panel options-popover" id="optionsDrawer" role="dialog" aria-label="板卡与烧录配置">
+    <div class="fp-head">
+      <strong>板卡与烧录配置</strong>
+      <div class="fp-head-actions">
+        <button type="button" class="link-btn" id="resetOptsBtn">恢复默认</button>
+        <button type="button" class="btn btn-icon btn-xs" id="closeOptsBtn" title="关闭">×</button>
+      </div>
+    </div>
+    <div class="options-scroll">
+      <div class="core-seg-section hidden" id="coreSegSection"></div>
+      <div class="preset-row" id="presetRow"></div>
+      <div class="options-list" id="optionsGrid"></div>
+      <div class="opt-upload-section" id="espFlashSection">
+        <div class="opt-sec-title">烧录与链接</div>
+        <div id="uploadModeSlot"></div>
+        <div class="opt-row" id="espFlashOptsWrap">
+          <span class="opt-label">
+            <span class="opt-dot opt-dot-upload" title="仅影响浏览器串口烧录速度，不触发重新编译"></span>
+            <span>烧录波特率</span>
+          </span>
+          <div class="csel" id="flashBaudPicker">
+            <select id="flashBaudSelect" class="sr-select" aria-label="烧录波特率">
+              <option value="921600">921600</option>
+              <option value="460800" selected>460800 (推荐)</option>
+              <option value="230400">230400</option>
+              <option value="115200">115200</option>
+            </select>
+          </div>
+        </div>
+        <div class="opt-row opt-switch-row" id="eraseAllWrap" title="烧录前擦除整颗 ESP32 Flash（清除原有 WiFi/NVS/文件系统数据）">
+          <div class="opt-switch-meta">
+            <span class="opt-label">
+              <span class="opt-dot opt-dot-upload"></span>
+              <span>烧录前整片擦除</span>
+            </span>
+            <span class="opt-foot-hint">Erase All Flash（清除 NVS 与旧分区数据）</span>
+          </div>
+          <label class="switch-wrap switch-sm">
+            <input type="checkbox" id="eraseAllChk" />
+          </label>
+        </div>
+        <div class="opt-row opt-switch-row" id="stdLinkWrap" title="关闭实验性 Split-Link 分体链接，强制使用标准完整链接（等价官方工具链，构建稍慢）">
+          <div class="opt-switch-meta">
+            <span class="opt-label">
+              <span class="opt-dot opt-dot-dyn"></span>
+              <span>标准链接模式</span>
+            </span>
+            <span class="opt-foot-hint">等价官方完整链接，排障时开启</span>
+          </div>
+          <label class="switch-wrap switch-sm">
+            <input type="checkbox" id="standardLinkChk" />
+          </label>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="float-panel mobile-more-popover hidden" id="mobileMorePopover" role="dialog" aria-label="更多项目与工具操作">
+    <div class="fp-head">
+      <strong>项目、示例与工具</strong>
+      <button type="button" class="btn btn-icon btn-xs" id="closeMobileMoreBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="mm-body">
+      <div class="mm-row">
+        <button type="button" class="mm-item mm-item-wide" id="mobTemplateBtn">
+          <strong id="mobTemplateTitle">示例模板</strong>
+          <span>一键载入典型工程</span>
+        </button>
+        <button type="button" class="mm-item mm-item-wide" id="mobProjectsBtn">
+          <strong>我的项目 <em class="mm-save-tag" id="mobSaveState">已存本机</em></strong>
+          <span id="mobProjectSub">新建 / 切换 / 导入导出</span>
+        </button>
+      </div>
+      <div class="mm-grid">
+        <button type="button" class="mm-chip" id="mobResetBtn">硬件复位</button>
+        <button type="button" class="mm-chip" id="mobDownloadBtn" disabled>下载固件</button>
+        <button type="button" class="mm-chip mm-chip-teal" id="mobLibReqBtn">申请新库</button>
+        <button type="button" class="mm-chip mm-chip-blue" id="mobSurveyBtn">使用反馈</button>
+        <button type="button" class="mm-chip" id="mobGuideBtn">新手指南</button>
+        <button type="button" class="mm-chip" id="mobPrivacyBtn">隐私与统计</button>
+      </div>
+      <div class="mm-foot">
+        <label class="switch-wrap switch-sm" title="开启后跳过构建结果缓存，强制全新编译">
+          <input type="checkbox" id="mobNoCacheChk" />
+          <span>强制全新重编</span>
+        </label>
+        <a class="link-btn" href="https://github.com/ovoVHV/arduino-cloud-build-engine" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
   </div>
 
   <div class="modal-backdrop hidden" id="libReqModal" role="dialog" aria-modal="true" aria-labelledby="libReqTitle">
@@ -704,8 +753,80 @@
       <span id="telemetryOptStatus">已开启匿名体验统计（不收集源码与串口数据）</span>
     </label>
   </dialog>
+  <dialog id="modeSwitchDialog" class="ck-dialog" aria-labelledby="modeSwitchTitle">
+    <form method="dialog" class="ck-dialog-inner">
+      <div class="projects-header">
+        <h2 id="modeSwitchTitle">确认如何处理原代码</h2>
+        <button class="btn btn-icon" value="cancel" aria-label="取消">×</button>
+      </div>
+      <p class="projects-note" id="modeSwitchDesc">
+        当前项目保留有原有手写 <code>sketch.ino</code>，你在积木画布中也做了修改。请选择下一步操作：
+      </p>
+      <div class="mode-switch-actions">
+        <button class="btn btn-primary" value="keep" id="modeSwitchKeepBtn" autofocus>保留原手写代码返回（推荐）</button>
+        <button class="btn btn-danger" value="overwrite" id="modeSwitchOverwriteBtn">用积木代码覆盖 sketch.ino</button>
+        <button class="btn btn-ghost" value="cancel">留在积木模式</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="guideDialog" class="ck-dialog ck-guide-dialog" aria-labelledby="guideTitle">
+    <div class="ck-dialog-inner">
+      <div class="projects-header">
+        <h2 id="guideTitle">CK Arduino Studio 快速上手</h2>
+        <button type="button" class="btn btn-icon" id="closeGuideBtn" aria-label="关闭指南">×</button>
+      </div>
+      <p class="projects-note">免安装、免登录的在线 Arduino / ESP32 云端编译与浏览器直刷工作台。</p>
+      <div class="guide-steps">
+        <div class="guide-step">
+          <span class="guide-num">1</span>
+          <div>
+            <strong>选板写代码 / 拼积木</strong>
+            <p>顶部选开发板（ESP32 全系列或 Uno / Nano / Mega），也可切到「积木」拖拽拼装或直接载入「示例」。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-num">2</span>
+          <div>
+            <strong>点击「编译」云端出固件</strong>
+            <p>通常 1–5 秒完成云端编译并做 SHA-256 验签，底部实时展示 Flash / RAM 占用，可直接下载固件。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-num">3</span>
+          <div>
+            <strong>连接 USB 一键「烧录」</strong>
+            <p>点「选串口」或直接点「烧录」把固件写入开发板，随后切到「串口监视器」即可查看运行日志。</p>
+          </div>
+        </div>
+      </div>
+      <div class="guide-faq">
+        <div class="guide-faq-item">
+          <strong>电脑浏览器要求</strong>
+          <span>推荐使用最新版 Chrome / Edge（支持 WebSerial 系统串口）。如检测不到串口，请确认已安装 CH340 / CP2102 驱动并关闭占用串口的串口助手或 Arduino IDE。</span>
+        </div>
+        <div class="guide-faq-item">
+          <strong>手机 / 平板 OTG 直刷</strong>
+          <span>安卓 / 鸿蒙建议使用 Chrome / Edge + OTG 数据线，点「选串口 → USB OTG 直连 (WebUSB)」内置驱动即可烧录；识别异常可打开「USB / OTG 设备诊断」排查仅充电线或转接头。iPhone / iPad 暂受系统限制，仍支持写代码、云编译与下载固件。</span>
+        </div>
+        <div class="guide-faq-item">
+          <strong>ESP32-S3 / C3 / C6 串口无输出？</strong>
+          <span>如使用芯片原生 USB 口，请在「配置」里开启 <code>USB CDC On Boot</code> 后重新编译烧录。</span>
+        </div>
+        <div class="guide-faq-item">
+          <strong>工程保存与换机备份</strong>
+          <span>项目自动保存在本机浏览器，清理缓存或换设备前可在「项目 → 导出完整项目」下载 <code>.ckproj.json</code> 备份。</span>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="guideOpenDiagBtn">打开 USB 诊断</button>
+        <button type="button" class="btn btn-compile" id="guideDoneBtn">知道了，开始使用</button>
+      </div>
+    </div>
+  </dialog>
+
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=45"></script>
-  <script type="module" src="/static/survey.mjs?v=3"></script>
+  <script type="module" src="/static/app.js?v=48"></script>
+  <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>

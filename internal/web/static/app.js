@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js?v=2';
-import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=2';
+import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=4';
 import {
   getSerialTransportCapabilities,
   requestCompatSerialPort,
@@ -15,7 +15,7 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=4';
+import { createProjectUI } from '/static/project-ui.mjs?v=6';
 
 import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources,
   matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=2';
@@ -35,6 +35,9 @@ const state = {
   activeFile: 'sketch.ino',
   editorMode: 'code', // 'code' | 'blocks'
   blocksWorkspace: null,
+  blocksProtectedCode: false,
+  blocksSyncedCode: null,
+  blocksEditedSinceEnter: false,
   activeLine: 1,
   cursorOffset: 0,
   lastBracketSig: '',
@@ -75,29 +78,59 @@ function closeAllDropdowns(except = null) {
   }
 }
 
-function positionResponsivePopover(popEl) {
+function positionAnchoredPopover(popEl, anchorEl = null, { preferCenter = false } = {}) {
   if (!popEl) return;
-  if (window.innerWidth <= 1240) {
-    const bar = document.querySelector('.topbar');
-    const topPx = bar ? Math.round(bar.getBoundingClientRect().bottom + 6) : 88;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const bar = document.querySelector('.topbar');
+  const barBottom = bar ? Math.round(bar.getBoundingClientRect().bottom) : 44;
+
+  if (vw <= 820) {
+    const topPx = barBottom + 6;
     popEl.style.top = `${topPx}px`;
-    popEl.style.maxHeight = `${Math.max(180, window.innerHeight - topPx - 12)}px`;
-  } else {
-    popEl.style.top = '';
-    popEl.style.maxHeight = '';
+    popEl.style.left = '8px';
+    popEl.style.right = '8px';
+    popEl.style.maxHeight = `${Math.max(180, vh - topPx - 10)}px`;
+    return;
   }
+
+  popEl.style.right = 'auto';
+  const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+  const topPx = Math.max(barBottom + 6, rect ? Math.round(rect.bottom + 6) : barBottom + 6);
+  popEl.style.top = `${topPx}px`;
+  popEl.style.maxHeight = `${Math.max(200, vh - topPx - 12)}px`;
+  const popW = popEl.offsetWidth || (popEl.id === 'optionsDrawer' ? 488 : popEl.id === 'queuePopover' ? 416 : 320);
+  let leftPx = 10;
+  if (rect) {
+    leftPx = preferCenter ? Math.round(rect.left + rect.width / 2 - popW / 2) : Math.round(rect.left);
+  }
+  leftPx = Math.max(8, Math.min(vw - popW - 8, leftPx));
+  popEl.style.left = `${leftPx}px`;
+}
+
+function repositionOpenPopovers() {
+  const qPop = $('queuePopover');
+  if (qPop && !qPop.classList.contains('hidden')) positionAnchoredPopover(qPop, $('queuePill'));
+  const oPop = $('optionsDrawer');
+  if (oPop && oPop.classList.contains('open')) positionAnchoredPopover(oPop, $('toggleOptsBtn'), { preferCenter: true });
+  const pPop = $('portPopover');
+  if (pPop && !pPop.classList.contains('hidden')) positionAnchoredPopover(pPop, $('selectPortBtn'));
+  const mPop = $('mobileMorePopover');
+  if (mPop && !mPop.classList.contains('hidden')) positionAnchoredPopover(mPop, $('mobileMoreBtn'));
 }
 
 function closeTopPopovers(except = null) {
   if (except !== 'queue') $('queuePopover')?.classList.add('hidden');
   if (except !== 'options') $('optionsDrawer')?.classList.remove('open');
   if (except !== 'port') $('portPopover')?.classList.add('hidden');
+  if (except !== 'mobileMore') $('mobileMorePopover')?.classList.add('hidden');
   if (except !== 'tabs') closeTabPopover();
 }
 
 function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null } = {}) {
   let items = [];
   let currentValue = selectEl ? selectEl.value : '';
+  let activeAnchorEl = null;
 
   // Remove any previous trigger inside container
   container.querySelector('.csel-trigger')?.remove();
@@ -116,14 +149,16 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
   menu.setAttribute('role', 'listbox');
   document.body.appendChild(menu);
 
-  const positionMenu = () => {
-    const r = trigger.getBoundingClientRect();
+  const positionMenu = (anchorEl = null, { forceUp = false } = {}) => {
+    const refEl = anchorEl || trigger;
+    const r = refEl.getBoundingClientRect();
     const minW = Math.min(window.innerWidth - 16, Math.max(menuMinWidth, r.width));
     menu.style.minWidth = `${minW}px`;
     const menuH = Math.min(320, menu.scrollHeight || 220);
     const spaceBelow = window.innerHeight - r.bottom - 10;
     const spaceAbove = r.top - 10;
-    const showAbove = openUp ? (spaceAbove >= 100 || spaceAbove > spaceBelow) : (spaceBelow < menuH && spaceAbove > spaceBelow);
+    const wantUp = forceUp || openUp;
+    const showAbove = wantUp ? (spaceAbove >= 90 || spaceAbove > spaceBelow) : (spaceBelow < menuH && spaceAbove > spaceBelow);
     menu.style.maxHeight = Math.min(320, showAbove ? spaceAbove : spaceBelow) + 'px';
     if (showAbove) {
       menu.style.top = `${Math.max(8, r.top - menuH - 5)}px`;
@@ -159,7 +194,10 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
       }
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'csel-opt' + (it.value === currentValue && (!placeholder || currentValue !== '') ? ' selected' : '');
+      btn.className = 'csel-opt'
+        + (it.value === currentValue && (!placeholder || currentValue !== '') ? ' selected' : '')
+        + (it.locked ? ' is-locked' : '');
+      if (it.locked) btn.setAttribute('aria-disabled', 'true');
       const main = document.createElement('span');
       main.className = 'csel-opt-main';
       main.textContent = it.label;
@@ -173,13 +211,18 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
         sub.textContent = it.sub;
         right.appendChild(sub);
       }
-      if (it.value === currentValue && (!placeholder || currentValue !== '')) {
+      if (!it.locked && it.value === currentValue && (!placeholder || currentValue !== '')) {
         right.insertAdjacentHTML('beforeend', CHECK_SVG);
       }
       if (right.childNodes.length > 0) btn.appendChild(right);
 
       btn.onclick = (e) => {
         e.stopPropagation();
+        if (it.locked) {
+          ctrl.close();
+          it.onLockedClick?.();
+          return;
+        }
         const prev = currentValue;
         currentValue = it.value;
         if (selectEl) selectEl.value = it.value;
@@ -196,16 +239,18 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
   };
 
   const ctrl = {
-    open() {
+    open(anchorOverride = null, opts = {}) {
       closeAllDropdowns(ctrl);
       if (!keepDrawerOpen) closeTopPopovers();
+      activeAnchorEl = anchorOverride || null;
       renderMenu();
       container.classList.add('open');
       menu.classList.add('open');
-      positionMenu();
+      positionMenu(activeAnchorEl, opts);
       openDropdowns.add(ctrl);
     },
     close() {
+      activeAnchorEl = null;
       container.classList.remove('open');
       menu.classList.remove('open');
       openDropdowns.delete(ctrl);
@@ -232,6 +277,7 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
     },
     _container: container,
     _menu: menu,
+    get _anchor() { return activeAnchorEl; },
   };
 
   trigger.onclick = (e) => {
@@ -253,7 +299,8 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
 
 document.addEventListener('click', (e) => {
   for (const ctrl of Array.from(openDropdowns)) {
-    if (!ctrl._container.contains(e.target) && !ctrl._menu.contains(e.target)) {
+    const inAnchor = ctrl._anchor && ctrl._anchor.contains(e.target);
+    if (!ctrl._container.contains(e.target) && !ctrl._menu.contains(e.target) && !inAnchor) {
       ctrl.close();
     }
   }
@@ -275,7 +322,16 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('resize', () => {
   closeAllDropdowns();
   closeTabPopover();
+  repositionOpenPopovers();
+  syncResponsivePlaceholders();
 });
+
+function syncResponsivePlaceholders() {
+  const blkSearch = $('blocksSearchInput');
+  if (blkSearch) {
+    blkSearch.placeholder = window.innerWidth <= 640 ? '搜积木…' : '搜积木 (舵机/OLED/WiFi)';
+  }
+}
 
 let toastTimer = null;
 function showToast(msg) {
@@ -307,7 +363,10 @@ function loadTheme() {
 const projects = createProjectUI({ state, apply: applyProject, toast: showToast });
 function currentInputs() {
   const board = currentBoard();
-  return buildInputs(state, activeCoreVersionForBoard(board), board?.arch_pool !== 'avr' && $('standardLinkChk').checked);
+  const effectiveState = (state.editorMode === 'blocks' && state.blocksProtectedCode && blocksStudio)
+    ? { ...state, files: { 'sketch.ino': blocksStudio.getCode() || '' } }
+    : state;
+  return buildInputs(effectiveState, activeCoreVersionForBoard(board), board?.arch_pool !== 'avr' && $('standardLinkChk').checked);
 }
 
 function savePersisted() {
@@ -318,12 +377,13 @@ function savePersisted() {
 function invalidateFirmware() {
   state.lastFirmware = null;
   $('downloadBtn').disabled = true;
+  if ($('mobDownloadBtn')) $('mobDownloadBtn').disabled = true;
   $('queueCard').classList.add('hidden');
   $('headerRecovery').classList.add('hidden');
   hideBuildBadges();
   setPipeline(null);
   setProgress(0, false);
-  setStage('已修改，请重新编译', 'pill-amber');
+  setStage('待重新编译', 'pill-amber', '代码或板卡配置已修改，请重新编译');
 }
 
 function clearErase() {
@@ -361,6 +421,9 @@ function applyProject(data, initial = false) {
   state.activeFile = data.activeFile;
   state.editorMode = data.editorMode === 'blocks' ? 'blocks' : 'code';
   state.blocksWorkspace = data.blocksWorkspace || null;
+  state.blocksProtectedCode = false;
+  state.blocksEditedSinceEnter = false;
+  state.blocksSyncedCode = state.editorMode === 'blocks' ? (data.files['sketch.ino'] || '') : null;
   $('standardLinkChk').checked = data.standardLink;
   if (initial) return;
 
@@ -370,6 +433,7 @@ function applyProject(data, initial = false) {
   state.errorLinesByFile = {};
   state.lastFirmware = null;
   $('downloadBtn').disabled = true;
+  if ($('mobDownloadBtn')) $('mobDownloadBtn').disabled = true;
   $('fileSearch').value = '';
   $('boardSelect').value = state.fqbn;
   dropdownRegistry.get('board')?.setValue(state.fqbn);
@@ -410,12 +474,47 @@ function updateModeButtonsUI(mode) {
   }
 }
 
+function promptModeSwitchDialog({
+  title = '确认如何处理原代码',
+  desc = '当前项目保留有原有手写 sketch.ino，你在积木画布中也做了修改。请选择下一步操作：',
+  showKeep = true,
+  overwriteLabel = '用积木代码覆盖 sketch.ino',
+} = {}) {
+  const dlg = $('modeSwitchDialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    return Promise.resolve(confirm(desc) ? 'overwrite' : 'cancel');
+  }
+  $('modeSwitchTitle').textContent = title;
+  $('modeSwitchDesc').textContent = desc;
+  const keepBtn = $('modeSwitchKeepBtn');
+  if (keepBtn) keepBtn.classList.toggle('hidden', !showKeep);
+  const ovBtn = $('modeSwitchOverwriteBtn');
+  if (ovBtn) ovBtn.textContent = overwriteLabel;
+  dlg.returnValue = 'cancel';
+  return new Promise((resolve) => {
+    dlg.addEventListener('close', () => resolve(dlg.returnValue || 'cancel'), { once: true });
+    dlg.showModal();
+  });
+}
+
+function updateBlocksProtectionBanner() {
+  const banner = $('blocksUnsyncedBanner');
+  const txt = $('blocksUnsyncedText');
+  if (!banner) return;
+  banner.classList.toggle('hidden', !state.blocksProtectedCode);
+  if (txt && state.blocksProtectedCode) {
+    txt.textContent = state.blocksEditedSinceEnter
+      ? '积木草稿已修改（原手写 sketch.ino 仍安全保留）· 直接编译将使用当前积木'
+      : '已保护原有手写代码（sketch.ino 不会被自动改写）· 直接切回「代码」可无损恢复';
+  }
+}
+
 async function ensureBlocksStudio() {
   if (blocksStudio) return blocksStudio;
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=6');
+      const mod = await import('/static/blocks-studio.mjs?v=8');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -431,11 +530,22 @@ async function ensureBlocksStudio() {
         getTheme: () => (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'),
         onCodeGenerated: (code, wsJson) => {
           state.blocksWorkspace = wsJson;
+          state.blocksProtectedCode = false;
+          state.blocksSyncedCode = code;
           state.files['sketch.ino'] = code;
           if (state.activeFile === 'sketch.ino') {
             $('codeEditor').value = code;
             renderHighlightAndGutter();
           }
+          updateBlocksProtectionBanner();
+          if (state.lastFirmware && !sameBuild(state.lastFirmware.inputs, currentInputs())) {
+            invalidateFirmware();
+          }
+        },
+        onDraftChanged: (_code, wsJson, edited) => {
+          state.blocksWorkspace = wsJson;
+          if (edited) state.blocksEditedSinceEnter = true;
+          updateBlocksProtectionBanner();
           if (state.lastFirmware && !sameBuild(state.lastFirmware.inputs, currentInputs())) {
             invalidateFirmware();
           }
@@ -465,10 +575,28 @@ async function ensureBlocksStudio() {
           }
           showToast(`已载入积木范例：${tpl.name}`);
         },
-        onEjectToCode: (code) => {
+        onEjectToCode: async (code, { draftProtected = false } = {}) => {
+          if (draftProtected) {
+            const choice = await promptModeSwitchDialog({
+              title: '用积木代码覆盖原 sketch.ino？',
+              desc: '当前项目保留有原有手写 sketch.ino。是否用积木生成的 Arduino C++ 代码覆盖它并进入代码编辑器？',
+              showKeep: true,
+              overwriteLabel: '确认覆盖 sketch.ino 并转手写',
+            });
+            if (choice === 'cancel') return;
+            if (choice === 'keep') {
+              await setEditorMode('code', { forceKeepCode: true, silent: true });
+              showToast('已保留原手写代码并返回');
+              return;
+            }
+          }
+          blocksStudio?.adoptIntoSketch();
+          state.blocksProtectedCode = false;
+          state.blocksEditedSinceEnter = false;
+          state.blocksSyncedCode = code;
           state.files['sketch.ino'] = code;
           state.activeFile = 'sketch.ino';
-          setEditorMode('code', { silent: true });
+          await setEditorMode('code', { forceKeepCode: true, silent: true });
           syncEditorFromState();
           savePersisted();
           showToast('已转为代码编辑模式，可自由修改 C++');
@@ -491,28 +619,53 @@ async function ensureBlocksStudio() {
   return blocksLoadingPromise;
 }
 
-async function setEditorMode(mode, { fromProject = false, silent = false } = {}) {
+async function setEditorMode(mode, { fromProject = false, silent = false, forceKeepCode = false } = {}) {
   const next = mode === 'blocks' ? 'blocks' : 'code';
   if (state.writing) return;
 
   if (next === 'code') {
+    if (!fromProject && !forceKeepCode && state.editorMode === 'blocks' && state.blocksProtectedCode && state.blocksEditedSinceEnter) {
+      const choice = await promptModeSwitchDialog({
+        title: '切回「代码」模式：如何处理积木修改？',
+        desc: '你在积木画布中做了改动，当前项目同时保留有原有手写 sketch.ino（及项目内其他文件）。',
+        showKeep: true,
+        overwriteLabel: '用积木代码覆盖 sketch.ino',
+      });
+      if (choice === 'cancel') return;
+      if (choice === 'overwrite' && blocksStudio) {
+        blocksStudio.adoptIntoSketch();
+        state.blocksProtectedCode = false;
+        state.blocksEditedSinceEnter = false;
+        showToast('已用积木生成代码更新 sketch.ino');
+      }
+    }
+    const keptOriginal = state.editorMode === 'blocks' && state.blocksProtectedCode;
     state.editorMode = 'code';
+    state.blocksEditedSinceEnter = false;
     updateModeButtonsUI('code');
     syncCoreControls();
     renderOptionsDrawer();
     syncEditorFromState();
-    if (!fromProject) savePersisted();
+    if (!fromProject) {
+      savePersisted();
+      if (keptOriginal && !silent) showToast('已切回代码模式（原手写代码已无损保留）');
+    }
     return;
   }
 
-  // Entering graphical block mode (lazy-loaded on demand)
-  const hadSavedBlocks = Boolean(state.blocksWorkspace && state.blocksWorkspace.blocks);
+  // Entering graphical block mode (lazy-loaded on demand).
+  // Protect ANY non-empty hand-written code, code examples (including multi-file templates),
+  // or multi-file projects so peeking at Block Mode can NEVER silently overwrite sketch.ino!
   const currentCode = (state.files['sketch.ino'] || '').trim();
-  const isDefaultTemplate = TEMPLATES.some((t) => (t.files['sketch.ino'] || '').trim() === currentCode);
+  const hasExtraFiles = Object.keys(state.files).some((k) => k !== 'sketch.ino');
   const isEmptyOrBlank = !currentCode || /^void\s+setup\s*\(\s*\)\s*\{\s*\}\s*void\s+loop\s*\(\s*\)\s*\{\s*\}$/.test(currentCode);
-  const preserveExistingCode = !hadSavedBlocks && !isDefaultTemplate && !isEmptyOrBlank;
+  const matchesSyncedBlocks = Boolean(state.blocksSyncedCode && currentCode === state.blocksSyncedCode.trim());
+  const openedAsPureBlockProject = fromProject && state.editorMode === 'blocks' && !hasExtraFiles;
+  const preserveExistingCode = !openedAsPureBlockProject && !isEmptyOrBlank && !matchesSyncedBlocks;
 
   state.editorMode = 'blocks';
+  state.blocksProtectedCode = preserveExistingCode;
+  state.blocksEditedSinceEnter = false;
   const switchedFromV4 = enforceCore3xForBlocks();
   updateModeButtonsUI('blocks');
   syncCoreControls();
@@ -526,6 +679,7 @@ async function setEditorMode(mode, { fromProject = false, silent = false } = {})
     studio.refreshBoard({ emit: false });
     const hadEmptySketch = !(state.files['sketch.ino'] || '').trim();
     studio.loadWorkspace(targetWorkspace, { preserveExistingCode });
+    updateBlocksProtectionBanner();
     if (!preserveExistingCode && (!fromProject || hadEmptySketch)) {
       savePersisted();
     }
@@ -540,7 +694,9 @@ async function setEditorMode(mode, { fromProject = false, silent = false } = {})
     if (switchedFromV4) {
       showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + state.coreVersion);
     } else if (!silent) {
-      showToast('已切换至图形化积木模式 · 拖拽积木即可云端秒编');
+      showToast(preserveExistingCode
+        ? '已进入积木模式（原手写 sketch.ino 已自动保护，切回代码无损保留）'
+        : '已切换至图形化积木模式 · 拖拽积木即可云端秒编');
     }
   } catch {
     // Error already handled and reverted to code mode inside ensureBlocksStudio
@@ -642,15 +798,21 @@ function syncCoreControls() {
     }
     const coreCtrl = dropdownRegistry.get('core');
     if (coreCtrl) {
-      const visibleCores = isBlocksMode ? cores.filter((c) => String(c.version || '').startsWith('3.')) : cores;
       coreCtrl.setItems(
-        visibleCores.map((c) => ({
-          value: c.version,
-          label: c.label,
-          shortLabel: `v${c.version}`,
-          sub: isBlocksMode ? 'ESP 积木仅支持 3.x' : (c.summary || (c.is_default ? '默认' : '')),
-          group: isBlocksMode ? 'ESP32 积木模式（仅支持 Core 3.x）' : 'ESP32 Arduino 内核（热切换 · 缓存隔离）',
-        })),
+        cores.map((c) => {
+          const lockedInBlocks = isBlocksMode && !String(c.version || '').startsWith('3.');
+          return {
+            value: c.version,
+            label: c.label,
+            shortLabel: `v${c.version}`,
+            sub: lockedInBlocks ? '仅代码模式' : (isBlocksMode ? '积木支持 3.x' : (c.summary || (c.is_default ? '默认' : ''))),
+            group: isBlocksMode ? 'ESP32 积木模式（仅支持 Core 3.x）' : 'ESP32 Arduino 内核（热切换 · 缓存隔离）',
+            locked: lockedInBlocks,
+            onLockedClick: lockedInBlocks
+              ? () => showToast(`ESP32 积木模式仅支持 Core 3.x，切回「代码」模式可切换 Core ${c.version}`)
+              : null,
+          };
+        }),
         ver,
       );
     }
@@ -806,10 +968,10 @@ function setPipeline(activeStep, status = 'active') {
   });
 }
 
-function setStage(text, pillClass = '') {
+function setStage(text, pillClass = '', fullTitle = '') {
   const pill = $('stagePill');
   pill.textContent = text;
-  pill.title = text;
+  pill.title = fullTitle || text;
   pill.className = 'pill' + (pillClass ? ' ' + pillClass : '');
 }
 
@@ -2333,9 +2495,10 @@ function verifyDownload(fw) {
         '[固件] 下载 ' + Math.round(download) + 'ms · SHA-256 校验 ' + Math.round(sha) + 'ms', 'log-line-info');
     }
     const title = done ? '固件已就绪' : failed ? '固件下载或校验失败' : '编译完成 · 正在下载和校验固件';
+    const stageShort = done ? '固件已就绪' : failed ? '校验失败' : '校验固件中…';
     const color = done ? 'pill-green' : failed ? 'pill-red' : 'pill-blue';
     setPipeline('verify', phase);
-    setStage(title, color);
+    setStage(stageShort, color, title);
     if (done && !state.busy) document.dispatchEvent(new Event('studio:success'));
     setProgress(done ? 100 : failed ? 0 : 95, false);
     const badge = $('shaPill');
@@ -2369,26 +2532,27 @@ async function runCompile(withFlash = false) {
   }
   savePersisted();
 
-  const fileNames = Object.keys(state.files);
-  if (fileNames.length > state.maxSourceFiles) {
-    throw new Error(`工程文件数量超限（当前 ${fileNames.length} 个，上限 ${state.maxSourceFiles} 个），请先清理多余文件`);
-  }
-  const enc = new TextEncoder();
-  const totalBytes = fileNames.reduce((acc, k) => acc + enc.encode(state.files[k] || '').length, 0);
-  if (totalBytes > state.maxSourceBytes) {
-    throw new Error(`工程源码总大小超限（当前 ${formatBytes(totalBytes)}，上限 ${formatBytes(state.maxSourceBytes)}）`);
-  }
-
   const board = currentBoard();
   if (!board) throw new Error('尚未加载开发板列表');
   const target = snapshotTarget(board, state.boardOptions);
   const inputs = currentInputs();
+
+  const fileNames = Object.keys(inputs.files);
+  if (fileNames.length > state.maxSourceFiles) {
+    throw new Error(`工程文件数量超限（当前 ${fileNames.length} 个，上限 ${state.maxSourceFiles} 个），请先清理多余文件`);
+  }
+  const enc = new TextEncoder();
+  const totalBytes = fileNames.reduce((acc, k) => acc + enc.encode(inputs.files[k] || '').length, 0);
+  if (totalBytes > state.maxSourceBytes) {
+    throw new Error(`工程源码总大小超限（当前 ${formatBytes(totalBytes)}，上限 ${formatBytes(state.maxSourceBytes)}）`);
+  }
 
   switchConsoleTab('build');
   clearBuildLog();
   clearErrors();
   hideBuildBadges();
   $('downloadBtn').disabled = true;
+  if ($('mobDownloadBtn')) $('mobDownloadBtn').disabled = true;
   $('queueCard').classList.add('hidden');
   state.lastFirmware = null;
 
@@ -2397,6 +2561,9 @@ async function runCompile(withFlash = false) {
   setStage('提交中...', 'pill-blue');
   setProgress(12, true);
   const coreVer = activeCoreVersionForBoard(board);
+  if (state.editorMode === 'blocks' && state.blocksProtectedCode) {
+    appendBuildLog('[积木模式] 正在编译当前画布积木生成的 sketch.ino（原手写代码未改动）', 'log-line-info');
+  }
   appendBuildLog(`[提交] ${board.display_name}${coreVer ? ` · Core ${coreVer}` : ''} · ${$('fqbnPreview').textContent}`, 'log-line-info');
 
   const stdLink = board.arch_pool !== 'avr' && Boolean($('standardLinkChk')?.checked);
@@ -2667,6 +2834,7 @@ async function runCompile(withFlash = false) {
   fwRecord.name = firmwareFilename($('projectName').textContent, fwRecord);
   state.lastFirmware = fwRecord;
   $('downloadBtn').disabled = withFlash;
+  if ($('mobDownloadBtn')) $('mobDownloadBtn').disabled = withFlash;
 
   const timePill = $('timePill');
   timePill.textContent = job.cache_hit ? `缓存命中 · 总计 ${totalSec}s` : `编译 ${compileSec}s · 总计 ${totalSec}s`;
@@ -2718,7 +2886,9 @@ async function runCompile(withFlash = false) {
     try {
       await verification;
     } finally {
-      $('downloadBtn').disabled = state.lastFirmware !== fwRecord;
+      const dis = state.lastFirmware !== fwRecord;
+      $('downloadBtn').disabled = dis;
+      if ($('mobDownloadBtn')) $('mobDownloadBtn').disabled = dis;
     }
   } else {
     verification.catch(err => {
@@ -3740,7 +3910,7 @@ function wireEvents() {
   $('coreStatusPill')?.addEventListener('click', (e) => {
     e.stopPropagation();
     const ctrl = dropdownRegistry.get('core');
-    if (ctrl) ctrl.open();
+    if (ctrl) ctrl.open($('coreStatusPill'), { forceUp: true });
   });
   dropdownRegistry.set('flashBaud', mountDropdown($('flashBaudPicker'), {
     selectEl: $('flashBaudSelect'),
@@ -3780,7 +3950,23 @@ function wireEvents() {
   $('blocksCleanBtn')?.addEventListener('click', () => blocksStudio?.cleanUp());
   $('blocksFitBtn')?.addEventListener('click', () => blocksStudio?.zoomToFit());
   $('blocksEjectBtn')?.addEventListener('click', () => blocksStudio?.ejectToCode());
-  $('blocksKeepCodeBtn')?.addEventListener('click', () => setEditorMode('code', { silent: true }));
+  $('blocksKeepCodeBtn')?.addEventListener('click', () => setEditorMode('code', { forceKeepCode: true, silent: false }));
+  $('blocksAdoptBtn')?.addEventListener('click', async () => {
+    const choice = await promptModeSwitchDialog({
+      title: '用积木代码替换 sketch.ino？',
+      desc: '确认后，当前积木画布生成的 Arduino C++ 代码将写入并覆盖 sketch.ino（之后积木编辑会自动同步到 sketch.ino）。',
+      showKeep: false,
+      overwriteLabel: '确认用积木替换 sketch.ino',
+    });
+    if (choice === 'overwrite' && blocksStudio) {
+      blocksStudio.adoptIntoSketch();
+      state.blocksProtectedCode = false;
+      state.blocksEditedSinceEnter = false;
+      updateBlocksProtectionBanner();
+      savePersisted();
+      showToast('已将当前积木同步写入 sketch.ino');
+    }
+  });
   const blkSearchEl = $('blocksSearchInput');
   const blkSearchClr = $('blocksSearchClear');
   if (blkSearchEl) {
@@ -3828,7 +4014,7 @@ function wireEvents() {
     closeAllDropdowns();
     closeTopPopovers(opening ? 'options' : null);
     drawer.classList.toggle('open', opening);
-    if (opening) positionResponsivePopover(drawer);
+    if (opening) positionAnchoredPopover(drawer, $('toggleOptsBtn'), { preferCenter: true });
   };
   $('closeOptsBtn').onclick = () => {
     closeAllDropdowns();
@@ -3994,32 +4180,125 @@ function wireEvents() {
     closeTopPopovers(opening ? 'queue' : null);
     pop.classList.toggle('hidden', !opening);
     if (opening) {
-      positionResponsivePopover(pop);
+      positionAnchoredPopover(pop, $('queuePill'));
       pollQueueStatusOnce();
       if (!queueStreamES || queueStreamES.readyState !== EventSource.OPEN) {
         connectQueueStream(true);
       }
     }
   };
+
+  function openGuideDialog() {
+    closeAllDropdowns();
+    closeTopPopovers();
+    const dlg = $('guideDialog');
+    if (dlg && typeof dlg.showModal === 'function' && !dlg.open) {
+      dlg.showModal();
+      try { localStorage.setItem('ck.studio.guide.seen', '1'); } catch (_) {}
+    }
+  }
+  $('openGuideBtn')?.addEventListener('click', openGuideDialog);
+  $('closeGuideBtn')?.addEventListener('click', () => $('guideDialog')?.close());
+  $('guideDoneBtn')?.addEventListener('click', () => $('guideDialog')?.close());
+  $('guideOpenDiagBtn')?.addEventListener('click', () => {
+    $('guideDialog')?.close();
+    openUsbDiagModal();
+  });
+  $('guideDialog')?.addEventListener('click', (e) => {
+    if (e.target === $('guideDialog')) $('guideDialog').close();
+  });
+
+  function syncMobileMoreUI() {
+    if ($('mobTemplateTitle')) {
+      $('mobTemplateTitle').textContent = state.editorMode === 'blocks' ? '积木范例' : '示例模板';
+    }
+    if ($('mobSaveState') && $('saveState')) {
+      $('mobSaveState').textContent = $('saveState').textContent || '已存本机';
+    }
+    if ($('mobProjectSub') && $('projectName')) {
+      $('mobProjectSub').textContent = $('projectName').textContent || '新建 / 切换 / 导入导出';
+    }
+    if ($('mobDownloadBtn') && $('downloadBtn')) {
+      $('mobDownloadBtn').disabled = $('downloadBtn').disabled;
+    }
+    if ($('mobNoCacheChk') && $('noCacheChk')) {
+      $('mobNoCacheChk').checked = $('noCacheChk').checked;
+    }
+  }
+  $('mobileMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('mobileMorePopover');
+    if (!pop) return;
+    const opening = pop.classList.contains('hidden');
+    closeAllDropdowns();
+    closeTopPopovers(opening ? 'mobileMore' : null);
+    pop.classList.toggle('hidden', !opening);
+    if (opening) {
+      syncMobileMoreUI();
+      positionAnchoredPopover(pop, $('mobileMoreBtn'));
+    }
+  });
+  $('closeMobileMoreBtn')?.addEventListener('click', () => $('mobileMorePopover')?.classList.add('hidden'));
+  $('mobTemplateBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('mobileMorePopover')?.classList.add('hidden');
+    dropdownRegistry.get('template')?.open($('mobileMoreBtn'));
+  });
+  $('mobProjectsBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    $('projectsBtn')?.click();
+  });
+  $('mobResetBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    resetBoardHardware(false);
+  });
+  $('mobDownloadBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    downloadLastFirmware();
+  });
+  $('mobLibReqBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    openLibReqModal(state.resource === 'files' ? '' : $('libSearch').value.trim());
+  });
+  $('mobSurveyBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    $('surveyBtn')?.click();
+  });
+  $('mobGuideBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    openGuideDialog();
+  });
+  $('mobPrivacyBtn')?.addEventListener('click', () => {
+    $('mobileMorePopover')?.classList.add('hidden');
+    $('privacyBtn')?.click();
+  });
+  $('mobNoCacheChk')?.addEventListener('change', (e) => {
+    if ($('noCacheChk')) $('noCacheChk').checked = Boolean(e.target.checked);
+  });
+  $('noCacheChk')?.addEventListener('change', (e) => {
+    if ($('mobNoCacheChk')) $('mobNoCacheChk').checked = Boolean(e.target.checked);
+  });
+
   document.addEventListener('click', (e) => {
     const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
     const inside = (el) => Boolean(el && (el.contains(e.target) || path.includes(el)));
-    const qWrap = $('queuePillWrap');
     const qPop = $('queuePopover');
-    if (qWrap && qPop && !qPop.classList.contains('hidden') && !inside(qWrap)) {
+    if (qPop && !qPop.classList.contains('hidden') && !inside($('queuePillWrap')) && !inside(qPop)) {
       qPop.classList.add('hidden');
     }
-    const oWrap = $('optsAnchor');
     const oPop = $('optionsDrawer');
     const inMenu = e.target.closest?.('.csel-menu') || path.some((n) => n?.classList?.contains('csel-menu'));
-    if (oWrap && oPop && oPop.classList.contains('open') && !inside(oWrap) && !inMenu) {
+    if (oPop && oPop.classList.contains('open') && !inside($('optsAnchor')) && !inside(oPop) && !inMenu) {
       closeAllDropdowns();
       oPop.classList.remove('open');
     }
-    const pWrap = $('portAnchor');
     const pPop = $('portPopover');
-    if (pWrap && pPop && !pPop.classList.contains('hidden') && !inside(pWrap)) {
+    if (pPop && !pPop.classList.contains('hidden') && !inside($('portAnchor')) && !inside(pPop)) {
       pPop.classList.add('hidden');
+    }
+    const mPop = $('mobileMorePopover');
+    if (mPop && !mPop.classList.contains('hidden') && !inside($('mobileMoreBtn')) && !inside(mPop)) {
+      mPop.classList.add('hidden');
     }
     const tWrap = $('tabOverflowAnchor');
     const tPop = $('tabListPopover');
@@ -4052,7 +4331,7 @@ function wireEvents() {
     pop.classList.toggle('hidden', !opening);
     if (opening) {
       updatePortUI();
-      positionResponsivePopover(pop);
+      positionAnchoredPopover(pop, $('selectPortBtn'));
     }
   });
   $('pickWebUSBBt')?.addEventListener('click', () => {
@@ -4108,8 +4387,25 @@ async function init() {
   populateTemplates();
   wireEvents();
   syncEditorFromState();
+  syncResponsivePlaceholders();
   $('codeEditor').disabled = false;
   appendBuildLog('项目已打开 · ' + $('projectName').textContent, 'log-line-info');
+  {
+    const logEl = $('buildLog');
+    if (logEl) {
+      const hintRow = document.createElement('div');
+      hintRow.className = 'log-line log-guide-row';
+      const hintTxt = document.createElement('span');
+      hintTxt.textContent = '提示：支持免登录云端编译、WebSerial / 手机 OTG 直刷与图形化积木编程。';
+      const guideBtn = document.createElement('button');
+      guideBtn.type = 'button';
+      guideBtn.className = 'log-guide-btn';
+      guideBtn.textContent = '30 秒上手指南 & 驱动 FAQ';
+      guideBtn.onclick = () => $('openGuideBtn')?.click();
+      hintRow.append(hintTxt, guideBtn);
+      logEl.appendChild(hintRow);
+    }
+  }
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   const urlMode = new URLSearchParams(window.location.search).get('mode');

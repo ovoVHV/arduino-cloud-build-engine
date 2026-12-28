@@ -3,7 +3,7 @@
 
 import { getBoardProfile } from './blocks-boards.mjs?v=1';
 import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=4';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=3';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=4';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -97,6 +97,7 @@ export async function createBlocksStudio({
   getFqbn,
   getTheme,
   onCodeGenerated,
+  onDraftChanged,
   onWorkspaceChanged,
   onSelectTemplate,
   onEjectToCode,
@@ -110,6 +111,8 @@ export async function createBlocksStudio({
   let workspace = null;
   let suppressChange = false;
   let dirtySinceLoad = false;
+  let draftProtected = false;
+  let editedSinceLoad = false;
   let lastCode = '';
   let syncTimer = null;
   let resizeObserver = null;
@@ -130,24 +133,35 @@ export async function createBlocksStudio({
     boardHintEl.title = `当前工具箱已自动适配 ${p.label} 引脚与预编译库 (${p.i2cHint})`;
   }
 
-  function emitCode(commitToProject) {
+  function emitCode(commitToProject, { forceAdopt = false, fromUserEdit = false } = {}) {
     if (!workspace) return '';
     const code = generator.workspaceToCode(workspace);
     renderCodePreview(code);
-    if (commitToProject) {
+    if (fromUserEdit) editedSinceLoad = true;
+    const json = serialize();
+    if (forceAdopt) {
+      draftProtected = false;
       dirtySinceLoad = true;
       if (unsyncedBannerEl) unsyncedBannerEl.classList.add('hidden');
-      const json = serialize();
       onCodeGenerated?.(code, json);
+    } else if (commitToProject) {
+      if (draftProtected) {
+        // Keep hand-written sketch.ino untouched while persisting the block draft separately.
+        onDraftChanged?.(code, json, editedSinceLoad);
+      } else {
+        dirtySinceLoad = true;
+        if (unsyncedBannerEl) unsyncedBannerEl.classList.add('hidden');
+        onCodeGenerated?.(code, json);
+      }
     }
     return code;
   }
 
-  function scheduleSync(commitToProject) {
+  function scheduleSync(commitToProject, { fromUserEdit = false } = {}) {
     clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
-      emitCode(commitToProject);
-      if (commitToProject) onWorkspaceChanged?.();
+      emitCode(commitToProject, { fromUserEdit });
+      if (commitToProject) onWorkspaceChanged?.(draftProtected);
     }, 110);
   }
 
@@ -194,7 +208,7 @@ export async function createBlocksStudio({
         ev.type === Blockly.Events.VAR_DELETE ||
         ev.type === Blockly.Events.VAR_RENAME;
       if (!relevant) return;
-      scheduleSync(true);
+      scheduleSync(true, { fromUserEdit: true });
     });
 
     if (typeof ResizeObserver === 'function') {
@@ -240,15 +254,42 @@ export async function createBlocksStudio({
     }
   }
 
+  function ensureTopClearance() {
+    if (!workspace) return;
+    const tops = workspace.getTopBlocks(false) || [];
+    if (!tops.length) return;
+    let minY = Infinity;
+    for (const b of tops) {
+      const xy = b.getRelativeToSurfaceXY?.();
+      if (xy && xy.y < minY) minY = xy.y;
+    }
+    if (Number.isFinite(minY) && minY < 56) {
+      const dy = Math.round(58 - minY);
+      const prevSuppress = suppressChange;
+      suppressChange = true;
+      Blockly.Events.disable();
+      try {
+        for (const b of tops) b.moveBy(0, dy);
+      } finally {
+        Blockly.Events.enable();
+        suppressChange = prevSuppress;
+      }
+    }
+  }
+
   function loadWorkspace(wsJson, { preserveExistingCode = false } = {}) {
     if (!workspace) return;
     suppressChange = true;
+    Blockly.Events.disable();
     try {
       workspace.clear();
       const data = wsJson && typeof wsJson === 'object' && wsJson.blocks
         ? wsJson
         : createStarterWorkspace(getFqbn());
       Blockly.serialization.workspaces.load(data, workspace);
+      ensureTopClearance();
+      draftProtected = Boolean(preserveExistingCode);
+      editedSinceLoad = false;
       dirtySinceLoad = !preserveExistingCode;
       if (unsyncedBannerEl) {
         unsyncedBannerEl.classList.toggle('hidden', !preserveExistingCode);
@@ -263,11 +304,13 @@ export async function createBlocksStudio({
         Blockly.svgResize(workspace);
         if (isCompact()) {
           workspace.zoomToFit();
+          workspace.scroll(workspace.scrollX || 0, Math.max(workspace.scrollY || 0, 12));
         } else {
-          workspace.scroll(16, 16);
+          workspace.scroll(16, 10);
         }
       });
     } finally {
+      Blockly.Events.enable();
       suppressChange = false;
     }
   }
@@ -307,6 +350,7 @@ export async function createBlocksStudio({
   function cleanUp() {
     if (!workspace) return;
     workspace.cleanUp();
+    ensureTopClearance();
     workspace.zoomToFit();
     toast?.('已自动整理积木布局');
   }
@@ -317,7 +361,16 @@ export async function createBlocksStudio({
 
   function flushForBuild() {
     clearTimeout(syncTimer);
+    if (draftProtected) {
+      // Compile current canvas blocks without silently overwriting protected hand-written sketch.ino!
+      return emitCode(false);
+    }
     return emitCode(true);
+  }
+
+  function adoptIntoSketch() {
+    clearTimeout(syncTimer);
+    return emitCode(true, { forceAdopt: true });
   }
 
   function toggleCodePreview(force) {
@@ -368,15 +421,19 @@ export async function createBlocksStudio({
     cleanUp,
     zoomToFit,
     flushForBuild,
+    adoptIntoSketch,
     toggleCodePreview,
     selectTemplateById,
     searchBlocks,
     templates: BLOCK_TEMPLATES,
     getCode: () => lastCode,
     isDirty: () => dirtySinceLoad,
+    isDraftProtected: () => draftProtected,
+    hasUserEdits: () => editedSinceLoad,
     ejectToCode: () => {
-      const code = emitCode(true);
-      onEjectToCode?.(code);
+      const code = generator.workspaceToCode(workspace);
+      renderCodePreview(code);
+      onEjectToCode?.(code, { draftProtected });
     },
     destroy: () => {
       clearTimeout(syncTimer);

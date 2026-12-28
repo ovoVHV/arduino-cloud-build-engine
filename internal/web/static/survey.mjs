@@ -61,9 +61,18 @@ function setup() {
   const next = byID('Next'), back = byID('Back'), skip = byID('Skip');
   const first = byID('Experience'), second = byID('Features'), title = byID('Title');
   const scroll = form.querySelector('.sv-scroll');
-  let busy = false, done = read() === 'done';
+  let busy = false, done = read() === 'done', serverAnswered = null, formTouched = false;
   form.querySelectorAll('fieldset').forEach(addChoices);
   button.hidden = false;
+
+  function closeConflictingOverlays() {
+    document.getElementById('libReqModal')?.classList.add('hidden');
+    document.getElementById('usbDiagModal')?.classList.add('hidden');
+    document.getElementById('optionsDrawer')?.classList.remove('open');
+    document.getElementById('portPopover')?.classList.add('hidden');
+    document.getElementById('queuePopover')?.classList.add('hidden');
+    document.getElementById('mobileMorePopover')?.classList.add('hidden');
+  }
 
   function page(features) {
     first.hidden = skip.hidden = features;
@@ -104,10 +113,16 @@ function setup() {
   }
 
   function open() {
-    if (done || busy || dialog.open || read() === 'done') return;
+    if (done || busy || read() === 'done') return;
+    closeConflictingOverlays();
     // Reserve the quiet period even if the tab is closed without clicking Skip.
     write(String(Date.now() + week));
-    dialog.showModal();
+    form.hidden = false;
+    byID('Thanks').hidden = true;
+    dialog.setAttribute('aria-labelledby', 'surveyTitle');
+    dialog.setAttribute('aria-describedby', 'surveyIntro');
+    formTouched = false;
+    if (!dialog.open) dialog.showModal();
     page(false);
   }
 
@@ -122,6 +137,7 @@ function setup() {
   const model = byID('Model');
   const details = { boards: byID('ModelWrap'), blocks: byID('BlocksWrap'), simulation: byID('SimWrap') };
   form.onchange = e => {
+    formTouched = true;
     alert.textContent = '';
     const wrap = details[e.target.name];
     if (!wrap) return;
@@ -191,16 +207,22 @@ function setup() {
 
   const state = read();
   const nav = performance.getEntriesByType?.('navigation')[0]?.type || 'navigate';
-  button.onclick = async () => {
+  button.onclick = () => {
     button.classList.remove('invited');
     if (busy) return;
-    if (done || read() === 'done') { showContact(); return; }
-    button.disabled = true;
-    try {
-      if (await request()) { complete(false); showContact(); return; }
-    } catch { /* Allow manual retry from the form. */ }
-    finally { button.disabled = false; }
+    closeConflictingOverlays();
+    if (done || read() === 'done' || serverAnswered === true) { showContact(); return; }
+    // Open synchronously on click (0ms latency, eliminates race/invisible-modal glitches after closing other modals).
     open();
+    if (serverAnswered === null) {
+      request().then(answered => {
+        serverAnswered = answered;
+        if (answered && !busy && !formTouched) {
+          complete(false);
+          if (dialog.open) showContact();
+        }
+      }).catch(() => {});
+    }
   };
   if (done) { complete(false); return; }
   if (state === null) write('seen');
@@ -210,10 +232,13 @@ function setup() {
     button.title = '首次成功，欢迎反馈使用体验';
     write(String(Date.now() + week));
   });
-  if (!shouldInvite(state, nav, Date.now()) || window.self !== window.top || document.hidden) return;
-  request().then(answered => {
-    if (answered && !busy && !dialog.open) complete(false);
-  }).catch(() => { /* The manual button retries the status check. */ });
+  // Silently prefetch survey status in background so manual clicks stay instant.
+  if (window.self === window.top && !document.hidden) {
+    request().then(answered => {
+      serverAnswered = answered;
+      if (answered && !busy && !dialog.open) complete(false);
+    }).catch(() => {});
+  }
 }
 
 if (typeof document !== 'undefined') setup();

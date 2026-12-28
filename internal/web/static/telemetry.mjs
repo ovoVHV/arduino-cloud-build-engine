@@ -135,20 +135,32 @@ export function flushTelemetry(useBeacon = false) {
   const batch = queue.splice(0, 25);
   const body = buildPayload(batch);
   try {
-    if (useBeacon && typeof navigator.sendBeacon === 'function') {
-      const blob = new Blob([body], { type: 'application/json' });
-      navigator.sendBeacon(ENDPOINT, blob);
+    if (useBeacon) {
+      if (typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([body], { type: 'application/json' });
+        navigator.sendBeacon(ENDPOINT, blob);
+        return;
+      }
+      fetch(ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        credentials: 'same-origin',
+        keepalive: true,
+      }).catch(() => {});
       return;
     }
+    // Regular in-page telemetry avoids keepalive:true so Chromium does not emit spurious
+    // net::ERR_ABORTED on 204 No Content responses during normal browsing.
     fetch(ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
       credentials: 'same-origin',
-      keepalive: true,
     }).then((res) => {
       const serverVid = res?.headers?.get('X-ACBE-Vid');
       if (serverVid) saveVisitorId(serverVid);
+      return res?.text?.().catch(() => {});
     }).catch(() => {});
   } catch {}
 }
