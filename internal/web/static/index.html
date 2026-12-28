@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=33" />
+  <link rel="stylesheet" href="/static/styles.css?v=34" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -196,12 +196,12 @@
         <span class="top-sep"></span>
 
         <div class="top-right-tools">
-          <button type="button" class="btn btn-ghost" id="resetBoardBtn" title="通过串口硬件复位开发板并重启固件">
+          <button type="button" class="btn btn-ghost" id="resetBoardBtn" aria-label="硬件复位开发板" title="通过串口硬件复位开发板并重启固件">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span>复位</span>
           </button>
 
-          <button type="button" class="btn btn-ghost" id="downloadBtn" disabled title="下载已验签固件 (.merged.bin / .hex)">
+          <button type="button" class="btn btn-ghost" id="downloadBtn" disabled aria-label="下载已验签固件" title="下载已验签固件 (.merged.bin / .hex)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>下载</span>
           </button>
@@ -300,8 +300,8 @@
             </div>
           </div>
           <div class="studio-actions">
-            <button type="button" id="openLibReqBtn" aria-haspopup="dialog" title="向平台申请添加第三方库"><svg aria-hidden="true" class="lucide lucide-package-plus" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 22V12" /> <path d="M16 17h6" /> <path d="M19 14v6" /> <path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955" /> <path d="M3.29 7 12 12l8.71-5" /> <path d="m7.5 4.27 8.997 5.148" /> </svg><span>申请新库</span></button>
-            <button type="button" id="surveyBtn" aria-haspopup="dialog" hidden><svg aria-hidden="true" class="lucide lucide-message-square-text" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /> </svg><span>反馈问卷</span></button>
+            <button type="button" id="openLibReqBtn" aria-haspopup="dialog" aria-label="申请新库" title="向平台申请添加第三方库"><svg aria-hidden="true" class="lucide lucide-package-plus" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 22V12" /> <path d="M16 17h6" /> <path d="M19 14v6" /> <path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955" /> <path d="M3.29 7 12 12l8.71-5" /> <path d="m7.5 4.27 8.997 5.148" /> </svg><span>申请新库</span></button>
+            <button type="button" id="surveyBtn" aria-haspopup="dialog" aria-label="反馈问卷" title="提交使用体验反馈问卷" hidden><svg aria-hidden="true" class="lucide lucide-message-square-text" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /> </svg><span>反馈问卷</span></button>
           </div>
         </div>
         <div id="flashNotice" class="hidden" role="status"></div>
