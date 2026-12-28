@@ -14,20 +14,22 @@ import (
 )
 
 const (
-	maxTelemetryBodyBytes = 16 * 1024
-	maxTelemetryBatchSize = 25
+	maxTelemetryBodyBytes  = 16 * 1024
+	maxTelemetryBatchSize  = 25
+	visitorFreshCookieName = "acbe_vid_fresh"
 )
 
 type telemetryBatchPayload struct {
-	SessionID         string                   `json:"session_id"`
-	UTMSource         string                   `json:"utm_source"`
-	UTMMedium         string                   `json:"utm_medium"`
-	UTMCampaign       string                   `json:"utm_campaign"`
-	UTMContent        string                   `json:"utm_content"`
-	Referrer          string                   `json:"referrer"`
-	SupportsWebSerial *bool                    `json:"supports_webserial,omitempty"`
-	SupportsWebUSB    *bool                    `json:"supports_webusb,omitempty"`
-	Events            []telemetryEventPayload  `json:"events"`
+	ClientVisitorID   string                  `json:"client_vid,omitempty"`
+	SessionID         string                  `json:"session_id"`
+	UTMSource         string                  `json:"utm_source"`
+	UTMMedium         string                  `json:"utm_medium"`
+	UTMCampaign       string                  `json:"utm_campaign"`
+	UTMContent        string                  `json:"utm_content"`
+	Referrer          string                  `json:"referrer"`
+	SupportsWebSerial *bool                   `json:"supports_webserial,omitempty"`
+	SupportsWebUSB    *bool                   `json:"supports_webusb,omitempty"`
+	Events            []telemetryEventPayload `json:"events"`
 }
 
 type telemetryEventPayload struct {
@@ -42,6 +44,9 @@ type telemetryEventPayload struct {
 
 // ensureVisitorCookie reads or mints the first-party anonymous browser visitor ID (acbe_vid).
 // Uses an opaque random ID (never invasive device fingerprinting).
+// When freshly minting on GET /, also sets a short-lived acbe_vid_fresh=1 marker so that if a
+// returning browser lost its cookie (e.g. mobile/WeChat/ITP cleanup) while keeping localStorage,
+// the very next /v1/telemetry call restores the original historical visitor ID without splitting it.
 func (s *Server) ensureVisitorCookie(w http.ResponseWriter, r *http.Request, mintIfMissing bool) string {
 	if c, err := r.Cookie(analytics.VisitorCookieName); err == nil {
 		if vid := analytics.SanitizeVisitorID(c.Value); vid != "" {
@@ -52,15 +57,85 @@ func (s *Server) ensureVisitorCookie(w http.ResponseWriter, r *http.Request, min
 		return ""
 	}
 	vid := analytics.NewAnonymousID("vid_")
+	secure := isSecureRequest(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     analytics.VisitorCookieName,
 		Value:    vid,
 		Path:     "/",
-		MaxAge:   180 * 86400,
+		MaxAge:   365 * 86400,
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
+	http.SetCookie(w, &http.Cookie{
+		Name:     visitorFreshCookieName,
+		Value:    "1",
+		Path:     "/",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return vid
+}
+
+// resolveTelemetryVisitorID returns the authoritative visitor ID for /v1/telemetry,
+// restoring a returning browser's localStorage client_vid when cookies were cleared/freshly minted.
+func (s *Server) resolveTelemetryVisitorID(w http.ResponseWriter, r *http.Request, rawClientVid string) string {
+	secure := isSecureRequest(r)
+	cookieVid := ""
+	if c, err := r.Cookie(analytics.VisitorCookieName); err == nil {
+		cookieVid = analytics.SanitizeVisitorID(c.Value)
+	}
+	isFresh := false
+	if fc, err := r.Cookie(visitorFreshCookieName); err == nil && fc.Value == "1" {
+		isFresh = true
+	}
+	clientVid := analytics.SanitizeVisitorID(rawClientVid)
+	if !strings.HasPrefix(clientVid, "vid_") || len(clientVid) < 16 {
+		clientVid = ""
+	}
+
+	var vid string
+	needSetCookie := false
+	switch {
+	case cookieVid != "" && !isFresh:
+		// Existing persistent cookie always wins.
+		vid = cookieVid
+	case clientVid != "":
+		// Cookie was absent or just freshly minted on GET / -> restore returning user's saved ID!
+		vid = clientVid
+		needSetCookie = (vid != cookieVid)
+	case cookieVid != "":
+		vid = cookieVid
+	default:
+		vid = analytics.NewAnonymousID("vid_")
+		needSetCookie = true
+	}
+
+	if needSetCookie {
+		http.SetCookie(w, &http.Cookie{
+			Name:     analytics.VisitorCookieName,
+			Value:    vid,
+			Path:     "/",
+			MaxAge:   365 * 86400,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+	if isFresh {
+		http.SetCookie(w, &http.Cookie{
+			Name:     visitorFreshCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+	w.Header().Set("X-ACBE-Vid", vid)
 	return vid
 }
 
@@ -167,7 +242,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		batch.Events = batch.Events[:maxTelemetryBatchSize]
 	}
 
-	vid := s.ensureVisitorCookie(w, r, true)
+	vid := s.resolveTelemetryVisitorID(w, r, batch.ClientVisitorID)
 	if s.telemetryVisLimiter != nil {
 		if allowed, _ := s.telemetryVisLimiter.Allow(vid); !allowed {
 			w.WriteHeader(http.StatusNoContent)

@@ -120,4 +120,29 @@ func TestTelemetryEndpointHardeningAndNonBlockingCompile(t *testing.T) {
 	if clearAI.Code != http.StatusSeeOther {
 		t.Fatalf("clear /v1/ai-session expected 303, got %d", clearAI.Code)
 	}
+
+	// 6. Returning user whose cookie was cleared/freshly minted on GET / MUST restore client_vid from localStorage
+	restoredVid := "vid_oldreturninguser123456"
+	restoreBody := `{"client_vid":"` + restoredVid + `","session_id":"ses_ret_000000000001","events":[{"event_id":"ev_ret_000000000001","event_name":"page_view"}]}`
+	restoreReq := httptest.NewRequest(http.MethodPost, "/v1/telemetry", strings.NewReader(restoreBody))
+	restoreReq.Header.Set("Content-Type", "application/json")
+	restoreReq.AddCookie(&http.Cookie{Name: analytics.VisitorCookieName, Value: "vid_tempfreshcookie999999"})
+	restoreReq.AddCookie(&http.Cookie{Name: visitorFreshCookieName, Value: "1"})
+	rw := httptest.NewRecorder()
+	srv.ServeHTTP(rw, restoreReq)
+	if rw.Code != http.StatusNoContent {
+		t.Fatalf("restore telemetry expected 204, got %d: %s", rw.Code, rw.Body.String())
+	}
+	if got := rw.Header().Get("X-ACBE-Vid"); got != restoredVid {
+		t.Fatalf("expected restored X-ACBE-Vid=%q, got %q", restoredVid, got)
+	}
+	var gotRestoredCookie bool
+	for _, c := range rw.Result().Cookies() {
+		if c.Name == analytics.VisitorCookieName && c.Value == restoredVid {
+			gotRestoredCookie = true
+		}
+	}
+	if !gotRestoredCookie {
+		t.Fatalf("expected %s cookie to be restored to %q", analytics.VisitorCookieName, restoredVid)
+	}
 }

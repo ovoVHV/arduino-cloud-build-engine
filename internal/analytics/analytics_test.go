@@ -393,6 +393,41 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	if int64(ovReal.KPIs.PV.Current) != 4 {
 		t.Fatalf("expected exactly 4 deduplicated PVs, got %.0f", ovReal.KPIs.PV.Current)
 	}
+	// Multi-day disjoint new vs returning check:
+	// 7 total external visitors (alpha + beta + spammer + 3 real + gc_survive); alpha returned across 3 days -> Returning=1, New=6 (never 7 / 0!)
+	if int64(ovReal.KPIs.UV.Current) != 7 || int64(ovReal.KPIs.NewUsers.Current) != 6 || int64(ovReal.KPIs.ReturningUsers.Current) != 1 {
+		t.Fatalf("expected 30d UV=7 New=6 Returning=1, got UV=%.0f New=%.0f Ret=%.0f",
+			ovReal.KPIs.UV.Current, ovReal.KPIs.NewUsers.Current, ovReal.KPIs.ReturningUsers.Current)
+	}
+	// Old user (alpha) reopening today MUST count ONLY in ReturningUsers (both daily KPI & hourly trend), NEVER in NewUsers!
+	_ = store2.WriteEventSync(ctx, analytics.TelemetryEvent{
+		EventID:      "evt_alpha_reopen_today_1",
+		OccurredAt:   dayToday.Add(time.Hour),
+		VisitorID:    "vid_user_alpha_0001",
+		SessionID:    "ses_alpha_today_reopen_1",
+		TrafficClass: analytics.TrafficExternal,
+		Source:       "web",
+		EventName:    "page_view",
+		Device:       analytics.DeviceInfo{DeviceType: "desktop", OSFamily: "Windows", BrowserFamily: "Chrome"},
+		Attribution:  analytics.Attribution{Channel: "direct"},
+	})
+	drToday := analytics.ResolveDateRange(now, "today", "", "")
+	ovToday, err := store2.QueryOverview(ctx, drToday, "previous", analytics.FilterRealOnly)
+	if err != nil {
+		t.Fatalf("QueryOverview today: %v", err)
+	}
+	if ovToday.TodayNewUsers != 6 || ovToday.TodayReturningUsers != 1 {
+		t.Fatalf("expected today New=6 Returning=1 when old user reopens, got New=%d Ret=%d",
+			ovToday.TodayNewUsers, ovToday.TodayReturningUsers)
+	}
+	var sumHrNew, sumHrRet int64
+	for _, pt := range ovToday.Trend {
+		sumHrNew += pt.NewUsers
+		sumHrRet += pt.ReturningUsers
+	}
+	if sumHrNew != 1 || sumHrRet != 1 {
+		t.Fatalf("expected hourly trend New=1 Ret=1, got New=%d Ret=%d", sumHrNew, sumHrRet)
+	}
 	ovAll, err := store2.QueryOverview(ctx, dr30, "previous", analytics.FilterAll)
 	if err != nil {
 		t.Fatalf("QueryOverview all: %v", err)

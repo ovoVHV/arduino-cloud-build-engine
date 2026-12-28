@@ -4,6 +4,7 @@
 
 const OPT_OUT_KEY = 'ck_analytics_optout';
 const SESSION_KEY = 'ck_analytics_sid';
+const VISITOR_KEY = 'ck_analytics_vid';
 const UTM_KEY = 'ck_analytics_utm';
 const ENDPOINT = '/v1/telemetry';
 
@@ -27,8 +28,29 @@ export function isTelemetryOptedOut() {
 
 export function setTelemetryOptOut(optOut) {
   try {
-    if (optOut) localStorage.setItem(OPT_OUT_KEY, '1');
-    else localStorage.removeItem(OPT_OUT_KEY);
+    if (optOut) {
+      localStorage.setItem(OPT_OUT_KEY, '1');
+      localStorage.removeItem(VISITOR_KEY);
+    } else {
+      localStorage.removeItem(OPT_OUT_KEY);
+    }
+  } catch {}
+}
+
+function getStoredVisitorId() {
+  try {
+    const v = (localStorage.getItem(VISITOR_KEY) || '').trim();
+    if (/^vid_[a-zA-Z0-9_-]{12,60}$/.test(v)) return v;
+  } catch {}
+  return '';
+}
+
+function saveVisitorId(vid) {
+  if (!vid || isTelemetryOptedOut()) return;
+  const v = String(vid).trim();
+  if (!/^vid_[a-zA-Z0-9_-]{12,60}$/.test(v)) return;
+  try {
+    localStorage.setItem(VISITOR_KEY, v);
   } catch {}
 }
 
@@ -85,7 +107,7 @@ let lastPingAt = Date.now();
 let started = false;
 
 function buildPayload(events) {
-  return JSON.stringify({
+  const payload = {
     session_id: sessionId,
     utm_source: attribution.utm_source || '',
     utm_medium: attribution.utm_medium || '',
@@ -95,7 +117,10 @@ function buildPayload(events) {
     supports_webserial: supportsWebSerial,
     supports_webusb: supportsWebUSB,
     events,
-  });
+  };
+  const storedVid = getStoredVisitorId();
+  if (storedVid) payload.client_vid = storedVid;
+  return JSON.stringify(payload);
 }
 
 export function flushTelemetry(useBeacon = false) {
@@ -121,6 +146,9 @@ export function flushTelemetry(useBeacon = false) {
       body,
       credentials: 'same-origin',
       keepalive: true,
+    }).then((res) => {
+      const serverVid = res?.headers?.get('X-ACBE-Vid');
+      if (serverVid) saveVisitorId(serverVid);
     }).catch(() => {});
   } catch {}
 }

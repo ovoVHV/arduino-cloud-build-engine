@@ -73,7 +73,7 @@ func parseCommonQuery(r *http.Request) (analytics.DateRange, string, analytics.T
 func metricDefinitions() []map[string]string {
 	return []map[string]string{
 		{"metric": "真实用户 vs AI 测试 vs 自动化测试", "scope": "全局流量隔离", "definition": "后台严格区分 8 类流量：① 真实外部用户（external，默认经营口径）；② AI 测试流量（ai_test，AI 代理通过签名链接/Token/AI UA 触发）；③ 自动化回归/压测（automated_test，Playwright/无头浏览器/curl/Python 脚本）；④ 管理员人工内测（admin_internal）；⑤ 系统缓存预热（warmup）；⑥ 爬虫/健康检查；⑦ 历史不确定流量。漏标的 AI 测试可在「编译与 AI 审计」中一键纠偏归类。"},
-		{"metric": "去重 UV（访问人数）与 PV（页面访问量）", "scope": "经营总览 / 增长", "definition": "UV 是所选北京时间区间内去重后的第一方匿名浏览器标识（acbe_vid）数量，跨多日精确去重，绝不简单把每天 UV 相加。PV 是页面被打开的总次数。同一人清缓存或换浏览器会重新计数，因此 UV 近似于访客数但不是实名自然人数。"},
+		{"metric": "去重 UV、新访客与回访老用户", "scope": "经营总览 / 增长", "definition": "UV 是所选北京时间区间内去重后的匿名浏览器标识（Cookie + localStorage 双重防丢失恢复）数量，跨多日精确去重。单日视角下，历史上来过的老用户重复打开只计入「回访老用户」与 PV，绝不计入「新访客」；多日视角下，区间前已来过或跨多天重复回来使用的访客均归入「回访老用户」，仅单日首访者计入「新访客」，两者互斥相加等于区间去重 UV。"},
 		{"metric": "DAU / WAU / MAU 与粘性", "scope": "用户增长与留存", "definition": "分别代表日活跃、周活跃、月活跃去重访客数。「粘性 = DAU ÷ MAU」，衡量用户回来的频率：10% 以上说明工具开始有复购习惯，20% 以上属于高频刚需工具。"},
 		{"metric": "次日 / 7日 / 30日留存（Cohort 矩阵）", "scope": "用户增长与留存", "definition": "把同一天第一次访问的新用户分为一组（一个队列 Cohort），观察他们在第 2 天（D+1）、第 8 天（D+7）、第 31 天（D+30）是否再次回来使用。还没到观察日期的格子显示「未满期」，绝不显示为 0% 误导判断。"},
 		{"metric": "编译耗时 P50 / P95 / P99", "scope": "开发板 / 系统运维", "definition": "P50 是中位数（一半用户的编译比这更快）；P95 表示 95% 的编译都在该时间内完成，最能代表用户实际体感到的“慢不慢”；P99 是最慢 1% 的长尾情况（如首次冷编 220 文件超大库）。跨多日基于原始明细精确计算，绝不对每日 P95 求平均。"},

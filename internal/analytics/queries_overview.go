@@ -167,20 +167,35 @@ type periodSummary struct {
 
 func (s *Store) queryPeriodSummary(ctx context.Context, dr DateRange, classes []string) (periodSummary, error) {
 	var ps periodSummary
-	// Exact multi-day UV (never summing daily UV!), PV, new/returning, downloads, flash_successes
+	// Exact multi-day UV (never summing daily UV!), PV, disjoint new vs returning visitors, downloads, flashes.
+	// Returning visitor definition:
+	//   - Single-day range: visited on an earlier day (first_seen_day < StartDay). Reopening never increments NewUsers.
+	//   - Multi-day range: visited before StartDay OR returned across >= 2 distinct days within the range,
+	//     so an old user who came back on multiple days is counted in ReturningUsers (never mislabeled as New!).
+	multiDay := dr.Days > 1
 	err := s.pool.QueryRow(ctx, `
+		WITH per_v AS (
+			SELECT vd.visitor_id,
+			       v.first_seen_day,
+			       COUNT(DISTINCT vd.bj_day)::int AS days_in_range,
+			       COALESCE(SUM(vd.pageviews), 0)::bigint AS pv,
+			       COALESCE(SUM(vd.downloads), 0)::bigint AS dl,
+			       COALESCE(SUM(vd.flash_successes), 0)::bigint AS fl
+			FROM analytics_visitor_days vd
+			LEFT JOIN analytics_visitors v ON v.visitor_id = vd.visitor_id
+			WHERE vd.bj_day BETWEEN $1::date AND $2::date
+			  AND vd.traffic_class = ANY($3)
+			GROUP BY vd.visitor_id, v.first_seen_day
+		)
 		SELECT
-			COUNT(DISTINCT vd.visitor_id)::bigint,
-			COALESCE(SUM(vd.pageviews), 0)::bigint,
-			COUNT(DISTINCT vd.visitor_id) FILTER (WHERE v.first_seen_day BETWEEN $1::date AND $2::date)::bigint,
-			COUNT(DISTINCT vd.visitor_id) FILTER (WHERE v.first_seen_day < $1::date)::bigint,
-			COALESCE(SUM(vd.downloads), 0)::bigint,
-			COALESCE(SUM(vd.flash_successes), 0)::bigint
-		FROM analytics_visitor_days vd
-		LEFT JOIN analytics_visitors v ON v.visitor_id = vd.visitor_id
-		WHERE vd.bj_day BETWEEN $1::date AND $2::date
-		  AND vd.traffic_class = ANY($3)
-	`, dr.StartDay, dr.EndDay, classes).Scan(
+			COUNT(*)::bigint,
+			COALESCE(SUM(pv), 0)::bigint,
+			COUNT(*) FILTER (WHERE NOT (COALESCE(first_seen_day < $1::date, FALSE) OR ($4::boolean AND days_in_range >= 2)))::bigint,
+			COUNT(*) FILTER (WHERE COALESCE(first_seen_day < $1::date, FALSE) OR ($4::boolean AND days_in_range >= 2))::bigint,
+			COALESCE(SUM(dl), 0)::bigint,
+			COALESCE(SUM(fl), 0)::bigint
+		FROM per_v
+	`, dr.StartDay, dr.EndDay, classes, multiDay).Scan(
 		&ps.uv, &ps.pv, &ps.newUsers, &ps.retUsers, &ps.downloads, &ps.flashOK,
 	)
 	if err != nil {
@@ -318,14 +333,21 @@ func (s *Store) QueryOverview(ctx context.Context, dr DateRange, compareMode str
 				SELECT generate_series($1::timestamptz, $2::timestamptz - interval '1 hour', interval '1 hour') AS hr
 			),
 			ev AS (
-				SELECT bj_hour AS hr,
-				       COUNT(DISTINCT visitor_id)::bigint AS uv,
-				       COUNT(*) FILTER (WHERE event_name = 'page_view')::bigint AS pv,
-				       COUNT(*) FILTER (WHERE event_name = 'firmware_download' AND source = 'api')::bigint AS dl,
-				       COUNT(*) FILTER (WHERE event_name = 'flash_succeeded')::bigint AS fl
-				FROM analytics_events
-				WHERE bj_day = $3::date AND traffic_class = ANY($4)
-				GROUP BY bj_hour
+				SELECT e.bj_hour AS hr,
+				       COUNT(DISTINCT e.visitor_id)::bigint AS uv,
+				       COUNT(DISTINCT e.visitor_id) FILTER (
+				           WHERE v.first_seen_day = $3::date AND date_trunc('hour', v.first_seen_at) = e.bj_hour
+				       )::bigint AS new_u,
+				       COUNT(DISTINCT e.visitor_id) FILTER (
+				           WHERE v.first_seen_day < $3::date OR (v.first_seen_day = $3::date AND date_trunc('hour', v.first_seen_at) < e.bj_hour)
+				       )::bigint AS ret_u,
+				       COUNT(*) FILTER (WHERE e.event_name = 'page_view')::bigint AS pv,
+				       COUNT(*) FILTER (WHERE e.event_name = 'firmware_download' AND e.source = 'api')::bigint AS dl,
+				       COUNT(*) FILTER (WHERE e.event_name = 'flash_succeeded')::bigint AS fl
+				FROM analytics_events e
+				LEFT JOIN analytics_visitors v ON v.visitor_id = e.visitor_id
+				WHERE e.bj_day = $3::date AND e.traffic_class = ANY($4)
+				GROUP BY e.bj_hour
 			),
 			bl AS (
 				SELECT bj_hour AS hr,
@@ -341,6 +363,8 @@ func (s *Store) QueryOverview(ctx context.Context, dr DateRange, compareMode str
 			SELECT to_char(h.hr AT TIME ZONE 'Asia/Shanghai', 'HH24:00'),
 			       GREATEST(COALESCE(e.uv, 0), COALESCE(b.buv, 0)),
 			       COALESCE(e.pv, 0),
+			       COALESCE(e.new_u, 0),
+			       COALESCE(e.ret_u, 0),
 			       COALESCE(b.builds, 0), COALESCE(b.ok, 0), COALESCE(b.fail, 0),
 			       COALESCE(e.dl, 0), COALESCE(e.fl, 0), COALESCE(b.p95, 0)
 			FROM hrs h
@@ -353,7 +377,7 @@ func (s *Store) QueryOverview(ctx context.Context, dr DateRange, compareMode str
 			for rows.Next() {
 				var pt OverviewTrendPoint
 				pt.Day = dr.StartDay
-				if rows.Scan(&pt.Label, &pt.UV, &pt.PV, &pt.Builds, &pt.BuildSuccesses, &pt.BuildFailures, &pt.Downloads, &pt.FlashSuccesses, &pt.P95CompileMS) == nil {
+				if rows.Scan(&pt.Label, &pt.UV, &pt.PV, &pt.NewUsers, &pt.ReturningUsers, &pt.Builds, &pt.BuildSuccesses, &pt.BuildFailures, &pt.Downloads, &pt.FlashSuccesses, &pt.P95CompileMS) == nil {
 					resp.Trend = append(resp.Trend, pt)
 				}
 			}

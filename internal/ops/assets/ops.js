@@ -40,9 +40,9 @@ const TERMS = {
     desc: '网页被打开或刷新的总次数。如果 PV 明显大于 UV，说明用户反复打开页面或在多标签页使用。',
   },
   new_returning: {
-    title: '新增 / 回访访客',
-    desc: '新增 = 在所选区间内「历史首次访问」的访客；回访 = 之前来过、在本区间再次回来使用的老访客。',
-    hint: '回访占比越高，说明产品粘性越强。',
+    title: '新访客 / 回访老用户',
+    desc: '单日视图：历史来过的老用户重复打开只计入「回访老用户」与 PV，绝不计入「新访客」。多日视图：区间前已来过或跨多天回来使用的老用户均归入「回访老用户」，仅单日首访者计入「新访客」。',
+    hint: '两者互斥相加等于区间去重 UV；已开启 Cookie + localStorage 双重防丢失恢复，老用户清 Cookie 也不易被误当新访客。',
   },
   builds: {
     title: '权威编译次数',
@@ -571,11 +571,11 @@ async function renderOverview(root, forceRefresh = false) {
         <div class="kpi-sub">${renderDelta(d.kpis.pv, '', false, `今日 ${fmtNum(d.today_pv)} · 人均 ${uvPerPV} 页`)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label"><span class="kpi-label-l">新增 / 回访 ${tip('new_returning')}</span></div>
+        <div class="kpi-label"><span class="kpi-label-l">新访客 / 回访老客 ${tip('new_returning')}</span></div>
         <div class="kpi-body-row">
           <div class="kpi-val">${fmtNum(d.kpis.new_users.current)} <small>/ ${fmtNum(d.kpis.returning_users.current)}</small></div>
         </div>
-        <div class="kpi-sub">${renderDelta(d.kpis.new_users, '', false, `今日新增 ${fmtNum(d.today_new_users)} · 回访 ${fmtNum(d.today_returning_users)}`)}</div>
+        <div class="kpi-sub">${renderDelta(d.kpis.new_users, '', false, `今日新客 ${fmtNum(d.today_new_users)} · 老客回访 ${fmtNum(d.today_returning_users)}`)}</div>
       </div>
       <div class="kpi-card is-accent-blue">
         <div class="kpi-label"><span class="kpi-label-l">区间编译 ${tip('builds')}</span></div>
@@ -727,8 +727,9 @@ async function renderOverview(root, forceRefresh = false) {
     labels: trend.map((x) => x.label),
     series: [
       { name: '访客 UV', data: trend.map((x) => x.uv), color: PALETTE[1] },
-      { name: '页面 PV', data: trend.map((x) => x.pv), color: PALETTE[3] },
       { name: '新增访客', data: trend.map((x) => x.new_users), color: PALETTE[0] },
+      { name: '回访老用户', data: trend.map((x) => x.returning_users), color: PALETTE[2] },
+      { name: '页面 PV', data: trend.map((x) => x.pv), color: PALETTE[3] },
     ],
     onClickIndex: (idx) => { if (trend[idx]?.day) openDrilldown('day', trend[idx].day); },
   });
