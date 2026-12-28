@@ -2,8 +2,8 @@
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
 import { getBoardProfile } from './blocks-boards.mjs?v=1';
-import { createArduinoGenerator, buildToolbox } from './blocks-arduino.mjs?v=2';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=1';
+import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=3';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=2';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -339,6 +339,24 @@ export async function createBlocksStudio({
     return true;
   }
 
+  function searchBlocks(query) {
+    if (!workspace) return 0;
+    const q = String(query || '').trim();
+    const flyout = workspace.getFlyout?.();
+    if (!flyout) return 0;
+    if (!q) {
+      flyout.hide();
+      return 0;
+    }
+    const matches = searchToolboxBlocks(getFqbn(), q);
+    if (matches.length === 0) {
+      flyout.show([{ kind: 'label', text: `未找到「${q}」相关积木` }]);
+      return 0;
+    }
+    flyout.show([{ kind: 'label', text: `搜索「${q}」(${matches.length} 块)` }, ...matches]);
+    return matches.length;
+  }
+
   return {
     loadWorkspace,
     serialize,
@@ -352,6 +370,7 @@ export async function createBlocksStudio({
     flushForBuild,
     toggleCodePreview,
     selectTemplateById,
+    searchBlocks,
     templates: BLOCK_TEMPLATES,
     getCode: () => lastCode,
     isDirty: () => dirtySinceLoad,

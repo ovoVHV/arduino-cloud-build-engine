@@ -29,6 +29,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/static/esptool.bundle.js", http.StatusOK, "ESPLoader"},
 		{"/static/blocks-boards.mjs", http.StatusOK, "getBoardProfile"},
 		{"/static/blocks-arduino.mjs", http.StatusOK, "createArduinoGenerator"},
+		{"/static/blocks-peripherals.mjs", http.StatusOK, "registerPeripheralBlocks"},
 		{"/static/blocks-templates.mjs", http.StatusOK, "BLOCK_TEMPLATES"},
 		{"/static/blocks-studio.mjs", http.StatusOK, "createBlocksStudio"},
 		{"/static/blockly/blockly_compressed.js", http.StatusOK, "Blockly"},

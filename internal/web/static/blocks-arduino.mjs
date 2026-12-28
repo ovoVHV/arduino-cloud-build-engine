@@ -1,7 +1,12 @@
-// CK Arduino Studio — Board-aware Blockly blocks, Arduino C++ generator, and dynamic toolbox.
-// Pure ES module compatible with both Browser and Node.js unit tests (Blockly v12+).
+// CK Arduino Studio — Mixly-grade universal Blockly blocks, clean Arduino C++ generator,
+// board-aware dynamic toolbox (12 categories, 120+ blocks), and instant keyword search.
 
 import { getBoardProfile, getPinOptionsForBoard } from './blocks-boards.mjs?v=1';
+import {
+  registerPeripheralBlocks,
+  registerPeripheralGenerators,
+  buildPeripheralCategories,
+} from './blocks-peripherals.mjs?v=1';
 
 export const ORDER = {
   ATOMIC: 0,
@@ -31,35 +36,19 @@ const RESERVED_CPP = new Set([
   'return', 'short', 'signed', 'sizeof', 'static', 'struct', 'switch', 'template', 'this',
   'throw', 'true', 'try', 'typedef', 'typename', 'union', 'unsigned', 'using', 'virtual',
   'void', 'volatile', 'while',
-  // Arduino core symbols to avoid shadowing
   'setup', 'loop', 'Serial', 'Wire', 'SPI', 'WiFi', 'HIGH', 'LOW', 'INPUT', 'OUTPUT',
   'INPUT_PULLUP', 'LED_BUILTIN', 'delay', 'millis', 'micros', 'pinMode', 'digitalWrite',
   'digitalRead', 'analogRead', 'analogWrite', 'map', 'constrain', 'random', 'tone', 'noTone',
   'String', 'byte', 'word', 'boolean', 'min', 'max', 'abs', 'sq', 'sqrt', 'sin', 'cos', 'tan',
 ]);
 
-const COLOUR_PRESETS = [
-  ['● 红色', '255, 0, 0'],
-  ['● 橙色', '255, 96, 0'],
-  ['● 黄色', '255, 210, 0'],
-  ['● 绿色', '0, 220, 60'],
-  ['● 青色', '0, 220, 255'],
-  ['● 蓝色', '0, 90, 255'],
-  ['● 紫色', '170, 0, 255'],
-  ['● 粉色', '255, 40, 150'],
-  ['○ 白色', '255, 255, 255'],
-  ['× 熄灭', '0, 0, 0'],
-];
-
 const COLOUR_MAP = {
-  structure: '#0d9488',
-  logic: '#2563eb',
-  math: '#7c3aed',
-  variables: '#d97706',
   io: '#059669',
-  serial: '#0284c7',
-  peripherals: '#ea580c',
-  esp32: '#db2777',
+  control: '#0d9488',
+  math: '#2563eb',
+  text: '#7c3aed',
+  variables: '#d97706',
+  functions: '#b45309',
 };
 
 export function escapeCppString(raw) {
@@ -119,101 +108,237 @@ function indentLines(code, spaces = 2) {
     .trimEnd();
 }
 
-function pinDropdown(Blockly, getFqbn, kind = 'digital', fallback = '') {
-  return new Blockly.FieldDropdown(function () {
+const fqbnGetterByBlockly = new WeakMap();
+
+function makePinDropdown(Blockly) {
+  return (kind = 'digital', fallback = '') => new Blockly.FieldDropdown(function () {
+    const getter = fqbnGetterByBlockly.get(Blockly);
+    const fqbn = getter ? getter() : 'esp32:esp32:esp32s3';
     const cur = this && typeof this.getValue === 'function' ? this.getValue() : fallback;
-    return getPinOptionsForBoard(getFqbn(), kind, cur);
+    return getPinOptionsForBoard(fqbn, kind, cur);
   });
 }
 
-// Track registration per Blockly instance so repeated imports are idempotent.
 const registeredBlockly = new WeakSet();
 
 export function registerArduinoBlocks(Blockly, getFqbn) {
+  fqbnGetterByBlockly.set(Blockly, getFqbn);
   if (registeredBlockly.has(Blockly)) return;
   registeredBlockly.add(Blockly);
 
+  const pinDropdown = makePinDropdown(Blockly);
   const def = (type, initFn) => {
     Blockly.Blocks[type] = { init: initFn };
   };
 
-  // ==================== 1. 程序结构 ====================
+  // ==================== 1. 输入/输出 (In/Out) ====================
+  def('ck_pin_mode', function () {
+    this.appendDummyInput()
+      .appendField('设置引脚')
+      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField('模式为')
+      .appendField(new Blockly.FieldDropdown([['输出 OUTPUT', 'OUTPUT'], ['输入 INPUT', 'INPUT'], ['上拉输入 INPUT_PULLUP', 'INPUT_PULLUP']]), 'MODE');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_digital_write', function () {
+    this.appendDummyInput()
+      .appendField('数字输出 引脚')
+      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField('设为')
+      .appendField(new Blockly.FieldDropdown([['高电平 HIGH (亮)', 'HIGH'], ['低电平 LOW (灭)', 'LOW']]), 'STATE');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_pin_toggle', function () {
+    this.appendDummyInput()
+      .appendField('翻转引脚电平 引脚')
+      .appendField(pinDropdown('digital'), 'PIN');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+    this.setTooltip('高变低、低变高，常用于指示灯闪烁或按键切换开关');
+  });
+
+  def('ck_digital_read', function () {
+    this.appendDummyInput()
+      .appendField('读取数字引脚')
+      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(new Blockly.FieldDropdown([['普通输入', 'INPUT'], ['上拉输入(按键)', 'INPUT_PULLUP']]), 'MODE');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_high_low', function () {
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['高电平 HIGH', 'HIGH'], ['低电平 LOW', 'LOW']]), 'STATE');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_analog_read', function () {
+    this.appendDummyInput().appendField('读取模拟引脚').appendField(pinDropdown('analog'), 'PIN');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_analog_write', function () {
+    this.appendDummyInput().appendField('PWM 输出 引脚').appendField(pinDropdown('pwm'), 'PIN').appendField('数值(0~255)');
+    this.appendValueInput('VAL').setCheck('Number');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_attach_interrupt', function () {
+    this.appendDummyInput()
+      .appendField('⚡ 当硬件中断 引脚')
+      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField('触发方式')
+      .appendField(new Blockly.FieldDropdown([
+        ['下降沿 FALLING (按下)', 'FALLING'], ['上升沿 RISING', 'RISING'], ['电平变化 CHANGE', 'CHANGE'],
+      ]), 'MODE');
+    this.appendStatementInput('DO').appendField('执行 (ISR)');
+    this.setColour(COLOUR_MAP.io);
+    this.setTooltip('绑定外部硬件中断（ESP32 自动添加 IRAM_ATTR；中断内建议只做标志位或计数，不要写 delay）');
+  });
+
+  def('ck_detach_interrupt', function () {
+    this.appendDummyInput().appendField('取消硬件中断 引脚').appendField(pinDropdown('digital'), 'PIN');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_pulse_in', function () {
+    this.appendDummyInput()
+      .appendField('读取脉冲时长 引脚')
+      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(new Blockly.FieldDropdown([['高电平', 'HIGH'], ['低电平', 'LOW']]), 'STATE')
+      .appendField('超时(us)');
+    this.appendValueInput('TIMEOUT').setCheck('Number');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_shift_out', function () {
+    this.appendDummyInput()
+      .appendField('串行移位输出(74HC595) 数据')
+      .appendField(pinDropdown('digital'), 'DATA')
+      .appendField('时钟')
+      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(new Blockly.FieldDropdown([['高位先出 MSBFIRST', 'MSBFIRST'], ['低位先出 LSBFIRST', 'LSBFIRST']]), 'ORDER');
+    this.appendValueInput('VAL').setCheck('Number').appendField('字节');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_shift_in', function () {
+    this.appendDummyInput()
+      .appendField('串行移位输入 数据')
+      .appendField(pinDropdown('digital'), 'DATA')
+      .appendField('时钟')
+      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(new Blockly.FieldDropdown([['高位先入 MSBFIRST', 'MSBFIRST'], ['低位先入 LSBFIRST', 'LSBFIRST']]), 'ORDER');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_tone', function () {
+    this.appendDummyInput().appendField('蜂鸣器 引脚').appendField(pinDropdown('digital'), 'PIN').appendField('频率(Hz)');
+    this.appendValueInput('FREQ').setCheck('Number');
+    this.appendValueInput('DUR').setCheck('Number').appendField('持续(ms)');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  def('ck_no_tone', function () {
+    this.appendDummyInput().appendField('停止蜂鸣器 引脚').appendField(pinDropdown('digital'), 'PIN');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.io);
+  });
+
+  // ==================== 2. 控制 (Control) ====================
   def('ck_setup', function () {
     this.appendDummyInput().appendField('⚡ 当开发板启动时 (setup)');
     this.appendStatementInput('DO');
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('开发板上电或复位后只执行一次的初始化代码（对应 Arduino void setup()）');
+    this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_loop', function () {
     this.appendDummyInput().appendField('🔁 一直重复执行 (loop)');
     this.appendStatementInput('DO');
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('初始化完成后不断循环运行的主程序（对应 Arduino void loop()）');
+    this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_delay', function () {
     this.appendValueInput('TIME').setCheck('Number').appendField('等待');
-    this.appendDummyInput().appendField(
-      new Blockly.FieldDropdown([['毫秒 (ms)', 'ms'], ['微秒 (us)', 'us']]),
-      'UNIT',
-    );
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('暂停程序指定时间（1000 毫秒 = 1 秒）');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['毫秒 (ms)', 'ms'], ['微秒 (us)', 'us']]), 'UNIT');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_millis', function () {
     this.appendDummyInput()
       .appendField('开机已运行时间')
       .appendField(new Blockly.FieldDropdown([['毫秒 millis()', 'millis'], ['微秒 micros()', 'micros']]), 'UNIT');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('获取开发板启动至今的运行时间');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_every_ms', function () {
     this.appendValueInput('MS').setCheck('Number').appendField('每隔');
     this.appendDummyInput().appendField('毫秒执行一次（不阻塞）');
     this.appendStatementInput('DO');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('使用 millis() 定时触发，不会像 delay() 那样卡死其他任务和网页响应');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
+  });
+
+  def('ck_switch_case', function () {
+    this.appendValueInput('EXPR').appendField('多分支匹配 switch');
+    this.appendValueInput('C1').appendField('等于');
+    this.appendStatementInput('DO1').appendField('执行');
+    this.appendValueInput('C2').appendField('等于');
+    this.appendStatementInput('DO2').appendField('执行');
+    this.appendValueInput('C3').appendField('等于');
+    this.appendStatementInput('DO3').appendField('执行');
+    this.appendStatementInput('DEF').appendField('否则 (default)');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
+    this.setTooltip('类似 Mixly switch-case 多分支匹配（留空的 case 会自动省略）');
+  });
+
+  def('ck_return', function () {
+    this.appendDummyInput().appendField('结束当前函数 (return)');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_comment', function () {
-    this.appendDummyInput()
-      .appendField('// 注释')
-      .appendField(new Blockly.FieldTextInput('在这里写说明'), 'TEXT');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('给代码添加中文说明注释，不影响程序运行');
+    this.appendDummyInput().appendField('// 注释').appendField(new Blockly.FieldTextInput('在这里写说明'), 'TEXT');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_raw_stmt', function () {
-    this.appendDummyInput()
-      .appendField('自定义 C++ 语句')
-      .appendField(new Blockly.FieldTextInput('// code;'), 'CODE');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('高级逃生舱：在当前位置直接插入一行原生 Arduino C++ 语句');
+    this.appendDummyInput().appendField('自定义 C++ 语句').appendField(new Blockly.FieldTextInput('// code;'), 'CODE');
+    this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.control);
+  });
+
+  def('ck_raw_expr', function () {
+    this.appendDummyInput().appendField('自定义 C++ 表达式').appendField(new Blockly.FieldTextInput('0'), 'CODE');
+    this.setOutput(true, null); this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_raw_top', function () {
-    this.appendDummyInput()
-      .appendField('自定义头文件 / 全局声明')
-      .appendField(new Blockly.FieldTextInput('#define MY_CONST 1'), 'CODE');
-    this.setColour(COLOUR_MAP.structure);
-    this.setTooltip('在程序顶部插入自定义 #include、宏定义或全局变量声明');
+    this.appendDummyInput().appendField('自定义头文件 / 全局声明').appendField(new Blockly.FieldTextInput('#define MY_CONST 1'), 'CODE');
+    this.setColour(COLOUR_MAP.control);
   });
 
-  // ==================== 2. 数学与文本扩展 ====================
+  // ==================== 3. 数学与逻辑 (Math & Logic) ====================
+  def('ck_ternary', function () {
+    this.appendValueInput('COND').setCheck('Boolean').appendField('如果');
+    this.appendValueInput('A').appendField('返回');
+    this.appendValueInput('B').appendField('否则返回');
+    this.setInputsInline(true); this.setOutput(true, null);
+    this.setColour(COLOUR_MAP.math);
+    this.setTooltip('C++ 三元条件表达式 (cond ? a : b)');
+  });
+
   def('ck_math_map', function () {
     this.appendValueInput('VAL').setCheck('Number').appendField('映射');
     this.appendValueInput('FROM_LOW').setCheck('Number').appendField('从 [');
@@ -221,10 +346,8 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
     this.appendValueInput('TO_LOW').setCheck('Number').appendField('] 到 [');
     this.appendValueInput('TO_HIGH').setCheck('Number').appendField(',');
     this.appendDummyInput().appendField(']');
-    this.setInputsInline(true);
-    this.setOutput(true, 'Number');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
     this.setColour(COLOUR_MAP.math);
-    this.setTooltip('将数值按比例映射到一个新范围（Arduino map()）');
   });
 
   def('ck_math_constrain', function () {
@@ -232,488 +355,226 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
     this.appendValueInput('LOW').setCheck('Number').appendField('在 [');
     this.appendValueInput('HIGH').setCheck('Number').appendField(',');
     this.appendDummyInput().appendField('] 之间');
-    this.setInputsInline(true);
-    this.setOutput(true, 'Number');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
     this.setColour(COLOUR_MAP.math);
-    this.setTooltip('将数值限制在最小值和最大值之间（Arduino constrain()）');
   });
 
   def('ck_math_random', function () {
     this.appendValueInput('MIN').setCheck('Number').appendField('随机整数 从');
     this.appendValueInput('MAX').setCheck('Number').appendField('到');
-    this.setInputsInline(true);
-    this.setOutput(true, 'Number');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
     this.setColour(COLOUR_MAP.math);
-    this.setTooltip('生成包含最小值和最大值的随机整数');
+  });
+
+  def('ck_random_seed', function () {
+    this.appendValueInput('SEED').setCheck('Number').appendField('设置随机数种子');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.math);
+  });
+
+  def('ck_math_minmax', function () {
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['较大值 max', 'max'], ['较小值 min', 'min']]), 'OP');
+    this.appendValueInput('A').setCheck('Number').appendField('(');
+    this.appendValueInput('B').setCheck('Number').appendField(',');
+    this.appendDummyInput().appendField(')');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.math);
+  });
+
+  def('ck_bitwise', function () {
+    this.appendValueInput('A').setCheck('Number');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([
+      ['按位与 &', '&'], ['按位或 |', '|'], ['按位异或 ^', '^'], ['左移 <<', '<<'], ['右移 >>', '>>'],
+    ]), 'OP');
+    this.appendValueInput('B').setCheck('Number');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.math);
+  });
+
+  def('ck_bit_not', function () {
+    this.appendValueInput('VAL').setCheck('Number').appendField('按位取反 ~');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.math);
+  });
+
+  def('ck_cast', function () {
+    this.appendDummyInput().appendField('强制转为').appendField(new Blockly.FieldDropdown([
+      ['整数 (int)', 'int'], ['长整数 (long)', 'long'], ['小数 (float)', 'float'], ['字节 (byte)', 'byte'], ['字符 (char)', 'char'],
+    ]), 'TYPE');
+    this.appendValueInput('VAL');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.math);
+  });
+
+  // ==================== 4. 文本 (Text) ====================
+  def('ck_char_literal', function () {
+    this.appendDummyInput().appendField("单字符 '").appendField(new Blockly.FieldTextInput('A'), 'CH').appendField("'");
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.text);
   });
 
   def('ck_text_join', function () {
     this.appendValueInput('A').appendField('拼接文本');
     this.appendValueInput('B').appendField('+');
-    this.setInputsInline(true);
-    this.setOutput(true, 'String');
-    this.setColour(COLOUR_MAP.math);
-    this.setTooltip('把两段文字或数字拼成 Arduino String');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
   });
 
   def('ck_to_string', function () {
     this.appendValueInput('VAL').appendField('转为文本');
-    this.setInputsInline(true);
-    this.setOutput(true, 'String');
-    this.setColour(COLOUR_MAP.math);
-    this.setTooltip('把数字或布尔值转换成文本 String(...)');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([
+      ['默认格式', 'default'], ['保留 1 位小数', 'dec1'], ['保留 2 位小数', 'dec2'], ['十六进制 HEX', 'HEX'], ['二进制 BIN', 'BIN'],
+    ]), 'FMT');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
   });
 
   def('ck_to_number', function () {
     this.appendValueInput('VAL').appendField('文本转');
-    this.appendDummyInput().appendField(
-      new Blockly.FieldDropdown([['整数 toInt()', 'int'], ['小数 toFloat()', 'float']]),
-      'KIND',
-    );
-    this.setInputsInline(true);
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.math);
-    this.setTooltip('将文本解析为整数或小数');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['整数 toInt()', 'int'], ['小数 toFloat()', 'float']]), 'KIND');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.text);
   });
 
-  // ==================== 3. 显式全局变量 ====================
+  def('ck_text_length', function () {
+    this.appendValueInput('STR').appendField('文本长度');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_char_at', function () {
+    this.appendValueInput('STR').appendField('取文本');
+    this.appendValueInput('IDX').setCheck('Number').appendField('第(从0起)');
+    this.appendDummyInput().appendField('个字符');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_substring', function () {
+    this.appendValueInput('STR').appendField('截取文本');
+    this.appendValueInput('FROM').setCheck('Number').appendField('从位置');
+    this.appendValueInput('TO').setCheck('Number').appendField('到');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_index_of', function () {
+    this.appendValueInput('STR').appendField('在文本');
+    this.appendValueInput('SUB').appendField('中查找');
+    this.appendDummyInput().appendField('的位置(-1为未找到)');
+    this.setInputsInline(true); this.setOutput(true, 'Number');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_starts_ends', function () {
+    this.appendValueInput('STR').appendField('文本');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['包含', 'contains'], ['以…开头', 'starts'], ['以…结尾', 'ends']]), 'MODE');
+    this.appendValueInput('SUB');
+    this.setInputsInline(true); this.setOutput(true, 'Boolean');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_replace', function () {
+    this.appendValueInput('STR').appendField('将文本');
+    this.appendValueInput('OLD').appendField('中的');
+    this.appendValueInput('NEW').appendField('替换为');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  def('ck_text_case_trim', function () {
+    this.appendValueInput('STR').appendField('文本');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['去首尾空格 trim', 'trim'], ['转大写 UPPER', 'upper'], ['转小写 lower', 'lower']]), 'OP');
+    this.setInputsInline(true); this.setOutput(true, 'String');
+    this.setColour(COLOUR_MAP.text);
+  });
+
+  // ==================== 5. 变量与数组 (Variables & Arrays) ====================
   def('ck_var_decl', function () {
     this.appendDummyInput()
       .appendField('定义全局变量')
-      .appendField(
-        new Blockly.FieldDropdown([
-          ['整数 int', 'int'],
-          ['长整数 long', 'long'],
-          ['小数 float', 'float'],
-          ['文本 String', 'String'],
-          ['布尔 bool', 'bool'],
-        ]),
-        'TYPE',
-      )
+      .appendField(new Blockly.FieldDropdown([
+        ['整数 int', 'int'], ['长整数 long', 'long'], ['无符号长整 unsigned long', 'unsigned long'],
+        ['小数 float', 'float'], ['文本 String', 'String'], ['布尔 bool', 'bool'], ['字节 byte', 'byte'], ['字符 char', 'char'],
+      ]), 'TYPE')
       .appendField(new Blockly.FieldVariable('counter'), 'VAR')
       .appendField('=');
     this.appendValueInput('VALUE');
-    this.setInputsInline(true);
+    this.setInputsInline(true); this.setColour(COLOUR_MAP.variables);
+  });
+
+  def('ck_array_decl', function () {
+    this.appendDummyInput()
+      .appendField('定义全局数组')
+      .appendField(new Blockly.FieldDropdown([['整数 int', 'int'], ['小数 float', 'float'], ['字节 byte', 'byte'], ['文本 String', 'String']]), 'TYPE')
+      .appendField(new Blockly.FieldTextInput('myList'), 'NAME')
+      .appendField('[')
+      .appendField(new Blockly.FieldNumber(5, 1, 256, 1), 'LEN')
+      .appendField('] = {')
+      .appendField(new Blockly.FieldTextInput('0, 0, 0, 0, 0'), 'INIT')
+      .appendField('}');
     this.setColour(COLOUR_MAP.variables);
-    this.setTooltip('显式指定全局变量的 C++ 数据类型和初始值（不放此块也会自动推断类型）');
+    this.setTooltip('声明固定长度全局数组（如 int myList[5] = {10, 20, 30, 40, 50};）');
   });
 
-  // ==================== 4. 引脚 I/O ====================
-  def('ck_pin_mode', function () {
-    this.appendDummyInput()
-      .appendField('设置引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField('模式为')
-      .appendField(
-        new Blockly.FieldDropdown([
-          ['输出 OUTPUT', 'OUTPUT'],
-          ['输入 INPUT', 'INPUT'],
-          ['上拉输入 INPUT_PULLUP', 'INPUT_PULLUP'],
-        ]),
-        'MODE',
-      );
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('设置指定 GPIO 引脚为输入或输出模式');
+  def('ck_array_get', function () {
+    this.appendDummyInput().appendField('读取数组').appendField(new Blockly.FieldTextInput('myList'), 'NAME').appendField('[');
+    this.appendValueInput('IDX').setCheck('Number');
+    this.appendDummyInput().appendField(']');
+    this.setInputsInline(true); this.setOutput(true, null);
+    this.setColour(COLOUR_MAP.variables);
   });
 
-  def('ck_digital_write', function () {
-    this.appendDummyInput()
-      .appendField('数字输出 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField('设为')
-      .appendField(new Blockly.FieldDropdown([['高电平 HIGH (亮)', 'HIGH'], ['低电平 LOW (灭)', 'LOW']]), 'STATE');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('输出高/低电平（自动在 setup() 中配置 pinMode 为 OUTPUT）');
+  def('ck_array_set', function () {
+    this.appendDummyInput().appendField('设置数组').appendField(new Blockly.FieldTextInput('myList'), 'NAME').appendField('[');
+    this.appendValueInput('IDX').setCheck('Number');
+    this.appendValueInput('VAL').appendField('] =');
+    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setColour(COLOUR_MAP.variables);
   });
 
-  def('ck_digital_read', function () {
-    this.appendDummyInput()
-      .appendField('读取数字引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField(
-        new Blockly.FieldDropdown([
-          ['普通输入', 'INPUT'],
-          ['上拉输入(按键)', 'INPUT_PULLUP'],
-        ]),
-        'MODE',
-      );
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('读取引脚高低电平（高电平=1，低电平=0）');
+  def('ck_array_len', function () {
+    this.appendDummyInput().appendField('数组长度').appendField(new Blockly.FieldTextInput('myList'), 'NAME');
+    this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.variables);
   });
 
-  def('ck_high_low', function () {
-    this.appendDummyInput().appendField(
-      new Blockly.FieldDropdown([['高电平 HIGH', 'HIGH'], ['低电平 LOW', 'LOW']]),
-      'STATE',
-    );
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('数字电平常量 HIGH (1) / LOW (0)');
-  });
-
-  def('ck_analog_read', function () {
-    this.appendDummyInput()
-      .appendField('读取模拟引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'analog'), 'PIN');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('读取 ADC 模拟值（AVR 为 0~1023，ESP32 默认 0~4095）');
-  });
-
-  def('ck_analog_write', function () {
-    this.appendDummyInput()
-      .appendField('PWM 输出 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'pwm'), 'PIN')
-      .appendField('数值(0~255)');
-    this.appendValueInput('VAL').setCheck('Number');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('输出 PWM 模拟信号（可用于呼吸灯、调速）');
-  });
-
-  def('ck_tone', function () {
-    this.appendDummyInput()
-      .appendField('蜂鸣器 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField('频率(Hz)');
-    this.appendValueInput('FREQ').setCheck('Number');
-    this.appendValueInput('DUR').setCheck('Number').appendField('持续(ms)');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('驱动无源蜂鸣器发出指定频率声音（持续填 0 表示一直响）');
-  });
-
-  def('ck_no_tone', function () {
-    this.appendDummyInput()
-      .appendField('停止蜂鸣器 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('停止指定引脚的蜂鸣器发声');
-  });
-
-  def('ck_pulse_in', function () {
-    this.appendDummyInput()
-      .appendField('读取脉冲时长 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField(new Blockly.FieldDropdown([['高电平', 'HIGH'], ['低电平', 'LOW']]), 'STATE')
-      .appendField('超时(us)');
-    this.appendValueInput('TIMEOUT').setCheck('Number');
-    this.setInputsInline(true);
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.io);
-    this.setTooltip('测量引脚高/低电平脉冲宽度（单位微秒）');
-  });
-
-  // ==================== 5. 串口通信 ====================
-  def('ck_serial_begin', function () {
-    this.appendDummyInput()
-      .appendField('初始化串口 波特率')
-      .appendField(
-        new Blockly.FieldDropdown([
-          ['115200 (推荐)', '115200'],
-          ['9600', '9600'],
-          ['57600', '57600'],
-          ['460800', '460800'],
-        ]),
-        'BAUD',
-      );
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.serial);
-    this.setTooltip('开启串口通信，方便在底部「串口监视器」查看输出');
-  });
-
-  def('ck_serial_print', function () {
-    this.appendValueInput('TEXT').appendField('串口打印');
-    this.appendDummyInput().appendField(
-      new Blockly.FieldDropdown([['并换行', 'println'], ['不换行', 'print']]),
-      'MODE',
-    );
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.serial);
-    this.setTooltip('向串口监视器打印文字或数值（未手动初始化时自动补 Serial.begin(115200)）');
-  });
-
-  def('ck_serial_available', function () {
-    this.appendDummyInput().appendField('串口收到新数据');
-    this.setOutput(true, 'Boolean');
-    this.setColour(COLOUR_MAP.serial);
-    this.setTooltip('判断电脑/手机是否通过串口发来了数据');
-  });
-
-  def('ck_serial_read_string', function () {
-    this.appendDummyInput().appendField('读取串口一行文本');
-    this.setOutput(true, 'String');
-    this.setColour(COLOUR_MAP.serial);
-    this.setTooltip('读取串口输入的一整行字符串（自动去除首尾换行空格）');
-  });
-
-  // ==================== 6. 常用外设 ====================
-  def('ck_servo_write', function () {
-    this.appendDummyInput()
-      .appendField('舵机 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'pwm'), 'PIN')
-      .appendField('转到角度');
-    this.appendValueInput('ANGLE').setCheck('Number');
-    this.appendDummyInput().appendField('° (0~180)');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('控制舵机旋转到指定角度（AVR 自动用 Servo.h，ESP32 自动用 ESP32Servo.h）');
-  });
-
-  def('ck_neopixel_init', function () {
-    this.appendDummyInput()
-      .appendField('初始化 WS2812 彩灯 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN');
-    this.appendValueInput('COUNT').setCheck('Number').appendField('灯珠数');
-    this.appendValueInput('BRIGHT').setCheck('Number').appendField('亮度(0~255)');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('初始化 WS2812 / NeoPixel 彩灯带或 ESP32-S3 板载 RGB 灯 (GPIO 48)');
-  });
-
-  def('ck_neopixel_set_preset', function () {
-    this.appendValueInput('IDX').setCheck('Number').appendField('WS2812 第');
-    this.appendDummyInput()
-      .appendField('颗灯设为')
-      .appendField(new Blockly.FieldDropdown(COLOUR_PRESETS), 'COLOR')
-      .appendField('并刷新');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('设置单颗 WS2812 彩灯为预设颜色并立即点亮（编号从 0 开始）');
-  });
-
-  def('ck_neopixel_set_rgb', function () {
-    this.appendValueInput('IDX').setCheck('Number').appendField('WS2812 第');
-    this.appendValueInput('R').setCheck('Number').appendField('颗灯 R');
-    this.appendValueInput('G').setCheck('Number').appendField('G');
-    this.appendValueInput('B').setCheck('Number').appendField('B');
-    this.appendDummyInput().appendField('并刷新');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('通过 R/G/B (0~255) 数值精确控制彩灯颜色');
-  });
-
-  def('ck_neopixel_fill', function () {
-    this.appendDummyInput()
-      .appendField('WS2812 全部灯珠设为')
-      .appendField(new Blockly.FieldDropdown(COLOUR_PRESETS), 'COLOR');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('把整条灯带全部点亮为指定颜色（选熄灭即全关）');
-  });
-
-  def('ck_dht_read', function () {
-    this.appendDummyInput()
-      .appendField('读取')
-      .appendField(new Blockly.FieldDropdown([['DHT11', 'DHT11'], ['DHT22', 'DHT22']]), 'MODEL')
-      .appendField('引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN')
-      .appendField('的')
-      .appendField(new Blockly.FieldDropdown([['温度 (°C)', 'temp'], ['湿度 (%)', 'hum']]), 'METRIC');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('读取 DHT11/DHT22 温湿度传感器数值（自动初始化 DHT 库）');
-  });
-
-  def('ck_ultrasonic_cm', function () {
-    this.appendDummyInput()
-      .appendField('HC-SR04 超声波测距(cm) Trig')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'TRIG')
-      .appendField('Echo')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'ECHO');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('测量前方障碍物距离（厘米，全板卡通用，零额外库依赖）');
-  });
-
-  def('ck_ds18b20_read', function () {
-    this.appendDummyInput()
-      .appendField('读取 DS18B20 温度(°C) 引脚')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'PIN');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('读取单总线防水温度传感器 DS18B20 温度');
-  });
-
-  def('ck_oled_init', function () {
-    this.appendDummyInput()
-      .appendField('初始化 OLED 128×64 屏幕 (I2C 地址')
-      .appendField(new Blockly.FieldDropdown([['0x3C (常用)', '0x3C'], ['0x3D', '0x3D']]), 'ADDR')
-      .appendField(')');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('初始化 SSD1306 I2C OLED 屏幕（接线请连接开发板默认 SDA/SCL）');
-  });
-
-  def('ck_oled_clear', function () {
-    this.appendDummyInput().appendField('OLED 清屏缓存');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('清空 OLED 显示缓存，通常在绘制新一帧前调用');
-  });
-
-  def('ck_oled_text', function () {
-    this.appendValueInput('X').setCheck('Number').appendField('OLED 在 X');
-    this.appendValueInput('Y').setCheck('Number').appendField('Y');
-    this.appendDummyInput()
-      .appendField('字号')
-      .appendField(new Blockly.FieldDropdown([['1 (小)', '1'], ['2 (中)', '2'], ['3 (大)', '3']]), 'SIZE')
-      .appendField('显示');
-    this.appendValueInput('TEXT');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('在 OLED 指定坐标绘制英文/数字文本（需配合「OLED 刷新显示」生效）');
-  });
-
-  def('ck_oled_show', function () {
-    this.appendDummyInput().appendField('OLED 刷新显示画面');
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('把缓存中的内容一次性刷新到 OLED 屏幕上');
-  });
-
-  def('ck_dfplayer_init', function () {
-    this.appendDummyInput()
-      .appendField('初始化 DFPlayer MP3 串口 RX')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'RX')
-      .appendField('TX')
-      .appendField(pinDropdown(Blockly, getFqbn, 'digital'), 'TX');
-    this.appendValueInput('VOL').setCheck('Number').appendField('音量(0~30)');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('初始化 DFPlayer Mini MP3 音频模块（ESP32 用硬串口，AVR 用软串口）');
-  });
-
-  def('ck_dfplayer_cmd', function () {
-    this.appendDummyInput()
-      .appendField('DFPlayer MP3')
-      .appendField(
-        new Blockly.FieldDropdown([
-          ['播放第 N 首', 'play'],
-          ['设置音量 (0~30)', 'volume'],
-          ['暂停播放', 'pause'],
-          ['继续播放', 'start'],
-          ['下一首', 'next'],
-        ]),
-        'CMD',
-      );
-    this.appendValueInput('ARG').setCheck('Number').appendField('参数');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.peripherals);
-    this.setTooltip('控制 DFPlayer 播放指定曲目、调音量或切歌（暂停/继续/下一首会忽略参数）');
-  });
-
-  // ==================== 7. ESP32 联网与特色 ====================
-  def('ck_wifi_connect', function () {
-    this.appendValueInput('SSID').appendField('连接 WiFi 名称');
-    this.appendValueInput('PASS').appendField('密码');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('连接路由器 WiFi（仅 ESP32 系列支持，最多等待 10 秒并在串口打印 IP）');
-  });
-
-  def('ck_wifi_ap', function () {
-    this.appendValueInput('SSID').appendField('开启 WiFi 热点 名称');
-    this.appendValueInput('PASS').appendField('密码(≥8位)');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('让 ESP32 自己发射 WiFi 热点，手机直连后访问 192.168.4.1');
-  });
-
-  def('ck_wifi_connected', function () {
-    this.appendDummyInput().appendField('WiFi 已连接');
-    this.setOutput(true, 'Boolean');
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('判断 ESP32 是否已成功连上 WiFi 路由器');
-  });
-
-  def('ck_wifi_ip', function () {
-    this.appendDummyInput().appendField('本机 WiFi IP 地址');
-    this.setOutput(true, 'String');
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('获取 ESP32 当前局域网 IP 或热点 IP 字符串');
-  });
-
-  def('ck_webserver_route', function () {
-    this.appendDummyInput()
-      .appendField('🌐 当网页访问路径')
-      .appendField(new Blockly.FieldTextInput('/'), 'ROUTE');
-    this.appendStatementInput('DO').appendField('执行');
-    this.appendValueInput('RESP').appendField('并返回网页内容');
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('在 ESP32 上开启 80 端口网页服务，手机浏览器访问该路径即可控制硬件');
-  });
-
-  def('ck_esp_free_heap', function () {
-    this.appendDummyInput().appendField('ESP32 剩余内存 (KB)');
-    this.setOutput(true, 'Number');
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('读取 ESP32 当前可用堆内存大小（KB）');
-  });
-
-  def('ck_esp_deep_sleep', function () {
-    this.appendValueInput('SEC').setCheck('Number').appendField('ESP32 深度休眠');
-    this.appendDummyInput().appendField('秒后自动重启');
-    this.setInputsInline(true);
-    this.setPreviousStatement(true);
-    this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.esp32);
-    this.setTooltip('进入低功耗 Deep Sleep，定时唤醒重新运行 setup()');
-  });
+  // Register all 70+ Mixly peripheral / sensor / actuator / display / IoT blocks
+  registerPeripheralBlocks(Blockly, { pinDropdown });
 }
 
 // ==================== Variable Type Inference ====================
-const STRING_PRODUCERS = new Set(['text', 'ck_text_join', 'ck_to_string', 'ck_serial_read_string', 'ck_wifi_ip']);
-const FLOAT_PRODUCERS = new Set(['ck_dht_read', 'ck_ultrasonic_cm', 'ck_ds18b20_read', 'math_single', 'math_trig', 'math_constant', 'math_random_float']);
-const BOOL_PRODUCERS = new Set(['logic_compare', 'logic_operation', 'logic_negate', 'logic_boolean', 'ck_serial_available', 'ck_wifi_connected']);
+const STRING_PRODUCERS = new Set([
+  'text', 'ck_text_join', 'ck_to_string', 'ck_text_char_at', 'ck_text_substring', 'ck_text_replace', 'ck_text_case_trim',
+  'ck_serial_read_string', 'ck_uart2_read_string', 'ck_json_make', 'ck_rfid_read_uid',
+  'ck_wifi_ip', 'ck_http_get', 'ck_http_post', 'ck_mqtt_payload', 'ck_webserver_arg',
+]);
+const FLOAT_PRODUCERS = new Set([
+  'ck_dht_read', 'ck_ultrasonic_cm', 'ck_ds18b20_read', 'ck_bme280_read', 'ck_aht20_read',
+  'ck_bh1750_read', 'ck_mlx90614_read', 'ck_mpu6050_read', 'ck_hx711_read', 'ck_esp_chip_temp',
+  'math_single', 'math_trig', 'math_constant', 'math_random_float',
+]);
+const BOOL_PRODUCERS = new Set([
+  'logic_compare', 'logic_operation', 'logic_negate', 'logic_boolean', 'ck_text_starts_ends',
+  'ck_serial_available', 'ck_uart2_available', 'ck_ir_recv_available', 'ck_button_pressed', 'ck_wifi_connected',
+]);
 
 function inferExprType(block) {
   if (!block) return null;
   if (STRING_PRODUCERS.has(block.type)) return 'String';
   if (BOOL_PRODUCERS.has(block.type)) return 'bool';
   if (FLOAT_PRODUCERS.has(block.type)) return 'float';
-  if (block.type === 'ck_to_number') {
+  if (block.type === 'ck_json_get') return block.getFieldValue('KIND') === 'num' ? 'float' : 'String';
+  if (block.type === 'ck_ntp_get') {
+    const p = block.getFieldValue('PART');
+    return (p === 'hms' || p === 'ymd') ? 'String' : 'long';
+  }
+  if (block.type === 'ck_to_number' || block.type === 'ck_serial_parse') {
     return block.getFieldValue('KIND') === 'float' ? 'float' : 'long';
   }
+  if (block.type === 'ck_cast') {
+    return block.getFieldValue('TYPE') === 'float' ? 'float' : 'long';
+  }
   if (block.type === 'math_number') {
-    const raw = String(block.getFieldValue('NUM') ?? '0');
-    return raw.includes('.') ? 'float' : 'long';
+    return String(block.getFieldValue('NUM') ?? '0').includes('.') ? 'float' : 'long';
   }
   if (block.type === 'math_arithmetic') {
     const op = block.getFieldValue('OP');
@@ -745,22 +606,23 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     this._setupUser = [];
     this._loopUser = [];
     this._rawTop = [];
+    this._mqttRoutes = [];
     this._varNames = new Map();
     this._varTypes = new Map();
     this._varDeclaredExplicit = new Set();
     this._fnNames = new Map();
     this._timerSeq = 0;
     this._routeSeq = 0;
+    this._isrSeq = 0;
     this._hasExplicitSerialBegin = false;
     this._usedSerial = false;
     this._hasNeoPixelInit = false;
     this._hasOledInit = false;
     this._hasDfPlayerInit = false;
     this._hasWebServer = false;
+    this._hasMqttConnect = false;
 
     const allBlocks = workspace ? workspace.getAllBlocks(false) : [];
-
-    // 1. Pre-register variable names & explicit types
     const varMap = workspace && workspace.getVariableMap ? workspace.getVariableMap() : null;
     const vars = varMap && varMap.getAllVariables ? varMap.getAllVariables() : [];
     for (const v of vars) {
@@ -775,7 +637,6 @@ export function createArduinoGenerator(Blockly, getFqbn) {
       return model ? (typeof model.getName === 'function' ? model.getName() : model.name) : id;
     };
 
-    // 2. Scan workspace for explicit var declarations, inferred types, and explicit initializations
     for (const b of allBlocks) {
       if (b.isEnabled && !b.isEnabled()) continue;
       if (b.type === 'ck_serial_begin') this._hasExplicitSerialBegin = true;
@@ -820,26 +681,11 @@ export function createArduinoGenerator(Blockly, getFqbn) {
       this._includes.set(h, h.startsWith('<') || h.startsWith('"') ? `#include ${h}` : `#include <${h}>`);
     }
   };
-
-  gen.addGlobal = function (key, code) {
-    if (!this._globals.has(key)) this._globals.set(key, code);
-  };
-
-  gen.addSetup = function (key, code) {
-    if (!this._setups.has(key)) this._setups.set(key, code);
-  };
-
-  gen.addSetupPost = function (key, code) {
-    if (!this._setupsPost.has(key)) this._setupsPost.set(key, code);
-  };
-
-  gen.addLoopAuto = function (key, code) {
-    if (!this._loopAuto.has(key)) this._loopAuto.set(key, code);
-  };
-
-  gen.addFunction = function (key, code) {
-    if (!this._functions.has(key)) this._functions.set(key, code);
-  };
+  gen.addGlobal = function (key, code) { if (!this._globals.has(key)) this._globals.set(key, code); };
+  gen.addSetup = function (key, code) { if (!this._setups.has(key)) this._setups.set(key, code); };
+  gen.addSetupPost = function (key, code) { if (!this._setupsPost.has(key)) this._setupsPost.set(key, code); };
+  gen.addLoopAuto = function (key, code) { if (!this._loopAuto.has(key)) this._loopAuto.set(key, code); };
+  gen.addFunction = function (key, code) { if (!this._functions.has(key)) this._functions.set(key, code); };
 
   gen.scrub_ = function (block, code, thisOnly) {
     const nextBlock = block.nextConnection && block.nextConnection.targetBlock();
@@ -847,13 +693,26 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     return code + nextCode;
   };
 
-  gen.finish = function (_topCode) {
-    // Auto-inject Serial.begin if serial blocks were used without explicit begin
+  gen.finish = function () {
     if (this._usedSerial && !this._hasExplicitSerialBegin) {
       this.addSetup('serial_auto', 'Serial.begin(115200);');
     }
 
-    // Declare inferred variables that weren't explicitly declared via ck_var_decl
+    // Wire MQTT subscription callback if any ck_mqtt_on_msg blocks exist
+    if (this._mqttRoutes.length > 0) {
+      const branches = this._mqttRoutes.map((r, i) =>
+        `${i === 0 ? 'if' : 'else if'} (topicStr == ${escapeCppString(r.topic)}) {\n${indentLines(r.body, 2)}\n  }`,
+      );
+      this.addFunction(
+        'ckMqttCallback',
+        `void ckMqttCallback(char* topic, byte* payload, unsigned int length) {\n  String topicStr(topic);\n  ckMqttLastPayload = "";\n  for (unsigned int i = 0; i < length; i++) ckMqttLastPayload += (char)payload[i];\n  ${branches.join(' ')}\n}`,
+      );
+      this.addSetup('mqtt_cb', 'ckMqtt.setCallback(ckMqttCallback);');
+      for (let i = 0; i < this._mqttRoutes.length; i++) {
+        this.addSetupPost(`mqtt_sub_${i}`, `if (ckMqtt.connected()) ckMqtt.subscribe(${escapeCppString(this._mqttRoutes[i].topic)});`);
+      }
+    }
+
     const varDecls = [];
     for (const [rawName, ident] of this._varNames.entries()) {
       if (this._varDeclaredExplicit.has(ident)) continue;
@@ -868,7 +727,6 @@ export function createArduinoGenerator(Blockly, getFqbn) {
 
     const includes = Array.from(this._includes.values());
     if (includes.length) sections.push(includes.join('\n'));
-
     if (this._rawTop.length) sections.push(this._rawTop.join('\n'));
 
     const globals = [...Array.from(this._globals.values()), ...varDecls];
@@ -884,696 +742,449 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     }
     for (const line of this._setupsPost.values()) setupLines.push(indentLines(line, 2));
     if (this._hasWebServer) setupLines.push('  ckWebServer.begin();');
-    sections.push(
-      setupLines.length
-        ? `void setup() {\n${setupLines.join('\n')}\n}`
-        : `void setup() {\n}`,
-    );
+    sections.push(setupLines.length ? `void setup() {\n${setupLines.join('\n')}\n}` : `void setup() {\n}`);
 
     const loopLines = [];
     for (const line of this._loopAuto.values()) loopLines.push(indentLines(line, 2));
     for (const body of this._loopUser) {
       if (body.trim()) loopLines.push(body.replace(/\n+$/, ''));
     }
-    sections.push(
-      loopLines.length
-        ? `void loop() {\n${loopLines.join('\n')}\n}`
-        : `void loop() {\n}`,
-    );
+    sections.push(loopLines.length ? `void loop() {\n${loopLines.join('\n')}\n}` : `void loop() {\n}`);
 
     return sections.join('\n\n') + '\n';
   };
 
-  // ==================== Block Generators ====================
+  // ==================== Core Block Generators ====================
   const fb = gen.forBlock;
 
-  // --- Structure ---
-  fb['ck_setup'] = (block, g) => {
-    const body = g.statementToCode(block, 'DO');
-    g._setupUser.push(body);
+  // --- I/O ---
+  fb['ck_pin_mode'] = (b, g) => `pinMode(${resolvePinExpr(b.getFieldValue('PIN'), g._profile)}, ${b.getFieldValue('MODE') || 'OUTPUT'});\n`;
+  fb['ck_digital_write'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    g.addSetup(`pinMode_out_${pin}`, `pinMode(${pin}, OUTPUT);`);
+    return `digitalWrite(${pin}, ${b.getFieldValue('STATE') || 'HIGH'});\n`;
+  };
+  fb['ck_pin_toggle'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    g.addSetup(`pinMode_out_${pin}`, `pinMode(${pin}, OUTPUT);`);
+    return `digitalWrite(${pin}, !digitalRead(${pin}));\n`;
+  };
+  fb['ck_digital_read'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    g.addSetup(`pinMode_in_${pin}`, `pinMode(${pin}, ${b.getFieldValue('MODE') || 'INPUT'});`);
+    return [`digitalRead(${pin})`, ORDER.ATOMIC];
+  };
+  fb['ck_high_low'] = (b) => [b.getFieldValue('STATE') || 'HIGH', ORDER.ATOMIC];
+  fb['ck_analog_read'] = (b, g) => [`analogRead(${resolvePinExpr(b.getFieldValue('PIN'), g._profile)})`, ORDER.ATOMIC];
+  fb['ck_analog_write'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    const val = g.valueToCode(b, 'VAL', ORDER.NONE) || '128';
+    g.addSetup(`pinMode_out_${pin}`, `pinMode(${pin}, OUTPUT);`);
+    return `analogWrite(${pin}, constrain((int)(${val}), 0, 255));\n`;
+  };
+  fb['ck_attach_interrupt'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    const mode = b.getFieldValue('MODE') || 'FALLING';
+    const body = g.statementToCode(b, 'DO');
+    const idx = ++g._isrSeq;
+    const isrName = `ckOnInterrupt_${idx}`;
+    const attr = g._profile.isEsp32 ? 'void IRAM_ATTR ' : 'void ';
+    g.addFunction(isrName, `${attr}${isrName}() {\n${body}}`);
+    g.addSetup(`pinMode_isr_${pin}`, `pinMode(${pin}, ${mode === 'FALLING' ? 'INPUT_PULLUP' : 'INPUT'});`);
+    g.addSetupPost(`attach_isr_${idx}`, `attachInterrupt(digitalPinToInterrupt(${pin}), ${isrName}, ${mode});`);
     return '';
   };
-
-  fb['ck_loop'] = (block, g) => {
-    const body = g.statementToCode(block, 'DO');
-    g._loopUser.push(body);
-    return '';
+  fb['ck_detach_interrupt'] = (b, g) => `detachInterrupt(digitalPinToInterrupt(${resolvePinExpr(b.getFieldValue('PIN'), g._profile)}));\n`;
+  fb['ck_pulse_in'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    const state = b.getFieldValue('STATE') || 'HIGH';
+    const timeout = g.valueToCode(b, 'TIMEOUT', ORDER.NONE) || '30000';
+    g.addSetup(`pinMode_in_${pin}`, `pinMode(${pin}, INPUT);`);
+    return [`pulseIn(${pin}, ${state}, ${timeout})`, ORDER.ATOMIC];
   };
-
-  fb['ck_delay'] = (block, g) => {
-    const t = g.valueToCode(block, 'TIME', ORDER.NONE) || '1000';
-    const unit = block.getFieldValue('UNIT');
-    return unit === 'us' ? `delayMicroseconds(${t});\n` : `delay(${t});\n`;
+  fb['ck_shift_out'] = (b, g) => {
+    const d = resolvePinExpr(b.getFieldValue('DATA'), g._profile);
+    const c = resolvePinExpr(b.getFieldValue('CLK'), g._profile);
+    const ord = b.getFieldValue('ORDER') || 'MSBFIRST';
+    const val = g.valueToCode(b, 'VAL', ORDER.NONE) || '0';
+    g.addSetup(`pinMode_out_${d}`, `pinMode(${d}, OUTPUT);`);
+    g.addSetup(`pinMode_out_${c}`, `pinMode(${c}, OUTPUT);`);
+    return `shiftOut(${d}, ${c}, ${ord}, (uint8_t)(${val}));\n`;
   };
-
-  fb['ck_millis'] = (block) => {
-    const unit = block.getFieldValue('UNIT');
-    return [unit === 'micros' ? 'micros()' : 'millis()', ORDER.ATOMIC];
+  fb['ck_shift_in'] = (b, g) => {
+    const d = resolvePinExpr(b.getFieldValue('DATA'), g._profile);
+    const c = resolvePinExpr(b.getFieldValue('CLK'), g._profile);
+    const ord = b.getFieldValue('ORDER') || 'MSBFIRST';
+    g.addSetup(`pinMode_in_${d}`, `pinMode(${d}, INPUT);`);
+    g.addSetup(`pinMode_out_${c}`, `pinMode(${c}, OUTPUT);`);
+    return [`shiftIn(${d}, ${c}, ${ord})`, ORDER.ATOMIC];
   };
+  fb['ck_tone'] = (b, g) => {
+    const pin = resolvePinExpr(b.getFieldValue('PIN'), g._profile);
+    const freq = g.valueToCode(b, 'FREQ', ORDER.NONE) || '440';
+    const dur = g.valueToCode(b, 'DUR', ORDER.NONE) || '200';
+    return String(dur).trim() === '0' ? `tone(${pin}, ${freq});\n` : `tone(${pin}, ${freq}, ${dur});\n`;
+  };
+  fb['ck_no_tone'] = (b, g) => `noTone(${resolvePinExpr(b.getFieldValue('PIN'), g._profile)});\n`;
 
-  fb['ck_every_ms'] = (block, g) => {
-    const ms = g.valueToCode(block, 'MS', ORDER.RELATIONAL) || '1000';
-    const body = g.statementToCode(block, 'DO');
+  // --- Control ---
+  fb['ck_setup'] = (b, g) => { g._setupUser.push(g.statementToCode(b, 'DO')); return ''; };
+  fb['ck_loop'] = (b, g) => { g._loopUser.push(g.statementToCode(b, 'DO')); return ''; };
+  fb['ck_delay'] = (b, g) => {
+    const t = g.valueToCode(b, 'TIME', ORDER.NONE) || '1000';
+    return b.getFieldValue('UNIT') === 'us' ? `delayMicroseconds(${t});\n` : `delay(${t});\n`;
+  };
+  fb['ck_millis'] = (b) => [b.getFieldValue('UNIT') === 'micros' ? 'micros()' : 'millis()', ORDER.ATOMIC];
+  fb['ck_every_ms'] = (b, g) => {
+    const ms = g.valueToCode(b, 'MS', ORDER.RELATIONAL) || '1000';
+    const body = g.statementToCode(b, 'DO');
     const idx = ++g._timerSeq;
     const varName = `_ckTimer_${idx}`;
     g.addGlobal(`timer_${idx}`, `unsigned long ${varName} = 0;`);
     return `if (millis() - ${varName} >= (unsigned long)(${ms})) {\n  ${varName} = millis();\n${body}}\n`;
   };
-
-  fb['ck_comment'] = (block) => {
-    const text = String(block.getFieldValue('TEXT') || '').replace(/[\r\n]+/g, ' ');
-    return `// ${text}\n`;
+  fb['ck_switch_case'] = (b, g) => {
+    const expr = g.valueToCode(b, 'EXPR', ORDER.NONE) || '0';
+    let out = `switch ((long)(${expr})) {\n`;
+    for (const n of [1, 2, 3]) {
+      const c = g.valueToCode(b, 'C' + n, ORDER.NONE);
+      const body = g.statementToCode(b, 'DO' + n);
+      if (c) out += `  case ${c}: {\n${indentLines(body, 2)}\n    break;\n  }\n`;
+    }
+    const defBody = g.statementToCode(b, 'DEF');
+    if (defBody.trim()) out += `  default: {\n${indentLines(defBody, 2)}\n    break;\n  }\n`;
+    out += '}\n';
+    return out;
   };
-
-  fb['ck_raw_stmt'] = (block) => {
-    const code = String(block.getFieldValue('CODE') || '').trim();
-    return code ? `${code}\n` : '';
-  };
-
-  fb['ck_raw_top'] = (block, g) => {
-    const code = String(block.getFieldValue('CODE') || '').trim();
-    if (code) g._rawTop.push(code);
-    return '';
-  };
+  fb['ck_return'] = () => 'return;\n';
+  fb['ck_comment'] = (b) => `// ${String(b.getFieldValue('TEXT') || '').replace(/[\r\n]+/g, ' ')}\n`;
+  fb['ck_raw_stmt'] = (b) => { const c = String(b.getFieldValue('CODE') || '').trim(); return c ? `${c}\n` : ''; };
+  fb['ck_raw_expr'] = (b) => [String(b.getFieldValue('CODE') || '0').trim() || '0', ORDER.ATOMIC];
+  fb['ck_raw_top'] = (b, g) => { const c = String(b.getFieldValue('CODE') || '').trim(); if (c) g._rawTop.push(c); return ''; };
 
   // --- Built-in Logic & Control ---
-  fb['controls_if'] = (block, g) => {
-    let n = 0;
-    let code = '';
+  fb['controls_if'] = (b, g) => {
+    let n = 0; let code = '';
     do {
-      const cond = g.valueToCode(block, 'IF' + n, ORDER.NONE) || 'false';
-      const branch = g.statementToCode(block, 'DO' + n);
+      const cond = g.valueToCode(b, 'IF' + n, ORDER.NONE) || 'false';
+      const branch = g.statementToCode(b, 'DO' + n);
       code += (n === 0 ? 'if' : ' else if') + ` (${cond}) {\n${branch}}`;
       n++;
-    } while (block.getInput('IF' + n));
-    if (block.getInput('ELSE')) {
-      const branch = g.statementToCode(block, 'ELSE');
-      code += ` else {\n${branch}}`;
-    }
+    } while (b.getInput('IF' + n));
+    if (b.getInput('ELSE')) code += ` else {\n${g.statementToCode(b, 'ELSE')}}`;
     return code + '\n';
   };
-
-  fb['logic_compare'] = (block, g) => {
+  fb['logic_compare'] = (b, g) => {
     const ops = { EQ: '==', NEQ: '!=', LT: '<', LTE: '<=', GT: '>', GTE: '>=' };
-    const op = ops[block.getFieldValue('OP')] || '==';
+    const op = ops[b.getFieldValue('OP')] || '==';
     const order = op === '==' || op === '!=' ? ORDER.EQUALITY : ORDER.RELATIONAL;
-    const a = g.valueToCode(block, 'A', order) || '0';
-    const b = g.valueToCode(block, 'B', order) || '0';
-    return [`${a} ${op} ${b}`, order];
+    return [`${g.valueToCode(b, 'A', order) || '0'} ${op} ${g.valueToCode(b, 'B', order) || '0'}`, order];
   };
-
-  fb['logic_operation'] = (block, g) => {
-    const op = block.getFieldValue('OP') === 'AND' ? '&&' : '||';
+  fb['logic_operation'] = (b, g) => {
+    const op = b.getFieldValue('OP') === 'AND' ? '&&' : '||';
     const order = op === '&&' ? ORDER.LOGICAL_AND : ORDER.LOGICAL_OR;
-    const a = g.valueToCode(block, 'A', order) || 'false';
-    const b = g.valueToCode(block, 'B', order) || 'false';
-    return [`${a} ${op} ${b}`, order];
+    return [`${g.valueToCode(b, 'A', order) || 'false'} ${op} ${g.valueToCode(b, 'B', order) || 'false'}`, order];
   };
-
-  fb['logic_negate'] = (block, g) => {
-    const arg = g.valueToCode(block, 'BOOL', ORDER.UNARY) || 'true';
-    return [`!${arg}`, ORDER.UNARY];
+  fb['logic_negate'] = (b, g) => [`!${g.valueToCode(b, 'BOOL', ORDER.UNARY) || 'true'}`, ORDER.UNARY];
+  fb['logic_boolean'] = (b) => [b.getFieldValue('BOOL') === 'TRUE' ? 'true' : 'false', ORDER.ATOMIC];
+  fb['ck_ternary'] = (b, g) => {
+    const cond = g.valueToCode(b, 'COND', ORDER.CONDITIONAL) || 'false';
+    const a = g.valueToCode(b, 'A', ORDER.CONDITIONAL) || '0';
+    const bl = g.valueToCode(b, 'B', ORDER.CONDITIONAL) || '0';
+    return [`((${cond}) ? (${a}) : (${bl}))`, ORDER.ATOMIC];
   };
-
-  fb['logic_boolean'] = (block) => [block.getFieldValue('BOOL') === 'TRUE' ? 'true' : 'false', ORDER.ATOMIC];
-
-  fb['controls_repeat_ext'] = (block, g) => {
-    const times = g.valueToCode(block, 'TIMES', ORDER.RELATIONAL) || '10';
-    const body = g.statementToCode(block, 'DO');
+  fb['controls_repeat_ext'] = (b, g) => {
+    const times = g.valueToCode(b, 'TIMES', ORDER.RELATIONAL) || '10';
     const idx = `_i${++g._timerSeq}`;
-    return `for (int ${idx} = 0; ${idx} < (${times}); ${idx}++) {\n${body}}\n`;
+    return `for (int ${idx} = 0; ${idx} < (${times}); ${idx}++) {\n${g.statementToCode(b, 'DO')}}\n`;
   };
-
-  fb['controls_whileUntil'] = (block, g) => {
-    const until = block.getFieldValue('MODE') === 'UNTIL';
-    let cond = g.valueToCode(block, 'BOOL', until ? ORDER.UNARY : ORDER.NONE) || 'false';
+  fb['controls_whileUntil'] = (b, g) => {
+    const until = b.getFieldValue('MODE') === 'UNTIL';
+    let cond = g.valueToCode(b, 'BOOL', until ? ORDER.UNARY : ORDER.NONE) || 'false';
     if (until) cond = `!(${cond})`;
-    const body = g.statementToCode(block, 'DO');
-    return `while (${cond}) {\n${body}}\n`;
+    return `while (${cond}) {\n${g.statementToCode(b, 'DO')}}\n`;
   };
-
-  fb['controls_for'] = (block, g) => {
-    const v = g.getVarName(block, 'VAR');
-    const from = g.valueToCode(block, 'FROM', ORDER.ASSIGNMENT) || '0';
-    const to = g.valueToCode(block, 'TO', ORDER.RELATIONAL) || '10';
-    const by = g.valueToCode(block, 'BY', ORDER.ASSIGNMENT) || '1';
-    const body = g.statementToCode(block, 'DO');
-    return `for (${v} = (${from}); ${v} <= (${to}); ${v} += (${by})) {\n${body}}\n`;
+  fb['controls_for'] = (b, g) => {
+    const v = g.getVarName(b, 'VAR');
+    const from = g.valueToCode(b, 'FROM', ORDER.ASSIGNMENT) || '0';
+    const to = g.valueToCode(b, 'TO', ORDER.RELATIONAL) || '10';
+    const by = g.valueToCode(b, 'BY', ORDER.ASSIGNMENT) || '1';
+    return `for (${v} = (${from}); ${v} <= (${to}); ${v} += (${by})) {\n${g.statementToCode(b, 'DO')}}\n`;
   };
+  fb['controls_flow_statements'] = (b) => (b.getFieldValue('FLOW') === 'CONTINUE' ? 'continue;\n' : 'break;\n');
 
-  fb['controls_flow_statements'] = (block) => (block.getFieldValue('FLOW') === 'CONTINUE' ? 'continue;\n' : 'break;\n');
-
-  // --- Built-in Math & Text ---
-  fb['math_number'] = (block) => {
-    const n = Number(block.getFieldValue('NUM'));
+  // --- Math ---
+  fb['math_number'] = (b) => {
+    const n = Number(b.getFieldValue('NUM'));
     return [Number.isFinite(n) ? String(n) : '0', n < 0 ? ORDER.UNARY : ORDER.ATOMIC];
   };
-
-  fb['math_arithmetic'] = (block, g) => {
-    const map = {
-      ADD: ['+', ORDER.ADDITIVE],
-      MINUS: ['-', ORDER.ADDITIVE],
-      MULTIPLY: ['*', ORDER.MULTIPLICATIVE],
-      DIVIDE: ['/', ORDER.MULTIPLICATIVE],
-      POWER: [null, ORDER.ATOMIC],
+  fb['math_arithmetic'] = (b, g) => {
+    const map = { ADD: ['+', ORDER.ADDITIVE], MINUS: ['-', ORDER.ADDITIVE], MULTIPLY: ['*', ORDER.MULTIPLICATIVE], DIVIDE: ['/', ORDER.MULTIPLICATIVE], POWER: [null, ORDER.ATOMIC] };
+    const [op, order] = map[b.getFieldValue('OP')] || ['+', ORDER.ADDITIVE];
+    const a = g.valueToCode(b, 'A', order) || '0';
+    const bl = g.valueToCode(b, 'B', order) || '0';
+    if (!op) { g.addInclude('math.h'); return [`pow(${a}, ${bl})`, ORDER.ATOMIC]; }
+    return [`${a} ${op} ${bl}`, order];
+  };
+  fb['math_single'] = (b, g) => {
+    const op = b.getFieldValue('OP');
+    const arg = g.valueToCode(b, 'NUM', ORDER.NONE) || '0';
+    g.addInclude('math.h');
+    const tbl = { NEG: `-(${arg})`, ROOT: `sqrt(${arg})`, ABS: `fabs(${arg})`, LN: `log(${arg})`, LOG10: `log10(${arg})`, EXP: `exp(${arg})`, POW10: `pow(10, ${arg})` };
+    return [tbl[op] || `(${arg})`, op === 'NEG' ? ORDER.UNARY : ORDER.ATOMIC];
+  };
+  fb['math_trig'] = (b, g) => {
+    const op = b.getFieldValue('OP');
+    const arg = g.valueToCode(b, 'NUM', ORDER.NONE) || '0';
+    g.addInclude('math.h');
+    const degToRad = `((${arg}) * PI / 180.0f)`;
+    const tbl = {
+      SIN: `sin(${degToRad})`, COS: `cos(${degToRad})`, TAN: `tan(${degToRad})`,
+      ASIN: `(asin(${arg}) * 180.0f / PI)`, ACOS: `(acos(${arg}) * 180.0f / PI)`, ATAN: `(atan(${arg}) * 180.0f / PI)`,
     };
-    const [op, order] = map[block.getFieldValue('OP')] || ['+', ORDER.ADDITIVE];
-    const a = g.valueToCode(block, 'A', order) || '0';
-    const b = g.valueToCode(block, 'B', order) || '0';
-    if (!op) {
-      g.addInclude('math.h');
-      return [`pow(${a}, ${b})`, ORDER.ATOMIC];
-    }
-    return [`${a} ${op} ${b}`, order];
+    return [tbl[op] || `sin(${degToRad})`, ORDER.ATOMIC];
   };
-
-  fb['math_single'] = (block, g) => {
-    const op = block.getFieldValue('OP');
-    const arg = g.valueToCode(block, 'NUM', ORDER.NONE) || '0';
+  fb['math_constant'] = (b) => {
+    const map = { PI: 'PI', E: '2.7182818f', GOLDEN_RATIO: '1.6180339f', SQRT2: '1.4142135f', SQRT1_2: '0.7071067f', INFINITY: 'INFINITY' };
+    return [map[b.getFieldValue('CONSTANT')] || 'PI', ORDER.ATOMIC];
+  };
+  fb['math_round'] = (b, g) => {
+    const op = b.getFieldValue('OP'); const arg = g.valueToCode(b, 'NUM', ORDER.NONE) || '0';
     g.addInclude('math.h');
-    switch (op) {
-      case 'NEG': return [`-(${arg})`, ORDER.UNARY];
-      case 'ROOT': return [`sqrt(${arg})`, ORDER.ATOMIC];
-      case 'ABS': return [`fabs(${arg})`, ORDER.ATOMIC];
-      case 'LN': return [`log(${arg})`, ORDER.ATOMIC];
-      case 'LOG10': return [`log10(${arg})`, ORDER.ATOMIC];
-      case 'EXP': return [`exp(${arg})`, ORDER.ATOMIC];
-      case 'POW10': return [`pow(10, ${arg})`, ORDER.ATOMIC];
-      default: return [`(${arg})`, ORDER.ATOMIC];
-    }
+    return [op === 'ROUNDUP' ? `ceil(${arg})` : op === 'ROUNDDOWN' ? `floor(${arg})` : `round(${arg})`, ORDER.ATOMIC];
   };
-
-  fb['math_round'] = (block, g) => {
-    const op = block.getFieldValue('OP');
-    const arg = g.valueToCode(block, 'NUM', ORDER.NONE) || '0';
-    g.addInclude('math.h');
-    if (op === 'ROUNDUP') return [`ceil(${arg})`, ORDER.ATOMIC];
-    if (op === 'ROUNDDOWN') return [`floor(${arg})`, ORDER.ATOMIC];
-    return [`round(${arg})`, ORDER.ATOMIC];
+  fb['math_modulo'] = (b, g) => [`((long)(${g.valueToCode(b, 'DIVIDEND', ORDER.MULTIPLICATIVE) || '0'}) % (long)(${g.valueToCode(b, 'DIVISOR', ORDER.MULTIPLICATIVE) || '1'}))`, ORDER.ATOMIC];
+  fb['ck_math_map'] = (b, g) => [`map(${g.valueToCode(b, 'VAL', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'FROM_LOW', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'FROM_HIGH', ORDER.NONE) || '1023'}, ${g.valueToCode(b, 'TO_LOW', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'TO_HIGH', ORDER.NONE) || '255'})`, ORDER.ATOMIC];
+  fb['ck_math_constrain'] = (b, g) => [`constrain(${g.valueToCode(b, 'VAL', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'LOW', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'HIGH', ORDER.NONE) || '255'})`, ORDER.ATOMIC];
+  fb['ck_math_random'] = (b, g) => [`random(${g.valueToCode(b, 'MIN', ORDER.NONE) || '0'}, (${g.valueToCode(b, 'MAX', ORDER.NONE) || '100'}) + 1)`, ORDER.ATOMIC];
+  fb['ck_random_seed'] = (b, g) => `randomSeed(${g.valueToCode(b, 'SEED', ORDER.NONE) || 'analogRead(A0)'});\n`;
+  fb['ck_math_minmax'] = (b, g) => {
+    const fn = b.getFieldValue('OP') === 'min' ? 'min' : 'max';
+    return [`${fn}((float)(${g.valueToCode(b, 'A', ORDER.NONE) || '0'}), (float)(${g.valueToCode(b, 'B', ORDER.NONE) || '0'}))`, ORDER.ATOMIC];
   };
-
-  fb['math_modulo'] = (block, g) => {
-    const a = g.valueToCode(block, 'DIVIDEND', ORDER.MULTIPLICATIVE) || '0';
-    const b = g.valueToCode(block, 'DIVISOR', ORDER.MULTIPLICATIVE) || '1';
-    return [`((long)(${a}) % (long)(${b}))`, ORDER.ATOMIC];
+  fb['ck_bitwise'] = (b, g) => {
+    const op = b.getFieldValue('OP') || '&';
+    const a = g.valueToCode(b, 'A', ORDER.SHIFT) || '0';
+    const bl = g.valueToCode(b, 'B', ORDER.SHIFT) || '0';
+    return [`((long)(${a}) ${op} (long)(${bl}))`, ORDER.ATOMIC];
   };
+  fb['ck_bit_not'] = (b, g) => [`(~(long)(${g.valueToCode(b, 'VAL', ORDER.UNARY) || '0'}))`, ORDER.ATOMIC];
+  fb['ck_cast'] = (b, g) => [`((${b.getFieldValue('TYPE') || 'int'})(${g.valueToCode(b, 'VAL', ORDER.UNARY) || '0'}))`, ORDER.ATOMIC];
 
-  fb['ck_math_map'] = (block, g) => {
-    const v = g.valueToCode(block, 'VAL', ORDER.NONE) || '0';
-    const fl = g.valueToCode(block, 'FROM_LOW', ORDER.NONE) || '0';
-    const fh = g.valueToCode(block, 'FROM_HIGH', ORDER.NONE) || '1023';
-    const tl = g.valueToCode(block, 'TO_LOW', ORDER.NONE) || '0';
-    const th = g.valueToCode(block, 'TO_HIGH', ORDER.NONE) || '255';
-    return [`map(${v}, ${fl}, ${fh}, ${tl}, ${th})`, ORDER.ATOMIC];
+  // --- Text ---
+  fb['text'] = (b) => [escapeCppString(b.getFieldValue('TEXT')), ORDER.ATOMIC];
+  fb['ck_char_literal'] = (b) => {
+    const ch = String(b.getFieldValue('CH') || 'A').charAt(0) || 'A';
+    const esc = ch === "'" || ch === '\\' ? '\\' + ch : ch;
+    return [`'${esc}'`, ORDER.ATOMIC];
   };
-
-  fb['ck_math_constrain'] = (block, g) => {
-    const v = g.valueToCode(block, 'VAL', ORDER.NONE) || '0';
-    const lo = g.valueToCode(block, 'LOW', ORDER.NONE) || '0';
-    const hi = g.valueToCode(block, 'HIGH', ORDER.NONE) || '255';
-    return [`constrain(${v}, ${lo}, ${hi})`, ORDER.ATOMIC];
-  };
-
-  fb['ck_math_random'] = (block, g) => {
-    const lo = g.valueToCode(block, 'MIN', ORDER.NONE) || '0';
-    const hi = g.valueToCode(block, 'MAX', ORDER.NONE) || '100';
-    return [`random(${lo}, (${hi}) + 1)`, ORDER.ATOMIC];
-  };
-
-  fb['text'] = (block) => [escapeCppString(block.getFieldValue('TEXT')), ORDER.ATOMIC];
-
-  fb['ck_text_join'] = (block, g) => {
-    const a = g.valueToCode(block, 'A', ORDER.NONE) || '""';
-    const b = g.valueToCode(block, 'B', ORDER.NONE) || '""';
-    return [`(String(${a}) + String(${b}))`, ORDER.ATOMIC];
-  };
-
-  fb['ck_to_string'] = (block, g) => {
-    const v = g.valueToCode(block, 'VAL', ORDER.NONE) || '0';
+  fb['ck_text_join'] = (b, g) => [`(String(${g.valueToCode(b, 'A', ORDER.NONE) || '""'}) + String(${g.valueToCode(b, 'B', ORDER.NONE) || '""'}))`, ORDER.ATOMIC];
+  fb['ck_to_string'] = (b, g) => {
+    const v = g.valueToCode(b, 'VAL', ORDER.NONE) || '0';
+    const fmt = b.getFieldValue('FMT') || 'default';
+    if (fmt === 'dec1') return [`String((float)(${v}), 1)`, ORDER.ATOMIC];
+    if (fmt === 'dec2') return [`String((float)(${v}), 2)`, ORDER.ATOMIC];
+    if (fmt === 'HEX') return [`String((long)(${v}), HEX)`, ORDER.ATOMIC];
+    if (fmt === 'BIN') return [`String((long)(${v}), BIN)`, ORDER.ATOMIC];
     return [`String(${v})`, ORDER.ATOMIC];
   };
-
-  fb['ck_to_number'] = (block, g) => {
-    const v = g.valueToCode(block, 'VAL', ORDER.NONE) || '"0"';
-    const kind = block.getFieldValue('KIND');
-    return [kind === 'float' ? `String(${v}).toFloat()` : `String(${v}).toInt()`, ORDER.ATOMIC];
+  fb['ck_to_number'] = (b, g) => {
+    const v = g.valueToCode(b, 'VAL', ORDER.NONE) || '"0"';
+    return [b.getFieldValue('KIND') === 'float' ? `String(${v}).toFloat()` : `String(${v}).toInt()`, ORDER.ATOMIC];
+  };
+  fb['ck_text_length'] = (b, g) => [`((int)String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}).length())`, ORDER.ATOMIC];
+  fb['ck_text_char_at'] = (b, g) => [`String(String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}).charAt(${g.valueToCode(b, 'IDX', ORDER.NONE) || '0'}))`, ORDER.ATOMIC];
+  fb['ck_text_substring'] = (b, g) => [`String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}).substring(${g.valueToCode(b, 'FROM', ORDER.NONE) || '0'}, ${g.valueToCode(b, 'TO', ORDER.NONE) || '1'})`, ORDER.ATOMIC];
+  fb['ck_text_index_of'] = (b, g) => [`String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}).indexOf(String(${g.valueToCode(b, 'SUB', ORDER.NONE) || '""'}))`, ORDER.ATOMIC];
+  fb['ck_text_starts_ends'] = (b, g) => {
+    const s = `String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'})`;
+    const sub = `String(${g.valueToCode(b, 'SUB', ORDER.NONE) || '""'})`;
+    const m = b.getFieldValue('MODE');
+    if (m === 'starts') return [`${s}.startsWith(${sub})`, ORDER.ATOMIC];
+    if (m === 'ends') return [`${s}.endsWith(${sub})`, ORDER.ATOMIC];
+    return [`(${s}.indexOf(${sub}) >= 0)`, ORDER.RELATIONAL];
+  };
+  fb['ck_text_replace'] = (b, g) => {
+    g.addFunction('ckStrReplace', `String ckStrReplace(String s, const String& a, const String& b) {\n  s.replace(a, b);\n  return s;\n}`);
+    return [`ckStrReplace(String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}), String(${g.valueToCode(b, 'OLD', ORDER.NONE) || '""'}), String(${g.valueToCode(b, 'NEW', ORDER.NONE) || '""'}))`, ORDER.ATOMIC];
+  };
+  fb['ck_text_case_trim'] = (b, g) => {
+    const op = b.getFieldValue('OP') || 'trim';
+    const fn = op === 'upper' ? 'toUpperCase' : op === 'lower' ? 'toLowerCase' : 'trim';
+    g.addFunction(`ckStr_${op}`, `String ckStr_${op}(String s) {\n  s.${fn}();\n  return s;\n}`);
+    return [`ckStr_${op}(String(${g.valueToCode(b, 'STR', ORDER.NONE) || '""'}))`, ORDER.ATOMIC];
   };
 
-  // --- Variables & Procedures ---
-  fb['ck_var_decl'] = (block, g) => {
-    const ident = g.getVarName(block, 'VAR');
-    const type = block.getFieldValue('TYPE') || 'long';
+  // --- Variables, Arrays & Procedures ---
+  fb['ck_var_decl'] = (b, g) => {
+    const ident = g.getVarName(b, 'VAR');
+    const type = b.getFieldValue('TYPE') || 'long';
     const defVal = type === 'String' ? '""' : type === 'bool' ? 'false' : type === 'float' ? '0.0f' : '0';
-    const val = g.valueToCode(block, 'VALUE', ORDER.ASSIGNMENT) || defVal;
+    const val = g.valueToCode(b, 'VALUE', ORDER.ASSIGNMENT) || defVal;
     g.addGlobal(`var_explicit_${ident}`, `${type} ${ident} = ${val};`);
     return '';
   };
-
-  fb['variables_get'] = (block, g) => [g.getVarName(block, 'VAR'), ORDER.ATOMIC];
-
-  fb['variables_set'] = (block, g) => {
-    const ident = g.getVarName(block, 'VAR');
-    const val = g.valueToCode(block, 'VALUE', ORDER.ASSIGNMENT) || '0';
-    return `${ident} = ${val};\n`;
-  };
-
-  fb['math_change'] = (block, g) => {
-    const ident = g.getVarName(block, 'VAR');
-    const delta = g.valueToCode(block, 'DELTA', ORDER.ASSIGNMENT) || '1';
-    return `${ident} += (${delta});\n`;
-  };
-
-  fb['procedures_defnoreturn'] = (block, g) => {
-    const rawName = block.getFieldValue('NAME') || 'myTask';
-    const fnName = sanitizeCppIdentifier(rawName, 'fn', g._fnNames);
-    const args = (block.getVars ? block.getVars() : []).map((v) => `float ${sanitizeCppIdentifier(v, 'arg')}`);
-    const body = g.statementToCode(block, 'STACK');
-    g.addFunction(`fn_${fnName}`, `void ${fnName}(${args.join(', ')}) {\n${body}}`);
+  fb['ck_array_decl'] = (b, g) => {
+    const type = b.getFieldValue('TYPE') || 'int';
+    const ident = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myList', 'arr');
+    const len = Math.max(1, parseInt(b.getFieldValue('LEN'), 10) || 5);
+    const init = String(b.getFieldValue('INIT') || '').trim();
+    g.addGlobal(`arr_${ident}`, init ? `${type} ${ident}[${len}] = {${init}};` : `${type} ${ident}[${len}];`);
     return '';
   };
+  fb['ck_array_get'] = (b, g) => {
+    const ident = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myList', 'arr');
+    const idx = g.valueToCode(b, 'IDX', ORDER.NONE) || '0';
+    return [`${ident}[(int)(${idx})]`, ORDER.ATOMIC];
+  };
+  fb['ck_array_set'] = (b, g) => {
+    const ident = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myList', 'arr');
+    const idx = g.valueToCode(b, 'IDX', ORDER.NONE) || '0';
+    const val = g.valueToCode(b, 'VAL', ORDER.ASSIGNMENT) || '0';
+    return `${ident}[(int)(${idx})] = ${val};\n`;
+  };
+  fb['ck_array_len'] = (b) => {
+    const ident = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myList', 'arr');
+    return [`((int)(sizeof(${ident}) / sizeof(${ident}[0])))`, ORDER.ATOMIC];
+  };
+  fb['variables_get'] = (b, g) => [g.getVarName(b, 'VAR'), ORDER.ATOMIC];
+  fb['variables_set'] = (b, g) => `${g.getVarName(b, 'VAR')} = ${g.valueToCode(b, 'VALUE', ORDER.ASSIGNMENT) || '0'};\n`;
+  fb['math_change'] = (b, g) => `${g.getVarName(b, 'VAR')} += (${g.valueToCode(b, 'DELTA', ORDER.ASSIGNMENT) || '1'});\n`;
 
-  fb['procedures_defreturn'] = (block, g) => {
-    const rawName = block.getFieldValue('NAME') || 'myCalc';
-    const fnName = sanitizeCppIdentifier(rawName, 'fn', g._fnNames);
-    const args = (block.getVars ? block.getVars() : []).map((v) => `float ${sanitizeCppIdentifier(v, 'arg')}`);
-    const body = g.statementToCode(block, 'STACK');
-    const ret = g.valueToCode(block, 'RETURN', ORDER.NONE) || '0';
-    g.addFunction(`fn_${fnName}`, `float ${fnName}(${args.join(', ')}) {\n${body}  return ${ret};\n}`);
+  fb['procedures_defnoreturn'] = (b, g) => {
+    const fnName = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myTask', 'fn', g._fnNames);
+    const args = (b.getVars ? b.getVars() : []).map((v) => `float ${sanitizeCppIdentifier(v, 'arg')}`);
+    g.addFunction(`fn_${fnName}`, `void ${fnName}(${args.join(', ')}) {\n${g.statementToCode(b, 'STACK')}}`);
     return '';
   };
-
-  fb['procedures_callnoreturn'] = (block, g) => {
-    const rawName = block.getFieldValue('NAME') || 'myTask';
-    const fnName = sanitizeCppIdentifier(rawName, 'fn', g._fnNames);
+  fb['procedures_defreturn'] = (b, g) => {
+    const fnName = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myCalc', 'fn', g._fnNames);
+    const args = (b.getVars ? b.getVars() : []).map((v) => `float ${sanitizeCppIdentifier(v, 'arg')}`);
+    const ret = g.valueToCode(b, 'RETURN', ORDER.NONE) || '0';
+    g.addFunction(`fn_${fnName}`, `float ${fnName}(${args.join(', ')}) {\n${g.statementToCode(b, 'STACK')}  return ${ret};\n}`);
+    return '';
+  };
+  fb['procedures_callnoreturn'] = (b, g) => {
+    const fnName = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myTask', 'fn', g._fnNames);
     const args = [];
-    const argCount = (block.arguments_ && block.arguments_.length) || 0;
-    for (let i = 0; i < argCount; i++) {
-      args.push(g.valueToCode(block, 'ARG' + i, ORDER.NONE) || '0');
-    }
+    for (let i = 0; i < ((b.arguments_ && b.arguments_.length) || 0); i++) args.push(g.valueToCode(b, 'ARG' + i, ORDER.NONE) || '0');
     return `${fnName}(${args.join(', ')});\n`;
   };
-
-  fb['procedures_callreturn'] = (block, g) => {
-    const rawName = block.getFieldValue('NAME') || 'myCalc';
-    const fnName = sanitizeCppIdentifier(rawName, 'fn', g._fnNames);
+  fb['procedures_callreturn'] = (b, g) => {
+    const fnName = sanitizeCppIdentifier(b.getFieldValue('NAME') || 'myCalc', 'fn', g._fnNames);
     const args = [];
-    const argCount = (block.arguments_ && block.arguments_.length) || 0;
-    for (let i = 0; i < argCount; i++) {
-      args.push(g.valueToCode(block, 'ARG' + i, ORDER.NONE) || '0');
-    }
+    for (let i = 0; i < ((b.arguments_ && b.arguments_.length) || 0); i++) args.push(g.valueToCode(b, 'ARG' + i, ORDER.NONE) || '0');
     return [`${fnName}(${args.join(', ')})`, ORDER.ATOMIC];
   };
-
-  fb['procedures_ifreturn'] = (block, g) => {
-    const cond = g.valueToCode(block, 'CONDITION', ORDER.NONE) || 'false';
-    if (block.hasReturnValue_) {
-      const val = g.valueToCode(block, 'VALUE', ORDER.NONE) || '0';
-      return `if (${cond}) {\n  return ${val};\n}\n`;
-    }
-    return `if (${cond}) {\n  return;\n}\n`;
+  fb['procedures_ifreturn'] = (b, g) => {
+    const cond = g.valueToCode(b, 'CONDITION', ORDER.NONE) || 'false';
+    return b.hasReturnValue_ ? `if (${cond}) {\n  return ${g.valueToCode(b, 'VALUE', ORDER.NONE) || '0'};\n}\n` : `if (${cond}) {\n  return;\n}\n`;
   };
 
-  // --- Pin I/O ---
-  fb['ck_pin_mode'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const mode = block.getFieldValue('MODE') || 'OUTPUT';
-    return `pinMode(${pin}, ${mode});\n`;
-  };
-
-  fb['ck_digital_write'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const state = block.getFieldValue('STATE') || 'HIGH';
-    g.addSetup(`pinMode_out_${pin}`, `pinMode(${pin}, OUTPUT);`);
-    return `digitalWrite(${pin}, ${state});\n`;
-  };
-
-  fb['ck_digital_read'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const mode = block.getFieldValue('MODE') || 'INPUT';
-    g.addSetup(`pinMode_in_${pin}`, `pinMode(${pin}, ${mode});`);
-    return [`digitalRead(${pin})`, ORDER.ATOMIC];
-  };
-
-  fb['ck_high_low'] = (block) => [block.getFieldValue('STATE') || 'HIGH', ORDER.ATOMIC];
-
-  fb['ck_analog_read'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    return [`analogRead(${pin})`, ORDER.ATOMIC];
-  };
-
-  fb['ck_analog_write'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const val = g.valueToCode(block, 'VAL', ORDER.NONE) || '128';
-    g.addSetup(`pinMode_out_${pin}`, `pinMode(${pin}, OUTPUT);`);
-    return `analogWrite(${pin}, constrain((int)(${val}), 0, 255));\n`;
-  };
-
-  fb['ck_tone'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const freq = g.valueToCode(block, 'FREQ', ORDER.NONE) || '440';
-    const dur = g.valueToCode(block, 'DUR', ORDER.NONE) || '200';
-    return String(dur).trim() === '0' ? `tone(${pin}, ${freq});\n` : `tone(${pin}, ${freq}, ${dur});\n`;
-  };
-
-  fb['ck_no_tone'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    return `noTone(${pin});\n`;
-  };
-
-  fb['ck_pulse_in'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const state = block.getFieldValue('STATE') || 'HIGH';
-    const timeout = g.valueToCode(block, 'TIMEOUT', ORDER.NONE) || '30000';
-    g.addSetup(`pinMode_in_${pin}`, `pinMode(${pin}, INPUT);`);
-    return [`pulseIn(${pin}, ${state}, ${timeout})`, ORDER.ATOMIC];
-  };
-
-  // --- Serial ---
-  fb['ck_serial_begin'] = (block, g) => {
-    g._usedSerial = true;
-    const baud = block.getFieldValue('BAUD') || '115200';
-    return `Serial.begin(${baud});\n`;
-  };
-
-  fb['ck_serial_print'] = (block, g) => {
-    g._usedSerial = true;
-    const txt = g.valueToCode(block, 'TEXT', ORDER.NONE) || '""';
-    const mode = block.getFieldValue('MODE') === 'print' ? 'print' : 'println';
-    return `Serial.${mode}(${txt});\n`;
-  };
-
-  fb['ck_serial_available'] = (_block, g) => {
-    g._usedSerial = true;
-    return ['(Serial.available() > 0)', ORDER.RELATIONAL];
-  };
-
-  fb['ck_serial_read_string'] = (_block, g) => {
-    g._usedSerial = true;
-    g.addFunction(
-      'ckReadSerialLine',
-      `String ckReadSerialLine() {\n  String s = Serial.readStringUntil('\\n');\n  s.trim();\n  return s;\n}`,
-    );
-    return ['ckReadSerialLine()', ORDER.ATOMIC];
-  };
-
-  // --- Peripherals ---
-  fb['ck_servo_write'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const angle = g.valueToCode(block, 'ANGLE', ORDER.NONE) || '90';
-    const obj = `ckServo_${pinIdSuffix(pin)}`;
-    g.addInclude(g._profile.servoHeader);
-    g.addGlobal(`servo_${obj}`, `Servo ${obj};`);
-    g.addSetup(`servo_attach_${obj}`, `${obj}.attach(${pin});`);
-    return `${obj}.write(constrain((int)(${angle}), 0, 180));\n`;
-  };
-
-  const ensureNeoPixel = (g, pin, count, bright) => {
-    g.addInclude('Adafruit_NeoPixel.h');
-    g.addGlobal('neopixel_obj', `Adafruit_NeoPixel ckPixels(${count}, ${pin}, NEO_GRB + NEO_KHZ800);`);
-    if (bright != null) {
-      g.addSetup('neopixel_begin', `ckPixels.begin();\nckPixels.setBrightness(${bright});\nckPixels.show();`);
-    } else {
-      g.addSetup('neopixel_begin', `ckPixels.begin();\nckPixels.setBrightness(50);\nckPixels.show();`);
-    }
-  };
-
-  fb['ck_neopixel_init'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const count = g.valueToCode(block, 'COUNT', ORDER.NONE) || '1';
-    const bright = g.valueToCode(block, 'BRIGHT', ORDER.NONE) || '50';
-    g.addInclude('Adafruit_NeoPixel.h');
-    g.addGlobal('neopixel_obj', `Adafruit_NeoPixel ckPixels(${count}, ${pin}, NEO_GRB + NEO_KHZ800);`);
-    return `ckPixels.begin();\nckPixels.setBrightness(constrain((int)(${bright}), 0, 255));\nckPixels.show();\n`;
-  };
-
-  fb['ck_neopixel_set_preset'] = (block, g) => {
-    if (!g._hasNeoPixelInit) ensureNeoPixel(g, g._profile.defaultRgbPin || '48', '1');
-    const idx = g.valueToCode(block, 'IDX', ORDER.NONE) || '0';
-    const rgb = block.getFieldValue('COLOR') || '255, 0, 0';
-    return `ckPixels.setPixelColor(${idx}, ckPixels.Color(${rgb}));\nckPixels.show();\n`;
-  };
-
-  fb['ck_neopixel_set_rgb'] = (block, g) => {
-    if (!g._hasNeoPixelInit) ensureNeoPixel(g, g._profile.defaultRgbPin || '48', '1');
-    const idx = g.valueToCode(block, 'IDX', ORDER.NONE) || '0';
-    const r = g.valueToCode(block, 'R', ORDER.NONE) || '255';
-    const gr = g.valueToCode(block, 'G', ORDER.NONE) || '0';
-    const b = g.valueToCode(block, 'B', ORDER.NONE) || '128';
-    return `ckPixels.setPixelColor(${idx}, ckPixels.Color(constrain((int)(${r}), 0, 255), constrain((int)(${gr}), 0, 255), constrain((int)(${b}), 0, 255)));\nckPixels.show();\n`;
-  };
-
-  fb['ck_neopixel_fill'] = (block, g) => {
-    if (!g._hasNeoPixelInit) ensureNeoPixel(g, g._profile.defaultRgbPin || '48', '1');
-    const rgb = block.getFieldValue('COLOR') || '0, 0, 0';
-    return `ckPixels.fill(ckPixels.Color(${rgb}));\nckPixels.show();\n`;
-  };
-
-  fb['ck_dht_read'] = (block, g) => {
-    const model = block.getFieldValue('MODEL') || 'DHT11';
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const metric = block.getFieldValue('METRIC') || 'temp';
-    const obj = `ckDht_${pinIdSuffix(pin)}`;
-    g.addInclude('DHT.h');
-    g.addGlobal(`dht_${obj}`, `DHT ${obj}(${pin}, ${model});`);
-    g.addSetup(`dht_begin_${obj}`, `${obj}.begin();`);
-    return [metric === 'hum' ? `${obj}.readHumidity()` : `${obj}.readTemperature()`, ORDER.ATOMIC];
-  };
-
-  fb['ck_ultrasonic_cm'] = (block, g) => {
-    const trig = resolvePinExpr(block.getFieldValue('TRIG'), g._profile);
-    const echo = resolvePinExpr(block.getFieldValue('ECHO'), g._profile);
-    g.addFunction(
-      'ckReadUltrasonicCm',
-      `float ckReadUltrasonicCm(int trigPin, int echoPin) {\n  pinMode(trigPin, OUTPUT);\n  pinMode(echoPin, INPUT);\n  digitalWrite(trigPin, LOW);\n  delayMicroseconds(2);\n  digitalWrite(trigPin, HIGH);\n  delayMicroseconds(10);\n  digitalWrite(trigPin, LOW);\n  unsigned long us = pulseIn(echoPin, HIGH, 30000UL);\n  if (us == 0) return -1.0f;\n  return (us * 0.0343f) * 0.5f;\n}`,
-    );
-    return [`ckReadUltrasonicCm(${trig}, ${echo})`, ORDER.ATOMIC];
-  };
-
-  fb['ck_ds18b20_read'] = (block, g) => {
-    const pin = resolvePinExpr(block.getFieldValue('PIN'), g._profile);
-    const sfx = pinIdSuffix(pin);
-    g.addInclude('OneWire.h');
-    g.addInclude('DallasTemperature.h');
-    g.addGlobal(`ow_${sfx}`, `OneWire ckOneWire_${sfx}(${pin});\nDallasTemperature ckDs18_${sfx}(&ckOneWire_${sfx});`);
-    g.addSetup(`ds18_begin_${sfx}`, `ckDs18_${sfx}.begin();`);
-    g.addFunction(
-      `ds18_read_${sfx}`,
-      `float ckReadDS18B20_${sfx}() {\n  ckDs18_${sfx}.requestTemperatures();\n  return ckDs18_${sfx}.getTempCByIndex(0);\n}`,
-    );
-    return [`ckReadDS18B20_${sfx}()`, ORDER.ATOMIC];
-  };
-
-  const ensureOled = (g, addr = '0x3C') => {
-    g.addInclude('Wire.h');
-    g.addInclude('Adafruit_GFX.h');
-    g.addInclude('Adafruit_SSD1306.h');
-    g.addGlobal('oled_obj', 'Adafruit_SSD1306 ckOled(128, 64, &Wire, -1);');
-    if (!g._hasOledInit) {
-      g.addSetup('oled_begin', `Wire.begin();\nckOled.begin(SSD1306_SWITCHCAPVCC, ${addr});\nckOled.clearDisplay();\nckOled.setTextColor(SSD1306_WHITE);`);
-    }
-  };
-
-  fb['ck_oled_init'] = (block, g) => {
-    const addr = block.getFieldValue('ADDR') || '0x3C';
-    ensureOled(g, addr);
-    return `Wire.begin();\nckOled.begin(SSD1306_SWITCHCAPVCC, ${addr});\nckOled.clearDisplay();\nckOled.setTextColor(SSD1306_WHITE);\nckOled.display();\n`;
-  };
-
-  fb['ck_oled_clear'] = (_block, g) => {
-    ensureOled(g);
-    return 'ckOled.clearDisplay();\n';
-  };
-
-  fb['ck_oled_text'] = (block, g) => {
-    ensureOled(g);
-    const x = g.valueToCode(block, 'X', ORDER.NONE) || '0';
-    const y = g.valueToCode(block, 'Y', ORDER.NONE) || '0';
-    const sz = block.getFieldValue('SIZE') || '1';
-    const txt = g.valueToCode(block, 'TEXT', ORDER.NONE) || '""';
-    return `ckOled.setTextSize(${sz});\nckOled.setCursor(${x}, ${y});\nckOled.print(${txt});\n`;
-  };
-
-  fb['ck_oled_show'] = (_block, g) => {
-    ensureOled(g);
-    return 'ckOled.display();\n';
-  };
-
-  const ensureDfPlayer = (g, rx, tx) => {
-    g.addInclude('DFRobotDFPlayerMini.h');
-    if (g._profile.isEsp32) {
-      g.addInclude('HardwareSerial.h');
-      g.addGlobal('dfp_serial', 'HardwareSerial ckMp3Serial(1);');
-    } else {
-      g.addInclude('SoftwareSerial.h');
-      g.addGlobal('dfp_serial', `SoftwareSerial ckMp3Serial(${rx}, ${tx});`);
-    }
-    g.addGlobal('dfp_obj', 'DFRobotDFPlayerMini ckMp3;');
-  };
-
-  fb['ck_dfplayer_init'] = (block, g) => {
-    const rx = resolvePinExpr(block.getFieldValue('RX'), g._profile);
-    const tx = resolvePinExpr(block.getFieldValue('TX'), g._profile);
-    const vol = g.valueToCode(block, 'VOL', ORDER.NONE) || '20';
-    ensureDfPlayer(g, rx, tx);
-    const beginSerial = g._profile.isEsp32
-      ? `ckMp3Serial.begin(9600, SERIAL_8N1, ${rx}, ${tx});`
-      : 'ckMp3Serial.begin(9600);';
-    return `${beginSerial}\nif (ckMp3.begin(ckMp3Serial)) {\n  ckMp3.volume(constrain((int)(${vol}), 0, 30));\n}\n`;
-  };
-
-  fb['ck_dfplayer_cmd'] = (block, g) => {
-    if (!g._hasDfPlayerInit) {
-      ensureDfPlayer(g, g._profile.defaultMp3Rx || '16', g._profile.defaultMp3Tx || '17');
-    }
-    const cmd = block.getFieldValue('CMD') || 'play';
-    const arg = g.valueToCode(block, 'ARG', ORDER.NONE) || '1';
-    if (cmd === 'volume') return `ckMp3.volume(constrain((int)(${arg}), 0, 30));\n`;
-    if (cmd === 'pause') return 'ckMp3.pause();\n';
-    if (cmd === 'start') return 'ckMp3.start();\n';
-    if (cmd === 'next') return 'ckMp3.next();\n';
-    return `ckMp3.play(${arg});\n`;
-  };
-
-  // --- ESP32 WiFi & WebServer ---
-  fb['ck_wifi_connect'] = (block, g) => {
-    if (!g._profile.isEsp32) return '// [提示] WiFi 积木仅支持 ESP32 系列开发板\n';
-    g._usedSerial = true;
-    g.addInclude('WiFi.h');
-    const ssid = g.valueToCode(block, 'SSID', ORDER.NONE) || '"MyWiFi"';
-    const pass = g.valueToCode(block, 'PASS', ORDER.NONE) || '"12345678"';
-    g.addFunction(
-      'ckConnectWiFi',
-      `void ckConnectWiFi(const String& ssid, const String& pass) {\n  WiFi.mode(WIFI_STA);\n  WiFi.begin(ssid.c_str(), pass.c_str());\n  unsigned long startMs = millis();\n  while (WiFi.status() != WL_CONNECTED && millis() - startMs < 10000UL) {\n    delay(250);\n  }\n  if (WiFi.status() == WL_CONNECTED) {\n    Serial.print("[WiFi] Connected IP: ");\n    Serial.println(WiFi.localIP());\n  } else {\n    Serial.println("[WiFi] Connect timeout");\n  }\n}`,
-    );
-    return `ckConnectWiFi(String(${ssid}), String(${pass}));\n`;
-  };
-
-  fb['ck_wifi_ap'] = (block, g) => {
-    if (!g._profile.isEsp32) return '// [提示] WiFi 热点积木仅支持 ESP32 系列开发板\n';
-    g._usedSerial = true;
-    g.addInclude('WiFi.h');
-    const ssid = g.valueToCode(block, 'SSID', ORDER.NONE) || '"CK-ESP32"';
-    const pass = g.valueToCode(block, 'PASS', ORDER.NONE) || '"12345678"';
-    return `WiFi.mode(WIFI_AP);\nWiFi.softAP(String(${ssid}).c_str(), String(${pass}).c_str());\nSerial.print("[AP] IP: ");\nSerial.println(WiFi.softAPIP());\n`;
-  };
-
-  fb['ck_wifi_connected'] = (_block, g) => {
-    if (!g._profile.isEsp32) return ['false', ORDER.ATOMIC];
-    g.addInclude('WiFi.h');
-    return ['(WiFi.status() == WL_CONNECTED)', ORDER.RELATIONAL];
-  };
-
-  fb['ck_wifi_ip'] = (_block, g) => {
-    if (!g._profile.isEsp32) return ['String("0.0.0.0")', ORDER.ATOMIC];
-    g.addInclude('WiFi.h');
-    return ['(WiFi.getMode() == WIFI_AP ? WiFi.softAPIP().toString() : WiFi.localIP().toString())', ORDER.ATOMIC];
-  };
-
-  fb['ck_webserver_route'] = (block, g) => {
-    if (!g._profile.isEsp32) return '';
-    g.addInclude('WiFi.h');
-    g.addInclude('WebServer.h');
-    g.addGlobal('webserver_obj', 'WebServer ckWebServer(80);');
-    g.addLoopAuto('webserver_loop', 'ckWebServer.handleClient();');
-
-    const rawRoute = String(block.getFieldValue('ROUTE') || '/').trim() || '/';
-    const route = rawRoute.startsWith('/') ? rawRoute : '/' + rawRoute;
-    const body = g.statementToCode(block, 'DO');
-    const resp = g.valueToCode(block, 'RESP', ORDER.NONE) || '"OK"';
-    const idx = ++g._routeSeq;
-    const fnName = `ckHandleRoute_${idx}`;
-    g.addFunction(
-      fnName,
-      `void ${fnName}() {\n${body}  ckWebServer.send(200, "text/html; charset=utf-8", String(${resp}));\n}`,
-    );
-    g._hasWebServer = true;
-    g.addSetupPost(`webserver_route_${idx}`, `ckWebServer.on(${escapeCppString(route)}, ${fnName});`);
-    return '';
-  };
-
-  fb['ck_esp_free_heap'] = (_block, g) => {
-    if (!g._profile.isEsp32) return ['0', ORDER.ATOMIC];
-    return ['(ESP.getFreeHeap() / 1024)', ORDER.ATOMIC];
-  };
-
-  fb['ck_esp_deep_sleep'] = (block, g) => {
-    if (!g._profile.isEsp32) return '// [提示] Deep Sleep 积木仅支持 ESP32 系列\n';
-    const sec = g.valueToCode(block, 'SEC', ORDER.NONE) || '10';
-    return `esp_sleep_enable_timer_wakeup((uint64_t)(${sec}) * 1000000ULL);\nesp_deep_sleep_start();\n`;
-  };
+  // Register all peripheral / sensor / actuator / display / storage / IoT generators
+  registerPeripheralGenerators(gen, { ORDER, resolvePinExpr, pinIdSuffix, escapeCppString });
 
   return gen;
 }
 
-// ==================== Dynamic Board-Aware Toolbox ====================
+// ==================== Dynamic Board-Aware Mixly Toolbox + Search ====================
 const numShadow = (val) => ({ shadow: { type: 'math_number', fields: { NUM: val } } });
 const txtShadow = (val) => ({ shadow: { type: 'text', fields: { TEXT: val } } });
 
-export function buildToolbox(fqbn) {
+function rawToolboxCategories(fqbn) {
   const p = getBoardProfile(fqbn);
-  const categories = [
+  const core = [
     {
       kind: 'category',
-      name: '结构',
-      colour: COLOUR_MAP.structure,
+      name: '输入/输出',
+      colour: COLOUR_MAP.io,
       contents: [
-        { kind: 'block', type: 'ck_setup' },
-        { kind: 'block', type: 'ck_loop' },
-        { kind: 'block', type: 'ck_delay', inputs: { TIME: numShadow(1000) } },
-        { kind: 'block', type: 'ck_every_ms', inputs: { MS: numShadow(1000) } },
-        { kind: 'block', type: 'ck_millis' },
-        { kind: 'block', type: 'ck_comment' },
-        { kind: 'block', type: 'ck_raw_stmt' },
-        { kind: 'block', type: 'ck_raw_top' },
+        { kind: 'block', type: 'ck_digital_write', fields: { PIN: p.ledPin, STATE: 'HIGH' }, _kw: '数字 输出 点亮 熄灭 led high low digitalWrite' },
+        { kind: 'block', type: 'ck_pin_toggle', fields: { PIN: p.ledPin }, _kw: '翻转 电平 toggle led' },
+        { kind: 'block', type: 'ck_digital_read', fields: { PIN: p.digitalPins[1]?.[1] || p.ledPin }, _kw: '数字 输入 读取 按键 digitalRead' },
+        { kind: 'block', type: 'ck_high_low', _kw: '高电平 低电平 high low' },
+        { kind: 'block', type: 'ck_pin_mode', fields: { PIN: p.ledPin, MODE: 'OUTPUT' }, _kw: '引脚 模式 pinMode input output pullup' },
+        { kind: 'block', type: 'ck_analog_read', fields: { PIN: p.analogPins[0]?.[1] || 'A0' }, _kw: '模拟 输入 adc analogRead' },
+        { kind: 'block', type: 'ck_analog_write', fields: { PIN: p.pwmPins[0]?.[1] || p.ledPin }, inputs: { VAL: numShadow(128) }, _kw: 'pwm 模拟 输出 呼吸灯 analogWrite' },
+        { kind: 'label', text: '── 中断 / 脉冲 / 移位 / 蜂鸣器 ──' },
+        { kind: 'block', type: 'ck_attach_interrupt', fields: { PIN: p.digitalPins[1]?.[1] || p.ledPin }, _kw: '中断 外部中断 硬件中断 attachInterrupt isr' },
+        { kind: 'block', type: 'ck_detach_interrupt', fields: { PIN: p.digitalPins[1]?.[1] || p.ledPin }, _kw: '取消中断 detachInterrupt' },
+        { kind: 'block', type: 'ck_pulse_in', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin }, inputs: { TIMEOUT: numShadow(30000) }, _kw: '脉冲 pulseIn' },
+        { kind: 'block', type: 'ck_shift_out', fields: { DATA: p.digitalPins[1]?.[1] || '2', CLK: p.digitalPins[2]?.[1] || '3' }, inputs: { VAL: numShadow(255) }, _kw: '移位 74hc595 shiftOut' },
+        { kind: 'block', type: 'ck_shift_in', fields: { DATA: p.digitalPins[1]?.[1] || '2', CLK: p.digitalPins[2]?.[1] || '3' }, _kw: '移位 输入 shiftIn' },
+        { kind: 'block', type: 'ck_tone', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin }, inputs: { FREQ: numShadow(523), DUR: numShadow(200) }, _kw: '蜂鸣器 发声 tone' },
+        { kind: 'block', type: 'ck_no_tone', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin }, _kw: '停止 蜂鸣器 noTone' },
       ],
     },
     {
       kind: 'category',
-      name: '逻辑',
-      colour: COLOUR_MAP.logic,
+      name: '控制',
+      colour: COLOUR_MAP.control,
       contents: [
-        { kind: 'block', type: 'controls_if' },
-        { kind: 'block', type: 'logic_compare' },
-        { kind: 'block', type: 'logic_operation' },
-        { kind: 'block', type: 'logic_negate' },
-        { kind: 'block', type: 'logic_boolean' },
-        { kind: 'block', type: 'controls_repeat_ext', inputs: { TIMES: numShadow(5) } },
-        { kind: 'block', type: 'controls_whileUntil' },
-        {
-          kind: 'block',
-          type: 'controls_for',
-          inputs: { FROM: numShadow(0), TO: numShadow(10), BY: numShadow(1) },
-        },
-        { kind: 'block', type: 'controls_flow_statements' },
+        { kind: 'block', type: 'ck_setup', _kw: '初始化 启动 setup' },
+        { kind: 'block', type: 'ck_loop', _kw: '主循环 重复 loop' },
+        { kind: 'block', type: 'ck_delay', inputs: { TIME: numShadow(1000) }, _kw: '等待 延时 delay 毫秒 微秒' },
+        { kind: 'block', type: 'ck_every_ms', inputs: { MS: numShadow(1000) }, _kw: '定时 每隔 非阻塞 millis 计时器' },
+        { kind: 'block', type: 'ck_millis', _kw: '运行时间 millis micros' },
+        { kind: 'block', type: 'controls_if', _kw: '如果 判断 分支 if else' },
+        { kind: 'block', type: 'ck_switch_case', inputs: { C1: numShadow(1), C2: numShadow(2), C3: numShadow(3) }, _kw: '多分支 匹配 switch case' },
+        { kind: 'block', type: 'controls_repeat_ext', inputs: { TIMES: numShadow(5) }, _kw: '重复 循环 次数 repeat for' },
+        { kind: 'block', type: 'controls_whileUntil', _kw: '当 直到 循环 while' },
+        { kind: 'block', type: 'controls_for', inputs: { FROM: numShadow(0), TO: numShadow(10), BY: numShadow(1) }, _kw: '计数 循环 for' },
+        { kind: 'block', type: 'controls_flow_statements', _kw: '跳出 继续 break continue' },
+        { kind: 'block', type: 'ck_return', _kw: '返回 结束 return' },
+        { kind: 'label', text: '── 注释 & 自定义 C++ 逃生舱 ──' },
+        { kind: 'block', type: 'ck_comment', _kw: '注释 comment' },
+        { kind: 'block', type: 'ck_raw_stmt', _kw: '自定义 c++ 代码 语句 raw' },
+        { kind: 'block', type: 'ck_raw_expr', _kw: '自定义 c++ 表达式 raw' },
+        { kind: 'block', type: 'ck_raw_top', _kw: '自定义 头文件 include 宏定义 全局' },
       ],
     },
     {
       kind: 'category',
-      name: '数学与文本',
+      name: '数学与逻辑',
       colour: COLOUR_MAP.math,
       contents: [
-        { kind: 'block', type: 'math_number', fields: { NUM: 0 } },
-        { kind: 'block', type: 'math_arithmetic', inputs: { A: numShadow(1), B: numShadow(1) } },
-        { kind: 'block', type: 'math_single', inputs: { NUM: numShadow(9) } },
-        { kind: 'block', type: 'math_round', inputs: { NUM: numShadow(3.14) } },
-        { kind: 'block', type: 'math_modulo', inputs: { DIVIDEND: numShadow(10), DIVISOR: numShadow(3) } },
-        {
-          kind: 'block',
-          type: 'ck_math_map',
-          inputs: {
-            VAL: numShadow(512),
-            FROM_LOW: numShadow(0),
-            FROM_HIGH: numShadow(p.isEsp32 ? 4095 : 1023),
-            TO_LOW: numShadow(0),
-            TO_HIGH: numShadow(255),
-          },
-        },
-        { kind: 'block', type: 'ck_math_constrain', inputs: { VAL: numShadow(150), LOW: numShadow(0), HIGH: numShadow(255) } },
-        { kind: 'block', type: 'ck_math_random', inputs: { MIN: numShadow(1), MAX: numShadow(100) } },
-        { kind: 'block', type: 'text', fields: { TEXT: 'Hello CK!' } },
-        { kind: 'block', type: 'ck_text_join', inputs: { A: txtShadow('数值: '), B: numShadow(0) } },
-        { kind: 'block', type: 'ck_to_string', inputs: { VAL: numShadow(0) } },
-        { kind: 'block', type: 'ck_to_number', inputs: { VAL: txtShadow('123') } },
+        { kind: 'block', type: 'logic_compare', _kw: '比较 等于 大于 小于 compare' },
+        { kind: 'block', type: 'logic_operation', _kw: '并且 或者 逻辑 and or' },
+        { kind: 'block', type: 'logic_negate', _kw: '非 取反 not' },
+        { kind: 'block', type: 'logic_boolean', _kw: '真 假 true false' },
+        { kind: 'block', type: 'ck_ternary', inputs: { A: numShadow(1), B: numShadow(0) }, _kw: '三元 条件 运算 ternary' },
+        { kind: 'label', text: '── 数学 / 映射 / 位运算 ──' },
+        { kind: 'block', type: 'math_number', fields: { NUM: 0 }, _kw: '数字 常量 number' },
+        { kind: 'block', type: 'math_arithmetic', inputs: { A: numShadow(1), B: numShadow(1) }, _kw: '加 减 乘 除 幂 算术' },
+        { kind: 'block', type: 'math_single', inputs: { NUM: numShadow(9) }, _kw: '绝对值 平方根 abs sqrt log' },
+        { kind: 'block', type: 'math_trig', inputs: { NUM: numShadow(45) }, _kw: '三角函数 sin cos tan' },
+        { kind: 'block', type: 'math_round', inputs: { NUM: numShadow(3.14) }, _kw: '取整 四舍五入 round ceil floor' },
+        { kind: 'block', type: 'math_modulo', inputs: { DIVIDEND: numShadow(10), DIVISOR: numShadow(3) }, _kw: '取余 模 mod' },
+        { kind: 'block', type: 'math_constant', _kw: '圆周率 pi 常数' },
+        { kind: 'block', type: 'ck_math_map', inputs: { VAL: numShadow(512), FROM_LOW: numShadow(0), FROM_HIGH: numShadow(p.isEsp32 ? 4095 : 1023), TO_LOW: numShadow(0), TO_HIGH: numShadow(255) }, _kw: '映射 map' },
+        { kind: 'block', type: 'ck_math_constrain', inputs: { VAL: numShadow(150), LOW: numShadow(0), HIGH: numShadow(255) }, _kw: '限幅 约束 constrain' },
+        { kind: 'block', type: 'ck_math_random', inputs: { MIN: numShadow(1), MAX: numShadow(100) }, _kw: '随机数 random' },
+        { kind: 'block', type: 'ck_random_seed', inputs: { SEED: numShadow(0) }, _kw: '随机种子 randomSeed' },
+        { kind: 'block', type: 'ck_math_minmax', inputs: { A: numShadow(10), B: numShadow(20) }, _kw: '最大值 最小值 max min' },
+        { kind: 'block', type: 'ck_bitwise', inputs: { A: numShadow(1), B: numShadow(2) }, _kw: '位运算 按位 左移 右移 bitwise' },
+        { kind: 'block', type: 'ck_bit_not', inputs: { VAL: numShadow(0) }, _kw: '按位取反' },
+        { kind: 'block', type: 'ck_cast', inputs: { VAL: numShadow(3.14) }, _kw: '类型转换 强转 int float byte char' },
+      ],
+    },
+    {
+      kind: 'category',
+      name: '文本',
+      colour: COLOUR_MAP.text,
+      contents: [
+        { kind: 'block', type: 'text', fields: { TEXT: 'Hello CK!' }, _kw: '文本 字符串 string text' },
+        { kind: 'block', type: 'ck_char_literal', _kw: '单字符 char' },
+        { kind: 'block', type: 'ck_text_join', inputs: { A: txtShadow('值: '), B: numShadow(0) }, _kw: '拼接 文本 连接 concat' },
+        { kind: 'block', type: 'ck_to_string', inputs: { VAL: numShadow(3.14) }, _kw: '转文本 小数 十六进制 二进制 hex bin String' },
+        { kind: 'block', type: 'ck_to_number', inputs: { VAL: txtShadow('123') }, _kw: '文本转数字 toInt toFloat' },
+        { kind: 'block', type: 'ck_text_length', inputs: { STR: txtShadow('Hello') }, _kw: '长度 length' },
+        { kind: 'block', type: 'ck_text_char_at', inputs: { STR: txtShadow('Hello'), IDX: numShadow(0) }, _kw: '字符 charAt' },
+        { kind: 'block', type: 'ck_text_substring', inputs: { STR: txtShadow('Hello'), FROM: numShadow(0), TO: numShadow(2) }, _kw: '截取 子串 substring' },
+        { kind: 'block', type: 'ck_text_index_of', inputs: { STR: txtShadow('Hello'), SUB: txtShadow('e') }, _kw: '查找 indexOf' },
+        { kind: 'block', type: 'ck_text_starts_ends', inputs: { STR: txtShadow('CMD:ON'), SUB: txtShadow('CMD:') }, _kw: '包含 开头 结尾 startsWith endsWith' },
+        { kind: 'block', type: 'ck_text_replace', inputs: { STR: txtShadow('A-B'), OLD: txtShadow('-'), NEW: txtShadow('_') }, _kw: '替换 replace' },
+        { kind: 'block', type: 'ck_text_case_trim', inputs: { STR: txtShadow('  hi  ') }, _kw: '大写 小写 去空格 trim upper lower' },
       ],
     },
     {
@@ -1584,93 +1195,61 @@ export function buildToolbox(fqbn) {
     },
     {
       kind: 'category',
-      name: '函数',
+      name: '数组与声明',
       colour: COLOUR_MAP.variables,
+      contents: [
+        { kind: 'block', type: 'ck_var_decl', inputs: { VALUE: numShadow(0) }, _kw: '全局变量 定义 类型 int float String bool byte' },
+        { kind: 'label', text: '── 数组 (Array) ──' },
+        { kind: 'block', type: 'ck_array_decl', _kw: '数组 列表 定义 array list' },
+        { kind: 'block', type: 'ck_array_get', inputs: { IDX: numShadow(0) }, _kw: '数组 读取 元素 array' },
+        { kind: 'block', type: 'ck_array_set', inputs: { IDX: numShadow(0), VAL: numShadow(1) }, _kw: '数组 赋值 修改 array' },
+        { kind: 'block', type: 'ck_array_len', _kw: '数组 长度 sizeof' },
+      ],
+    },
+    {
+      kind: 'category',
+      name: '函数',
+      colour: COLOUR_MAP.functions,
       custom: 'PROCEDURE',
     },
-    {
-      kind: 'sep',
-    },
-    {
-      kind: 'category',
-      name: '引脚 I/O',
-      colour: COLOUR_MAP.io,
-      contents: [
-        { kind: 'block', type: 'ck_digital_write', fields: { PIN: p.ledPin, STATE: 'HIGH' } },
-        { kind: 'block', type: 'ck_digital_read', fields: { PIN: p.digitalPins[1]?.[1] || p.ledPin } },
-        { kind: 'block', type: 'ck_high_low' },
-        { kind: 'block', type: 'ck_pin_mode', fields: { PIN: p.ledPin, MODE: 'OUTPUT' } },
-        { kind: 'block', type: 'ck_analog_read', fields: { PIN: p.analogPins[0]?.[1] || 'A0' } },
-        { kind: 'block', type: 'ck_analog_write', fields: { PIN: p.pwmPins[0]?.[1] || p.ledPin }, inputs: { VAL: numShadow(128) } },
-        { kind: 'block', type: 'ck_tone', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin }, inputs: { FREQ: numShadow(523), DUR: numShadow(200) } },
-        { kind: 'block', type: 'ck_no_tone', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin } },
-        { kind: 'block', type: 'ck_pulse_in', fields: { PIN: p.digitalPins[2]?.[1] || p.ledPin }, inputs: { TIMEOUT: numShadow(30000) } },
-      ],
-    },
-    {
-      kind: 'category',
-      name: '串口',
-      colour: COLOUR_MAP.serial,
-      contents: [
-        { kind: 'block', type: 'ck_serial_begin', fields: { BAUD: '115200' } },
-        { kind: 'block', type: 'ck_serial_print', inputs: { TEXT: txtShadow('Hello Arduino!') } },
-        { kind: 'block', type: 'ck_serial_available' },
-        { kind: 'block', type: 'ck_serial_read_string' },
-      ],
-    },
-    {
-      kind: 'category',
-      name: '常用外设',
-      colour: COLOUR_MAP.peripherals,
-      contents: [
-        { kind: 'label', text: '── 舵机 & WS2812 彩灯 ──' },
-        { kind: 'block', type: 'ck_servo_write', fields: { PIN: p.defaultServoPin }, inputs: { ANGLE: numShadow(90) } },
-        {
-          kind: 'block',
-          type: 'ck_neopixel_init',
-          fields: { PIN: p.defaultRgbPin },
-          inputs: { COUNT: numShadow(1), BRIGHT: numShadow(50) },
-        },
-        { kind: 'block', type: 'ck_neopixel_set_preset', inputs: { IDX: numShadow(0) } },
-        {
-          kind: 'block',
-          type: 'ck_neopixel_set_rgb',
-          inputs: { IDX: numShadow(0), R: numShadow(0), G: numShadow(180), B: numShadow(255) },
-        },
-        { kind: 'block', type: 'ck_neopixel_fill' },
-        { kind: 'label', text: '── 传感器 (DHT / 超声波 / DS18B20) ──' },
-        { kind: 'block', type: 'ck_dht_read', fields: { MODEL: 'DHT22', PIN: p.defaultDhtPin, METRIC: 'temp' } },
-        { kind: 'block', type: 'ck_ultrasonic_cm', fields: { TRIG: p.defaultTrigPin, ECHO: p.defaultEchoPin } },
-        { kind: 'block', type: 'ck_ds18b20_read', fields: { PIN: p.defaultDhtPin } },
-        { kind: 'label', text: `── OLED 屏幕 (${p.i2cHint}) ──` },
-        { kind: 'block', type: 'ck_oled_init' },
-        { kind: 'block', type: 'ck_oled_clear' },
-        { kind: 'block', type: 'ck_oled_text', inputs: { X: numShadow(0), Y: numShadow(0), TEXT: txtShadow('CK Studio') } },
-        { kind: 'block', type: 'ck_oled_show' },
-        { kind: 'label', text: '── DFPlayer MP3 音频 ──' },
-        { kind: 'block', type: 'ck_dfplayer_init', fields: { RX: p.defaultMp3Rx, TX: p.defaultMp3Tx }, inputs: { VOL: numShadow(20) } },
-        { kind: 'block', type: 'ck_dfplayer_cmd', inputs: { ARG: numShadow(1) } },
-      ],
-    },
+    { kind: 'sep' },
+    ...buildPeripheralCategories(p),
   ];
+  return core;
+}
 
-  // Auto-show ESP32 networking category ONLY on ESP32 boards so AVR beginners never drag uncompilable blocks!
-  if (p.hasWiFi) {
-    categories.push({
-      kind: 'category',
-      name: 'ESP32 联网',
-      colour: COLOUR_MAP.esp32,
-      contents: [
-        { kind: 'block', type: 'ck_wifi_connect', inputs: { SSID: txtShadow('MyWiFi'), PASS: txtShadow('12345678') } },
-        { kind: 'block', type: 'ck_wifi_ap', inputs: { SSID: txtShadow('CK-ESP32'), PASS: txtShadow('12345678') } },
-        { kind: 'block', type: 'ck_wifi_connected' },
-        { kind: 'block', type: 'ck_wifi_ip' },
-        { kind: 'block', type: 'ck_webserver_route', fields: { ROUTE: '/' }, inputs: { RESP: txtShadow('<h1>Hello CK Studio!</h1>') } },
-        { kind: 'block', type: 'ck_esp_free_heap' },
-        { kind: 'block', type: 'ck_esp_deep_sleep', inputs: { SEC: numShadow(10) } },
-      ],
-    });
+function stripSearchMeta(node) {
+  if (!node || typeof node !== 'object') return node;
+  const { _kw, ...rest } = node;
+  if (Array.isArray(rest.contents)) {
+    rest.contents = rest.contents.map(stripSearchMeta);
   }
+  return rest;
+}
 
-  return { kind: 'categoryToolbox', contents: categories };
+export function buildToolbox(fqbn) {
+  return {
+    kind: 'categoryToolbox',
+    contents: rawToolboxCategories(fqbn).map(stripSearchMeta),
+  };
+}
+
+export function searchToolboxBlocks(fqbn, rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return [];
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const results = [];
+  for (const cat of rawToolboxCategories(fqbn)) {
+    if (!Array.isArray(cat.contents)) continue;
+    const catName = String(cat.name || '').toLowerCase();
+    for (const item of cat.contents) {
+      if (item.kind !== 'block') continue;
+      const hay = `${catName} ${item.type} ${item._kw || ''}`.toLowerCase();
+      if (tokens.every((t) => hay.includes(t))) {
+        results.push(stripSearchMeta(item));
+        if (results.length >= 24) return results;
+      }
+    }
+  }
+  return results;
 }

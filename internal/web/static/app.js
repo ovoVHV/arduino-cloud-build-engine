@@ -415,7 +415,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=4');
+      const mod = await import('/static/blocks-studio.mjs?v=5');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -3727,6 +3727,28 @@ function wireEvents() {
   $('blocksFitBtn')?.addEventListener('click', () => blocksStudio?.zoomToFit());
   $('blocksEjectBtn')?.addEventListener('click', () => blocksStudio?.ejectToCode());
   $('blocksKeepCodeBtn')?.addEventListener('click', () => setEditorMode('code', { silent: true }));
+  const blkSearchEl = $('blocksSearchInput');
+  const blkSearchClr = $('blocksSearchClear');
+  if (blkSearchEl) {
+    const runBlkSearch = () => {
+      const q = blkSearchEl.value || '';
+      blkSearchClr?.classList.toggle('hidden', !q.trim());
+      blocksStudio?.searchBlocks(q);
+    };
+    blkSearchEl.addEventListener('input', runBlkSearch);
+    blkSearchEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        blkSearchEl.value = '';
+        runBlkSearch();
+        blkSearchEl.blur();
+      }
+    });
+    blkSearchClr?.addEventListener('click', () => {
+      blkSearchEl.value = '';
+      runBlkSearch();
+      blkSearchEl.focus();
+    });
+  }
   $('blocksCodeToggleBtn')?.addEventListener('click', () => {
     const open = blocksStudio?.toggleCodePreview();
     $('blocksCodeToggleBtn')?.classList.toggle('is-active', !!open);
