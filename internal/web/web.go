@@ -49,7 +49,7 @@ func Handler() http.Handler {
 			if strings.HasSuffix(rel, ".mjs") {
 				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 			}
-			if strings.HasSuffix(rel, ".bundle.js") {
+			if strings.HasSuffix(rel, ".bundle.js") || strings.HasPrefix(rel, "blockly/") {
 				w.Header().Set("Cache-Control", "public, max-age=86400")
 			} else {
 				w.Header().Set("Cache-Control", "no-cache")

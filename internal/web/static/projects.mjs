@@ -13,11 +13,16 @@ export function projectName(value) {
 }
 
 export function snapshot(name, data) {
-  return {
+  const out = {
     name: projectName(name), fqbn: data.fqbn, coreVersion: data.coreVersion || '',
     boardOptions: { ...data.boardOptions }, standardLink: data.standardLink === true,
     files: { ...data.files }, activeFile: data.activeFile,
   };
+  if (data.editorMode === 'blocks') out.editorMode = 'blocks';
+  if (record(data.blocksWorkspace) && record(data.blocksWorkspace.blocks)) {
+    out.blocksWorkspace = JSON.parse(JSON.stringify(data.blocksWorkspace));
+  }
+  return out;
 }
 
 export function encodeProject(data) {
@@ -63,6 +68,17 @@ export function decodeProject(text, { maxSourceFiles = 20, maxSourceBytes = 5242
       typeof data.standardLink !== 'boolean' || !record(data.boardOptions) ||
       !Object.entries(data.boardOptions).every(([k, v]) => /^[a-z0-9][\w.-]{0,63}$/i.test(k) &&
         typeof v === 'string' && v.length <= 256)) throw new Error('项目的活动文件或板卡参数无效');
+  if (data.editorMode !== undefined && data.editorMode !== 'code' && data.editorMode !== 'blocks') {
+    throw new Error('项目的编辑模式字段无效');
+  }
+  if (data.blocksWorkspace !== undefined && data.blocksWorkspace !== null) {
+    if (!record(data.blocksWorkspace) || !record(data.blocksWorkspace.blocks)) {
+      throw new Error('项目的积木工作区数据无效');
+    }
+    if (encoder.encode(JSON.stringify(data.blocksWorkspace)).length > maxSourceBytes) {
+      throw new Error('项目的积木数据大小超限');
+    }
+  }
   return snapshot(data.name, data);
 }
 
@@ -147,8 +163,8 @@ export async function openProjects() {
           cur.onsuccess = () => {
             const cursor = cur.result;
             if (!cursor) return resolve();
-            const { id, name, revision, updated, files, fqbn } = cursor.value;
-            rows.push({ id, name, revision, updated, fqbn, count: Object.keys(files).length });
+            const { id, name, revision, updated, files, fqbn, editorMode } = cursor.value;
+            rows.push({ id, name, revision, updated, fqbn, editorMode: editorMode || 'code', count: Object.keys(files).length });
             cursor.continue();
           };
         });

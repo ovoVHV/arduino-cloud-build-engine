@@ -27,6 +27,12 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/static/templates.js", http.StatusOK, "TEMPLATES"},
 		{"/static/styles.css", http.StatusOK, "--tok-kw:"},
 		{"/static/esptool.bundle.js", http.StatusOK, "ESPLoader"},
+		{"/static/blocks-boards.mjs", http.StatusOK, "getBoardProfile"},
+		{"/static/blocks-arduino.mjs", http.StatusOK, "createArduinoGenerator"},
+		{"/static/blocks-templates.mjs", http.StatusOK, "BLOCK_TEMPLATES"},
+		{"/static/blocks-studio.mjs", http.StatusOK, "createBlocksStudio"},
+		{"/static/blockly/blockly_compressed.js", http.StatusOK, "Blockly"},
+		{"/static/blockly/zh-hans.js", http.StatusOK, "CONTROLS_IF_MSG_IF"},
 		{"/does-not-exist", http.StatusNotFound, ""},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)

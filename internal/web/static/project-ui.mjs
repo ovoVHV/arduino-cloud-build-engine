@@ -1,7 +1,7 @@
 import {
   LEGACY_KEY, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
-} from './projects.mjs?v=1';
-import { trackEvent } from './telemetry.mjs?v=1';
+} from './projects.mjs?v=2';
+import { trackEvent } from './telemetry.mjs?v=2';
 
 const $ = id => document.getElementById(id);
 const RECOVERY_PREFIX = 'ck-project-pending:';
@@ -136,7 +136,7 @@ export function createProjectUI({ state, apply, toast }) {
       const name = document.createElement('strong');
       name.textContent = row.name;
       const details = document.createElement('small');
-      details.textContent = [row.fqbn.split(':').pop(), row.count + ' 个文件',
+      details.textContent = [row.editorMode === 'blocks' ? '积木' : '代码', row.fqbn.split(':').pop(), row.count + ' 个文件',
         new Date(row.updated).toLocaleString('zh-CN', { hour12: false })].join(' · ');
       info.append(name, details);
       item.append(info);
@@ -213,6 +213,7 @@ export function createProjectUI({ state, apply, toast }) {
       if (/\.ino$/i.test(file.name)) {
         if (file.size > state.maxSourceBytes) throw new Error('源码大小超限');
         data = { ...read(file.name.slice(0, -4).slice(0, 64) || UNTITLED),
+          editorMode: 'code', blocksWorkspace: null,
           files: { 'sketch.ino': text }, activeFile: 'sketch.ino' };
       } else {
         data = decodeProject(text, state);
@@ -265,7 +266,7 @@ export function createProjectUI({ state, apply, toast }) {
       } catch (err) { message(err.message, true); }
     };
     $('newProject').onclick = () => create({
-      ...read(UNTITLED), files: { 'sketch.ino': blank }, activeFile: 'sketch.ino',
+      ...read(UNTITLED), editorMode: 'code', blocksWorkspace: null, files: { 'sketch.ino': blank }, activeFile: 'sketch.ino',
     });
     $('exportProject').onclick = () => {
       try {
@@ -323,8 +324,8 @@ export function createProjectUI({ state, apply, toast }) {
     wire();
   }
 
-  function openSources(name, files) {
-    return create({ ...read(name), files, activeFile: 'sketch.ino' });
+  function openSources(name, files, extra = {}) {
+    return create({ ...read(name), editorMode: 'code', blocksWorkspace: null, files, activeFile: 'sketch.ino', ...extra });
   }
 
   return { init, save, create, openSources };

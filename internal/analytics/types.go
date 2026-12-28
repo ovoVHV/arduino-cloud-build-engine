@@ -423,6 +423,7 @@ func ClassifyAttribution(utmSource, utmMedium, utmCampaign, utmContent, rawRefer
 var AllowedEventNames = map[string]bool{
 	"page_view":           true,
 	"editor_open":         true,
+	"blocks_mode_open":    true,
 	"code_edit":           true,
 	"board_select":        true,
 	"example_load":        true,
@@ -449,7 +450,7 @@ func StageForEvent(name string) int16 {
 	switch name {
 	case "page_view", "session_ping":
 		return 1
-	case "editor_open", "project_open", "project_import", "example_load":
+	case "editor_open", "blocks_mode_open", "project_open", "project_import", "example_load":
 		return 2
 	case "code_edit", "project_save", "project_export":
 		return 3
@@ -484,6 +485,7 @@ var AllowedMetaKeys = map[string]bool{
 	"from_board":      true,
 	"stage":           true,
 	"retry_after_err": true,
+	"editor_mode":     true,
 }
 
 // SanitizeMeta retains only allowlisted keys with bounded scalar values.

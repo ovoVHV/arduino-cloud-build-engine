@@ -2963,7 +2963,8 @@ input[type="text"].tab-pop-search:focus {
   .studio-actions { height: var(--tab-height); border-left: 1px solid var(--border); padding: 0 5px; gap: 4px; }
   #flashNotice { grid-area: 2 / 1 / 3 / -1; }
   .sidebar { grid-area: 3 / 1; min-height: 0; }
-  .editor-area { grid-area: 3 / 2; min-width: 0; min-height: var(--editor-min); }
+  .editor-area,
+  .blocks-area { grid-area: 3 / 2; min-width: 0; min-height: var(--editor-min); }
   .resizer { grid-area: 4 / 1 / 5 / -1; }
   .console-pane { grid-area: 5 / 1 / 6 / -1; min-width: 0; max-height: 100%; }
   .resource-tabs { padding: 0; }
@@ -3331,4 +3332,370 @@ input[type="text"].tab-pop-search:focus {
 @media (max-width: 380px) {
   #surveyBtn.invited::after { display: none; }
   #flashBtn.download-only .download-glyph { display: none; }
+}
+
+/* ================= Graphical Block Mode Switcher & Workspace ================= */
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-left: 6px;
+  border-radius: 7px;
+  background: var(--bg-inset, rgba(15, 23, 42, 0.25));
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+:root[data-theme="light"] .mode-switch {
+  background: #edf1f7;
+}
+
+.mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 600 11.5px var(--sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.mode-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.mode-btn:hover {
+  color: var(--text);
+}
+
+.mode-btn.active {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+:root[data-theme="light"] .mode-btn.active {
+  background: #ffffff;
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.09);
+}
+
+.main-col.is-blocks-mode .editor-tabs,
+.main-col.is-blocks-mode #tabOverflowAnchor {
+  display: none;
+}
+
+.blocks-area {
+  flex: 1 1 0;
+  min-height: var(--editor-min, 160px);
+  display: flex;
+  flex-direction: column;
+  background: var(--editor-bg);
+  overflow: hidden;
+  position: relative;
+}
+
+.blocks-area.hidden {
+  display: none;
+}
+
+.blocks-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.blocks-toolbar::-webkit-scrollbar { display: none; }
+
+.blocks-tb-left,
+.blocks-tb-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.blocks-select {
+  height: 26px;
+  padding: 0 24px 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font: 500 12px var(--sans);
+  cursor: pointer;
+  max-width: 220px;
+  outline: none;
+}
+
+.blocks-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.blocks-board-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  font: 500 11px var(--sans);
+  white-space: nowrap;
+}
+
+.blocks-icon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  border-right: 1px solid var(--border);
+}
+
+.blocks-icon-group .btn {
+  width: 26px;
+  height: 26px;
+}
+
+.blocks-icon-group svg {
+  width: 13px;
+  height: 13px;
+}
+
+.blocks-tb-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  border: 1px solid var(--border);
+  gap: 4px;
+}
+
+.blocks-tb-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.blocks-tb-btn.is-active {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+  background: var(--accent-dim);
+}
+
+.blocks-eject-btn {
+  color: var(--text);
+}
+
+.blocks-unsynced-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--amber-bright);
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.blocks-unsynced-banner.hidden { display: none; }
+
+.blocks-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+
+.blocks-canvas-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.blockly-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.blocks-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--editor-bg);
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.blocks-loading.hidden { display: none; }
+
+/* Real-time Arduino C++ preview drawer */
+.blocks-code-pane {
+  width: 370px;
+  max-width: 44%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--editor-bg);
+  min-height: 0;
+}
+
+.blocks-code-pane.is-collapsed {
+  display: none;
+}
+
+.blocks-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.blocks-code-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blocks-code-title strong {
+  font: 600 11.5px var(--mono);
+  color: var(--text);
+}
+
+.blocks-ro-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.blocks-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.blocks-code-pre {
+  flex: 1 1 0;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  font: 12px/1.62 var(--mono);
+  color: var(--text);
+  white-space: pre;
+  tab-size: 2;
+  user-select: text;
+}
+
+/* Refine Blockly v12 Toolbox & Flyout to match CK Arduino Studio polish */
+.blockly-host .blocklyToolbox,
+.blockly-host .blocklyToolboxDiv {
+  border-right: 1px solid var(--border);
+  padding: 6px 4px !important;
+  user-select: none;
+}
+
+.blockly-host .blocklyToolboxCategory,
+.blockly-host .blocklyTreeRow {
+  height: 32px !important;
+  line-height: 32px !important;
+  padding: 0 10px 0 8px !important;
+  margin: 2px 3px !important;
+  border-radius: 7px !important;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.blockly-host .blocklyToolboxCategoryLabel,
+.blockly-host .blocklyTreeLabel {
+  font-family: var(--sans) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+}
+
+.blockly-host .blocklyToolboxSeparator,
+.blockly-host .blocklyTreeSeparator {
+  border-bottom: 1px solid var(--border) !important;
+  margin: 6px 8px !important;
+}
+
+.blockly-host .blocklySvg {
+  background: transparent;
+}
+
+.blockly-host .blocklyMainBackground {
+  stroke: none !important;
+}
+
+.blockly-host .blocklyFlyout {
+  box-shadow: 4px 0 18px rgba(0, 0, 0, 0.22);
+}
+
+/* Tablet & Mobile responsive polish for Block Mode (OTG tablets & phones) */
+@media (max-width: 960px) {
+  .blocks-code-pane {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(92vw, 390px);
+    max-width: 92vw;
+    z-index: 95;
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
+  }
+  .blocks-board-badge { display: none; }
+}
+
+@media (max-width: 640px) {
+  .mode-switch { margin-left: 3px; }
+  .mode-btn { padding: 0 6px; font-size: 11px; height: 21px; }
+  .mode-btn svg { width: 11px; height: 11px; }
+  .blocks-toolbar { padding: 3px 6px; min-height: 34px; gap: 4px; }
+  .blocks-select { max-width: 132px; font-size: 11.5px; padding: 0 18px 0 6px; }
+  .blocks-icon-group .btn { width: 25px; height: 25px; }
+  .blocks-tb-btn { padding: 0 7px; font-size: 11px; }
+  .blocks-eject-btn { display: none; }
+  .blockly-host .blocklyToolboxCategory,
+  .blockly-host .blocklyTreeRow { height: 29px !important; line-height: 29px !important; padding: 0 6px !important; }
+  .blockly-host .blocklyToolboxCategoryLabel,
+  .blockly-host .blocklyTreeLabel { font-size: 11.5px !important; }
 }

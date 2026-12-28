@@ -43,3 +43,19 @@ test('invalid imports never become projects', () => {
   assert.throws(() => decodeProject(encodeProject(data), { maxSourceFiles: 2 }));
   assert.throws(() => decodeProject(encodeProject(data), { maxSourceBytes: data.files['config.h'].length }));
 });
+
+test('block projects persist and validate editorMode and blocksWorkspace cleanly', () => {
+  const blkData = {
+    ...data,
+    editorMode: 'blocks',
+    blocksWorkspace: { blocks: { languageVersion: 0, blocks: [{ type: 'ck_setup', x: 20, y: 20 }] } },
+  };
+  const encoded = encodeProject(blkData);
+  const decoded = decodeProject(encoded);
+  assert.equal(decoded.editorMode, 'blocks');
+  assert.deepEqual(decoded.blocksWorkspace, blkData.blocksWorkspace);
+
+  const bad = JSON.parse(encoded);
+  assert.throws(() => decodeProject(JSON.stringify({ ...bad, editorMode: 'unknown' })));
+  assert.throws(() => decodeProject(JSON.stringify({ ...bad, blocksWorkspace: 'not-an-object' })));
+});

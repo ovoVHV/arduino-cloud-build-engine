@@ -14,8 +14,8 @@ import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/sta
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from '/static/firmware.mjs?v=3';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
-import { SOURCE_NAME } from '/static/projects.mjs?v=1';
-import { createProjectUI } from '/static/project-ui.mjs?v=3';
+import { SOURCE_NAME } from '/static/projects.mjs?v=2';
+import { createProjectUI } from '/static/project-ui.mjs?v=4';
 
 import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources,
   matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=2';
@@ -33,6 +33,8 @@ const state = {
   boardOptions: {},
   files: { 'sketch.ino': TEMPLATES[0].files['sketch.ino'] },
   activeFile: 'sketch.ino',
+  editorMode: 'code', // 'code' | 'blocks'
+  blocksWorkspace: null,
   activeLine: 1,
   cursorOffset: 0,
   lastBracketSig: '',
@@ -290,6 +292,7 @@ function applyTheme(theme) {
   $('themeIconSun').classList.toggle('hidden', !isLight);
   $('themeIconMoon').classList.toggle('hidden', isLight);
   try { localStorage.setItem(THEME_KEY, isLight ? 'light' : 'dark'); } catch (_) {}
+  blocksStudio?.setTheme(isLight ? 'light' : 'dark');
 }
 
 function loadTheme() {
@@ -356,6 +359,8 @@ function applyProject(data, initial = false) {
   state.boardOptions = { ...data.boardOptions };
   state.files = { ...data.files };
   state.activeFile = data.activeFile;
+  state.editorMode = data.editorMode === 'blocks' ? 'blocks' : 'code';
+  state.blocksWorkspace = data.blocksWorkspace || null;
   $('standardLinkChk').checked = data.standardLink;
   if (initial) return;
 
@@ -380,6 +385,157 @@ function applyProject(data, initial = false) {
   if (state.boards.length) sanitizeOptionsForBoard(currentBoard());
   renderOptionsDrawer();
   syncEditorFromState();
+  setEditorMode(state.editorMode, { fromProject: true, silent: true });
+}
+
+/* ================= Lazy-Loaded Graphical Block Studio ================= */
+let blocksStudio = null;
+let blocksLoadingPromise = null;
+let blocksOpenedOnce = false;
+
+function updateModeButtonsUI(mode) {
+  const isBlocks = mode === 'blocks';
+  $('modeCodeBtn')?.classList.toggle('active', !isBlocks);
+  $('modeCodeBtn')?.setAttribute('aria-selected', String(!isBlocks));
+  $('modeBlocksBtn')?.classList.toggle('active', isBlocks);
+  $('modeBlocksBtn')?.setAttribute('aria-selected', String(isBlocks));
+  $('codeEditorArea')?.classList.toggle('hidden', isBlocks);
+  $('blocksArea')?.classList.toggle('hidden', !isBlocks);
+  document.querySelector('.main-col')?.classList.toggle('is-blocks-mode', isBlocks);
+  const codePane = $('blocksCodePane');
+  const toggleBtn = $('blocksCodeToggleBtn');
+  if (codePane && toggleBtn) {
+    toggleBtn.classList.toggle('is-active', !codePane.classList.contains('is-collapsed'));
+  }
+}
+
+async function ensureBlocksStudio() {
+  if (blocksStudio) return blocksStudio;
+  if (!blocksLoadingPromise) {
+    $('blocksLoading')?.classList.remove('hidden');
+    blocksLoadingPromise = (async () => {
+      const mod = await import('/static/blocks-studio.mjs?v=3');
+      const codePane = $('blocksCodePane');
+      if (codePane && window.innerWidth < 1120) {
+        codePane.classList.add('is-collapsed');
+      }
+      const inst = await mod.createBlocksStudio({
+        containerEl: $('blocklyDiv'),
+        codePreviewEl: $('blocksCodePreview'),
+        codePaneEl: codePane,
+        templateSelectEl: $('blockTemplateSelect'),
+        boardHintEl: $('blocksBoardHint'),
+        unsyncedBannerEl: $('blocksUnsyncedBanner'),
+        getFqbn: () => state.fqbn,
+        getTheme: () => (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'),
+        onCodeGenerated: (code, wsJson) => {
+          state.blocksWorkspace = wsJson;
+          state.files['sketch.ino'] = code;
+          if (state.activeFile === 'sketch.ino') {
+            $('codeEditor').value = code;
+            renderHighlightAndGutter();
+          }
+          if (state.lastFirmware && !sameBuild(state.lastFirmware.inputs, currentInputs())) {
+            invalidateFirmware();
+          }
+        },
+        onWorkspaceChanged: () => {
+          trackCodeEditOnce(state.fqbn, activeCoreVersionForBoard(currentBoard()));
+          savePersisted();
+        },
+        onSelectTemplate: async (tpl, wsJson) => {
+          const targetFqbn = tpl.fqbn || state.fqbn;
+          trackEvent('example_load', { boardFqbn: targetFqbn, meta: { template: tpl.id, editor_mode: 'blocks' } });
+          if (tpl.fqbn) {
+            await projects.create({
+              name: tpl.name,
+              fqbn: tpl.fqbn,
+              boardOptions: tpl.options || {},
+              files: { 'sketch.ino': '' },
+              activeFile: 'sketch.ino',
+              editorMode: 'blocks',
+              blocksWorkspace: wsJson,
+            });
+          } else {
+            await projects.openSources(tpl.name, { 'sketch.ino': '' }, {
+              editorMode: 'blocks',
+              blocksWorkspace: wsJson,
+            });
+          }
+          showToast(`已载入积木范例：${tpl.name}`);
+        },
+        onEjectToCode: (code) => {
+          state.files['sketch.ino'] = code;
+          state.activeFile = 'sketch.ino';
+          setEditorMode('code', { silent: true });
+          syncEditorFromState();
+          savePersisted();
+          showToast('已转为代码编辑模式，可自由修改 C++');
+        },
+        toast: showToast,
+      });
+      $('blocksLoading')?.classList.add('hidden');
+      blocksStudio = inst;
+      return inst;
+    })().catch((err) => {
+      blocksLoadingPromise = null;
+      $('blocksLoading')?.classList.add('hidden');
+      showToast(err?.message || '图形化积木引擎加载失败');
+      updateModeButtonsUI('code');
+      state.editorMode = 'code';
+      throw err;
+    });
+  }
+  return blocksLoadingPromise;
+}
+
+async function setEditorMode(mode, { fromProject = false, silent = false } = {}) {
+  const next = mode === 'blocks' ? 'blocks' : 'code';
+  if (state.writing) return;
+
+  if (next === 'code') {
+    state.editorMode = 'code';
+    updateModeButtonsUI('code');
+    syncEditorFromState();
+    if (!fromProject) savePersisted();
+    return;
+  }
+
+  // Entering graphical block mode (lazy-loaded on demand)
+  const hadSavedBlocks = Boolean(state.blocksWorkspace && state.blocksWorkspace.blocks);
+  const currentCode = (state.files['sketch.ino'] || '').trim();
+  const isDefaultTemplate = TEMPLATES.some((t) => (t.files['sketch.ino'] || '').trim() === currentCode);
+  const isEmptyOrBlank = !currentCode || /^void\s+setup\s*\(\s*\)\s*\{\s*\}\s*void\s+loop\s*\(\s*\)\s*\{\s*\}$/.test(currentCode);
+  const preserveExistingCode = !hadSavedBlocks && !isDefaultTemplate && !isEmptyOrBlank;
+
+  state.editorMode = 'blocks';
+  updateModeButtonsUI('blocks');
+  if (window.innerWidth <= 1100) setSidebarOpen(false);
+
+  try {
+    const targetWorkspace = state.blocksWorkspace;
+    const studio = await ensureBlocksStudio();
+    studio.setTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+    studio.refreshBoard({ emit: false });
+    const hadEmptySketch = !(state.files['sketch.ino'] || '').trim();
+    studio.loadWorkspace(targetWorkspace, { preserveExistingCode });
+    if (!preserveExistingCode && (!fromProject || hadEmptySketch)) {
+      savePersisted();
+    }
+    if (!blocksOpenedOnce) {
+      blocksOpenedOnce = true;
+      trackEvent('blocks_mode_open', {
+        boardFqbn: state.fqbn,
+        coreVersion: activeCoreVersionForBoard(currentBoard()),
+        meta: { editor_mode: 'blocks' },
+      });
+    }
+    if (!silent) {
+      showToast('已切换至图形化积木模式 · 拖拽积木即可云端秒编');
+    }
+  } catch {
+    // Error already handled and reverted to code mode inside ensureBlocksStudio
+  }
 }
 
 function currentBoard() {
@@ -2115,7 +2271,11 @@ function hideBuildBadges() {
 }
 
 async function runCompile(withFlash = false) {
-  state.files[state.activeFile] = $('codeEditor').value;
+  if (state.editorMode === 'blocks' && blocksStudio) {
+    blocksStudio.flushForBuild();
+  } else {
+    state.files[state.activeFile] = $('codeEditor').value;
+  }
   savePersisted();
 
   const fileNames = Object.keys(state.files);
@@ -2860,7 +3020,7 @@ function assertFlashTarget(fw, { port, eraseAll }) {
 
 function setWriteLock(locked) {
   state.writing = locked;
-  for (const el of document.querySelectorAll('.top-center, .studio-bar, .editor-area, #toggleSidebarBtn, #coreStatusPill')) {
+  for (const el of document.querySelectorAll('.top-center, .studio-bar, .editor-area, #blocksArea, #toggleSidebarBtn, #coreStatusPill')) {
     el.inert = locked;
   }
   syncResourceNavigation();
@@ -3516,8 +3676,35 @@ function wireEvents() {
     sanitizeOptionsForBoard(currentBoard());
     renderOptionsDrawer();
     updateFqbnPreview();
+    blocksStudio?.refreshBoard();
     savePersisted();
   };
+
+  $('modeCodeBtn')?.addEventListener('click', () => setEditorMode('code'));
+  $('modeBlocksBtn')?.addEventListener('click', () => setEditorMode('blocks'));
+  $('blocksUndoBtn')?.addEventListener('click', () => blocksStudio?.undo());
+  $('blocksRedoBtn')?.addEventListener('click', () => blocksStudio?.redo());
+  $('blocksCleanBtn')?.addEventListener('click', () => blocksStudio?.cleanUp());
+  $('blocksFitBtn')?.addEventListener('click', () => blocksStudio?.zoomToFit());
+  $('blocksEjectBtn')?.addEventListener('click', () => blocksStudio?.ejectToCode());
+  $('blocksKeepCodeBtn')?.addEventListener('click', () => setEditorMode('code', { silent: true }));
+  $('blocksCodeToggleBtn')?.addEventListener('click', () => {
+    const open = blocksStudio?.toggleCodePreview();
+    $('blocksCodeToggleBtn')?.classList.toggle('is-active', !!open);
+  });
+  $('blocksCloseCodeBtn')?.addEventListener('click', () => {
+    blocksStudio?.toggleCodePreview(false);
+    $('blocksCodeToggleBtn')?.classList.remove('is-active');
+  });
+  $('blocksCopyCodeBtn')?.addEventListener('click', async () => {
+    const code = blocksStudio?.getCode() || state.files['sketch.ino'] || '';
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast('已复制生成的 Arduino C++ 代码');
+    } catch {
+      showToast('复制失败，请手动选中复制');
+    }
+  });
 
   $('toggleOptsBtn').onclick = (e) => {
     e.stopPropagation();
@@ -3810,6 +3997,10 @@ async function init() {
   appendBuildLog('项目已打开 · ' + $('projectName').textContent, 'log-line-info');
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
+  const urlMode = new URLSearchParams(window.location.search).get('mode');
+  if (urlMode === 'blocks' || state.editorMode === 'blocks') {
+    setEditorMode('blocks', { fromProject: true, silent: true });
+  }
   connectQueueStream(true);
   updateSerialUI();
 
