@@ -19,6 +19,7 @@ type TrafficClass string
 
 const (
 	TrafficExternal            TrafficClass = "external"
+	TrafficAITest              TrafficClass = "ai_test"
 	TrafficAdminInternal       TrafficClass = "admin_internal"
 	TrafficAutomatedTest       TrafficClass = "automated_test"
 	TrafficWarmup              TrafficClass = "warmup"
@@ -27,14 +28,27 @@ const (
 	TrafficHistoricalUncertain TrafficClass = "historical_uncertain"
 )
 
+// IsValidTrafficClass validates an explicit traffic class tag for reclassification / APIs.
+func IsValidTrafficClass(raw string) (TrafficClass, bool) {
+	switch TrafficClass(strings.TrimSpace(raw)) {
+	case TrafficExternal, TrafficAITest, TrafficAdminInternal, TrafficAutomatedTest,
+		TrafficWarmup, TrafficHealthCheck, TrafficBot, TrafficHistoricalUncertain:
+		return TrafficClass(strings.TrimSpace(raw)), true
+	default:
+		return "", false
+	}
+}
+
 // TrafficFilterMode selects which TrafficClasses are included in an analytics query.
 type TrafficFilterMode string
 
 const (
-	FilterRealOnly           TrafficFilterMode = "external"            // Default: real external traffic only (excludes known internal/automated/bot/warmup/health)
+	FilterRealOnly           TrafficFilterMode = "external"            // Default: real external traffic only (excludes known AI/internal/automated/bot/warmup/health)
 	FilterRealAndHistorical  TrafficFilterMode = "external_historical" // External + historical_uncertain pre-upgrade rows
 	FilterAll                TrafficFilterMode = "all"                 // All traffic classes
-	FilterInternalAndTesting TrafficFilterMode = "internal_test"       // Admin internal + automated test + warmup
+	FilterAITestOnly         TrafficFilterMode = "ai_test"             // Only AI agent testing traffic
+	FilterAIAndAutomated     TrafficFilterMode = "ai_and_auto"         // AI agent tests + automated CI/headless/load tests
+	FilterInternalAndTesting TrafficFilterMode = "internal_test"       // Admin internal + AI test + automated test + warmup + health
 )
 
 func ParseTrafficFilter(raw string) TrafficFilterMode {
@@ -45,6 +59,10 @@ func ParseTrafficFilter(raw string) TrafficFilterMode {
 		return FilterRealAndHistorical
 	case "all":
 		return FilterAll
+	case "ai_test", "ai":
+		return FilterAITestOnly
+	case "ai_and_auto", "ai_auto", "automated":
+		return FilterAIAndAutomated
 	case "internal_test", "test", "internal":
 		return FilterInternalAndTesting
 	default:
@@ -58,13 +76,18 @@ func (m TrafficFilterMode) Classes() []string {
 		return []string{string(TrafficExternal)}
 	case FilterRealAndHistorical:
 		return []string{string(TrafficExternal), string(TrafficHistoricalUncertain)}
+	case FilterAITestOnly:
+		return []string{string(TrafficAITest)}
+	case FilterAIAndAutomated:
+		return []string{string(TrafficAITest), string(TrafficAutomatedTest)}
 	case FilterInternalAndTesting:
-		return []string{string(TrafficAdminInternal), string(TrafficAutomatedTest), string(TrafficWarmup), string(TrafficHealthCheck)}
+		return []string{string(TrafficAdminInternal), string(TrafficAITest), string(TrafficAutomatedTest), string(TrafficWarmup), string(TrafficHealthCheck)}
 	default:
 		return []string{
 			string(TrafficExternal),
 			string(TrafficHistoricalUncertain),
 			string(TrafficAdminInternal),
+			string(TrafficAITest),
 			string(TrafficAutomatedTest),
 			string(TrafficWarmup),
 			string(TrafficHealthCheck),

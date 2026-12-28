@@ -465,7 +465,7 @@ func (s *Store) WriteEventSync(ctx context.Context, ev TelemetryEvent) error {
 			)
 			ON CONFLICT (session_id) DO UPDATE SET
 				owner_hash = CASE WHEN analytics_sessions.owner_hash = '' THEN EXCLUDED.owner_hash ELSE analytics_sessions.owner_hash END,
-				traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_sessions.traffic_class END,
+				traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','ai_test','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_sessions.traffic_class END,
 				last_event_at = GREATEST(analytics_sessions.last_event_at, EXCLUDED.last_event_at),
 				duration_sec = LEAST(14400, GREATEST(analytics_sessions.duration_sec + EXCLUDED.duration_sec, EXTRACT(EPOCH FROM (GREATEST(analytics_sessions.last_event_at, EXCLUDED.last_event_at) - analytics_sessions.started_at))::int)),
 				pageviews = analytics_sessions.pageviews + EXCLUDED.pageviews,
@@ -516,7 +516,7 @@ func (s *Store) WriteEventSync(ctx context.Context, ev TelemetryEvent) error {
 			1,1
 		)
 		ON CONFLICT (visitor_id) DO UPDATE SET
-			traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitors.traffic_class END,
+			traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','ai_test','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitors.traffic_class END,
 			first_seen_at = LEAST(analytics_visitors.first_seen_at, EXCLUDED.first_seen_at),
 			first_seen_day = LEAST(analytics_visitors.first_seen_day, EXCLUDED.first_seen_day),
 			last_seen_at = GREATEST(analytics_visitors.last_seen_at, EXCLUDED.last_seen_at),
@@ -567,7 +567,7 @@ func (s *Store) WriteEventSync(ctx context.Context, ev TelemetryEvent) error {
 			$14,$15,$16,$17,$18
 		)
 		ON CONFLICT (bj_day, visitor_id) DO UPDATE SET
-			traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitor_days.traffic_class END,
+			traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','ai_test','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitor_days.traffic_class END,
 			channel = CASE WHEN analytics_visitor_days.channel IN ('unknown','direct') AND EXCLUDED.channel NOT IN ('unknown','direct') THEN EXCLUDED.channel ELSE analytics_visitor_days.channel END,
 			device_type = CASE WHEN analytics_visitor_days.device_type = 'unknown' THEN EXCLUDED.device_type ELSE analytics_visitor_days.device_type END,
 			os_family = CASE WHEN analytics_visitor_days.os_family = 'unknown' THEN EXCLUDED.os_family ELSE analytics_visitor_days.os_family END,
@@ -722,7 +722,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 			if sessVID != "" && strings.HasPrefix(f.VisitorID, "own_") {
 				f.VisitorID = sessVID
 			}
-			if f.TrafficClass == TrafficExternal && (sessTC == string(TrafficAdminInternal) || sessTC == string(TrafficAutomatedTest)) {
+			if f.TrafficClass == TrafficExternal && (sessTC == string(TrafficAdminInternal) || sessTC == string(TrafficAITest) || sessTC == string(TrafficAutomatedTest)) {
 				f.TrafficClass = TrafficClass(sessTC)
 			}
 			if f.Channel == "unknown" && sessCh != "" {
@@ -858,7 +858,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 				builds, build_successes, build_failures
 			) VALUES ($1::date,$2,$3,$4,$5,$6,$7,1,$8,$9)
 			ON CONFLICT (bj_day, visitor_id) DO UPDATE SET
-				traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitor_days.traffic_class END,
+				traffic_class = CASE WHEN EXCLUDED.traffic_class IN ('admin_internal','ai_test','automated_test','warmup') THEN EXCLUDED.traffic_class ELSE analytics_visitor_days.traffic_class END,
 				builds = analytics_visitor_days.builds + 1,
 				build_successes = analytics_visitor_days.build_successes + EXCLUDED.build_successes,
 				build_failures = analytics_visitor_days.build_failures + EXCLUDED.build_failures

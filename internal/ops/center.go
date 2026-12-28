@@ -72,16 +72,16 @@ func parseCommonQuery(r *http.Request) (analytics.DateRange, string, analytics.T
 
 func metricDefinitions() []map[string]string {
 	return []map[string]string{
-		{"metric": "访问人数 (UV)", "scope": "经营总览 / 增长", "definition": "所选北京时间区间内去重后的匿名浏览器标识（acbe_vid）及会话归属哈希数。跨日区间按全局 COUNT(DISTINCT visitor_id) 精确计算，绝不累加每日 UV。"},
-		{"metric": "页面访问量 (PV) 与会话", "scope": "经营总览 / 增长", "definition": "前端上报的 page_view 事件总数；同一浏览器标签页周期内连续活动归为一个会话（session），通过每 30 秒可见心跳计算真实停留时长。"},
-		{"metric": "新增 / 回访 / 活跃 / 编译用户", "scope": "用户增长与留存", "definition": "严格区分四类口径：匿名访客（所有访问）、交互活跃访客（打开编辑器/编辑代码/选板/编译）、编译访客（真实提交过服务端编译）；新增指首次出现日期落在所选区间内。匿名标识不等同于严格自然人数。"},
-		{"metric": "次日 / 7日 / 30日留存率", "scope": "用户增长与留存", "definition": "按首访北京时间日期（Cohort）分组，统计该组在 +1/+7/+30 天再次活跃的比例。若某队列尚未到达对应观察日（cohort_day + N > 今日北京日期），结果返回空值并展示「未满期」，绝不显示为 0%。"},
-		{"metric": "流量分类与测试隔离", "scope": "全局筛选", "definition": "由服务端通过密码学签名 Cookie（管理员登录自动签发 __Secure-acbe_internal）、签名 Header（X-ACBE-Traffic-Token）、管理员 API Key 及已知爬虫/压测 UA 严格判定。no_cache=true 绝不直接视为测试流量；升级前的历史构建如实标记为「历史不确定流量」。"},
-		{"metric": "编译成功 / 耗时 P50 / P95 / P99", "scope": "经营 / 板卡 / 运维", "definition": "以 PostgreSQL 中权威的 analytics_build_facts 终态记录为准（不受 7 天 build_jobs GC 清理影响）。多日百分位直接基于原始样本 percentile_cont 精确计算，绝不对每日 P95 求平均。"},
-		{"metric": "缺失库去重防误判口径", "scope": "库生态与缺失库", "definition": "每条缺失头文件同时展示「总失败次数」「独立受影响用户数」「独立构建指纹数」，并按独立用户数优先排序，防止单用户重复编译失败 50 次误导库适配决策；明确区分真正缺库、板卡选错、架构/内核版本不兼容与用户代码错误。"},
-		{"metric": "产品转化漏斗双分支", "scope": "产品使用路径", "definition": "访问 → 编辑器 → 编辑代码 → 选板 → 提交编译 → 编译成功 → 分支 A（API 200 SHA-256 验签固件下载）与 分支 B（设备连接 → 开始烧录 → 烧录校验成功）。点击按钮绝不直接计为成功。"},
-		{"metric": "需求优先级排序公式", "scope": "问卷与需求中心", "definition": "透明可解释打分：得分 = 受影响用户数 × 3 + 提及/投票数 × 2 + 商业化价值(1-5) × 4 − 开发成本(1-5) × 1.5。"},
-		{"metric": "真实数据 vs 商业假设测算", "scope": "商业分析中心", "definition": "当前未接入支付系统，实际收款固定展示 ¥0.00。算力消耗与缓存节省基于真实编译耗时；目标月收入所需活跃用户与付费用户数严格标注为「商业假设测算模型」，绝不伪造收入。"},
+		{"metric": "真实用户 vs AI 测试 vs 自动化测试", "scope": "全局流量隔离", "definition": "后台严格区分 8 类流量：① 真实外部用户（external，默认经营口径）；② AI 测试流量（ai_test，AI 代理通过签名链接/Token/AI UA 触发）；③ 自动化回归/压测（automated_test，Playwright/无头浏览器/curl/Python 脚本）；④ 管理员人工内测（admin_internal）；⑤ 系统缓存预热（warmup）；⑥ 爬虫/健康检查；⑦ 历史不确定流量。漏标的 AI 测试可在「编译与 AI 审计」中一键纠偏归类。"},
+		{"metric": "去重 UV（访问人数）与 PV（页面访问量）", "scope": "经营总览 / 增长", "definition": "UV 是所选北京时间区间内去重后的第一方匿名浏览器标识（acbe_vid）数量，跨多日精确去重，绝不简单把每天 UV 相加。PV 是页面被打开的总次数。同一人清缓存或换浏览器会重新计数，因此 UV 近似于访客数但不是实名自然人数。"},
+		{"metric": "DAU / WAU / MAU 与粘性", "scope": "用户增长与留存", "definition": "分别代表日活跃、周活跃、月活跃去重访客数。「粘性 = DAU ÷ MAU」，衡量用户回来的频率：10% 以上说明工具开始有复购习惯，20% 以上属于高频刚需工具。"},
+		{"metric": "次日 / 7日 / 30日留存（Cohort 矩阵）", "scope": "用户增长与留存", "definition": "把同一天第一次访问的新用户分为一组（一个队列 Cohort），观察他们在第 2 天（D+1）、第 8 天（D+7）、第 31 天（D+30）是否再次回来使用。还没到观察日期的格子显示「未满期」，绝不显示为 0% 误导判断。"},
+		{"metric": "编译耗时 P50 / P95 / P99", "scope": "开发板 / 系统运维", "definition": "P50 是中位数（一半用户的编译比这更快）；P95 表示 95% 的编译都在该时间内完成，最能代表用户实际体感到的“慢不慢”；P99 是最慢 1% 的长尾情况（如首次冷编 220 文件超大库）。跨多日基于原始明细精确计算，绝不对每日 P95 求平均。"},
+		{"metric": "缓存秒出 / 分体加速 (Split-Link) / 标准全链接", "scope": "编译加速引擎", "definition": "① 缓存秒出：相同代码+环境直接命中成品缓存（<0.1s 验签交付）；② 分体加速 (Split-Link)：提前链接好 ESP32 大底座，每次只链接用户小代码再拼接（通常 1~4s）；③ 标准全链接：完整调用官方链接器兜底，确保 100% 工具链兼容。"},
+		{"metric": "PCH（预编译头）与 no_cache（强制重编）", "scope": "编译加速 / 审计", "definition": "PCH 是把 Arduino.h / WiFi / U8g2 等超大头文件提前解析成二进制快照，省去每次重复解析头文件的时间。no_cache 表示本次提交主动跳过成品缓存强制重编（可能是用户测速或验证，绝不自动认定为测试流量）。"},
+		{"metric": "缺失库防误判三维度（总失败 / 独立用户 / 独立构建）", "scope": "库生态与缺失库", "definition": "同一个人反复点 20 次同一段报错代码，总失败=20，但「独立受影响用户=1」「独立构建指纹=1」。榜单按独立用户数优先排序，帮你识别真正多人急需的缺库，同时自动剔除“选错开发板”和“代码语法错”。"},
+		{"metric": "产品转化漏斗双分支 & WebSerial / WebUSB", "scope": "产品转化 / 设备画像", "definition": "完整追踪「访问 → 编辑器 → 改代码 → 选板 → 提交编译 → 编译成功 → 交付」。交付拆成独立双路径：分支 A（API 200 SHA-256 验签下载固件）与分支 B（浏览器 WebSerial 串口 / 安卓 OTG WebUSB 直连烧录成功）。点击按钮不等于成功。"},
+		{"metric": "需求优先级透明公式 & 商业测算边界", "scope": "需求中心 / 商业分析", "definition": "需求得分 = 受影响用户×3 + 票数×2 + 商业价值(1-5)×4 − 开发成本(1-5)×1.5。商业中心严格隔离真实数据（未接支付前实收固定 ¥0.00）与假设推演模型，绝不伪造收入。"},
 	}
 }
 
@@ -132,6 +132,23 @@ func (p *portal) handleAPI(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(200)
 				_, _ = w.Write(raw)
+				return
+			}
+			writeOpsJSON(w, 200, res)
+			return
+
+		case "builds":
+			q := r.URL.Query()
+			res, err := store.QueryBuildAudit(ctx, dr, tf, analytics.BuildAuditFilter{
+				TrafficClass: q.Get("class_filter"),
+				Status:       q.Get("status"),
+				Board:        q.Get("board"),
+				NoCacheOnly:  q.Get("no_cache") == "1" || q.Get("no_cache") == "true",
+				Query:        q.Get("q"),
+				Limit:        120,
+			})
+			if err != nil {
+				writeOpsJSON(w, 500, map[string]string{"error": err.Error()})
 				return
 			}
 			writeOpsJSON(w, 200, res)
@@ -305,6 +322,61 @@ func (p *portal) handleAPI(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 		writeOpsJSON(w, 200, map[string]any{"internal_marker_active": enable})
+		return
+
+	case "reclassify":
+		res, err := store.ReclassifyTraffic(ctx, p.user, strField("scope"), strField("target_id"), strField("new_class"), strField("reason"))
+		if err != nil {
+			writeOpsJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeOpsJSON(w, 200, res)
+		return
+
+	case "traffic-token":
+		if len(store.Secret()) == 0 {
+			writeOpsJSON(w, 400, map[string]string{"error": "未配置 ACBE_SESSION_SECRET，无法签发测试令牌"})
+			return
+		}
+		clsRaw := strField("traffic_class")
+		if clsRaw == "" {
+			clsRaw = string(analytics.TrafficAITest)
+		}
+		cls := analytics.TrafficClass(clsRaw)
+		switch cls {
+		case analytics.TrafficAITest, analytics.TrafficAutomatedTest, analytics.TrafficWarmup:
+		default:
+			writeOpsJSON(w, 400, map[string]string{"error": "仅支持签发 ai_test / automated_test / warmup 令牌"})
+			return
+		}
+		hours := intField("hours")
+		if hours <= 0 {
+			hours = 24
+		}
+		if hours > 720 {
+			hours = 720
+		}
+		exp := time.Now().Add(time.Duration(hours) * time.Hour)
+		tok := analytics.SignTrafficToken(store.Secret(), cls, exp)
+		browserURL := ""
+		if cls == analytics.TrafficAITest {
+			browserURL = fmt.Sprintf("%s/v1/ai-session?token=%s", p.origin, tok)
+		}
+		store.RecordAudit(ctx, p.user, "issue_traffic_token", "traffic_token", string(cls), fmt.Sprintf("hours=%d", hours))
+		writeOpsJSON(w, 200, map[string]any{
+			"traffic_class": string(cls),
+			"label":         analytics.FriendlyTrafficClassName(string(cls)),
+			"token":         tok,
+			"header_name":   analytics.TrafficTokenHeader,
+			"header_line":   fmt.Sprintf("%s: %s", analytics.TrafficTokenHeader, tok),
+			"browser_url":   browserURL,
+			"clear_url":     fmt.Sprintf("%s/v1/ai-session?clear=1", p.origin),
+			"expires_at":    analytics.BJTime(exp).Format("2006-01-02 15:04:05") + " (北京时间)",
+			"ai_prompt": fmt.Sprintf(
+				"测试 %s 时，请先在浏览器打开专用测试入口：%s（会自动为本次浏览器会话打上 AI 测试标签并跳转到主页）；若通过 API/脚本请求，请在 HTTP 请求头带上 %s: %s，这样后台会自动归类为「AI 测试流量」，不会污染真实用户统计。",
+				p.origin, browserURL, analytics.TrafficTokenHeader, tok,
+			),
+		})
 		return
 
 	case "backfill":

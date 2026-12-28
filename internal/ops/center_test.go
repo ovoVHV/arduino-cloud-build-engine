@@ -98,4 +98,16 @@ func TestOpsCenterAuthAndCSRFGuards(t *testing.T) {
 	if ow.Code != http.StatusOK || !strings.Contains(ow.Body.String(), `"internal_marker_active":false`) {
 		t.Fatalf("same-origin internal-marker toggle failed: %d %s", ow.Code, ow.Body.String())
 	}
+
+	// 6. Same-origin POST to /ops/api/traffic-token mints a verifiable ai_test token + browser URL
+	tokPost := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9092/ops/api/traffic-token", strings.NewReader(`{"traffic_class":"ai_test","hours":24}`))
+	tokPost.RemoteAddr = "127.0.0.1:4100"
+	tokPost.Header.Set("Origin", origin)
+	tokPost.Header.Set("Sec-Fetch-Site", "same-origin")
+	tokPost.AddCookie(cookies[0])
+	tw := httptest.NewRecorder()
+	h.ServeHTTP(tw, tokPost)
+	if tw.Code != http.StatusOK || !strings.Contains(tw.Body.String(), `"traffic_class":"ai_test"`) || !strings.Contains(tw.Body.String(), "/v1/ai-session?token=t1.ai_test.") {
+		t.Fatalf("traffic-token issuance failed: %d %s", tw.Code, tw.Body.String())
+	}
 }

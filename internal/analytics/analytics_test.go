@@ -56,14 +56,54 @@ func TestTrafficClassificationAndAntiSpoofing(t *testing.T) {
 		t.Fatalf("expired marker must not classify as internal, got %s", got)
 	}
 
-	// 5. Valid HMAC traffic token -> automated_test / warmup
+	// 5. Valid HMAC traffic token -> ai_test / automated_test / warmup
 	ciReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
 	ciReq.Header.Set(analytics.TrafficTokenHeader, analytics.SignTrafficToken(secret, analytics.TrafficAutomatedTest, now.Add(time.Hour)))
 	if got := analytics.ClassifyHTTPRequest(ciReq, secret, false, false, now); got != analytics.TrafficAutomatedTest {
 		t.Fatalf("expected automated_test, got %s", got)
 	}
+	aiTokReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	aiTokReq.Header.Set(analytics.TrafficTokenHeader, analytics.SignTrafficToken(secret, analytics.TrafficAITest, now.Add(time.Hour)))
+	if got := analytics.ClassifyHTTPRequest(aiTokReq, secret, false, false, now); got != analytics.TrafficAITest {
+		t.Fatalf("expected ai_test from signed header, got %s", got)
+	}
+	// Valid AI test browser cookie -> ai_test; spoofed AI cookie -> external
+	aiCookieReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	aiCookieReq.AddCookie(&http.Cookie{
+		Name:  analytics.AITestCookieName,
+		Value: analytics.SignTrafficToken(secret, analytics.TrafficAITest, now.Add(time.Hour)),
+	})
+	if got := analytics.ClassifyHTTPRequest(aiCookieReq, secret, false, false, now); got != analytics.TrafficAITest {
+		t.Fatalf("expected ai_test from signed browser cookie, got %s", got)
+	}
+	aiSpoofCookie := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	aiSpoofCookie.AddCookie(&http.Cookie{
+		Name:  analytics.AITestCookieName,
+		Value: "t1.ai_test.9999999999.deadbeefdeadbeefdeadbeefdeadbeef",
+	})
+	if got := analytics.ClassifyHTTPRequest(aiSpoofCookie, secret, false, false, now); got != analytics.TrafficExternal {
+		t.Fatalf("spoofed ai_test cookie must stay external, got %s", got)
+	}
 
-	// 6. Known search bot -> bot
+	// 6. Known AI agent UA -> ai_test; HeadlessChrome / curl / Sec-CH-UA HeadlessChrome -> automated_test
+	aiUAReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	aiUAReq.Header.Set("User-Agent", "Antigravity-Agent/1.0")
+	if got := analytics.ClassifyHTTPRequest(aiUAReq, secret, false, false, now); got != analytics.TrafficAITest {
+		t.Fatalf("expected ai_test for AI agent UA, got %s", got)
+	}
+	chHeadless := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	chHeadless.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0")
+	chHeadless.Header.Set("Sec-CH-UA", `"HeadlessChrome";v="130", "Chromium";v="130"`)
+	if got := analytics.ClassifyHTTPRequest(chHeadless, secret, false, false, now); got != analytics.TrafficAutomatedTest {
+		t.Fatalf("expected automated_test for Sec-CH-UA HeadlessChrome, got %s", got)
+	}
+	curlReq := httptest.NewRequest(http.MethodPost, "/v1/jobs", nil)
+	curlReq.Header.Set("User-Agent", "curl/8.5.0")
+	if got := analytics.ClassifyHTTPRequest(curlReq, secret, false, false, now); got != analytics.TrafficAutomatedTest {
+		t.Fatalf("expected automated_test for curl UA, got %s", got)
+	}
+
+	// 7. Known search bot -> bot
 	botReq := httptest.NewRequest(http.MethodGet, "/", nil)
 	botReq.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Googlebot/2.1)")
 	if got := analytics.ClassifyHTTPRequest(botReq, secret, false, false, now); got != analytics.TrafficBot {
@@ -412,5 +452,37 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	}
 	if len(sysops.WorkerHistory) == 0 || sysops.WorkerHistory[0].WorkerID != "w-before-restart" {
 		t.Fatalf("expected worker history to survive restart, got %+v", sysops.WorkerHistory)
+	}
+
+	// 6. Verify BuildAudit & Retroactive Visitor Reclassification (external -> ai_test)
+	auditBefore, err := store2.QueryBuildAudit(ctx, dr30, analytics.FilterAll, analytics.BuildAuditFilter{})
+	if err != nil {
+		t.Fatalf("QueryBuildAudit before: %v", err)
+	}
+	if auditBefore.RealBuilds != 12 || auditBefore.AutoTestBuilds != 1 || auditBefore.AITestBuilds != 0 {
+		t.Fatalf("unexpected audit counts before reclassify: real=%d auto=%d ai=%d",
+			auditBefore.RealBuilds, auditBefore.AutoTestBuilds, auditBefore.AITestBuilds)
+	}
+	reRes, err := store2.ReclassifyTraffic(ctx, "admin", "visitor", "vid_spammer_00001", "ai_test", "live-test")
+	if err != nil {
+		t.Fatalf("ReclassifyTraffic: %v", err)
+	}
+	if reRes.FactsUpdated != 8 {
+		t.Fatalf("expected 8 build facts updated for vid_spammer_00001, got %+v", reRes)
+	}
+	auditAfter, err := store2.QueryBuildAudit(ctx, dr30, analytics.FilterAll, analytics.BuildAuditFilter{})
+	if err != nil {
+		t.Fatalf("QueryBuildAudit after: %v", err)
+	}
+	if auditAfter.RealBuilds != 4 || auditAfter.AITestBuilds != 8 {
+		t.Fatalf("expected 4 real + 8 ai_test after reclassify, got real=%d ai=%d",
+			auditAfter.RealBuilds, auditAfter.AITestBuilds)
+	}
+	ovRealAfter, err := store2.QueryOverview(ctx, dr30, "previous", analytics.FilterRealOnly)
+	if err != nil {
+		t.Fatalf("QueryOverview after reclassify: %v", err)
+	}
+	if int64(ovRealAfter.KPIs.Builds.Current) != 4 {
+		t.Fatalf("expected FilterRealOnly builds to drop from 12 to 4 after reclassify, got %.0f", ovRealAfter.KPIs.Builds.Current)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
@@ -82,5 +83,41 @@ func TestTelemetryEndpointHardeningAndNonBlockingCompile(t *testing.T) {
 	srv.ServeHTTP(jw, jReq)
 	if jw.Code != http.StatusAccepted {
 		t.Fatalf("job submit must not be blocked by analytics outage, got %d: %s", jw.Code, jw.Body.String())
+	}
+
+	// 5. /v1/ai-session rejects invalid or wrong-class tokens, sets HttpOnly cookie on valid ai_test token, and clears on ?clear=1
+	badAI := httptest.NewRecorder()
+	srv.ServeHTTP(badAI, httptest.NewRequest(http.MethodGet, "/v1/ai-session?token=forged", nil))
+	if badAI.Code != http.StatusUnauthorized {
+		t.Fatalf("forged /v1/ai-session token expected 401, got %d", badAI.Code)
+	}
+
+	autoTok := analytics.SignTrafficToken([]byte("test-secret-key"), analytics.TrafficAutomatedTest, time.Now().Add(time.Hour))
+	wrongClassAI := httptest.NewRecorder()
+	srv.ServeHTTP(wrongClassAI, httptest.NewRequest(http.MethodGet, "/v1/ai-session?token="+autoTok, nil))
+	if wrongClassAI.Code != http.StatusUnauthorized {
+		t.Fatalf("automated_test token on /v1/ai-session expected 401, got %d", wrongClassAI.Code)
+	}
+
+	aiTok := analytics.SignTrafficToken([]byte("test-secret-key"), analytics.TrafficAITest, time.Now().Add(time.Hour))
+	okAI := httptest.NewRecorder()
+	srv.ServeHTTP(okAI, httptest.NewRequest(http.MethodGet, "/v1/ai-session?token="+aiTok, nil))
+	if okAI.Code != http.StatusSeeOther || okAI.Header().Get("Location") != "/" {
+		t.Fatalf("valid /v1/ai-session expected 303 -> /, got %d loc=%q", okAI.Code, okAI.Header().Get("Location"))
+	}
+	var gotAICookie bool
+	for _, c := range okAI.Result().Cookies() {
+		if c.Name == analytics.AITestCookieName && c.HttpOnly && c.Value == aiTok {
+			gotAICookie = true
+		}
+	}
+	if !gotAICookie {
+		t.Fatalf("expected HttpOnly %s cookie to be set", analytics.AITestCookieName)
+	}
+
+	clearAI := httptest.NewRecorder()
+	srv.ServeHTTP(clearAI, httptest.NewRequest(http.MethodGet, "/v1/ai-session?clear=1", nil))
+	if clearAI.Code != http.StatusSeeOther {
+		t.Fatalf("clear /v1/ai-session expected 303, got %d", clearAI.Code)
 	}
 }

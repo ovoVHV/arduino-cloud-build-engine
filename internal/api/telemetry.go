@@ -73,6 +73,57 @@ func (s *Server) currentOwnerHash(r *http.Request) string {
 	return ""
 }
 
+// handleAISession verifies an admin-signed ai_test traffic token passed via query string
+// (e.g. /v1/ai-session?token=t1.ai_test.<exp>.<hmac>), sets the HttpOnly __Secure-acbe_ai_test
+// cookie for this browser session, and redirects cleanly to "/" (stripping the token from URL).
+// Pass ?clear=1 to exit AI test mode in the current browser.
+func (s *Server) handleAISession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if r.URL.Query().Get("clear") == "1" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     analytics.AITestCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   isSecureRequest(r),
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	tok := strings.TrimSpace(r.URL.Query().Get("token"))
+	now := s.now()
+	cls, ok := analytics.VerifyTrafficToken(s.sessionKey, tok, now)
+	if !ok || cls != analytics.TrafficAITest {
+		writeJSONError(w, http.StatusUnauthorized, "invalid or expired ai test token")
+		return
+	}
+	maxAge := 24 * 3600
+	if parts := strings.Split(tok, "."); len(parts) == 4 {
+		if expUnix, err := strconv.ParseInt(parts[2], 10, 64); err == nil && expUnix > now.UTC().Unix() {
+			rem := int(expUnix - now.UTC().Unix())
+			if rem > 0 && rem < 30*86400 {
+				maxAge = rem
+			}
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     analytics.AITestCookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
 // handleTelemetry receives lightweight batched behavioral events from the Web IDE.
 // Hardened with strict size limit (16KB), batch limit (25), IP/visitor rate limits,
 // event/meta allowlists, server-side traffic classification, and non-blocking async enqueue.

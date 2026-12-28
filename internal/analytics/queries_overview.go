@@ -752,19 +752,21 @@ func FriendlyChannelName(ch string) string {
 func FriendlyTrafficClassName(tc string) string {
 	switch tc {
 	case string(TrafficExternal):
-		return "外部真实流量"
+		return "真实外部用户"
+	case string(TrafficAITest):
+		return "AI 测试流量"
 	case string(TrafficHistoricalUncertain):
 		return "历史不确定流量"
 	case string(TrafficAdminInternal):
-		return "管理员内部测试"
+		return "管理员人工内测"
 	case string(TrafficAutomatedTest):
-		return "自动化回归测试"
+		return "自动化回归/压测"
 	case string(TrafficWarmup):
-		return "缓存预热"
+		return "系统缓存预热"
 	case string(TrafficHealthCheck):
 		return "健康检查"
 	case string(TrafficBot):
-		return "已识别爬虫/机器人"
+		return "爬虫/监控扫描"
 	default:
 		return tc
 	}

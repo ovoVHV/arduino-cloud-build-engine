@@ -470,9 +470,36 @@ func (s *Store) BuildExportSheets(ctx context.Context, module string, dr DateRan
 		return nil
 	}
 
+	addBuilds := func() error {
+		ba, err := s.QueryBuildAudit(ctx, dr, tf, BuildAuditFilter{Limit: 200})
+		if err != nil {
+			return err
+		}
+		rows := make([][]string, 0, len(ba.Builds))
+		for _, b := range ba.Builds {
+			rows = append(rows, []string{
+				b.CreatedAt, b.JobID, b.TrafficLabel, b.TrafficClass, b.BoardName, b.CoreVersion,
+				b.Status, b.LinkModeLabel, b.PCHLabel, fmt.Sprintf("%d", b.CompileMS), fmt.Sprintf("%d", b.QueueMS),
+				fmt.Sprintf("%d", b.E2EMS), fmt.Sprintf("%v", b.NoCache), fmt.Sprintf("%v", b.Downloaded),
+				fmt.Sprintf("%v", b.FlashSucceeded), strings.Join(b.Libraries, "; "), b.FailureLabel, b.MissingHeader,
+				b.VisitorShort, fmt.Sprintf("%s/%s/%s", b.DeviceType, b.OSFamily, b.BrowserFamily),
+			})
+		}
+		sheets = append(sheets, ExportSheet{
+			Name:    "编译与AI审计明细",
+			Headers: []string{"时间(北京)", "任务ID", "流量分类", "分类码", "开发板", "内核", "状态", "加速路径", "PCH", "编译ms", "排队ms", "端到端ms", "强制重编", "已下载", "已烧录", "使用库", "失败归类", "缺失头文件", "访客ID", "设备环境"},
+			Rows:    rows,
+		})
+		return nil
+	}
+
 	switch module {
 	case "overview":
 		if err := addOverview(); err != nil {
+			return nil, err
+		}
+	case "builds":
+		if err := addBuilds(); err != nil {
 			return nil, err
 		}
 	case "growth":
@@ -513,7 +540,7 @@ func (s *Store) BuildExportSheets(ctx context.Context, module string, dr DateRan
 		}
 	default:
 		// Full comprehensive multi-sheet report
-		for _, fn := range []func() error{addOverview, addGrowth, addSources, addDevices, addBoards, addLibraries, addFunnel, addSurveyDemand, addCommercial, addSysOps} {
+		for _, fn := range []func() error{addOverview, addBuilds, addGrowth, addSources, addDevices, addBoards, addLibraries, addFunnel, addSurveyDemand, addCommercial, addSysOps} {
 			if err := fn(); err != nil {
 				return nil, err
 			}

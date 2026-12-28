@@ -260,6 +260,7 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/v1/library-requests", s.handleLibraryRequests)
 	s.mux.HandleFunc("/v1/survey", s.handleSurvey)
 	s.mux.HandleFunc("/v1/telemetry", s.handleTelemetry)
+	s.mux.HandleFunc("/v1/ai-session", s.handleAISession)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
 	s.mux.HandleFunc("/v1/jobs/", s.handleJobSubroutes)
 	s.mux.HandleFunc("/v1/bom/", s.handleGetBoM)
