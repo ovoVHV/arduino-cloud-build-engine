@@ -929,8 +929,45 @@ input[type="text"]:focus {
   position: absolute;
 }
 
-.mobile-more-btn {
+.mobile-more-btn,
+.mobile-console-btn,
+.bf-toolbox-btn {
   display: none !important;
+}
+
+.mob-con-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+.mob-con-dot.is-busy { background: var(--amber-bright); opacity: 1; box-shadow: 0 0 0 2px var(--amber-dim); }
+.mob-con-dot.is-ok   { background: var(--green-bright); opacity: 1; box-shadow: 0 0 0 2px var(--green-dim); }
+.mob-con-dot.is-err  { background: var(--red); opacity: 1; box-shadow: 0 0 0 2px var(--red-dim); }
+
+.mobile-sheet-backdrop {
+  position: fixed;
+  top: var(--phone-top-h, 66px);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(5, 8, 17, 0.48);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  z-index: 120;
+}
+
+.blocks-area.is-toolbox-hidden .blocklyToolbox,
+.blocks-area.is-toolbox-hidden .blocklyToolboxDiv {
+  display: none !important;
+}
+
+.mm-foot-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .fp-head {
@@ -4203,17 +4240,446 @@ input[type="text"].bf-search:focus {
   color: #ffffff;
 }
 
-@media (max-width: 640px) {
-  .mode-switch { margin-left: 3px; }
-  .mode-btn { padding: 0 6px; font-size: 11px; height: 21px; }
-  .mode-btn svg { width: 11px; height: 11px; }
-  .blocks-toolbar { padding: 3px 6px; min-height: 34px; gap: 4px; }
-  .blocks-select { max-width: 132px; font-size: 11.5px; padding: 0 18px 0 6px; }
-  .blocks-icon-group .btn { width: 25px; height: 25px; }
-  .blocks-tb-btn { padding: 0 7px; font-size: 11px; }
-  .blocks-eject-btn { display: none; }
+/* ================= Dedicated Phone Studio Shell (Portrait <=660px + Landscape <=500px height) ================= */
+/* Leaves Desktop (>960px) and Split-Desktop (801x666) 100% untouched! */
+@media (max-width: 660px), (max-height: 500px) and (min-width: 560px) and (max-width: 960px) {
+  .statusbar,
+  .resizer,
+  .top-right .top-sep,
+  .top-right-tools,
+  .top-right-secondary,
+  .top-right #themeBtn,
+  .cmd-strip #templatePicker,
+  .cmd-strip .project-tools,
+  .alpha-badge,
+  .brand-name {
+    display: none !important;
+  }
+
+  .mobile-console-btn,
+  .mobile-more-btn,
+  .bf-toolbox-btn {
+    display: inline-flex !important;
+  }
+
+  .mobile-console-btn,
+  .mobile-more-btn {
+    padding: 0 6px !important;
+    gap: 3px !important;
+    color: var(--text) !important;
+    background: var(--surface) !important;
+    border-color: var(--border) !important;
+  }
+
+  .mobile-console-btn.is-open {
+    border-color: var(--accent) !important;
+    background: var(--accent-dim) !important;
+    color: var(--accent) !important;
+  }
+
+  /* Full-screen immersive workspace: editor/canvas gets 100% width and ~81%-89% height */
+  .workspace {
+    display: flex !important;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .main-col {
+    display: flex !important;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+  }
+
+  .studio-bar {
+    height: 26px;
+    flex-shrink: 0;
+  }
+
+  .main-col:not(.has-multi-files) .studio-bar {
+    display: none;
+  }
+
+  .editor-area,
+  .blocks-area {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+  }
+
+  /* Slide-over File & Library Drawer — NEVER crushes editor/canvas side-by-side */
+  .sidebar:not(.collapsed) {
+    position: fixed;
+    top: var(--phone-top-h, 68px);
+    bottom: 0;
+    left: 0;
+    width: min(300px, 84vw);
+    z-index: 135;
+    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.56);
+    border-right: 1px solid var(--border-strong);
+  }
+
+  /* Slide-up Console & Serial Monitor Sheet — 0px when closed, roomy sheet when opened! */
+  .console-pane,
+  .console-pane.compact {
+    position: fixed !important;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: min(56dvh, calc(100dvh - 46px)) !important;
+    min-height: 184px !important;
+    max-height: calc(100dvh - 42px) !important;
+    z-index: 130;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 12px 12px 0 0;
+    box-shadow: 0 -10px 34px rgba(0, 0, 0, 0.52);
+    transform: translateY(108%);
+    opacity: 0;
+    pointer-events: none;
+    transition: transform 0.2s var(--ease), opacity 0.16s var(--ease);
+  }
+
+  .console-pane.compact .progress-strip,
+  .console-pane.compact .console-body {
+    display: flex !important;
+  }
+
+  .console-pane.compact .console-body.hidden {
+    display: none !important;
+  }
+
+  .console-pane.is-mobile-open {
+    transform: translateY(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .console-pane .console-fold-btn svg {
+    transform: none !important;
+  }
+
+  .serial-send-row {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+
+  /* Crisp full-bleed mobile Blockly ergonomics */
+  .blocks-canvas-bar {
+    height: 28px;
+    padding: 0 5px;
+    gap: 4px;
+  }
+
+  .bf-toolbox-btn {
+    padding: 0 6px !important;
+    font-size: 11px !important;
+    gap: 3px !important;
+    border: 1px solid var(--border) !important;
+    background: var(--surface) !important;
+    flex-shrink: 0;
+  }
+
+  .bf-toolbox-btn.is-active {
+    border-color: var(--accent-ring) !important;
+    background: var(--accent-dim) !important;
+    color: var(--accent) !important;
+  }
+
+  .bf-search-wrap,
+  .bf-search-wrap:focus-within {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 64px;
+  }
+
+  .bf-draft-pill {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .bf-sep,
+  .bf-eject {
+    display: none;
+  }
+
+  .blocks-canvas-bar .btn {
+    width: 22px;
+    height: 22px;
+  }
+
+  .bf-btn {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  /* Hide huge desktop zoom buttons on phones (native pinch-zoom + ⤢ Fit button already available) */
+  .blockly-host .blocklyZoom {
+    display: none !important;
+  }
+
+  .blockly-host .blocklyToolbox,
+  .blockly-host .blocklyToolboxDiv {
+    padding: 3px 2px !important;
+  }
+
   .blockly-host .blocklyToolboxCategory,
-  .blockly-host .blocklyTreeRow { height: 29px !important; line-height: 29px !important; padding: 0 6px !important; }
+  .blockly-host .blocklyTreeRow {
+    height: 25px !important;
+    line-height: 25px !important;
+    padding: 0 5px 0 4px !important;
+    margin: 1px 2px !important;
+  }
+
   .blockly-host .blocklyToolboxCategoryLabel,
-  .blockly-host .blocklyTreeLabel { font-size: 11.5px !important; }
+  .blockly-host .blocklyTreeLabel {
+    font-size: 11px !important;
+  }
+
+  .blocks-code-pane {
+    position: absolute;
+    inset: 6px;
+    width: auto;
+    max-width: none;
+    z-index: 95;
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: var(--shadow-pop);
+  }
+
+  .gutter {
+    width: 30px;
+    min-width: 30px;
+    padding-right: 5px;
+    font-size: 11px;
+  }
+
+  .code-highlight,
+  .code-input {
+    font-size: 13px;
+    padding: 8px 10px 8px 6px;
+  }
+
+  .toast {
+    top: calc(var(--phone-top-h, 66px) + 8px);
+    bottom: auto;
+    right: 12px;
+    left: 12px;
+    text-align: center;
+    transform: translateY(-6px);
+  }
+}
+
+/* ---- Phone PORTRAIT (max-width: 660px): Ultra-clean 2-row 66px header ---- */
+@media (max-width: 660px) {
+  .topbar {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+
+  .top-right { display: contents; }
+
+  .top-left {
+    order: 1;
+    margin-right: auto;
+    gap: 4px;
+  }
+
+  .brand-mark { width: 22px; height: 22px; border-radius: 6px; }
+  #toggleSidebarBtn { width: 26px; height: 26px; }
+  #queuePill #queueText, #queuePill .caret-svg { display: none; }
+  #queuePill { padding: 0; width: 20px; height: 20px; justify-content: center; }
+
+  .top-right-primary {
+    order: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .top-right-primary .btn { height: 26px; padding: 0 9px; font-size: 11.5px; }
+
+  .top-center {
+    order: 3;
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cmd-strip {
+    flex-wrap: nowrap;
+    overflow: hidden;
+    gap: 3px;
+    padding: 2px 3px;
+    width: 100%;
+  }
+
+  #boardPicker {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  #boardPicker .csel-trigger {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    height: 25px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  #corePicker .csel-trigger {
+    height: 25px !important;
+    padding: 0 5px !important;
+    font-size: 10.5px !important;
+    gap: 3px !important;
+  }
+
+  #corePicker .csel-trigger::before { display: none; }
+
+  .cmd-strip .strip-btn {
+    height: 25px !important;
+    padding: 0 5px !important;
+    font-size: 11px !important;
+    gap: 3px !important;
+    flex-shrink: 0;
+  }
+
+  .cmd-strip .port-btn svg,
+  .cmd-strip #toggleOptsBtn svg,
+  .cmd-strip .mobile-console-btn svg { width: 11.5px; height: 11.5px; }
+  .cmd-strip .port-btn #portBtnText { max-width: 46px; }
+  .mode-switch { margin-left: 3px; }
+  .mode-btn { padding: 0 6px; font-size: 11px; height: 22px; }
+  .mode-btn svg { width: 11px; height: 11px; }
+}
+
+@media (max-width: 430px) {
+  .mobile-more-btn span,
+  .mobile-console-btn span:not(.mob-con-dot) { display: none; }
+  .mobile-console-btn { padding: 0 6px !important; }
+  #blocksCleanBtn { display: none; }
+  .bf-toolbox-btn span { display: none; }
+}
+
+/* ---- Phone LANDSCAPE (min-width: 560px, max-height: 500px, max-width: 960px): SINGLE 38px ROW! ---- */
+@media (max-height: 500px) and (min-width: 560px) and (max-width: 960px) {
+  .topbar {
+    flex-wrap: nowrap !important;
+    height: 38px !important;
+    padding: 0 6px !important;
+    gap: 5px !important;
+  }
+
+  .brand-mark { display: none !important; }
+
+  .top-left {
+    order: 1;
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  #toggleSidebarBtn { width: 26px; height: 26px; }
+  #queuePill #queueText, #queuePill .caret-svg { display: none; }
+  #queuePill { padding: 0; width: 18px; height: 18px; justify-content: center; }
+
+  .mode-switch { margin-left: 2px; }
+  .mode-btn { padding: 0 6px; font-size: 11px; height: 22px; }
+  .mode-btn svg { width: 11px; height: 11px; }
+
+  .top-center {
+    order: 2;
+    flex: 1 1 0 !important;
+    flex-basis: auto !important;
+    min-width: 0;
+    justify-content: flex-start;
+  }
+
+  .cmd-strip {
+    width: auto;
+    max-width: 100%;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    gap: 3px;
+    padding: 2px 3px;
+  }
+
+  #boardPicker {
+    flex: 1 1 110px;
+    min-width: 86px;
+    max-width: 170px;
+  }
+
+  #boardPicker .csel-trigger {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  #corePicker .csel-trigger {
+    height: 24px !important;
+    padding: 0 5px !important;
+    font-size: 10.5px !important;
+    gap: 3px !important;
+  }
+  #corePicker .csel-trigger::before { display: none; }
+
+  .cmd-strip .strip-btn {
+    height: 24px !important;
+    padding: 0 6px !important;
+    font-size: 11px !important;
+    gap: 3px !important;
+    flex-shrink: 0;
+  }
+
+  .cmd-strip .port-btn #portBtnText { max-width: 56px; }
+
+  .top-right {
+    display: inline-flex !important;
+    order: 3;
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  .top-right-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .top-right-primary .btn {
+    height: 26px;
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+
+  .console-pane,
+  .console-pane.compact {
+    height: min(68dvh, calc(100dvh - 42px)) !important;
+    min-height: 150px !important;
+  }
+
+  .blocks-canvas-bar {
+    height: 26px;
+  }
+
+  .blockly-host .blocklyToolboxCategory,
+  .blockly-host .blocklyTreeRow {
+    height: 23px !important;
+    line-height: 23px !important;
+  }
+
+  .mobile-more-popover {
+    max-height: calc(100dvh - 46px);
+    overflow-y: auto;
+  }
+
+  .options-popover {
+    max-height: calc(100dvh - 46px);
+  }
 }
