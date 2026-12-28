@@ -66,8 +66,8 @@ try {
     await toggle.click();
     await assertCollapsed();
     if (width > 820) {
-      const icon = await toggle.boundingBox();
-      assert.equal((await tabs.boundingBox()).x, icon.x + icon.width);
+      assert(await tabs.isVisible());
+      assert(await toggle.isVisible());
     } else {
       await toggle.click();
       await p.focus('[data-resource=files]');

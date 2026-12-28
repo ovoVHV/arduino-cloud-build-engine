@@ -330,6 +330,15 @@ export async function createBlocksStudio({
 
   mount();
 
+  function selectTemplateById(id) {
+    const tpl = BLOCK_TEMPLATES.find((x) => x.id === id);
+    if (!tpl) return false;
+    const targetFqbn = tpl.fqbn || getFqbn();
+    const wsJson = tpl.buildWorkspace(targetFqbn);
+    onSelectTemplate?.(tpl, wsJson);
+    return true;
+  }
+
   return {
     loadWorkspace,
     serialize,
@@ -342,6 +351,8 @@ export async function createBlocksStudio({
     zoomToFit,
     flushForBuild,
     toggleCodePreview,
+    selectTemplateById,
+    templates: BLOCK_TEMPLATES,
     getCode: () => lastCode,
     isDirty: () => dirtySinceLoad,
     ejectToCode: () => {

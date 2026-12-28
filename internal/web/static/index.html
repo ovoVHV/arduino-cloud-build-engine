@@ -5,17 +5,26 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=36" />
+  <link rel="stylesheet" href="/static/styles.css?v=37" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
   <div class="app">
     <header class="topbar">
       <div class="top-left">
+        <button type="button" class="btn btn-icon top-sidebar-btn" id="toggleSidebarBtn" aria-controls="sidebar" aria-expanded="true" title="收起侧栏" aria-label="收起侧栏">
+          <svg class="lucide lucide-panel-left-close" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/>
+          </svg>
+          <svg class="lucide lucide-panel-left-open" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/>
+          </svg>
+        </button>
+
         <div class="brand-mark" aria-hidden="true">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/></svg>
         </div>
-        <span class="brand-name">CK Arduino Studio</span>
+        <span class="brand-name">CK Studio</span>
         <span class="alpha-badge" title="Alpha 测试版 · 云端编译与浏览器烧录持续迭代中">ALPHA</span>
 
         <div class="popover-anchor" id="queuePillWrap">
@@ -41,6 +50,17 @@
               <span class="qp-updated" id="qpUpdatedAt">--:--:--</span>
             </div>
           </div>
+        </div>
+
+        <div class="mode-switch" id="editorModeSwitch" role="tablist" aria-label="编程模式">
+          <button type="button" class="mode-btn active" id="modeCodeBtn" role="tab" aria-selected="true" title="手写 Arduino C++ 代码模式">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>代码</span>
+          </button>
+          <button type="button" class="mode-btn" id="modeBlocksBtn" role="tab" aria-selected="false" title="图形化积木编程模式（拖拽积木实时生成 Arduino C++ 并云端秒编）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+            <span>积木</span>
+          </button>
         </div>
       </div>
 
@@ -166,8 +186,20 @@
 
           <div class="csel" id="templatePicker">
             <select id="templateSelect" class="sr-select" aria-label="示例模板">
-              <option value="">示例模板</option>
+              <option value="">示例</option>
             </select>
+          </div>
+
+          <span class="strip-sep"></span>
+
+          <div class="project-tools">
+            <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
+              <span>项目</span><span id="projectName"></span>
+            </button>
+            <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
+              <span id="saveState">读取中</span>
+            </button>
           </div>
         </div>
       </div>
@@ -196,14 +228,20 @@
         <span class="top-sep"></span>
 
         <div class="top-right-tools">
-          <button type="button" class="btn btn-ghost" id="resetBoardBtn" aria-label="硬件复位开发板" title="通过串口硬件复位开发板并重启固件">
+          <button type="button" class="btn btn-icon" id="resetBoardBtn" aria-label="硬件复位开发板" title="硬件复位开发板并重启固件">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>复位</span>
           </button>
 
-          <button type="button" class="btn btn-ghost" id="downloadBtn" disabled aria-label="下载已验签固件" title="下载已验签固件 (.merged.bin / .hex)">
+          <button type="button" class="btn btn-icon" id="downloadBtn" disabled aria-label="下载已验签固件" title="下载已验签固件 (.merged.bin / .hex)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>下载</span>
+          </button>
+
+          <button type="button" class="btn btn-icon" id="openLibReqBtn" aria-haspopup="dialog" aria-label="申请新库" title="申请添加第三方库">
+            <svg aria-hidden="true" class="lucide lucide-package-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22V12"/><path d="M16 17h6"/><path d="M19 14v6"/><path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955"/><path d="M3.29 7 12 12l8.71-5"/><path d="m7.5 4.27 8.997 5.148"/></svg>
+          </button>
+
+          <button type="button" class="btn btn-icon" id="surveyBtn" aria-haspopup="dialog" aria-label="反馈问卷" title="提交使用体验反馈问卷" hidden>
+            <svg aria-hidden="true" class="lucide lucide-message-square-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M7 11h10"/><path d="M7 15h6"/><path d="M7 7h8"/></svg>
           </button>
 
           <a class="btn btn-icon" id="githubLink" href="https://github.com/ovoVHV/arduino-cloud-build-engine" target="_blank" rel="noopener noreferrer" title="GitHub 仓库（个人与学校非商用免费，商用需联系作者授权）">
@@ -219,14 +257,6 @@
     </header>
 
     <div class="workspace">
-      <button type="button" class="btn btn-icon" id="toggleSidebarBtn" aria-controls="sidebar" aria-expanded="true" title="收起侧栏" aria-label="收起侧栏">
-        <svg class="lucide lucide-panel-left-close" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/>
-        </svg>
-        <svg class="lucide lucide-panel-left-open" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/>
-        </svg>
-      </button>
       <aside class="sidebar" id="sidebar" aria-label="项目资源面板">
         <nav class="resource-tabs" aria-label="项目资源">
           <button type="button" data-resource="files" aria-controls="filesSection" aria-pressed="true"><svg aria-hidden="true" class="lucide lucide-folder-open" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" /> </svg><span>我的文件</span></button>
@@ -269,29 +299,10 @@
       </aside>
 
       <main class="main-col">
-        <div class="studio-bar">
+        <div class="studio-bar" id="studioBar">
           <div class="editor-tabs-bar">
-            <div class="mode-switch" id="editorModeSwitch" role="tablist" aria-label="编程模式">
-              <button type="button" class="mode-btn active" id="modeCodeBtn" role="tab" aria-selected="true" title="手写 Arduino C++ 代码模式">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                <span>代码</span>
-              </button>
-              <button type="button" class="mode-btn" id="modeBlocksBtn" role="tab" aria-selected="false" title="图形化积木编程模式（拖拽积木实时生成 Arduino C++ 并云端秒编）">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
-                <span>积木</span>
-              </button>
-            </div>
             <div class="editor-tabs" id="editorTabs"></div>
             <div class="editor-tab-actions">
-              <div class="project-tools">
-                <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
-                  项目<span id="projectName"></span>
-                </button>
-                <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
-                  <span id="saveState">读取中</span>
-                </button>
-              </div>
               <div class="popover-anchor hidden" id="tabOverflowAnchor">
                 <button type="button" class="tab-overflow-btn" id="tabOverflowBtn" title="快速切换全部工程文件">
                   <span id="tabOverflowCount">0</span>
@@ -306,12 +317,7 @@
                   <div class="tab-pop-list" id="tabPopList"></div>
                 </div>
               </div>
-              <span class="pill" id="stagePill">就绪</span>
             </div>
-          </div>
-          <div class="studio-actions">
-            <button type="button" id="openLibReqBtn" aria-haspopup="dialog" aria-label="申请新库" title="向平台申请添加第三方库"><svg aria-hidden="true" class="lucide lucide-package-plus" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M12 22V12" /> <path d="M16 17h6" /> <path d="M19 14v6" /> <path d="M21 10.535V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.729l7 4a2 2 0 0 0 2 .001l1.675-.955" /> <path d="M3.29 7 12 12l8.71-5" /> <path d="m7.5 4.27 8.997 5.148" /> </svg><span>申请新库</span></button>
-            <button type="button" id="surveyBtn" aria-haspopup="dialog" aria-label="反馈问卷" title="提交使用体验反馈问卷" hidden><svg aria-hidden="true" class="lucide lucide-message-square-text" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /> </svg><span>反馈问卷</span></button>
           </div>
         </div>
         <div id="flashNotice" class="hidden" role="status"></div>
@@ -326,38 +332,6 @@
         </div>
 
         <section class="blocks-area hidden" id="blocksArea" aria-label="图形化积木编程工作区">
-          <div class="blocks-toolbar">
-            <div class="blocks-tb-left">
-              <select id="blockTemplateSelect" class="blocks-select" aria-label="积木示例模板">
-                <option value="">积木范例…</option>
-              </select>
-              <span class="blocks-board-badge" id="blocksBoardHint">引脚已适配</span>
-            </div>
-            <div class="blocks-tb-right">
-              <div class="blocks-icon-group">
-                <button type="button" class="btn btn-icon btn-xs" id="blocksUndoBtn" title="撤销 (Ctrl+Z)" aria-label="撤销">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
-                </button>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksRedoBtn" title="重做 (Ctrl+Y)" aria-label="重做">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
-                </button>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksCleanBtn" title="自动整理积木排版" aria-label="整理积木">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-                </button>
-                <button type="button" class="btn btn-icon btn-xs" id="blocksFitBtn" title="缩放并居中全部积木" aria-label="居中缩放">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-                </button>
-              </div>
-              <button type="button" class="btn btn-ghost blocks-tb-btn" id="blocksCodeToggleBtn" title="显示或隐藏实时生成的 Arduino C++ 预览">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                <span>看代码</span>
-              </button>
-              <button type="button" class="btn btn-ghost blocks-tb-btn blocks-eject-btn" id="blocksEjectBtn" title="把当前积木生成的代码转入代码编辑器继续自由手写">
-                <span>转为代码</span>
-              </button>
-            </div>
-          </div>
-
           <div class="blocks-unsynced-banner hidden" id="blocksUnsyncedBanner" role="status">
             <span>当前工程原为手写代码：尚未改动积木前，切回「代码」可无损保留原代码；拖拽积木或直接编译将采用当前积木生成代码。</span>
             <button type="button" class="link-btn" id="blocksKeepCodeBtn">返回原代码</button>
@@ -365,6 +339,29 @@
 
           <div class="blocks-body">
             <div class="blocks-canvas-wrap">
+              <div class="blocks-float-bar" role="toolbar" aria-label="积木画布快捷工具">
+                <button type="button" class="btn btn-icon btn-xs" id="blocksUndoBtn" title="撤销 (Ctrl+Z)" aria-label="撤销">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon btn-xs" id="blocksRedoBtn" title="重做 (Ctrl+Y)" aria-label="重做">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+                </button>
+                <span class="bf-sep"></span>
+                <button type="button" class="btn btn-icon btn-xs" id="blocksCleanBtn" title="自动整理积木排版" aria-label="整理积木">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+                </button>
+                <button type="button" class="btn btn-icon btn-xs" id="blocksFitBtn" title="缩放并居中全部积木" aria-label="居中缩放">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+                </button>
+                <span class="bf-sep"></span>
+                <button type="button" class="bf-btn" id="blocksCodeToggleBtn" title="显示或隐藏实时生成的 Arduino C++ 预览">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                  <span>代码</span>
+                </button>
+                <button type="button" class="bf-btn bf-eject" id="blocksEjectBtn" title="把当前积木生成的代码转入代码编辑器继续自由手写">
+                  <span>转手写</span>
+                </button>
+              </div>
               <div class="blocks-loading hidden" id="blocksLoading">正在加载图形化积木引擎…</div>
               <div id="blocklyDiv" class="blockly-host"></div>
             </div>
@@ -412,6 +409,7 @@
             </div>
 
             <div class="console-right-ctrls">
+              <span class="pill" id="stagePill">就绪</span>
               <button type="button" class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
             </div>
           </div>
@@ -699,7 +697,7 @@
     </label>
   </dialog>
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=42"></script>
+  <script type="module" src="/static/app.js?v=43"></script>
   <script type="module" src="/static/survey.mjs?v=3"></script>
 </body>
 </html>

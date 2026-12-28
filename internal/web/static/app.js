@@ -402,6 +402,7 @@ function updateModeButtonsUI(mode) {
   $('codeEditorArea')?.classList.toggle('hidden', isBlocks);
   $('blocksArea')?.classList.toggle('hidden', !isBlocks);
   document.querySelector('.main-col')?.classList.toggle('is-blocks-mode', isBlocks);
+  syncTemplatePickerForMode();
   const codePane = $('blocksCodePane');
   const toggleBtn = $('blocksCodeToggleBtn');
   if (codePane && toggleBtn) {
@@ -414,7 +415,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=3');
+      const mod = await import('/static/blocks-studio.mjs?v=4');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -476,6 +477,7 @@ async function ensureBlocksStudio() {
       });
       $('blocksLoading')?.classList.add('hidden');
       blocksStudio = inst;
+      syncTemplatePickerForMode();
       return inst;
     })().catch((err) => {
       blocksLoadingPromise = null;
@@ -1312,6 +1314,7 @@ function renderFileListAndTabs() {
   tabs.innerHTML = '';
 
   const allNames = sortedFileNames();
+  document.querySelector('.main-col')?.classList.toggle('has-multi-files', allNames.length > 1);
   const mainHeaders = includesIn(state.files['sketch.ino']);
   renderLocalHeaders();
   const totalCount = allNames.length;
@@ -2191,15 +2194,58 @@ async function fetchLibraries() {
   }
 }
 
+function syncTemplatePickerForMode() {
+  const sel = $('templateSelect');
+  const ctrl = dropdownRegistry.get('template');
+  if (!sel || !ctrl) return;
+  const isBlocks = state.editorMode === 'blocks';
+  const blockTpls = blocksStudio?.templates || [];
+  if (isBlocks && blockTpls.length) {
+    sel.innerHTML = '<option value="">积木范例</option>';
+    for (const t of blockTpls) {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.name;
+      sel.appendChild(opt);
+    }
+    ctrl.setItems(
+      blockTpls.map((t) => ({ value: t.id, label: t.name, sub: t.badge })),
+      '',
+    );
+    const lbl = $('templatePicker')?.querySelector('.csel-label');
+    if (lbl) lbl.textContent = '积木范例';
+  } else {
+    sel.innerHTML = '<option value="">示例</option>';
+    for (const t of TEMPLATES) {
+      const opt = document.createElement('option');
+      opt.value = t.id;
+      opt.textContent = t.name;
+      sel.appendChild(opt);
+    }
+    ctrl.setItems(
+      TEMPLATES.map((t) => ({
+        value: t.id,
+        label: t.name,
+        sub: t.id === 'serial_heartbeat' ? '当前板型' : t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
+      })),
+      '',
+    );
+    const lbl = $('templatePicker')?.querySelector('.csel-label');
+    if (lbl) lbl.textContent = '示例';
+  }
+}
+
 function populateTemplates() {
   const sel = $('templateSelect');
-  for (const t of TEMPLATES) {
-    const opt = document.createElement('option');
-    opt.value = t.id;
-    opt.textContent = t.name;
-    sel.appendChild(opt);
-  }
   const applyTemplateById = (tplId) => {
+    if (!tplId) return;
+    if (state.editorMode === 'blocks' && blocksStudio?.selectTemplateById(tplId)) {
+      sel.value = '';
+      dropdownRegistry.get('template')?.setValue('');
+      const lbl = $('templatePicker')?.querySelector('.csel-label');
+      if (lbl) lbl.textContent = '积木范例';
+      return;
+    }
     const tpl = TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
     const universal = tpl.id === 'serial_heartbeat';
@@ -2215,19 +2261,12 @@ function populateTemplates() {
   sel.onchange = () => applyTemplateById(sel.value);
   const tplCtrl = mountDropdown($('templatePicker'), {
     selectEl: sel,
-    placeholder: '示例模板',
+    placeholder: '示例',
     menuMinWidth: 344,
     onChange: (val) => applyTemplateById(val),
   });
-  tplCtrl.setItems(
-    TEMPLATES.map((t) => ({
-      value: t.id,
-      label: t.name,
-      sub: t.id === 'serial_heartbeat' ? '当前板型' : t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
-    })),
-    '',
-  );
   dropdownRegistry.set('template', tplCtrl);
+  syncTemplatePickerForMode();
 }
 
 function verifyDownload(fw) {
