@@ -153,6 +153,16 @@ func TestDetectPrimaryHeaderPrefersCanonicalEntrypoints(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(mbSrc, h), []byte("#pragma once\n"), 0o644)
 	}
 
+	// 5. ESP32-BLE-Gamepad: must prefer BleGamepad.h over shorter BleSInput.h / BleXInput.h
+	bgDir := filepath.Join(libRoot, "ESP32-BLE-Gamepad")
+	if err := os.MkdirAll(bgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(bgDir, "library.properties"), []byte("name=ESP32-BLE-Gamepad\nversion=0.9.1\narchitectures=esp32\n"), 0o644)
+	for _, h := range []string{"BleConnectionStatus.h", "BleGamepad.h", "BleSInput.h", "BleXInput.h"} {
+		_ = os.WriteFile(filepath.Join(bgDir, h), []byte("#pragma once\n"), 0o644)
+	}
+
 	libs := scanLibrariesDir(libRoot)
 	got := map[string]string{}
 	for _, l := range libs {
@@ -163,6 +173,7 @@ func TestDetectPrimaryHeaderPrefersCanonicalEntrypoints(t *testing.T) {
 		"ModbusRTUComm":                     "ModbusRTUComm.h",
 		"Adafruit MCP23017 Arduino Library": "Adafruit_MCP23X17.h",
 		"modbus-esp8266":                    "Modbus.h",
+		"ESP32-BLE-Gamepad":                 "BleGamepad.h",
 	}
 	for name, wantHdr := range want {
 		if got[name] != wantHdr {

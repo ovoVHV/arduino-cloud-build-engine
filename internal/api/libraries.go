@@ -146,13 +146,27 @@ func detectPrimaryHeader(libDir, dirName, propName, includesProp string) string 
 	}
 	sort.Strings(headers)
 
-	// Build normalized base names and exact candidate header filenames (including *lib.h like U8g2lib.h / TimeLib.h).
+	// Build normalized base names and exact candidate header filenames (including *lib.h like U8g2lib.h / TimeLib.h,
+	// as well as hyphen/platform-prefix-stripped names like ESP32-BLE-Gamepad -> BleGamepad.h).
 	dirLow := strings.ToLower(dirName)
 	dirTrim := strings.TrimSuffix(dirLow, "_library")
 	propUnder := strings.ToLower(strings.ReplaceAll(propName, " ", "_"))
 	propTrim := strings.TrimSuffix(propUnder, "_library")
-	propCompact := strings.ToLower(strings.ReplaceAll(propName, " ", ""))
-	bases := []string{dirLow, dirTrim, propUnder, propTrim, propCompact}
+	propCompact := strings.ToLower(strings.NewReplacer(" ", "", "-", "", "_", "").Replace(propName))
+	dirCompact := strings.ToLower(strings.NewReplacer(" ", "", "-", "", "_", "").Replace(dirName))
+	rawBases := []string{dirLow, dirTrim, propUnder, propTrim, propCompact, dirCompact}
+	bases := make([]string, 0, len(rawBases)*2)
+	for _, b := range rawBases {
+		if b == "" {
+			continue
+		}
+		bases = append(bases, b)
+		for _, pfx := range []string{"esp32_", "esp32-", "esp32", "arduino_", "arduino-", "arduino"} {
+			if rest := strings.TrimPrefix(b, pfx); rest != b && len(rest) >= 4 {
+				bases = append(bases, rest)
+			}
+		}
+	}
 	candidates := make([]string, 0, len(bases)*4)
 	candSet := make(map[string]bool, len(bases)*4)
 	for _, b := range bases {
