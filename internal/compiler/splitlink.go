@@ -395,6 +395,22 @@ func collectArtifactSymbolSummary(art *CompiledLibraryArtifact) *elfSymbolSummar
 	if art == nil {
 		return nil
 	}
+	// Fast path: 99% of cached libraries are a single .a archive; return the immutable
+	// cached elfSymbolSummary directly instead of copying 10,000+ symbols on every build.
+	if art.ArchivePath != "" && len(art.ObjFiles) == 0 {
+		sum, err := readObjectOrArchiveSummary(art.ArchivePath)
+		if err != nil || sum == nil || (len(sum.defined) == 0 && len(sum.undefStrong) == 0) {
+			return nil
+		}
+		return sum
+	}
+	if art.ArchivePath == "" && len(art.ObjFiles) == 1 {
+		sum, err := readObjectOrArchiveSummary(art.ObjFiles[0])
+		if err != nil || sum == nil || (len(sum.defined) == 0 && len(sum.undefStrong) == 0) {
+			return nil
+		}
+		return sum
+	}
 	combined := &elfSymbolSummary{
 		defined:     make(map[string]struct{}),
 		undefStrong: make(map[string]struct{}),

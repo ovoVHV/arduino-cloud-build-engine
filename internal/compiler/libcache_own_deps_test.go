@@ -160,3 +160,38 @@ func TestResolveSketchLibrariesReadsSDKConfigAndSocCapsMacros(t *testing.T) {
 		t.Fatalf("did not expect Preferences when SOC_BLE_SUPPORTED is absent, got %v", gotS2)
 	}
 }
+
+func TestSysHeaderMatcherAndProfileDefinesCacheSafety(t *testing.T) {
+	incDir := t.TempDir()
+	hdrPath := filepath.Join(incDir, "sdkconfig.h")
+	if err := os.WriteFile(hdrPath, []byte("#define CONFIG_TEST_ALPHA 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh temp dir (<2s old) MUST NOT return stale results after mutation.
+	m1 := newSysHeaderMatcher([]string{incDir})
+	if !m1("sdkconfig.h") || m1("late_added.h") {
+		t.Fatalf("unexpected initial sys header results")
+	}
+	if err := os.WriteFile(filepath.Join(incDir, "late_added.h"), []byte("#pragma once\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m2 := newSysHeaderMatcher([]string{incDir})
+	if !m2("late_added.h") {
+		t.Fatalf("expected fresh temp dir matcher to observe newly created header")
+	}
+
+	spec, _ := boards.Lookup("esp32:esp32:esp32c3")
+	prof := &FastPathProfile{Chip: "esp32c3", SystemIncludeDirs: []string{incDir}}
+	defs1, sig1 := getProfileDefinesCached(prof, spec)
+	if !defs1["CONFIG_TEST_ALPHA"] || defs1["CONFIG_TEST_BETA"] {
+		t.Fatalf("unexpected initial profile defines: alpha=%v beta=%v", defs1["CONFIG_TEST_ALPHA"], defs1["CONFIG_TEST_BETA"])
+	}
+	if err := os.WriteFile(hdrPath, []byte("#define CONFIG_TEST_ALPHA 1\n#define CONFIG_TEST_BETA 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defs2, sig2 := getProfileDefinesCached(prof, spec)
+	if !defs2["CONFIG_TEST_BETA"] || sig1 == sig2 {
+		t.Fatalf("expected mutated fresh sdkconfig.h to update defines and signature")
+	}
+}

@@ -319,7 +319,28 @@ var (
 
 	sdkMacroCacheMu sync.RWMutex
 	sdkMacroCache   = make(map[string]cachedSDKMacrosEntry)
+
+	sysHeaderCacheMu sync.RWMutex
+	sysHeaderCache   = make(map[string]*cachedSysHeaderSet)
+
+	sdkHeaderPathCacheMu sync.RWMutex
+	sdkHeaderPathCache   = make(map[string]string)
+
+	profileDefinesCacheMu sync.RWMutex
+	profileDefinesCache   = make(map[string]cachedProfileDefines)
 )
+
+type cachedSysHeaderSet struct {
+	anchorDir   string
+	anchorMtime int64
+	mu          sync.RWMutex
+	headers     map[string]bool
+}
+
+type cachedProfileDefines struct {
+	defines map[string]bool
+	sig     string
+}
 
 type cachedSDKMacrosEntry struct {
 	size      int64
@@ -640,8 +661,111 @@ func isBalancedOuterParens(s string) bool {
 	return depth == 0
 }
 
+// getProfileDefinesCached returns (defines, baseDefsSig) for (prof, spec), caching the
+// immutable 2,000+ ESP-IDF sdkconfig/soc_caps macro map when all located SDK headers are mature.
+// Callers MUST treat the returned map as read-only.
+func getProfileDefinesCached(prof *FastPathProfile, spec boards.Spec) (map[string]bool, string) {
+	if prof == nil {
+		defs := buildProfileDefines(prof, spec)
+		return defs, hashDefinesMap(defs)
+	}
+	sysKey := hashSysIncludeDirs(prof.SystemIncludeDirs)
+	var kh strings.Builder
+	kh.WriteString(string(spec.ArchPool))
+	kh.WriteByte('|')
+	kh.WriteString(spec.Chip)
+	kh.WriteByte('|')
+	kh.WriteString(sysKey)
+	for _, d := range prof.Defines {
+		kh.WriteByte('|')
+		kh.WriteString(d)
+	}
+	for _, a := range prof.CompileArgs {
+		if strings.HasPrefix(a, "-D") || strings.HasPrefix(a, "-mmcu=") {
+			kh.WriteByte('|')
+			kh.WriteString(a)
+		}
+	}
+
+	cacheable := true
+	if spec.ArchPool != boards.PoolAVR && len(prof.SystemIncludeDirs) > 0 {
+		for _, hdr := range []string{"sdkconfig.h", "soc/soc_caps.h", "esp_arduino_version.h"} {
+			p, fi, ok := locateSDKHeaderCached(sysKey, prof.SystemIncludeDirs, hdr)
+			if !ok {
+				kh.WriteString("|missing:" + hdr)
+				continue
+			}
+			if time.Since(fi.ModTime()) <= fileStatCacheMinAge {
+				cacheable = false
+			}
+			fmt.Fprintf(&kh, "|%s:%d:%d", p, fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+
+	ck := kh.String()
+	if cacheable {
+		profileDefinesCacheMu.RLock()
+		if ent, ok := profileDefinesCache[ck]; ok {
+			profileDefinesCacheMu.RUnlock()
+			return ent.defines, ent.sig
+		}
+		profileDefinesCacheMu.RUnlock()
+	}
+
+	defs := buildProfileDefinesWithSysKey(prof, spec, sysKey)
+	sig := hashDefinesMap(defs)
+	if cacheable {
+		profileDefinesCacheMu.Lock()
+		if len(profileDefinesCache) > 256 {
+			profileDefinesCache = make(map[string]cachedProfileDefines, 64)
+		}
+		profileDefinesCache[ck] = cachedProfileDefines{defines: defs, sig: sig}
+		profileDefinesCacheMu.Unlock()
+	}
+	return defs, sig
+}
+
+func locateSDKHeaderCached(sysKey string, sysDirs []string, relHeader string) (string, os.FileInfo, bool) {
+	pk := sysKey + "|" + relHeader
+	sdkHeaderPathCacheMu.RLock()
+	cachedPath, hasCached := sdkHeaderPathCache[pk]
+	sdkHeaderPathCacheMu.RUnlock()
+	if hasCached {
+		if cachedPath == "" {
+			return "", nil, false
+		}
+		if fi, err := os.Stat(cachedPath); err == nil && !fi.IsDir() {
+			return cachedPath, fi, true
+		}
+	}
+	relFS := filepath.FromSlash(relHeader)
+	for _, dir := range sysDirs {
+		if dir == "" {
+			continue
+		}
+		p := filepath.Join(dir, relFS)
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			if time.Since(fi.ModTime()) > fileStatCacheMinAge {
+				sdkHeaderPathCacheMu.Lock()
+				sdkHeaderPathCache[pk] = p
+				sdkHeaderPathCacheMu.Unlock()
+			}
+			return p, fi, true
+		}
+	}
+	return "", nil, false
+}
+
 // buildProfileDefines extracts active macro names from profile compile args + profile Defines + target arch.
 func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]bool {
+	sysKey := ""
+	if prof != nil {
+		sysKey = hashSysIncludeDirs(prof.SystemIncludeDirs)
+	}
+	return buildProfileDefinesWithSysKey(prof, spec, sysKey)
+}
+
+func buildProfileDefinesWithSysKey(prof *FastPathProfile, spec boards.Spec, sysKey string) map[string]bool {
 	defs := map[string]bool{
 		"__cplusplus": true,
 	}
@@ -649,10 +773,12 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 		defs["__AVR__"] = true
 		defs["ARDUINO_ARCH_AVR"] = true
 		mcu := ""
-		for _, a := range prof.CompileArgs {
-			if strings.HasPrefix(a, "-mmcu=") {
-				mcu = strings.ToLower(strings.TrimPrefix(a, "-mmcu="))
-				break
+		if prof != nil {
+			for _, a := range prof.CompileArgs {
+				if strings.HasPrefix(a, "-mmcu=") {
+					mcu = strings.ToLower(strings.TrimPrefix(a, "-mmcu="))
+					break
+				}
 			}
 		}
 		switch mcu {
@@ -688,6 +814,9 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 			defs["CONFIG_IDF_TARGET_ESP32C6"] = true
 		}
 	}
+	if prof == nil {
+		return defs
+	}
 	for _, d := range prof.Defines {
 		addDefineToken(defs, d)
 	}
@@ -702,7 +831,7 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 	// resolve identically to the real compiler preprocessor across all chips and core versions.
 	if spec.ArchPool != boards.PoolAVR && len(prof.SystemIncludeDirs) > 0 {
 		for _, hdr := range []string{"sdkconfig.h", "soc/soc_caps.h", "esp_arduino_version.h"} {
-			for _, m := range loadSDKHeaderMacros(prof.SystemIncludeDirs, hdr) {
+			for _, m := range loadSDKHeaderMacrosCached(sysKey, prof.SystemIncludeDirs, hdr) {
 				defs[m] = true
 			}
 		}
@@ -713,85 +842,81 @@ func buildProfileDefines(prof *FastPathProfile, spec boards.Spec) map[string]boo
 // loadSDKHeaderMacros resolves relHeader across sysDirs (matching C preprocessor search order)
 // and returns all non-function, non-include-guard #define names, cached by (path, size, mtime).
 func loadSDKHeaderMacros(sysDirs []string, relHeader string) []string {
-	relFS := filepath.FromSlash(relHeader)
-	for _, dir := range sysDirs {
-		if dir == "" {
-			continue
-		}
-		p := filepath.Join(dir, relFS)
-		fi, err := os.Stat(p)
-		if err != nil || fi.IsDir() {
-			continue
-		}
-		cacheable := time.Since(fi.ModTime()) > fileStatCacheMinAge
-		if cacheable {
-			sdkMacroCacheMu.RLock()
-			if ent, ok := sdkMacroCache[p]; ok && ent.size == fi.Size() && ent.modTimeNS == fi.ModTime().UnixNano() {
-				sdkMacroCacheMu.RUnlock()
-				return ent.macros
-			}
-			sdkMacroCacheMu.RUnlock()
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return nil
-		}
-		cleaned := stripCComments(string(raw))
-		seen := make(map[string]bool, 256)
-		macros := make([]string, 0, 256)
-		pos := 0
-		for pos < len(cleaned) {
-			nl := strings.IndexByte(cleaned[pos:], '\n')
-			var line string
-			if nl < 0 {
-				line = cleaned[pos:]
-				pos = len(cleaned)
-			} else {
-				line = cleaned[pos : pos+nl]
-				pos += nl + 1
-			}
-			s := strings.TrimSpace(line)
-			if len(s) < 8 || s[0] != '#' {
-				continue
-			}
-			s = strings.TrimSpace(s[1:])
-			if !strings.HasPrefix(s, "define") {
-				continue
-			}
-			if len(s) == 6 || (s[6] != ' ' && s[6] != '\t') {
-				continue
-			}
-			rest := strings.TrimSpace(s[6:])
-			if rest == "" {
-				continue
-			}
-			// Extract token up to whitespace or '('; skip function-like macros FOO(...)
-			end := 0
-			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '(' {
-				end++
-			}
-			if end == 0 || (end < len(rest) && rest[end] == '(') {
-				continue
-			}
-			name := rest[:end]
-			if !identRe.MatchString(name) || looksLikeIncludeGuardMacro(name) || seen[name] {
-				continue
-			}
-			seen[name] = true
-			macros = append(macros, name)
-		}
-		if cacheable {
-			sdkMacroCacheMu.Lock()
-			sdkMacroCache[p] = cachedSDKMacrosEntry{
-				size:      fi.Size(),
-				modTimeNS: fi.ModTime().UnixNano(),
-				macros:    macros,
-			}
-			sdkMacroCacheMu.Unlock()
-		}
-		return macros
+	return loadSDKHeaderMacrosCached(hashSysIncludeDirs(sysDirs), sysDirs, relHeader)
+}
+
+func loadSDKHeaderMacrosCached(sysKey string, sysDirs []string, relHeader string) []string {
+	p, fi, ok := locateSDKHeaderCached(sysKey, sysDirs, relHeader)
+	if !ok {
+		return nil
 	}
-	return nil
+	cacheable := time.Since(fi.ModTime()) > fileStatCacheMinAge
+	if cacheable {
+		sdkMacroCacheMu.RLock()
+		if ent, ok := sdkMacroCache[p]; ok && ent.size == fi.Size() && ent.modTimeNS == fi.ModTime().UnixNano() {
+			sdkMacroCacheMu.RUnlock()
+			return ent.macros
+		}
+		sdkMacroCacheMu.RUnlock()
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	cleaned := stripCComments(string(raw))
+	seen := make(map[string]bool, 256)
+	macros := make([]string, 0, 256)
+	pos := 0
+	for pos < len(cleaned) {
+		nl := strings.IndexByte(cleaned[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = cleaned[pos:]
+			pos = len(cleaned)
+		} else {
+			line = cleaned[pos : pos+nl]
+			pos += nl + 1
+		}
+		s := strings.TrimSpace(line)
+		if len(s) < 8 || s[0] != '#' {
+			continue
+		}
+		s = strings.TrimSpace(s[1:])
+		if !strings.HasPrefix(s, "define") {
+			continue
+		}
+		if len(s) == 6 || (s[6] != ' ' && s[6] != '\t') {
+			continue
+		}
+		rest := strings.TrimSpace(s[6:])
+		if rest == "" {
+			continue
+		}
+		// Extract token up to whitespace or '('; skip function-like macros FOO(...)
+		end := 0
+		for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '(' {
+			end++
+		}
+		if end == 0 || (end < len(rest) && rest[end] == '(') {
+			continue
+		}
+		name := rest[:end]
+		if !identRe.MatchString(name) || looksLikeIncludeGuardMacro(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		macros = append(macros, name)
+	}
+	if cacheable {
+		sdkMacroCacheMu.Lock()
+		sdkMacroCache[p] = cachedSDKMacrosEntry{
+			size:      fi.Size(),
+			modTimeNS: fi.ModTime().UnixNano(),
+			macros:    macros,
+		}
+		sdkMacroCacheMu.Unlock()
+	}
+	return macros
 }
 
 func addDefineToken(defs map[string]bool, tok string) {
@@ -1361,6 +1486,108 @@ func compareLibCandidate(a, b *LibraryInfo, headerStem string) int {
 	return -1
 }
 
+func hashSysIncludeDirs(sysIncludeDirs []string) string {
+	if len(sysIncludeDirs) == 0 {
+		return ""
+	}
+	h := sha256.New()
+	for _, d := range sysIncludeDirs {
+		h.Write([]byte(d))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// newSysHeaderMatcher returns a memoized system-header predicate for sysIncludeDirs.
+// For mature read-only SDK/toolchain directory trees (>2s old), lookups are cached across
+// compilations in memory (turning ~334 os.Stat syscalls per header into an O(1) map lookup).
+// For brand-new directories (e.g. unit test temp dirs), a per-call cache is used instead.
+func newSysHeaderMatcher(sysIncludeDirs []string) func(string) bool {
+	if len(sysIncludeDirs) == 0 {
+		return func(string) bool { return false }
+	}
+	key := hashSysIncludeDirs(sysIncludeDirs)
+	sysHeaderCacheMu.RLock()
+	ent, ok := sysHeaderCache[key]
+	sysHeaderCacheMu.RUnlock()
+	if ok && ent != nil {
+		if ent.anchorDir == "" {
+			return ent.lookup(sysIncludeDirs)
+		}
+		if fi, err := os.Stat(ent.anchorDir); err == nil && fi.IsDir() && fi.ModTime().UnixNano() == ent.anchorMtime {
+			return ent.lookup(sysIncludeDirs)
+		}
+	}
+
+	allMature := true
+	anchorDir := ""
+	var anchorMtime int64
+	for _, dir := range sysIncludeDirs {
+		if dir == "" {
+			continue
+		}
+		fi, err := os.Stat(dir)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		if anchorDir == "" {
+			anchorDir = dir
+			anchorMtime = fi.ModTime().UnixNano()
+		}
+		if time.Since(fi.ModTime()) <= fileStatCacheMinAge {
+			allMature = false
+			break
+		}
+	}
+
+	if allMature && anchorDir != "" {
+		fresh := &cachedSysHeaderSet{
+			anchorDir:   anchorDir,
+			anchorMtime: anchorMtime,
+			headers:     make(map[string]bool, 128),
+		}
+		sysHeaderCacheMu.Lock()
+		if len(sysHeaderCache) > 64 {
+			sysHeaderCache = make(map[string]*cachedSysHeaderSet, 16)
+		}
+		sysHeaderCache[key] = fresh
+		sysHeaderCacheMu.Unlock()
+		return fresh.lookup(sysIncludeDirs)
+	}
+
+	local := make(map[string]bool, 64)
+	return func(hdr string) bool {
+		if hdr == "" || strings.Contains(hdr, "..") {
+			return false
+		}
+		if v, hit := local[hdr]; hit {
+			return v
+		}
+		v := isSystemHeader(hdr, sysIncludeDirs)
+		local[hdr] = v
+		return v
+	}
+}
+
+func (c *cachedSysHeaderSet) lookup(sysIncludeDirs []string) func(string) bool {
+	return func(hdr string) bool {
+		if hdr == "" || strings.Contains(hdr, "..") {
+			return false
+		}
+		c.mu.RLock()
+		v, hit := c.headers[hdr]
+		c.mu.RUnlock()
+		if hit {
+			return v
+		}
+		v = isSystemHeader(hdr, sysIncludeDirs)
+		c.mu.Lock()
+		c.headers[hdr] = v
+		c.mu.Unlock()
+		return v
+	}
+}
+
 // isSystemHeader checks whether hdr exists in any of the profile's core/SDK/toolchain include dirs
 // or falls under well-known system header prefixes.
 func isSystemHeader(hdr string, sysIncludeDirs []string) bool {
@@ -1386,9 +1613,9 @@ func ResolveSketchLibraries(
 	spec boards.Spec,
 	reg *LibraryRegistry,
 ) (*ResolvedLibraries, error) {
-	defines := buildProfileDefines(prof, spec)
-	baseDefsSig := hashDefinesMap(defines)
+	defines, baseDefsSig := getProfileDefinesCached(prof, spec)
 	sysDirs := prof.SystemIncludeDirs
+	isSysHdr := newSysHeaderMatcher(sysDirs)
 
 	// Deterministic file iteration order
 	fnames := make([]string, 0, len(files))
@@ -1427,13 +1654,29 @@ func ResolveSketchLibraries(
 			}
 		}
 
+		seenExternal := make(map[string]bool, 32)
 		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
 			fileDir := filepath.Dir(sf.path)
 			for _, ref := range sf.refs {
+				hdr := filepath.ToSlash(strings.TrimSpace(ref.Header))
+				if hdr == "" || lib.Headers[hdr] {
+					continue
+				}
 				if ref.Delim == `"` {
-					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(ref.Header))); err == nil {
+					relKey := fileDir + "|" + hdr
+					if seenExternal[relKey] {
 						continue
 					}
+					seenExternal[relKey] = true
+					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(hdr))); err == nil {
+						continue
+					}
+				} else {
+					sysKey := "<" + hdr
+					if seenExternal[sysKey] {
+						continue
+					}
+					seenExternal[sysKey] = true
 				}
 				resolveRef(ref, nil, lib)
 			}
@@ -1465,7 +1708,7 @@ func ResolveSketchLibraries(
 			}
 		}
 		// Core / Variant / SDK / C/C++ stdlib header
-		if isSystemHeader(hdr, sysDirs) {
+		if isSysHdr(hdr) {
 			return
 		}
 		// Check owning library headers even for <...>
@@ -1601,9 +1844,9 @@ func ResolveLibraryOwnDeps(
 	if rootLib == nil {
 		return nil, "", fmt.Errorf("nil library")
 	}
-	defines := buildProfileDefines(prof, spec)
-	baseDefsSig := hashDefinesMap(defines)
+	defines, baseDefsSig := getProfileDefinesCached(prof, spec)
 	sysDirs := prof.SystemIncludeDirs
+	isSysHdr := newSysHeaderMatcher(sysDirs)
 
 	var closure []*LibraryInfo
 	seen := make(map[string]bool)
@@ -1629,18 +1872,21 @@ func ResolveLibraryOwnDeps(
 			}
 		}
 
+		seenExternal := make(map[string]bool, 32)
 		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
 			fileDir := filepath.Dir(sf.path)
 			for _, ref := range sf.refs {
 				hdr := filepath.ToSlash(strings.TrimSpace(ref.Header))
-				if hdr == "" {
+				if hdr == "" || lib.Headers[hdr] {
 					continue
 				}
 				if ref.Delim == `"` {
-					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(hdr))); err == nil {
+					relKey := fileDir + "|" + hdr
+					if seenExternal[relKey] {
 						continue
 					}
-					if lib.Headers[hdr] {
+					seenExternal[relKey] = true
+					if _, err := os.Stat(filepath.Join(fileDir, filepath.FromSlash(hdr))); err == nil {
 						continue
 					}
 					if _, err := os.Stat(filepath.Join(lib.IncludeDir, filepath.FromSlash(hdr))); err == nil {
@@ -1651,8 +1897,14 @@ func ResolveLibraryOwnDeps(
 							continue
 						}
 					}
+				} else {
+					sysKey := "<" + hdr
+					if seenExternal[sysKey] {
+						continue
+					}
+					seenExternal[sysKey] = true
 				}
-				if isSystemHeader(hdr, sysDirs) || lib.Headers[hdr] {
+				if isSysHdr(hdr) {
 					continue
 				}
 				if dep := reg.pickBestLibrary(hdr); dep != nil {
