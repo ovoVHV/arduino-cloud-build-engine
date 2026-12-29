@@ -4,11 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>CK Arduino Studio · 产品运营中心</title>
-  <link rel="stylesheet" href="/ops/assets/ops.css?v=4" />
+  <link rel="stylesheet" href="/ops/assets/ops.css?v=5" />
 </head>
 <body>
   <div class="ops-shell">
-    <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
+    <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
 
     <aside class="sidebar" id="sidebar" aria-label="主导航">
       <div class="sidebar-brand">
@@ -124,7 +124,7 @@
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span class="desktop-inline">导出</span>
               </button>
-              <div class="dropdown-menu" id="exportMenu" hidden>
+              <div class="dropdown-menu" id="exportMenu" aria-hidden="true">
                 <button type="button" data-export="csv">导出当前视图 CSV</button>
                 <button type="button" data-export="xlsx">导出当前视图 Excel (.xlsx)</button>
                 <button type="button" data-export="xlsx-all">导出全部模块多表 Excel</button>
@@ -143,6 +143,7 @@
         <div class="topbar-filters">
           <!-- Desktop 1-click segmented range pills -->
           <div class="seg-group" id="quickPresetGroup" role="group" aria-label="快捷时间区间">
+            <span class="seg-thumb" aria-hidden="true"></span>
             <button type="button" class="seg-btn" data-preset="today">今日</button>
             <button type="button" class="seg-btn" data-preset="7d">7天</button>
             <button type="button" class="seg-btn active" data-preset="30d">30天</button>
@@ -163,7 +164,7 @@
             <option value="custom">自定义...</option>
           </select>
 
-          <div class="custom-dates" id="customDates" hidden>
+          <div class="custom-dates" id="customDates" aria-hidden="true">
             <input type="date" id="startDateInput" class="ctrl-input" aria-label="开始日期" />
             <span class="date-sep">~</span>
             <input type="date" id="endDateInput" class="ctrl-input" aria-label="结束日期" />
@@ -188,17 +189,30 @@
             <option value="last_month">上月同期</option>
           </select>
         </div>
+        <div class="ops-load-bar" id="opsLoadBar" aria-hidden="true"></div>
       </header>
 
       <main class="content" id="mainContent">
-        <div class="loading-box">正在加载运营数据...</div>
+        <div class="skel-shell" aria-label="正在加载运营数据">
+          <div class="skel-strip"></div>
+          <div class="kpi-grid">
+            <div class="skel-kpi"><div class="skel-line w-45"></div><div class="skel-line h-lg w-60"></div><div class="skel-line w-75"></div></div>
+            <div class="skel-kpi"><div class="skel-line w-45"></div><div class="skel-line h-lg w-55"></div><div class="skel-line w-70"></div></div>
+            <div class="skel-kpi"><div class="skel-line w-50"></div><div class="skel-line h-lg w-65"></div><div class="skel-line w-75"></div></div>
+            <div class="skel-kpi"><div class="skel-line w-40"></div><div class="skel-line h-lg w-50"></div><div class="skel-line w-65"></div></div>
+          </div>
+          <div class="grid-2">
+            <div class="skel-card"><div class="skel-line w-35"></div><div class="skel-chart"></div></div>
+            <div class="skel-card"><div class="skel-line w-35"></div><div class="skel-chart"></div></div>
+          </div>
+        </div>
       </main>
     </div>
   </div>
 
   <!-- Slide-over Detail / Build Inspector / Glossary Drawer -->
-  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
-  <aside class="drawer" id="sideDrawer" hidden aria-label="详情下钻">
+  <div class="drawer-backdrop" id="drawerBackdrop" aria-hidden="true"></div>
+  <aside class="drawer" id="sideDrawer" aria-hidden="true" aria-label="详情下钻">
     <div class="drawer-head">
       <h2 id="drawerTitle">详情</h2>
       <button type="button" class="icon-btn" id="drawerCloseBtn" aria-label="关闭抽屉">
@@ -209,9 +223,9 @@
   </aside>
 
   <!-- Global floating plain-Chinese jargon tooltip -->
-  <div class="ops-tip" id="opsTip" role="tooltip" hidden></div>
+  <div class="ops-tip" id="opsTip" role="tooltip" aria-hidden="true"></div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/ops/assets/ops.js?v=5"></script>
+  <script type="module" src="/ops/assets/ops.js?v=6"></script>
 </body>
 </html>

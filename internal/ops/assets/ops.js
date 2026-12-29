@@ -1,7 +1,7 @@
 import {
   PALETTE, TRAFFIC_COLORS, esc, fmtNum, fmtBytes, fmtSec, fmtMS, sparklineHTML,
   renderLineChart, renderBarChart, renderProportionBar, renderHBarList, renderDonutChart, renderDataTable,
-} from './charts.js?v=4';
+} from './charts.js?v=5';
 
 const VIEW_TITLES = {
   overview: '经营总览',
@@ -209,6 +209,7 @@ const RECLASSIFY_OPTIONS = [
 
 const state = {
   view: 'overview',
+  renderedView: '',
   preset: '30d',
   start: '',
   end: '',
@@ -265,6 +266,282 @@ function fallbackCopy(txt, okMsg) {
   document.body.removeChild(ta);
 }
 
+// ==================== Smooth Motion, Cache & In-Place Update Engine ====================
+const prefersReducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+function setOverlayOpen(el, open) {
+  if (!el) return;
+  el.classList.toggle('is-open', Boolean(open));
+  el.setAttribute('aria-hidden', open ? 'false' : 'true');
+}
+
+const API_CACHE_TTL_MS = 15000;
+const API_CACHE_MAX = 40;
+const apiCache = new Map();
+let viewLoadSeq = 0;
+let viewAbortCtrl = null;
+let activeLoadForceRefresh = false;
+let loadDoneTimer = null;
+let kpiRafIds = [];
+
+function makeAbortError() {
+  const e = new Error('aborted');
+  e.name = 'AbortError';
+  return e;
+}
+
+function isAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.message === 'aborted'));
+}
+
+function startLoadIndicator() {
+  const bar = $('opsLoadBar');
+  const btn = $('refreshBtn');
+  clearTimeout(loadDoneTimer);
+  if (bar) {
+    bar.classList.remove('is-done');
+    bar.classList.add('is-active');
+  }
+  if (btn) btn.classList.add('is-spinning');
+}
+
+function finishLoadIndicator() {
+  const bar = $('opsLoadBar');
+  const btn = $('refreshBtn');
+  if (btn) btn.classList.remove('is-spinning');
+  if (bar) {
+    bar.classList.remove('is-active');
+    bar.classList.add('is-done');
+    clearTimeout(loadDoneTimer);
+    loadDoneTimer = setTimeout(() => bar.classList.remove('is-done'), 420);
+  }
+}
+
+function syncSlidingThumb(groupEl, activeSel, thumbClass, instant = false) {
+  if (!groupEl) return;
+  const active = groupEl.querySelector(activeSel);
+  if (!active || groupEl.offsetWidth === 0 || active.offsetWidth === 0) return;
+
+  let thumb = groupEl.querySelector(`:scope > .${thumbClass}`);
+  if (!thumb) {
+    thumb = document.createElement('span');
+    thumb.className = thumbClass;
+    thumb.setAttribute('aria-hidden', 'true');
+    groupEl.prepend(thumb);
+  }
+
+  const firstPaint = !groupEl.classList.contains('has-thumb');
+  if (instant || firstPaint) groupEl.classList.add('no-anim');
+
+  const left = active.offsetLeft;
+  const width = active.offsetWidth;
+  thumb.style.transform = `translate3d(${left}px, 0, 0)`;
+  thumb.style.width = `${width}px`;
+  groupEl.classList.add('has-thumb');
+
+  if (instant || firstPaint) {
+    requestAnimationFrame(() => groupEl.classList.remove('no-anim'));
+  }
+}
+
+function syncAllSubtabs(root, instant = false) {
+  if (!root) return;
+  root.querySelectorAll('.subtabs').forEach((el) => {
+    syncSlidingThumb(el, '.subtab-btn.active', 'subtab-thumb', instant);
+  });
+}
+
+function animateSubtabHost(host) {
+  if (!host || prefersReducedMotion()) return;
+  host.classList.remove('subtab-enter');
+  void host.offsetWidth;
+  host.classList.add('subtab-enter');
+}
+
+function skeletonHTML() {
+  return `<div class="skel-shell" aria-label="正在加载运营数据">
+    <div class="skel-strip"></div>
+    <div class="kpi-grid">
+      <div class="skel-kpi"><div class="skel-line w-45"></div><div class="skel-line h-lg w-60"></div><div class="skel-line w-75"></div></div>
+      <div class="skel-kpi"><div class="skel-line w-45"></div><div class="skel-line h-lg w-55"></div><div class="skel-line w-70"></div></div>
+      <div class="skel-kpi"><div class="skel-line w-50"></div><div class="skel-line h-lg w-65"></div><div class="skel-line w-75"></div></div>
+      <div class="skel-kpi"><div class="skel-line w-40"></div><div class="skel-line h-lg w-50"></div><div class="skel-line w-65"></div></div>
+    </div>
+    <div class="grid-2">
+      <div class="skel-card"><div class="skel-line w-35"></div><div class="skel-chart"></div></div>
+      <div class="skel-card"><div class="skel-line w-35"></div><div class="skel-chart"></div></div>
+    </div>
+  </div>`;
+}
+
+function kpiCardKey(card, idx) {
+  const lblEl = card.querySelector('.kpi-label-l') || card.querySelector('.kpi-label');
+  const raw = (lblEl?.textContent || '').replace(/\?/g, '').replace(/\s+/g, ' ').trim();
+  return raw || `kpi_${idx}`;
+}
+
+function parseKpiValNodes(valEl) {
+  const walker = document.createTreeWalker(valEl, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  const nums = [];
+  let skeleton = '';
+  let node;
+  while ((node = walker.nextNode())) {
+    const text = node.nodeValue || '';
+    const isFixedScale = /^\s*\/\s*5\s*$/.test(text);
+    const parts = [];
+    const re = /-?\d[\d,]*(?:\.\d+)?/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = re.exec(text))) {
+      if (m.index > lastIdx) {
+        const lit = text.slice(lastIdx, m.index);
+        parts.push({ type: 'text', text: lit });
+        skeleton += lit;
+      }
+      const rawNum = m[0];
+      const cleaned = rawNum.replace(/,/g, '');
+      const val = Number(cleaned);
+      const dotIdx = cleaned.indexOf('.');
+      const decimals = dotIdx >= 0 ? cleaned.length - dotIdx - 1 : 0;
+      const useCommas = rawNum.includes(',') || (decimals === 0 && Math.abs(val) >= 1000);
+      parts.push({
+        type: 'num',
+        index: nums.length,
+        value: val,
+        decimals,
+        useCommas,
+        skipInitial: isFixedScale,
+      });
+      nums.push(val);
+      skeleton += '#';
+      lastIdx = m.index + rawNum.length;
+    }
+    if (lastIdx < text.length) {
+      const tail = text.slice(lastIdx);
+      parts.push({ type: 'text', text: tail });
+      skeleton += tail;
+    }
+    nodes.push({ node, parts });
+  }
+  return { nodes, nums, skeleton: skeleton.replace(/\s+/g, ' ').trim() };
+}
+
+function formatTweenNum(val, decimals, useCommas) {
+  if (decimals > 0) {
+    const fixed = val.toFixed(decimals);
+    if (!useCommas) return fixed;
+    const [intPart, fracPart] = fixed.split('.');
+    return `${Number(intPart).toLocaleString('zh-CN')}.${fracPart}`;
+  }
+  const rounded = Math.round(val);
+  return useCommas ? rounded.toLocaleString('zh-CN') : String(rounded);
+}
+
+function cancelKpiTweens() {
+  for (const id of kpiRafIds) cancelAnimationFrame(id);
+  kpiRafIds = [];
+}
+
+function snapshotKpis(root) {
+  const map = new Map();
+  if (!root) return map;
+  const seen = new Map();
+  root.querySelectorAll('.kpi-card').forEach((card, idx) => {
+    const valEl = card.querySelector('.kpi-val');
+    if (!valEl) return;
+    const baseKey = kpiCardKey(card, idx);
+    const n = (seen.get(baseKey) || 0) + 1;
+    seen.set(baseKey, n);
+    const key = n > 1 ? `${baseKey}#${n}` : baseKey;
+    const parsed = parseKpiValNodes(valEl);
+    map.set(key, { nums: parsed.nums, skeleton: parsed.skeleton });
+  });
+  return map;
+}
+
+function animateKpis(root, prevMap, isSameView) {
+  cancelKpiTweens();
+  if (!root || prefersReducedMotion()) return;
+
+  const jobs = [];
+  const seen = new Map();
+
+  root.querySelectorAll('.kpi-card').forEach((card, idx) => {
+    const valEl = card.querySelector('.kpi-val');
+    if (!valEl) return;
+    const baseKey = kpiCardKey(card, idx);
+    const n = (seen.get(baseKey) || 0) + 1;
+    seen.set(baseKey, n);
+    const key = n > 1 ? `${baseKey}#${n}` : baseKey;
+    const next = parseKpiValNodes(valEl);
+    const prev = isSameView && prevMap ? prevMap.get(key) : null;
+
+    if (isSameView && prev) {
+      if (prev.skeleton === next.skeleton && prev.nums.length === next.nums.length && next.nums.length > 0) {
+        const changed = next.nums.some((v, i) => Number.isFinite(v) && Number.isFinite(prev.nums[i]) && v !== prev.nums[i]);
+        if (changed) {
+          card.classList.add('kpi-changed');
+          jobs.push({ nodes: next.nodes, froms: prev.nums, tos: next.nums });
+        }
+      } else if (prev.skeleton !== next.skeleton) {
+        card.classList.add('kpi-changed');
+        valEl.classList.add('kpi-val-swap');
+      }
+      return;
+    }
+
+    if (!isSameView && next.nums.length > 0) {
+      const froms = next.nums.map((v, i) => {
+        const part = next.nodes.flatMap((x) => x.parts).find((p) => p.type === 'num' && p.index === i);
+        if (part?.skipInitial || !Number.isFinite(v) || v === 0) return v;
+        return 0;
+      });
+      if (froms.some((fv, i) => fv !== next.nums[i])) {
+        jobs.push({ nodes: next.nodes, froms, tos: next.nums });
+      }
+    }
+  });
+
+  if (!jobs.length) return;
+
+  const writeFrame = (progress) => {
+    for (const job of jobs) {
+      for (const { node, parts } of job.nodes) {
+        let out = '';
+        for (const p of parts) {
+          if (p.type === 'text') {
+            out += p.text;
+          } else {
+            const from = job.froms[p.index];
+            const to = job.tos[p.index];
+            const cur = progress >= 1 ? to : from + (to - from) * progress;
+            out += formatTweenNum(cur, p.decimals, p.useCommas);
+          }
+        }
+        node.nodeValue = out;
+      }
+    }
+  };
+
+  // Paint initial frame synchronously before next paint so there is zero snap/flicker
+  writeFrame(0);
+  const duration = isSameView ? 380 : 420;
+  const start = performance.now();
+
+  const tick = (now) => {
+    const raw = Math.min(1, (now - start) / duration);
+    const eased = raw >= 1 ? 1 : 1 - Math.pow(2, -10 * raw);
+    writeFrame(eased);
+    if (raw < 1) {
+      kpiRafIds.push(requestAnimationFrame(tick));
+    } else {
+      kpiRafIds = [];
+    }
+  };
+  kpiRafIds.push(requestAnimationFrame(tick));
+}
+
 // ==================== Floating Smart Tooltip Controller ====================
 function initTooltips() {
   const tipEl = $('opsTip');
@@ -278,10 +555,9 @@ function initTooltips() {
     activeBtn = btn;
     tipEl.innerHTML = `<div class="ops-tip-title">${esc(item.title)}</div><div>${esc(item.desc)}</div>` +
       (item.hint ? `<div class="ops-tip-hint">${esc(item.hint)}</div>` : '');
-    tipEl.hidden = false;
-    const rect = btn.getBoundingClientRect();
     const tw = tipEl.offsetWidth || 290;
     const th = tipEl.offsetHeight || 90;
+    const rect = btn.getBoundingClientRect();
     let left = rect.left + rect.width / 2 - tw / 2;
     left = Math.max(10, Math.min(window.innerWidth - tw - 10, left));
     let top = rect.bottom + 8;
@@ -290,11 +566,12 @@ function initTooltips() {
     }
     tipEl.style.left = `${left}px`;
     tipEl.style.top = `${top}px`;
+    setOverlayOpen(tipEl, true);
   };
 
   const hide = () => {
     activeBtn = null;
-    tipEl.hidden = true;
+    setOverlayOpen(tipEl, false);
   };
 
   document.addEventListener('mouseover', (e) => {
@@ -316,9 +593,9 @@ function initTooltips() {
     if (btn) {
       e.preventDefault();
       e.stopPropagation();
-      if (activeBtn === btn && !tipEl.hidden) hide();
+      if (activeBtn === btn && tipEl.classList.contains('is-open')) hide();
       else show(btn);
-    } else if (!tipEl.hidden) {
+    } else if (tipEl.classList.contains('is-open')) {
       hide();
     }
   });
@@ -342,14 +619,44 @@ function buildQuery(extra = {}) {
 }
 
 async function apiGet(path, extra = {}) {
+  const isViewCall = path !== 'drilldown' && path !== 'bootstrap';
+  const force = isViewCall && (activeLoadForceRefresh || extra.refresh === '1');
+  const signal = isViewCall ? viewAbortCtrl?.signal : undefined;
   const qs = buildQuery(extra);
-  const res = await fetch(`/ops/api/${path}${qs ? '?' + qs : ''}`, { credentials: 'same-origin' });
+  const cacheable = isViewCall && path !== 'sysops';
+  const cacheKey = `${path}?${qs}`;
+
+  if (cacheable && !force) {
+    const hit = apiCache.get(cacheKey);
+    if (hit && Date.now() - hit.ts < API_CACHE_TTL_MS) {
+      if (signal?.aborted) throw makeAbortError();
+      return hit.data;
+    }
+  }
+
+  let res;
+  try {
+    res = await fetch(`/ops/api/${path}${qs ? '?' + qs : ''}`, { credentials: 'same-origin', signal });
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw makeAbortError();
+    throw err;
+  }
+  if (signal?.aborted) throw makeAbortError();
   if (res.status === 401) {
     window.location.href = '/ops/login';
     throw new Error('登录已失效');
   }
   const data = await res.json().catch(() => ({}));
+  if (signal?.aborted) throw makeAbortError();
   if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+
+  if (cacheable) {
+    if (apiCache.size >= API_CACHE_MAX) {
+      const oldest = apiCache.keys().next().value;
+      if (oldest !== undefined) apiCache.delete(oldest);
+    }
+    apiCache.set(cacheKey, { ts: Date.now(), data });
+  }
   return data;
 }
 
@@ -366,6 +673,7 @@ async function apiPost(path, payload) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `保存失败 (${res.status})`);
+  apiCache.clear();
   return data;
 }
 
@@ -389,13 +697,13 @@ function renderDelta(delta, suffix = '', invertGood = false, zeroBaseHint = '') 
 function openDrawer(title, html) {
   $('drawerTitle').textContent = title;
   $('drawerBody').innerHTML = html;
-  $('drawerBackdrop').hidden = false;
-  $('sideDrawer').hidden = false;
+  setOverlayOpen($('drawerBackdrop'), true);
+  setOverlayOpen($('sideDrawer'), true);
 }
 
 function closeDrawer() {
-  $('drawerBackdrop').hidden = true;
-  $('sideDrawer').hidden = true;
+  setOverlayOpen($('drawerBackdrop'), false);
+  setOverlayOpen($('sideDrawer'), false);
 }
 
 function jumpToBuildsAudit(classFilter = '') {
@@ -409,12 +717,18 @@ function jumpToBuildsAudit(classFilter = '') {
 function updateTopbarMeta(rangeObj = null) {
   const chip = $('rangeChip');
   if (chip) {
-    if (rangeObj?.start_day && rangeObj?.end_day) {
-      chip.textContent = rangeObj.start_day === rangeObj.end_day
+    const nextText = (rangeObj?.start_day && rangeObj?.end_day)
+      ? (rangeObj.start_day === rangeObj.end_day
         ? rangeObj.start_day
-        : `${rangeObj.start_day.slice(5)} ~ ${rangeObj.end_day.slice(5)}`;
-    } else {
-      chip.textContent = PRESET_LABELS[state.preset] || state.preset;
+        : `${rangeObj.start_day.slice(5)} ~ ${rangeObj.end_day.slice(5)}`)
+      : (PRESET_LABELS[state.preset] || state.preset);
+    if (chip.textContent !== nextText) {
+      chip.textContent = nextText;
+      if (!prefersReducedMotion()) {
+        chip.classList.remove('is-bump');
+        void chip.offsetWidth;
+        chip.classList.add('is-bump');
+      }
     }
   }
   const ps = $('presetSelect');
@@ -422,6 +736,7 @@ function updateTopbarMeta(rangeObj = null) {
   document.querySelectorAll('#quickPresetGroup .seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.preset === state.preset);
   });
+  syncSlidingThumb($('quickPresetGroup'), '.seg-btn.active', 'seg-thumb');
   const wrap = $('trafficPillWrap');
   if (wrap) {
     wrap.classList.toggle('is-test', ['ai_test', 'ai_and_auto', 'internal_test'].includes(state.traffic));
@@ -952,9 +1267,13 @@ async function renderBuildsAudit(root) {
   });
   $('baSubtabs').querySelectorAll('.subtab-btn').forEach((b) => {
     b.addEventListener('click', () => {
+      if (state.buildTab === b.dataset.tab) return;
       state.buildTab = b.dataset.tab;
-      renderBuildAuditTab($('baTabHost'), d);
+      const host = $('baTabHost');
+      renderBuildAuditTab(host, d);
+      animateSubtabHost(host);
       $('baSubtabs').querySelectorAll('.subtab-btn').forEach((x) => x.classList.toggle('active', x.dataset.tab === state.buildTab));
+      syncSlidingThumb($('baSubtabs'), '.subtab-btn.active', 'subtab-thumb');
       const qb = $('baQuickTokenBtn');
       if (qb) qb.hidden = state.buildTab === 'setup';
     });
@@ -1859,9 +2178,13 @@ async function renderLibraries(root) {
 
   $('libSubtabs').querySelectorAll('.subtab-btn').forEach((b) => {
     b.addEventListener('click', () => {
+      if (state.libTab === b.dataset.tab) return;
       state.libTab = b.dataset.tab;
-      renderLibTab($('libTabHost'), d);
+      const host = $('libTabHost');
+      renderLibTab(host, d);
+      animateSubtabHost(host);
       $('libSubtabs').querySelectorAll('.subtab-btn').forEach((x) => x.classList.toggle('active', x.dataset.tab === state.libTab));
+      syncSlidingThumb($('libSubtabs'), '.subtab-btn.active', 'subtab-thumb');
     });
   });
 
@@ -2113,11 +2436,12 @@ async function renderFunnel(root) {
   const pc = d.post_compile || {};
   const topUsers = Math.max(1, (d.main_stages && d.main_stages[0]?.users) || 1);
 
-  const stageRows = (list, barClass = '') => list.map((s) => {
+  const stageRows = (list, barClass = '') => list.map((s, idx) => {
     const w = Math.min(100, Math.round((s.users / topUsers) * 100));
+    const delay = Math.min(idx * 45, 270);
     return `<div class="funnel-row">
       <div style="font-weight:600;font-size:12.5px">${esc(s.label)}</div>
-      <div class="funnel-track"><div class="funnel-bar ${barClass}" style="width:${w}%"></div></div>
+      <div class="funnel-track"><div class="funnel-bar ${barClass}" style="width:${w}%;--f-delay:${delay}ms"></div></div>
       <div class="funnel-nums"><b>${fmtNum(s.users)} 人</b> · 步转化 ${s.step_conv_pct}% <span class="soft">(流失 ${s.drop_off_pct}%)</span></div>
     </div>`;
   }).join('');
@@ -2236,9 +2560,13 @@ async function renderFeedback(root) {
 
   $('fbSubtabs').querySelectorAll('.subtab-btn').forEach((b) => {
     b.addEventListener('click', () => {
+      if (state.fbTab === b.dataset.tab) return;
       state.fbTab = b.dataset.tab;
-      renderFeedbackTab($('fbTabHost'), d);
+      const host = $('fbTabHost');
+      renderFeedbackTab(host, d);
+      animateSubtabHost(host);
       $('fbSubtabs').querySelectorAll('.subtab-btn').forEach((x) => x.classList.toggle('active', x.dataset.tab === state.fbTab));
+      syncSlidingThumb($('fbSubtabs'), '.subtab-btn.active', 'subtab-thumb');
     });
   });
 
@@ -2761,9 +3089,13 @@ async function renderSysOps(root) {
 
   $('soSubtabs').querySelectorAll('.subtab-btn').forEach((b) => {
     b.addEventListener('click', () => {
+      if (state.sysTab === b.dataset.tab) return;
       state.sysTab = b.dataset.tab;
-      renderSysOpsTab($('soTabHost'), h, live);
+      const host = $('soTabHost');
+      renderSysOpsTab(host, h, live);
+      animateSubtabHost(host);
       $('soSubtabs').querySelectorAll('.subtab-btn').forEach((x) => x.classList.toggle('active', x.dataset.tab === state.sysTab));
+      syncSlidingThumb($('soSubtabs'), '.subtab-btn.active', 'subtab-thumb');
     });
   });
 
@@ -2908,12 +3240,41 @@ function renderSysOpsTab(host, h, live) {
 // ==================== Router & Shell Wiring ====================
 async function loadCurrentView(forceRefresh = false) {
   const root = $('mainContent');
+  const seq = ++viewLoadSeq;
+  if (viewAbortCtrl) viewAbortCtrl.abort();
+  const ctrl = new AbortController();
+  viewAbortCtrl = ctrl;
+  activeLoadForceRefresh = Boolean(forceRefresh);
+
   $('pageTitle').textContent = VIEW_TITLES[state.view] || '产品运营中心';
   updateTopbarMeta();
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
-  root.innerHTML = '<div class="loading-box">正在加载运营数据...</div>';
+
+  const hasContent = Boolean(root.firstElementChild) && !root.querySelector('.skel-shell, .error-box, .loading-box');
+  const sameView = state.renderedView === state.view && hasContent;
+  const prevScrollY = sameView ? window.scrollY : 0;
+  const prevKpis = sameView ? snapshotKpis(root) : null;
+
+  startLoadIndicator();
+  root.classList.remove('anim-view-enter');
+
+  // Delay soft dim by 80ms so instant/cached switches NEVER flicker opacity
+  const dimTimer = setTimeout(() => {
+    if (seq === viewLoadSeq) root.classList.add('is-updating');
+  }, 80);
+
+  // Only show shimmer skeleton on cross-view switch if network takes >220ms; NEVER blank on same-view date switch!
+  const skelTimer = (!sameView && hasContent)
+    ? setTimeout(() => {
+      if (seq === viewLoadSeq) {
+        root.classList.remove('is-updating');
+        root.innerHTML = skeletonHTML();
+      }
+    }, 220)
+    : null;
+
   try {
     switch (state.view) {
       case 'overview': await renderOverview(root, forceRefresh); break;
@@ -2929,9 +3290,41 @@ async function loadCurrentView(forceRefresh = false) {
       case 'sysops': await renderSysOps(root); break;
       default: await renderOverview(root, forceRefresh);
     }
+
+    if (seq !== viewLoadSeq) return;
+    clearTimeout(dimTimer);
+    if (skelTimer) clearTimeout(skelTimer);
+    root.classList.remove('is-updating');
+    finishLoadIndicator();
+    state.renderedView = state.view;
+
+    if (sameView) {
+      window.scrollTo({ top: prevScrollY, behavior: 'instant' });
+      animateKpis(root, prevKpis, true);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      if (!prefersReducedMotion()) {
+        void root.offsetWidth;
+        root.classList.add('anim-view-enter');
+      }
+      animateKpis(root, null, false);
+    }
+    syncAllSubtabs(root, true);
   } catch (err) {
-    root.innerHTML = `<div class="error-box">数据加载失败：${esc(err.message)}<div style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" id="retryBtn">重试</button></div></div>`;
-    $('retryBtn')?.addEventListener('click', () => loadCurrentView(true));
+    clearTimeout(dimTimer);
+    if (skelTimer) clearTimeout(skelTimer);
+    if (isAbortError(err) || seq !== viewLoadSeq) return;
+    root.classList.remove('is-updating');
+    finishLoadIndicator();
+    if (sameView) {
+      showToast('刷新失败：' + err.message);
+    } else {
+      state.renderedView = '';
+      root.innerHTML = `<div class="error-box">数据加载失败：${esc(err.message)}<div style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" id="retryBtn">重试</button></div></div>`;
+      $('retryBtn')?.addEventListener('click', () => loadCurrentView(true));
+    }
+  } finally {
+    if (seq === viewLoadSeq) activeLoadForceRefresh = false;
   }
 }
 
@@ -2942,8 +3335,14 @@ function initTheme() {
       document.documentElement.setAttribute('data-theme', saved);
     }
   } catch {}
+  let themeTm = null;
   $('themeBtn').addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    if (!prefersReducedMotion()) {
+      document.documentElement.classList.add('theme-animating');
+      clearTimeout(themeTm);
+      themeTm = setTimeout(() => document.documentElement.classList.remove('theme-animating'), 240);
+    }
     document.documentElement.setAttribute('data-theme', cur);
     try { localStorage.setItem('ck_ops_theme', cur); } catch {}
   });
@@ -2951,7 +3350,7 @@ function initTheme() {
 
 function closeMobileNav() {
   $('sidebar').classList.remove('open');
-  $('sidebarBackdrop').hidden = true;
+  setOverlayOpen($('sidebarBackdrop'), false);
 }
 
 async function init() {
@@ -2981,7 +3380,7 @@ async function init() {
 
   $('openSidebarBtn').addEventListener('click', () => {
     $('sidebar').classList.add('open');
-    $('sidebarBackdrop').hidden = false;
+    setOverlayOpen($('sidebarBackdrop'), true);
   });
   $('closeSidebarBtn').addEventListener('click', closeMobileNav);
   $('sidebarBackdrop').addEventListener('click', closeMobileNav);
@@ -2991,22 +3390,31 @@ async function init() {
   $('refreshBtn').addEventListener('click', () => loadCurrentView(true));
 
   const selectPreset = (val) => {
+    const prevPreset = state.preset;
+    const customEl = $('customDates');
+    const alreadyOpenCustom = val === 'custom' && prevPreset === 'custom' && customEl?.classList.contains('is-open');
     state.preset = val;
     $('presetSelect').value = val;
-    $('customDates').hidden = val !== 'custom';
+    setOverlayOpen(customEl, val === 'custom' && !alreadyOpenCustom);
     updateTopbarMeta();
-    if (val !== 'custom') loadCurrentView();
+    if (val !== 'custom' && (val !== prevPreset || !state.renderedView)) {
+      loadCurrentView();
+    }
   };
   $('presetSelect').addEventListener('change', () => selectPreset($('presetSelect').value));
   document.querySelectorAll('#quickPresetGroup .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => selectPreset(btn.dataset.preset));
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectPreset(btn.dataset.preset);
+    });
   });
+  $('customDates').addEventListener('click', (e) => e.stopPropagation());
   $('applyCustomDateBtn').addEventListener('click', () => {
     state.start = $('startDateInput').value;
     state.end = $('endDateInput').value;
     if (!state.start || !state.end) { showToast('请选择完整起止日期'); return; }
     state.preset = 'custom';
-    $('customDates').hidden = true;
+    setOverlayOpen($('customDates'), false);
     loadCurrentView();
   });
   $('compareSelect').addEventListener('change', () => { state.compare = $('compareSelect').value; loadCurrentView(); });
@@ -3024,18 +3432,43 @@ async function init() {
 
   $('exportToggleBtn').addEventListener('click', (e) => {
     e.stopPropagation();
-    $('exportMenu').hidden = !$('exportMenu').hidden;
+    const menu = $('exportMenu');
+    setOverlayOpen(menu, !menu.classList.contains('is-open'));
   });
-  document.addEventListener('click', () => { $('exportMenu').hidden = true; });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest?.('.export-menu-wrap')) setOverlayOpen($('exportMenu'), false);
+    if (!e.target.closest?.('#customDates, #presetSelect, #quickPresetGroup')) setOverlayOpen($('customDates'), false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeDrawer();
+      closeMobileNav();
+      setOverlayOpen($('exportMenu'), false);
+      setOverlayOpen($('customDates'), false);
+      setOverlayOpen($('opsTip'), false);
+    }
+  });
+  let resizeRaf = 0;
+  window.addEventListener('resize', () => {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      syncSlidingThumb($('quickPresetGroup'), '.seg-btn.active', 'seg-thumb', true);
+      syncAllSubtabs($('mainContent'), true);
+    });
+  });
+
   $('exportMenu').querySelectorAll('button').forEach((b) => {
     b.addEventListener('click', () => {
-      $('exportMenu').hidden = true;
+      setOverlayOpen($('exportMenu'), false);
       const mode = b.dataset.export;
       const mod = mode === 'xlsx-all' ? 'all' : (state.view === 'feedback' ? 'surveys' : state.view);
       const fmt = mode === 'csv' ? 'csv' : 'xlsx';
       window.location.href = `/ops/export/${fmt}?${buildQuery({ module: mod })}`;
     });
   });
+
+  // Position initial sliding pill without flash
+  requestAnimationFrame(() => syncSlidingThumb($('quickPresetGroup'), '.seg-btn.active', 'seg-thumb', true));
 
   try {
     const boot = await apiGet('bootstrap');

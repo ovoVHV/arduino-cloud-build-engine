@@ -124,9 +124,9 @@ export function sparklineHTML(values = [], color = '#0d9488') {
       <stop offset="0%" stop-color="${color}" stop-opacity="0.26"/>
       <stop offset="100%" stop-color="${color}" stop-opacity="0.01"/>
     </linearGradient></defs>
-    <path d="${areaD}" fill="url(#${gid})"/>
-    <path d="${lineD}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2" fill="${color}"/>
+    <path class="spark-area" d="${areaD}" fill="url(#${gid})"/>
+    <path class="spark-line" pathLength="1" d="${lineD}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle class="spark-dot" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.2" fill="${color}"/>
   </svg>`;
 }
 
@@ -187,10 +187,13 @@ export function renderLineChart(container, { labels = [], series = [], height = 
     let linesSVG = '';
     const firstVisIdx = visible.length ? visible[0]._idx : -1;
 
+    let visOrder = 0;
     activeSeries.forEach((s) => {
       if (s._hidden) return;
       const color = s.color || PALETTE[s._idx % PALETTE.length];
       const pts = s.data.map((v, i) => [xAt(i), yAt(v)]);
+      const delay = Math.min(visOrder * 75, 225);
+      visOrder++;
       if (labels.length > 1) {
         const lineD = monotonePath(pts);
         if (s._idx === firstVisIdx) {
@@ -201,18 +204,18 @@ export function renderLineChart(container, { labels = [], series = [], height = 
             <stop offset="100%" stop-color="${color}" stop-opacity="0"/>
           </linearGradient>`;
           const areaD = `${lineD} L${pts[pts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
-          linesSVG += `<path d="${areaD}" fill="url(#${gid})"/>`;
+          linesSVG += `<path class="lc-area" d="${areaD}" fill="url(#${gid})"/>`;
         }
-        linesSVG += `<path d="${lineD}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+        linesSVG += `<path class="lc-line" pathLength="1" style="--lc-delay:${delay}ms" d="${lineD}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
       } else {
-        linesSVG += `<circle cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="4" fill="${color}"/>`;
+        linesSVG += `<circle class="lc-single-dot" cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="4" fill="${color}"/>`;
       }
     });
 
     const hoverDotsSVG = activeSeries.map((s) => {
       if (s._hidden) return '';
       const color = s.color || PALETTE[s._idx % PALETTE.length];
-      return `<circle class="lc-dot" data-si="${s._idx}" cx="0" cy="0" r="4" fill="${color}" stroke="var(--surface)" stroke-width="2" style="display:none"/>`;
+      return `<circle class="lc-dot" data-si="${s._idx}" cx="0" cy="0" r="4.2" fill="${color}" stroke="var(--surface)" stroke-width="2"/>`;
     }).join('');
 
     const bandW = labels.length > 1 ? plotW / (labels.length - 1) : plotW;
@@ -232,7 +235,7 @@ export function renderLineChart(container, { labels = [], series = [], height = 
       <svg class="chart-svg" viewBox="0 0 ${W} ${H}" style="height:${H}px">
         <defs>${defsSVG}</defs>
         ${gridSVG}${xLabelsSVG}${linesSVG}
-        <line class="lc-guide" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-soft)" stroke-width="1" stroke-dasharray="3 3" style="display:none"/>
+        <line class="lc-guide" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-soft)" stroke-width="1" stroke-dasharray="3 3"/>
         ${hoverDotsSVG}
         ${hitsSVG}
       </svg>
@@ -259,32 +262,32 @@ export function renderLineChart(container, { labels = [], series = [], height = 
         const gx = xAt(idx);
         guide.setAttribute('x1', gx.toFixed(1));
         guide.setAttribute('x2', gx.toFixed(1));
-        guide.style.display = '';
+        guide.classList.add('is-on');
         dots.forEach((d) => {
           const si = Number(d.dataset.si);
           d.setAttribute('cx', gx.toFixed(1));
           d.setAttribute('cy', yAt(series[si].data[idx]).toFixed(1));
-          d.style.display = '';
+          d.classList.add('is-on');
         });
         tip.innerHTML = `<div style="font-weight:700;margin-bottom:5px;font-size:12px">${esc(labels[idx])}</div>` +
           activeSeries.filter((s) => !s._hidden).map((s) => {
             const c = s.color || PALETTE[s._idx % PALETTE.length];
             return `<div style="display:flex;justify-content:space-between;gap:14px;margin-bottom:2px"><span><span class="legend-swatch" style="background:${c};margin-right:6px"></span>${esc(s.name)}</span><b>${fmtNum(s.data[idx])}${esc(unit)}</b></div>`;
           }).join('') + (onClickIndex ? `<div style="font-size:11px;color:var(--accent);margin-top:5px;padding-top:4px;border-top:1px solid var(--border)">点击下钻当日编译明细 →</div>` : '');
-        tip.style.display = 'block';
         const rect = box.getBoundingClientRect();
         const left = Math.min(rect.width - 180, Math.max(8, ev.clientX - rect.left + 12));
         tip.style.left = left + 'px';
         tip.style.top = '8px';
+        tip.classList.add('is-visible');
       });
       if (onClickIndex) {
         el.addEventListener('click', () => onClickIndex(idx));
       }
     });
     box.addEventListener('mouseleave', () => {
-      guide.style.display = 'none';
-      dots.forEach((d) => { d.style.display = 'none'; });
-      tip.style.display = 'none';
+      guide.classList.remove('is-on');
+      dots.forEach((d) => { d.classList.remove('is-on'); });
+      tip.classList.remove('is-visible');
     });
   };
 
@@ -340,6 +343,7 @@ export function renderBarChart(container, { labels = [], series = [], stacked = 
     if (i % labelStep === 0) {
       xLabelsSVG += `<text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">${esc(labels[i])}</text>`;
     }
+    const barDelay = Math.min(i * 18, 220);
     if (stacked) {
       let acc = 0;
       series.forEach((s, si) => {
@@ -348,7 +352,7 @@ export function renderBarChart(container, { labels = [], series = [], stacked = 
         const yTop = yAt(acc + v);
         const yBot = yAt(acc);
         acc += v;
-        barsSVG += `<rect x="${(cx - barGroupW / 2).toFixed(1)}" y="${yTop.toFixed(1)}" width="${barGroupW.toFixed(1)}" height="${Math.max(1, yBot - yTop).toFixed(1)}" rx="3" fill="${s.color || PALETTE[si % PALETTE.length]}"/>`;
+        barsSVG += `<rect class="bc-bar" data-col="${i}" style="--bar-delay:${barDelay}ms" x="${(cx - barGroupW / 2).toFixed(1)}" y="${yTop.toFixed(1)}" width="${barGroupW.toFixed(1)}" height="${Math.max(1, yBot - yTop).toFixed(1)}" rx="3" fill="${s.color || PALETTE[si % PALETTE.length]}"/>`;
       });
     } else {
       const bw = Math.max(3, barGroupW / series.length - 1.5);
@@ -357,7 +361,7 @@ export function renderBarChart(container, { labels = [], series = [], stacked = 
         const yTop = yAt(v);
         const bh = Math.max(0, padT + plotH - yTop);
         const bx = cx - barGroupW / 2 + si * (bw + 1.5);
-        barsSVG += `<rect x="${bx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${s.color || PALETTE[si % PALETTE.length]}"/>`;
+        barsSVG += `<rect class="bc-bar" data-col="${i}" style="--bar-delay:${barDelay}ms" x="${bx.toFixed(1)}" y="${yTop.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${s.color || PALETTE[si % PALETTE.length]}"/>`;
       });
     }
     barsSVG += `<rect class="bc-hit" data-idx="${i}" x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" style="cursor:${onClickIndex ? 'pointer' : 'crosshair'}"/>`;
@@ -374,19 +378,28 @@ export function renderBarChart(container, { labels = [], series = [], stacked = 
 
   const box = container.querySelector('.chart-box');
   const tip = container.querySelector('.chart-tooltip');
+  const allBars = Array.from(box.querySelectorAll('.bc-bar'));
   box.querySelectorAll('.bc-hit').forEach((el) => {
     const idx = Number(el.dataset.idx);
     el.addEventListener('mouseenter', (ev) => {
+      allBars.forEach((b) => {
+        const hit = Number(b.dataset.col) === idx;
+        b.classList.toggle('is-hl', hit);
+        b.classList.toggle('is-dim', !hit);
+      });
       tip.innerHTML = `<div style="font-weight:700;margin-bottom:4px">${esc(labels[idx])}</div>` +
         series.map((s, si) => `<div style="display:flex;justify-content:space-between;gap:14px"><span><span class="legend-swatch" style="background:${s.color || PALETTE[si % PALETTE.length]};margin-right:5px"></span>${esc(s.name)}</span><b>${fmtNum(s.data[idx])}${esc(unit)}</b></div>`).join('');
-      tip.style.display = 'block';
       const rect = box.getBoundingClientRect();
       tip.style.left = Math.min(rect.width - 175, Math.max(8, ev.clientX - rect.left + 12)) + 'px';
       tip.style.top = '8px';
+      tip.classList.add('is-visible');
     });
     if (onClickIndex) el.addEventListener('click', () => onClickIndex(idx));
   });
-  box.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  box.addEventListener('mouseleave', () => {
+    allBars.forEach((b) => b.classList.remove('is-hl', 'is-dim'));
+    tip.classList.remove('is-visible');
+  });
 }
 
 // Horizontal Stacked Proportion Bar (for Traffic Split: Real vs AI vs Automated vs Internal)
@@ -417,11 +430,26 @@ export function renderProportionBar(container, items = [], { onClick = null, emp
   }).join('');
 
   container.innerHTML = `<div class="prop-bar">${segs}</div><div class="prop-legend">${legend}</div>`;
-  if (onClick) {
-    container.querySelectorAll('[data-idx]').forEach((el) => {
-      el.addEventListener('click', () => onClick(valid[Number(el.dataset.idx)]));
+  const segEls = Array.from(container.querySelectorAll('.prop-seg'));
+  const itemEls = Array.from(container.querySelectorAll('.prop-item'));
+  const setHover = (activeIdx) => {
+    segEls.forEach((el) => {
+      const i = Number(el.dataset.idx);
+      el.classList.toggle('is-hl', activeIdx !== null && i === activeIdx);
+      el.classList.toggle('is-dim', activeIdx !== null && i !== activeIdx);
     });
-  }
+    itemEls.forEach((el) => {
+      el.classList.toggle('is-hl', activeIdx !== null && Number(el.dataset.idx) === activeIdx);
+    });
+  };
+  container.querySelectorAll('[data-idx]').forEach((el) => {
+    const idx = Number(el.dataset.idx);
+    el.addEventListener('mouseenter', () => setHover(idx));
+    el.addEventListener('mouseleave', () => setHover(null));
+    if (onClick) {
+      el.addEventListener('click', () => onClick(valid[idx]));
+    }
+  });
 }
 
 // Plausible-style horizontal ranked bar list
@@ -434,8 +462,9 @@ export function renderHBarList(container, items = [], { onClick = null, emptyTex
   const maxV = Math.max(1, ...items.map((x) => Number(x.value || 0)));
   container.innerHTML = `<div class="hbar-list">${items.map((x, idx) => {
     const pct = Math.min(100, (Number(x.value || 0) / maxV) * 100);
+    const delay = Math.min(idx * 32, 220);
     return `<div class="hbar-item" data-idx="${idx}" style="${onClick ? '' : 'cursor:default'}">
-      <div class="hbar-fill" style="width:${pct.toFixed(1)}%"></div>
+      <div class="hbar-fill" style="width:${pct.toFixed(1)}%;--hbar-delay:${delay}ms"></div>
       <span class="hbar-label" title="${esc(x.label)}">${esc(x.label)}</span>
       <span class="hbar-meta">
         ${x.sub ? `<span class="muted">${esc(x.sub)}</span>` : ''}
@@ -450,7 +479,7 @@ export function renderHBarList(container, items = [], { onClick = null, emptyTex
   }
 }
 
-// Crisp SVG Donut chart
+// Crisp SVG Donut chart with smooth ring sweep & interactive hover highlight
 export function renderDonutChart(container, items = [], { centerLabel = '总计', emptyText = '暂无分布数据' } = {}) {
   if (!container) return;
   const valid = items.filter((x) => Number(x.value || 0) > 0);
@@ -461,33 +490,78 @@ export function renderDonutChart(container, items = [], { centerLabel = '总计'
   }
   const R = 50, C = 2 * Math.PI * R;
   let offset = 0;
-  const circles = valid.map((it, idx) => {
+  const segMeta = valid.map((it, idx) => {
     const frac = Number(it.value) / total;
     const len = frac * C;
     const col = it.color || PALETTE[idx % PALETTE.length];
-    const seg = `<circle cx="68" cy="68" r="${R}" fill="none" stroke="${col}" stroke-width="16" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 68 68)"/>`;
+    const m = { idx, len, gap: C - len, offset, col, it };
     offset += len;
-    return seg;
-  }).join('');
+    return m;
+  });
+
+  const circles = segMeta.map((m) =>
+    `<circle class="donut-seg" data-idx="${m.idx}" data-target="${m.len.toFixed(2)} ${m.gap.toFixed(2)}" cx="68" cy="68" r="${R}" fill="none" stroke="${m.col}" stroke-width="16" stroke-dasharray="0 ${C.toFixed(2)}" stroke-dashoffset="${(-m.offset).toFixed(2)}" style="--d-delay:${Math.min(m.idx * 55, 220)}ms" transform="rotate(-90 68 68)"/>`
+  ).join('');
 
   const legend = valid.map((it, idx) => {
     const col = it.color || PALETTE[idx % PALETTE.length];
     const pct = ((Number(it.value) / total) * 100).toFixed(1);
-    return `<div class="donut-row">
+    return `<div class="donut-row" data-idx="${idx}">
       <span class="donut-row-l"><span class="legend-swatch" style="background:${col}"></span><span>${esc(it.label)}</span></span>
       <span><b>${fmtNum(it.value)}</b> <span class="soft">(${pct}%)</span></span>
     </div>`;
   }).join('');
 
   container.innerHTML = `<div class="donut-wrap">
-    <svg width="136" height="136" viewBox="0 0 136 136" style="flex-shrink:0">
+    <svg width="136" height="136" viewBox="0 0 136 136" style="flex-shrink:0;overflow:visible">
       <circle cx="68" cy="68" r="${R}" fill="none" stroke="var(--surface-alt)" stroke-width="16"/>
       ${circles}
-      <text x="68" y="65" text-anchor="middle" font-size="18" font-weight="750" fill="var(--text)">${fmtNum(total)}</text>
-      <text x="68" y="81" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">${esc(centerLabel)}</text>
+      <text class="donut-center-val" x="68" y="65" text-anchor="middle" font-size="18" font-weight="750" fill="var(--text)">${fmtNum(total)}</text>
+      <text class="donut-center-lbl" x="68" y="81" text-anchor="middle" font-size="10.5" fill="var(--text-soft)">${esc(centerLabel)}</text>
     </svg>
     <div class="donut-legend">${legend}</div>
   </div>`;
+
+  const segEls = Array.from(container.querySelectorAll('.donut-seg'));
+  const rowEls = Array.from(container.querySelectorAll('.donut-row'));
+  const valTxt = container.querySelector('.donut-center-val');
+  const lblTxt = container.querySelector('.donut-center-lbl');
+
+  const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const applyTarget = () => {
+    segEls.forEach((c) => {
+      if (c.dataset.target) c.setAttribute('stroke-dasharray', c.dataset.target);
+    });
+  };
+  if (reduced) {
+    applyTarget();
+  } else {
+    requestAnimationFrame(() => requestAnimationFrame(applyTarget));
+  }
+
+  const setActive = (idx) => {
+    segEls.forEach((c) => {
+      const i = Number(c.dataset.idx);
+      c.classList.toggle('is-hl', idx !== null && i === idx);
+      c.classList.toggle('is-dim', idx !== null && i !== idx);
+    });
+    rowEls.forEach((r) => {
+      r.classList.toggle('is-hl', idx !== null && Number(r.dataset.idx) === idx);
+    });
+    if (idx !== null && valid[idx]) {
+      valTxt.textContent = fmtNum(valid[idx].value);
+      const rawLbl = String(valid[idx].label || '');
+      lblTxt.textContent = rawLbl.length > 7 ? rawLbl.slice(0, 7) + '…' : rawLbl;
+    } else {
+      valTxt.textContent = fmtNum(total);
+      lblTxt.textContent = centerLabel;
+    }
+  };
+  [...segEls, ...rowEls].forEach((el) => {
+    const idx = Number(el.dataset.idx);
+    el.addEventListener('mouseenter', () => setActive(idx));
+    el.addEventListener('mouseleave', () => setActive(null));
+  });
 }
 
 // Reusable Sortable + Searchable + Paginated Data Table
