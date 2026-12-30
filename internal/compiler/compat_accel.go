@@ -73,18 +73,30 @@ var (
 	macroHitCache   = make(map[string]bool) // key: lib.ContentHash + "|" + macro
 )
 
-// extractPreIncludeMacros inspects concatenated .ino source and returns:
+// extractPreIncludeMacrosDetailed inspects concatenated .ino source and returns:
 //   - macros: sorted unique macro names from `#define NAME` / `#undef NAME` directives that
 //     appear strictly BEFORE at least one subsequent `#include` directive;
+//   - beforeFirst: sorted unique macro names appearing strictly BEFORE the very first `#include`;
+//   - byHeader: map from each included header path (as written in `#include <H>` or `#include "H"`)
+//     to the sorted unique macro names defined/undefined strictly BEFORE any `#include` of that header;
 //   - hasLocalHdr: true if a local user `#include "file.h"` precedes a subsequent `#include`.
 //
 // Standard Arduino variable declarations (e.g. `int pin_led = 5;`) and `#define` lines
 // placed AFTER the last `#include` are cleanly ignored.
-func extractPreIncludeMacros(src string, userFiles map[string]string) (macros []string, hasLocalHdr bool) {
+func extractPreIncludeMacrosDetailed(src string, userFiles map[string]string) (
+	macros []string,
+	beforeFirst []string,
+	byHeader map[string][]string,
+	hasLocalHdr bool,
+) {
 	cleaned := stripCComments(src)
+	var seenOrdered []string
+	seenSet := make(map[string]bool)
 	var pending []string
 	pendingLocal := false
 	confirmed := make(map[string]bool)
+	byHeaderSets := make(map[string]map[string]bool)
+	seenAnyInclude := false
 
 	pos := 0
 	for pos < len(cleaned) {
@@ -102,10 +114,33 @@ func extractPreIncludeMacros(src string, userFiles map[string]string) (macros []
 			continue
 		}
 		if m := macroNameRe.FindStringSubmatch(trim); len(m) == 2 {
-			pending = append(pending, m[1])
+			name := m[1]
+			pending = append(pending, name)
+			if !seenSet[name] {
+				seenSet[name] = true
+				seenOrdered = append(seenOrdered, name)
+			}
 			continue
 		}
 		if im := firstIncludeRe.FindStringSubmatch(trim); len(im) == 3 {
+			hdr := filepath.ToSlash(strings.TrimSpace(im[2]))
+			if !seenAnyInclude {
+				seenAnyInclude = true
+				if len(seenOrdered) > 0 {
+					beforeFirst = append([]string(nil), seenOrdered...)
+					sort.Strings(beforeFirst)
+				}
+			}
+			if hdr != "" {
+				set := byHeaderSets[hdr]
+				if set == nil {
+					set = make(map[string]bool, len(seenOrdered))
+					byHeaderSets[hdr] = set
+				}
+				for _, name := range seenOrdered {
+					set[name] = true
+				}
+			}
 			if len(pending) > 0 {
 				for _, name := range pending {
 					confirmed[name] = true
@@ -129,6 +164,30 @@ func extractPreIncludeMacros(src string, userFiles map[string]string) (macros []
 		}
 		sort.Strings(macros)
 	}
+	if len(byHeaderSets) > 0 {
+		byHeader = make(map[string][]string, len(byHeaderSets))
+		for hdr, set := range byHeaderSets {
+			if len(set) == 0 {
+				byHeader[hdr] = nil
+				continue
+			}
+			list := make([]string, 0, len(set))
+			for k := range set {
+				list = append(list, k)
+			}
+			sort.Strings(list)
+			byHeader[hdr] = list
+		}
+	}
+	return macros, beforeFirst, byHeader, hasLocalHdr
+}
+
+// extractPreIncludeMacros inspects concatenated .ino source and returns:
+//   - macros: sorted unique macro names from `#define NAME` / `#undef NAME` directives that
+//     appear strictly BEFORE at least one subsequent `#include` directive;
+//   - hasLocalHdr: true if a local user `#include "file.h"` precedes a subsequent `#include`.
+func extractPreIncludeMacros(src string, userFiles map[string]string) (macros []string, hasLocalHdr bool) {
+	macros, _, _, hasLocalHdr = extractPreIncludeMacrosDetailed(src, userFiles)
 	return macros, hasLocalHdr
 }
 
@@ -230,51 +289,169 @@ func libraryHeadersMentionIdent(lib *LibraryInfo, ident string) bool {
 	return found
 }
 
+var (
+	basePCHHeaders = []string{
+		"Arduino.h",
+		"Wire.h",
+		"SPI.h",
+		"Preferences.h",
+		"WiFi.h",
+		"Network.h",
+		"HTTPClient.h",
+		"NetworkClientSecure.h",
+		"WebServer.h",
+		"FS.h",
+	}
+	basePCHCoreDirs = []string{
+		"Wire", "SPI", "Preferences", "WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer", "FS",
+	}
+)
+
+// analyzePreIncludePCHConflicts performs position-aware, per-library conflict analysis for
+// pre-include `#define`/`#undef` directives:
+//   - skipAll=true when a local user header precedes another `#include`, OR when a macro could
+//     affect base PCH headers (`Arduino.h`, `Wire.h`, `SPI.h`, `WiFi.h`, etc.).
+//   - excludedLibs marks individual resolved libraries whose headers are affected by a macro
+//     defined before their `#include` (e.g. `#define DECODE_NEC` / `#define NO_LED_FEEDBACK_CODE`
+//     right before `#include <IRremote.hpp>`), allowing unrelated heavy libraries included
+//     earlier (such as `#include <U8g2lib.h>`) to keep full dynamic PCH acceleration with
+//     100% exact C++ preprocessor semantics.
+func analyzePreIncludePCHConflicts(
+	prep *PreprocessedSketch,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+) (skipAll bool, reason string, excludedLibs map[string]bool) {
+	if prep == nil {
+		return false, "", nil
+	}
+	if prep.HasLocalHeaderBeforeInclude {
+		return true, "local_hdr_pre_include", nil
+	}
+	if len(prep.PreIncludeMacros) == 0 {
+		return false, "", nil
+	}
+
+	hasByHeader := prep.PreIncludeMacrosByHeader != nil
+
+	// 1. Check base PCH safety (Arduino.h + bundled core headers baked into base/dynamic PCH).
+	var baseReservedCheck []string
+	if !hasByHeader {
+		baseReservedCheck = prep.PreIncludeMacros
+	} else {
+		seenBase := make(map[string]bool)
+		addMacros := func(list []string) {
+			for _, m := range list {
+				if !seenBase[m] {
+					seenBase[m] = true
+					baseReservedCheck = append(baseReservedCheck, m)
+				}
+			}
+		}
+		addMacros(prep.PreIncludeMacrosBeforeFirst)
+		for _, bh := range basePCHHeaders {
+			if ms, ok := prep.PreIncludeMacrosByHeader[bh]; ok {
+				addMacros(ms)
+			}
+		}
+		if reg != nil {
+			for _, coreDir := range basePCHCoreDirs {
+				cl := reg.ByKey["core:"+coreDir]
+				if cl == nil {
+					continue
+				}
+				for hdr := range cl.Headers {
+					if ms, ok := prep.PreIncludeMacrosByHeader[hdr]; ok {
+						addMacros(ms)
+					}
+				}
+			}
+		}
+		sort.Strings(baseReservedCheck)
+	}
+	for _, macro := range baseReservedCheck {
+		if isReservedPCHMacro(macro) {
+			return true, "macro:" + macro, nil
+		}
+	}
+
+	// Check whether any pre-include macro is literally referenced inside bundled base core headers.
+	if reg != nil {
+		for _, coreDir := range basePCHCoreDirs {
+			cl := reg.ByKey["core:"+coreDir]
+			if cl == nil {
+				continue
+			}
+			_, _ = ComputeLibraryContentHash(cl)
+			for _, macro := range prep.PreIncludeMacros {
+				if libraryHeadersMentionIdent(cl, macro) {
+					return true, "macro:" + macro, nil
+				}
+			}
+		}
+	}
+
+	// 2. Per-library conflict isolation for resolved sketch libraries.
+	if resolved == nil || len(resolved.Libs) == 0 {
+		return false, "", nil
+	}
+	for _, lib := range resolved.Libs {
+		if lib == nil {
+			continue
+		}
+		_, _ = ComputeLibraryContentHash(lib)
+		var directMacros []string
+		directMatched := false
+		if hasByHeader {
+			mset := make(map[string]bool)
+			for hdr := range lib.Headers {
+				if ms, ok := prep.PreIncludeMacrosByHeader[hdr]; ok {
+					directMatched = true
+					for _, m := range ms {
+						mset[m] = true
+					}
+				}
+			}
+			if len(mset) > 0 {
+				directMacros = make([]string, 0, len(mset))
+				for m := range mset {
+					directMacros = append(directMacros, m)
+				}
+				sort.Strings(directMacros)
+			}
+		} else {
+			directMatched = true
+			directMacros = prep.PreIncludeMacros
+		}
+
+		checkMacros := directMacros
+		checkReserved := directMatched
+		if !directMatched {
+			checkMacros = prep.PreIncludeMacros
+		}
+		for _, macro := range checkMacros {
+			if (checkReserved && isReservedPCHMacro(macro)) || libraryHeadersMentionIdent(lib, macro) {
+				if excludedLibs == nil {
+					excludedLibs = make(map[string]bool)
+				}
+				excludedLibs[lib.Key] = true
+				if reason == "" {
+					reason = "macro:" + macro
+				}
+				break
+			}
+		}
+	}
+	return false, reason, excludedLibs
+}
+
 // checkPreIncludePCHConflict decides fail-closed whether pre-include directives in prep
 // could alter any resolved library or base PCH header. Ordinary student pin/constant macros
 // like `#define led_pin 5` or `#define WIFI_SSID "lab"` before `#include <U8g2lib.h>` never
 // appear in library headers and safely keep full PCH acceleration!
 func checkPreIncludePCHConflict(prep *PreprocessedSketch, reg *LibraryRegistry, resolved *ResolvedLibraries) (skip bool, reason string) {
-	if prep == nil {
-		return false, ""
-	}
-	if prep.HasLocalHeaderBeforeInclude {
-		return true, "local_hdr_pre_include"
-	}
-	if len(prep.PreIncludeMacros) == 0 {
-		return false, ""
-	}
-
-	// Build full list of libraries whose headers are included in base PCHs or resolved sketch deps.
-	var checkLibs []*LibraryInfo
-	seen := make(map[string]bool)
-	addLib := func(l *LibraryInfo) {
-		if l != nil && !seen[l.Key] {
-			seen[l.Key] = true
-			_, _ = ComputeLibraryContentHash(l)
-			checkLibs = append(checkLibs, l)
-		}
-	}
-	if resolved != nil {
-		for _, l := range resolved.Libs {
-			addLib(l)
-		}
-	}
-	if reg != nil {
-		for _, coreDir := range []string{"Wire", "SPI", "Preferences", "WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer", "FS"} {
-			addLib(reg.ByKey["core:"+coreDir])
-		}
-	}
-
-	for _, macro := range prep.PreIncludeMacros {
-		if isReservedPCHMacro(macro) {
-			return true, "macro:" + macro
-		}
-		for _, l := range checkLibs {
-			if libraryHeadersMentionIdent(l, macro) {
-				return true, "macro:" + macro
-			}
-		}
+	skipAll, reason, excluded := analyzePreIncludePCHConflicts(prep, reg, resolved)
+	if skipAll || len(excluded) > 0 {
+		return true, reason
 	}
 	return false, ""
 }
@@ -785,10 +962,10 @@ func summarizeSplitFallbackReason(errPath string) string {
 }
 
 func shortPCHLabel(pchHdr string, isDyn bool, skipReason string) string {
-	if skipReason != "" {
-		return "none(" + skipReason + ")"
-	}
 	if pchHdr == "" {
+		if skipReason != "" {
+			return "none(" + skipReason + ")"
+		}
 		return "none"
 	}
 	if isDyn {

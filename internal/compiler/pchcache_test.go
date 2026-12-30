@@ -759,3 +759,103 @@ func TestEnsureDynamicPCHDeferredHoldsUntilTriggered(t *testing.T) {
 		t.Fatalf("expected 1 execution after deferred trigger, got %d", got)
 	}
 }
+
+func TestPlanDynamicHeavyPCH_AVRThresholdAndPerLibExclusion(t *testing.T) {
+	base := t.TempDir()
+	spec, ok := boards.Lookup("arduino:avr:nano")
+	if !ok {
+		t.Fatal("missing arduino:avr:nano spec")
+	}
+	wf := func(rel, content string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	coreRoot := filepath.Join(spec.PlatSubdir, "1.8.8", "libraries")
+	wf(filepath.Join(coreRoot, "Wire", "src", "Wire.h"), "#pragma once\n")
+	wf(filepath.Join(coreRoot, "SPI", "src", "SPI.h"), "#pragma once\n")
+	wf("cores/arduino/Arduino.h", "#pragma once\n")
+
+	// Huge AVR library (>= 512 KiB non-font headers, mirroring U8g2 3.1 MiB)
+	hugePad := strings.Repeat("extern int avr_u8_sym_placeholder;\n", 17000) // ~595 KiB
+	wf("user/libraries/FakeU8g2/library.properties", "name=FakeU8g2\narchitectures=*\n")
+	wf("user/libraries/FakeU8g2/src/FakeU8g2.h", "#ifndef FAKE_U8G2_H\n#define FAKE_U8G2_H\n"+hugePad+"#endif\n")
+
+	// Another huge AVR library (mirroring IRremote 709 KiB) with config macros
+	wf("user/libraries/FakeIR/library.properties", "name=FakeIR\narchitectures=*\n")
+	wf("user/libraries/FakeIR/src/FakeIR.hpp", "#ifndef FAKE_IR_HPP\n#define FAKE_IR_HPP\n#ifdef DECODE_NEC\nint nec();\n#endif\n"+hugePad+"#endif\n")
+
+	// Medium AVR library (~96 KiB: above 64 KiB ESP32 threshold, below 512 KiB AVR threshold)
+	medPad := strings.Repeat("extern int avr_med_placeholder;\n", 3000) // ~96 KiB
+	wf("user/libraries/FakeMed/library.properties", "name=FakeMed\narchitectures=*\n")
+	wf("user/libraries/FakeMed/src/FakeMed.h", "#pragma once\n"+medPad)
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{
+		Chip:              "avr_nano",
+		CompilerBin:       "/usr/bin/avr-g++",
+		CompileArgs:       []string{"-Os", "-mmcu=atmega328p"},
+		SystemIncludeDirs: []string{filepath.Join(base, "cores", "arduino")},
+	}
+
+	// 1. Medium (<512 KiB) library on AVR must NOT create a dynamic .gch.
+	medFiles := map[string]string{"sketch.ino": "#include <FakeMed.h>\nvoid setup(){}\n"}
+	medRes, err := ResolveSketchLibraries(medFiles, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := planDynamicHeavyPCHWithExclusions(prof, spec, medFiles, reg, medRes, false, nil); p != nil {
+		t.Fatalf("expected nil AVR PCH plan for <512 KiB library, got %+v", p)
+	}
+
+	// 2. Massive U8g2 + macro-configured IRremote on AVR: FakeIR is excluded via analyzePreIncludePCHConflicts,
+	//    while FakeU8g2 gets a clean core-tier dynamic AVR PCH covering Arduino.h + Wire.h + SPI.h + FakeU8g2.h!
+	nanoSrc := `#include "Arduino.h"
+#include <FakeU8g2.h>
+#include <Wire.h>
+#define DECODE_NEC
+#define NO_LED_FEEDBACK_CODE
+#include <FakeIR.hpp>
+void setup(){}
+`
+	nanoFiles := map[string]string{"sketch.ino": nanoSrc}
+	prep, err := PreprocessSketchFiles(context.Background(), nanoFiles, "", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nanoRes, err := ResolveSketchLibraries(nanoFiles, prof, spec, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipAll, _, excluded := analyzePreIncludePCHConflicts(prep, reg, nanoRes)
+	if skipAll {
+		t.Fatalf("expected skipAll=false, got true")
+	}
+	plan := planDynamicHeavyPCHWithExclusions(prof, spec, nanoFiles, reg, nanoRes, skipAll, excluded)
+	if plan == nil {
+		t.Fatal("expected non-nil AVR dynamic PCH plan for FakeU8g2")
+	}
+	if plan.Tier != "core" {
+		t.Fatalf("expected AVR tier=core, got %s", plan.Tier)
+	}
+	joined := strings.Join(plan.Headers, ",")
+	for _, want := range []string{"Arduino.h", "Wire.h", "SPI.h", "FakeU8g2.h"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %s in AVR PCH headers, got %v", want, plan.Headers)
+		}
+	}
+	if strings.Contains(joined, "FakeIR.hpp") {
+		t.Fatalf("expected macro-excluded FakeIR.hpp to be absent from PCH headers, got %v", plan.Headers)
+	}
+	if !strings.HasPrefix(plan.CacheKey, "avr_nano_core_FakeU8g2_") {
+		t.Fatalf("unexpected AVR cacheKey: %s", plan.CacheKey)
+	}
+}

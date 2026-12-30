@@ -26,6 +26,11 @@ const (
 	// IRremote 709 KiB, ArduinoJson 328 KiB, Adafruit_GFX 72 KiB, MD_Parola 88 KiB).
 	heavyPCHHeaderThreshold int64 = 64 * 1024
 
+	// avrHeavyPCHHeaderThreshold raises the bar to 512 KiB on AVR so lightweight AVR sketches
+	// stay ~0.3s without .gch overhead, while multi-megabyte headers like U8g2 (3.1 MiB) and
+	// IRremote (709 KiB) drop from ~8-11s to ~1-3s via dynamic AVR .gch caching.
+	avrHeavyPCHHeaderThreshold int64 = 512 * 1024
+
 	// defaultMaxPCHCacheBytes bounds persistent dynamic .gch storage under fastpath-runtime/pch/
 	// to 3 GiB by default (override via ACBE_MAX_PCH_CACHE_MB; set 0 to disable dynamic PCH).
 	defaultMaxPCHCacheBytes int64 = 3 * 1024 * 1024 * 1024
@@ -49,6 +54,13 @@ var staticBasePCHCoreDirs = map[string]bool{
 	"NetworkClientSecure": true,
 	"WebServer":           true,
 	"FS":                  true,
+}
+
+func heavyPCHThresholdForSpec(spec boards.Spec) int64 {
+	if boards.IsAVRChip(spec.Chip) {
+		return avrHeavyPCHHeaderThreshold
+	}
+	return heavyPCHHeaderThreshold
 }
 
 func isDynamicHeavyPCHCandidateLib(lib *LibraryInfo) bool {
@@ -350,11 +362,57 @@ func extractHeaderDirectIncludes(src string) []string {
 	return out
 }
 
+// extractUnconditionalLibraryIncludes returns top-level unconditional `#include <...>`
+// or non-local `#include "..."` header names appearing outside any `#if`/`#ifdef`/`#ifndef`.
+func extractUnconditionalLibraryIncludes(src string, userFiles map[string]string) []string {
+	cleaned := stripCComments(src)
+	var out []string
+	seen := make(map[string]bool)
+	condDepth := 0
+	for _, line := range strings.Split(cleaned, "\n") {
+		trim := strings.TrimSpace(line)
+		if !strings.HasPrefix(trim, "#") {
+			continue
+		}
+		pm := ppDirectiveRe.FindStringSubmatch(trim)
+		if len(pm) < 2 {
+			continue
+		}
+		dir := pm[1]
+		switch dir {
+		case "if", "ifdef", "ifndef":
+			condDepth++
+		case "endif":
+			if condDepth > 0 {
+				condDepth--
+			}
+		case "include":
+			if condDepth != 0 {
+				continue
+			}
+			if im := firstIncludeRe.FindStringSubmatch(trim); len(im) == 3 {
+				hdr := strings.TrimSpace(im[2])
+				if hdr == "" {
+					continue
+				}
+				if im[1] == `"` {
+					if _, isLocal := userFiles[hdr]; isLocal {
+						continue
+					}
+				}
+				norm := filepath.ToSlash(hdr)
+				if !seen[norm] {
+					seen[norm] = true
+					out = append(out, norm)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // planDynamicHeavyPCH inspects a sketch's resolved libraries and builds a canonical,
-// superset PCH plan when at least one heavy third-party header (>= 64 KiB) is used.
-// Lightweight sensor headers (e.g. DHT, BME280, Servo, OneWire) are intentionally
-// excluded from the PCH key so dozens of sketches sharing e.g. U8g2lib.h or
-// ArduinoJson.h + WiFi all reuse the exact same .gch file!
+// superset PCH plan when at least one heavy third-party header is used.
 func planDynamicHeavyPCH(
 	prof *FastPathProfile,
 	spec boards.Spec,
@@ -363,7 +421,25 @@ func planDynamicHeavyPCH(
 	resolved *ResolvedLibraries,
 	skipPCH bool,
 ) *dynamicPCHPlan {
-	if skipPCH || prof == nil || reg == nil || resolved == nil || boards.IsAVRChip(spec.Chip) {
+	return planDynamicHeavyPCHWithExclusions(prof, spec, files, reg, resolved, skipPCH, nil)
+}
+
+// planDynamicHeavyPCHWithExclusions builds a canonical superset PCH plan while excluding
+// any libraries in excludedLibs (e.g. libraries affected by pre-include config macros) as
+// well as any heavy library whose transitive own-dependencies overlap excludedLibs.
+// Lightweight sensor headers (e.g. DHT, BME280, Servo, OneWire) are intentionally
+// excluded from the PCH key so dozens of sketches sharing e.g. U8g2lib.h or
+// ArduinoJson.h + WiFi all reuse the exact same .gch file!
+func planDynamicHeavyPCHWithExclusions(
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	excludedLibs map[string]bool,
+) *dynamicPCHPlan {
+	if skipPCH || prof == nil || reg == nil || resolved == nil {
 		return nil
 	}
 	if resolved.HasUnconditionalMiss || resolved.HasConditionalUnknown {
@@ -373,11 +449,12 @@ func planDynamicHeavyPCH(
 		return nil
 	}
 
+	threshold := heavyPCHThresholdForSpec(spec)
 	resolvedSet := make(map[string]*LibraryInfo, len(resolved.Libs))
 	hasHeavyCandidate := false
 	for _, lib := range resolved.Libs {
 		resolvedSet[lib.Key] = lib
-		if isDynamicHeavyPCHCandidateLib(lib) && libraryNonFontHeaderBytes(lib) >= heavyPCHHeaderThreshold {
+		if !excludedLibs[lib.Key] && isDynamicHeavyPCHCandidateLib(lib) && libraryNonFontHeaderBytes(lib) >= threshold {
 			hasHeavyCandidate = true
 		}
 	}
@@ -385,7 +462,7 @@ func planDynamicHeavyPCH(
 		return nil
 	}
 
-	// Collect unconditional #include <...> from all .ino tabs in canonical order.
+	// Collect unconditional #include <...> / non-local "..." from all .ino tabs in canonical order.
 	var inoNames []string
 	for name := range files {
 		if strings.EqualFold(filepath.Ext(name), ".ino") {
@@ -396,7 +473,7 @@ func planDynamicHeavyPCH(
 	var directHeaders []string
 	seenDirect := make(map[string]bool)
 	for _, name := range inoNames {
-		for _, hdr := range extractUnconditionalSystemIncludes(files[name]) {
+		for _, hdr := range extractUnconditionalLibraryIncludes(files[name], files) {
 			if !seenDirect[hdr] {
 				seenDirect[hdr] = true
 				directHeaders = append(directHeaders, hdr)
@@ -406,7 +483,7 @@ func planDynamicHeavyPCH(
 
 	lookupResolvedCandidateLib := func(hdr string) (*LibraryInfo, string) {
 		for _, cand := range reg.ByHeader[hdr] {
-			if !isDynamicHeavyPCHCandidateLib(cand) {
+			if excludedLibs[cand.Key] || !isDynamicHeavyPCHCandidateLib(cand) {
 				continue
 			}
 			if _, ok := resolvedSet[cand.Key]; !ok {
@@ -424,6 +501,7 @@ func planDynamicHeavyPCH(
 	// by a lightweight wrapper header (e.g. Adafruit_SSD1306.h -> Adafruit_GFX.h so
 	// SSD1306, ST7735, ILI9341, and SH110X all share a single GFX .gch!).
 	heavyHeaderSet := make(map[string]bool)
+	heavyHeaderOwner := make(map[string]string)
 	heavyHeaderBytes := make(map[string]int64)
 	heavyLibMap := make(map[string]*LibraryInfo)
 	tryAddHeavy := func(hdr string) bool {
@@ -432,13 +510,14 @@ func planDynamicHeavyPCH(
 		}
 		lib, fullPath := lookupResolvedCandidateLib(hdr)
 		hdrBytes := libraryNonFontHeaderBytes(lib)
-		if lib == nil || hdrBytes < heavyPCHHeaderThreshold {
+		if lib == nil || hdrBytes < threshold {
 			return false
 		}
 		if !hasIncludeGuard(fullPath) {
 			return false
 		}
 		heavyHeaderSet[hdr] = true
+		heavyHeaderOwner[hdr] = lib.Key
 		heavyHeaderBytes[hdr] = hdrBytes
 		heavyLibMap[lib.Key] = lib
 		return true
@@ -464,13 +543,20 @@ func planDynamicHeavyPCH(
 		return nil
 	}
 
-	heavyHeaders := make([]string, 0, len(heavyHeaderSet))
-	for h := range heavyHeaderSet {
-		heavyHeaders = append(heavyHeaders, h)
+	var excludedIncDirs map[string]bool
+	if len(excludedLibs) > 0 {
+		excludedIncDirs = make(map[string]bool, len(excludedLibs))
+		for k := range excludedLibs {
+			if el := resolvedSet[k]; el != nil && el.IncludeDir != "" {
+				excludedIncDirs[el.IncludeDir] = true
+			}
+		}
 	}
-	sort.Strings(heavyHeaders)
 
 	tier := selectSplitLinkTier(resolved)
+	if boards.IsAVRChip(spec.Chip) {
+		tier = "core"
+	}
 	baseCoreDirs := []string{"Wire", "SPI", "Preferences"}
 	baseHeaders := []string{"Arduino.h"}
 	baseHeaderPairs := []struct{ dir, hdr string }{
@@ -519,13 +605,32 @@ func planDynamicHeavyPCH(
 	}
 	sort.Strings(heavyLibKeys)
 
+	droppedLibs := make(map[string]bool)
 	var heavyDirTokens []string
 	for _, k := range heavyLibKeys {
 		lib := heavyLibMap[k]
+		ownInc, ownDepHash, err := ResolveLibraryOwnDeps(lib, prof, spec, reg)
+		if len(excludedIncDirs) > 0 {
+			if err != nil {
+				droppedLibs[k] = true
+				continue
+			}
+			tainted := false
+			for _, f := range ownInc {
+				if strings.HasPrefix(f, "-I") && excludedIncDirs[f[2:]] {
+					tainted = true
+					break
+				}
+			}
+			if tainted {
+				droppedLibs[k] = true
+				continue
+			}
+		}
 		_, _ = ComputeLibraryContentHash(lib)
 		heavyDirTokens = append(heavyDirTokens, sanitizeCacheToken(lib.DirName))
 		depMap[lib.Key] = lib.ContentHash
-		if ownInc, ownDepHash, err := ResolveLibraryOwnDeps(lib, prof, spec, reg); err == nil {
+		if err == nil {
 			for _, f := range ownInc {
 				addInc(f)
 			}
@@ -540,6 +645,24 @@ func planDynamicHeavyPCH(
 			}
 		}
 	}
+
+	if len(droppedLibs) > 0 {
+		for h, owner := range heavyHeaderOwner {
+			if droppedLibs[owner] {
+				delete(heavyHeaderSet, h)
+				delete(heavyHeaderBytes, h)
+			}
+		}
+		if len(heavyHeaderSet) == 0 {
+			return nil
+		}
+	}
+
+	heavyHeaders := make([]string, 0, len(heavyHeaderSet))
+	for h := range heavyHeaderSet {
+		heavyHeaders = append(heavyHeaders, h)
+	}
+	sort.Strings(heavyHeaders)
 
 	comboHeaders := append(baseHeaders, heavyHeaders...)
 	depKeys := make([]string, 0, len(depMap))
@@ -840,7 +963,7 @@ func (r *Runner) EnsureDynamicHeavyPCH(
 	skipPCH bool,
 	asyncOnMiss bool,
 ) (headerPath string, extraBind string) {
-	hdr, bind, _ := r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, asyncOnMiss, nil)
+	hdr, bind, _ := r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, nil, asyncOnMiss, nil)
 	return hdr, bind
 }
 
@@ -858,7 +981,24 @@ func (r *Runner) EnsureDynamicHeavyPCHDeferred(
 	skipPCH bool,
 	deferEnqueue func(func()),
 ) (headerPath string, extraBind string, warmupScheduled bool) {
-	return r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, true, deferEnqueue)
+	return r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, nil, true, deferEnqueue)
+}
+
+// EnsureDynamicHeavyPCHDeferredFiltered behaves like EnsureDynamicHeavyPCHDeferred while
+// excluding any libraries in excludedLibs (such as libraries preceded by config macros) from
+// the dynamic PCH plan so unrelated heavy libraries stay accelerated.
+func (r *Runner) EnsureDynamicHeavyPCHDeferredFiltered(
+	ctx context.Context,
+	prof *FastPathProfile,
+	spec boards.Spec,
+	files map[string]string,
+	reg *LibraryRegistry,
+	resolved *ResolvedLibraries,
+	skipPCH bool,
+	excludedLibs map[string]bool,
+	deferEnqueue func(func()),
+) (headerPath string, extraBind string, warmupScheduled bool) {
+	return r.ensureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, skipPCH, excludedLibs, true, deferEnqueue)
 }
 
 func (r *Runner) ensureDynamicHeavyPCH(
@@ -869,10 +1009,11 @@ func (r *Runner) ensureDynamicHeavyPCH(
 	reg *LibraryRegistry,
 	resolved *ResolvedLibraries,
 	skipPCH bool,
+	excludedLibs map[string]bool,
 	asyncOnMiss bool,
 	deferEnqueue func(func()),
 ) (headerPath string, extraBind string, warmupScheduled bool) {
-	plan := planDynamicHeavyPCH(prof, spec, files, reg, resolved, skipPCH)
+	plan := planDynamicHeavyPCHWithExclusions(prof, spec, files, reg, resolved, skipPCH, excludedLibs)
 	if plan == nil {
 		return "", "", false
 	}

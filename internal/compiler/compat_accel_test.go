@@ -109,6 +109,105 @@ func TestCheckPreIncludePCHConflict_StudentCodePatterns(t *testing.T) {
 	}
 }
 
+func TestAnalyzePreIncludePCHConflicts_PerHeaderIsolation(t *testing.T) {
+	base := t.TempDir()
+	spec, ok := boards.Lookup("arduino:avr:nano")
+	if !ok {
+		t.Fatal("missing avr nano spec")
+	}
+	wf := func(rel, body string) {
+		p := filepath.Join(base, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coreRoot := filepath.Join(spec.PlatSubdir, "1.8.8", "libraries")
+	wf(filepath.Join(coreRoot, "Wire", "src", "Wire.h"), "#pragma once\nextern int Wire;\n")
+	wf(filepath.Join(coreRoot, "SPI", "src", "SPI.h"), "#pragma once\nextern int SPI;\n")
+
+	wf("user/libraries/FakeU8/library.properties", "name=FakeU8\narchitectures=*\n")
+	wf("user/libraries/FakeU8/src/FakeU8.h", "#pragma once\n#include <Wire.h>\n#include <SPI.h>\nclass FakeU8 {};\n")
+	wf("user/libraries/FakeIR/library.properties", "name=FakeIR\narchitectures=*\n")
+	wf("user/libraries/FakeIR/src/FakeIR.hpp", "#pragma once\n#ifdef DECODE_NEC\nint decodeNEC();\n#endif\n#ifndef RAW_BUFFER_LENGTH\n#define RAW_BUFFER_LENGTH 100\n#endif\n")
+
+	reg, err := DiscoverLibraries(base, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof := &FastPathProfile{Chip: "avr_nano", CompilerBin: "/usr/bin/avr-g++", CompileArgs: []string{"-Os"}}
+
+	analyze := func(src string) (bool, string, map[string]bool) {
+		files := map[string]string{"sketch.ino": src}
+		prep, err := PreprocessSketchFiles(context.Background(), files, "", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := ResolveSketchLibraries(files, prof, spec, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return analyzePreIncludePCHConflicts(prep, reg, res)
+	}
+
+	// 1. Exact real-world Nano pattern: #include <FakeU8.h> FIRST, then IRremote config macros
+	//    (including NO_LED_FEEDBACK_CODE which matches reserved prefix NO_) right before #include <FakeIR.hpp>.
+	//    Must isolate ONLY FakeIR while keeping FakeU8 eligible for dynamic PCH!
+	skipAll, _, excluded := analyze(`#include "Arduino.h"
+#include <FakeU8.h>
+#include <Wire.h>
+#define DECODE_NEC
+#define RAW_BUFFER_LENGTH 76
+#define NO_LED_FEEDBACK_CODE
+#include <FakeIR.hpp>
+void setup() {}
+`)
+	if skipAll {
+		t.Fatalf("expected skipAll=false when IR macros appear after FakeU8/Wire/Arduino")
+	}
+	if !excluded["user:FakeIR"] {
+		t.Fatalf("expected user:FakeIR to be excluded, got %v", excluded)
+	}
+	if excluded["user:FakeU8"] {
+		t.Fatalf("expected user:FakeU8 NOT to be excluded, got %v", excluded)
+	}
+
+	// 2. Non-reserved library macro (#define DECODE_NEC) placed BEFORE #include <FakeU8.h> still
+	//    excludes ONLY FakeIR (since neither Arduino/Wire/SPI nor FakeU8 mention DECODE_NEC).
+	skipAll, _, excluded = analyze(`#define DECODE_NEC
+#include <FakeU8.h>
+#include <FakeIR.hpp>
+void setup() {}
+`)
+	if skipAll || !excluded["user:FakeIR"] || excluded["user:FakeU8"] {
+		t.Fatalf("expected only FakeIR excluded for top-level DECODE_NEC, got skipAll=%v excluded=%v", skipAll, excluded)
+	}
+
+	// 3. Reserved-prefix macro (#define NO_LED_FEEDBACK_CODE) BEFORE the very first #include
+	//    MUST fail closed across all PCHs because it could alter Arduino.h / base headers.
+	skipAll, reason, _ := analyze(`#define NO_LED_FEEDBACK_CODE
+#include <FakeU8.h>
+#include <FakeIR.hpp>
+void setup() {}
+`)
+	if !skipAll || reason != "macro:NO_LED_FEEDBACK_CODE" {
+		t.Fatalf("expected fail-closed skipAll for NO_LED_FEEDBACK_CODE before first include, got skipAll=%v reason=%q", skipAll, reason)
+	}
+
+	// 4. Reserved-prefix macro appearing BEFORE a base PCH header (#include <Wire.h>)
+	//    MUST fail closed across all PCHs because Wire.h is baked into the base PCH.
+	skipAll, reason, _ = analyze(`#include <FakeU8.h>
+#define NO_WIRE_EXTRA 1
+#include <Wire.h>
+void setup() {}
+`)
+	if !skipAll || reason != "macro:NO_WIRE_EXTRA" {
+		t.Fatalf("expected fail-closed skipAll when reserved macro precedes Wire.h, got skipAll=%v reason=%q", skipAll, reason)
+	}
+}
+
 func TestCanInheritBaseThirdPartyLib_BoardOptions(t *testing.T) {
 	base := t.TempDir()
 	specS3, _ := boards.Lookup("esp32:esp32:esp32s3")

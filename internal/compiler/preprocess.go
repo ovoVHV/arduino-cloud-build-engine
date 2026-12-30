@@ -23,6 +23,8 @@ type PreprocessedSketch struct {
 	CTagsUsed                   bool
 	HasPreIncludeDefine         bool
 	PreIncludeMacros            []string
+	PreIncludeMacrosBeforeFirst []string
+	PreIncludeMacrosByHeader    map[string][]string
 	HasLocalHeaderBeforeInclude bool
 }
 
@@ -81,7 +83,7 @@ func PreprocessSketchFiles(ctx context.Context, files map[string]string, ctagsBi
 		}
 	}
 	combinedSrc := combined.String()
-	preMacros, hasLocalPre := extractPreIncludeMacros(combinedSrc, files)
+	preMacros, preMacrosBeforeFirst, preMacrosByHeader, hasLocalPre := extractPreIncludeMacrosDetailed(combinedSrc, files)
 	hasPreDef := len(preMacros) > 0 || hasLocalPre
 
 	// Determine whether Arduino.h is already included.
@@ -118,6 +120,8 @@ func PreprocessSketchFiles(ctx context.Context, files map[string]string, ctagsBi
 		CTagsUsed:                   ctagsUsed,
 		HasPreIncludeDefine:         hasPreDef,
 		PreIncludeMacros:            preMacros,
+		PreIncludeMacrosBeforeFirst: preMacrosBeforeFirst,
+		PreIncludeMacrosByHeader:    preMacrosByHeader,
 		HasLocalHeaderBeforeInclude: hasLocalPre,
 	}, nil
 }

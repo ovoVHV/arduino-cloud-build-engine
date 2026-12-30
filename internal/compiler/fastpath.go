@@ -1090,7 +1090,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		compArgs = ensureSketchDirFirst(compArgs, workSketchDir)
 	}
 	compArgs = prependPipeFlag(compArgs)
-	skipPCH, pchSkipReason := checkPreIncludePCHConflict(prep, reg, resolved)
+	skipPCH, pchSkipReason, pchExcludedLibs := analyzePreIncludePCHConflicts(prep, reg, resolved)
 	if !allowPCH {
 		skipPCH = true
 		if pchSkipReason == "" {
@@ -1102,9 +1102,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	heavyPCHWarmupScheduled := false
 	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
 	// config headers (e.g. User_Setup.h), because the shared .gch baked in default library config.
-	if !skipPCH && !hasAnyOverriddenLib && !boards.IsAVRChip(validated.Spec.Chip) {
+	if !skipPCH && !hasAnyOverriddenLib {
 		var dynHdr, dynBind string
-		dynHdr, dynBind, heavyPCHWarmupScheduled = r.EnsureDynamicHeavyPCHDeferred(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, addPostWarmup)
+		dynHdr, dynBind, heavyPCHWarmupScheduled = r.EnsureDynamicHeavyPCHDeferredFiltered(ctx, prof, validated.Spec, validated.Files, reg, resolved, false, pchExcludedLibs, addPostWarmup)
 		if dynHdr != "" {
 			pchHdr = dynHdr
 			usedDynPCH = true
@@ -1124,7 +1124,17 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if pchHdr != "" {
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
 	}
-	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
+	pchDiagReason := ""
+	if skipPCH {
+		pchDiagReason = pchSkipReason
+	} else if pchHdr == "" {
+		if heavyPCHWarmupScheduled {
+			pchDiagReason = "warming"
+		} else if len(pchExcludedLibs) > 0 && pchSkipReason != "" {
+			pchDiagReason = pchSkipReason
+		}
+	}
+	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchDiagReason)
 	units := r.beginUnits(in, jobDir, len(prep.ExtraCPPFiles)+len(prep.ExtraCFiles))
 	userUnits = append(userUnits, compileUnitCmd{
 		SourcePath: cppHostPath,
@@ -1184,6 +1194,10 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 	userWorkers, userCPU := r.parallelCompileBudget(len(userUnits))
 	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
+	if usedDynPCH && boards.IsAVRChip(validated.Spec.Chip) && in.Limits.MemoryMaxMB <= 0 && limits.MemoryMaxMB < 1024 {
+		// AVR dynamic .gch (e.g. U8g2lib.h ~113 MiB) mmaps larger compiler working sets than the 512 MiB AVR default cap.
+		limits.MemoryMaxMB = 1024
+	}
 	limits.CPUQuotaPct = max(limits.CPUQuotaPct, userCPU)
 	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
 		return nil, false, fpRetryNone, nil
