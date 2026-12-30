@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 
 const source = await readFile(new URL('./static/avr-flasher.js', import.meta.url));
-const { parseIntelHex, flashMega2560 } = await import('data:text/javascript;base64,' + source.toString('base64'));
+const { parseIntelHex, flashMega2560, flashAvrUno } = await import('data:text/javascript;base64,' + source.toString('base64'));
 const xor = bytes => bytes.reduce((a, b) => a ^ b, 0);
 const reset = ':040000000C9400015B\n';
 const end = ':00000001FF\n';
@@ -107,3 +107,99 @@ for (const fault of ['chip','disconnect','checksum','sequence','status','changed
     assert.equal(state.writes, ['lostAck','corrupt'].includes(fault) ? 1 : 0);
   });
 }
+
+function stk500v1Device(mode = 'delayed_dup_sync') {
+  let stream;
+  let syncCalls = 0;
+  let inProgMode = false;
+  const state = { pages: 0, locked: false, left: false, released: false };
+  const port = {
+    async open() {},
+    async close() { state.released = !this.readable.locked && !this.writable.locked; },
+    async setSignals() {},
+    readable: new ReadableStream({
+      start(c) {
+        stream = c;
+        // Pre-reset sketch noise sitting in the OS serial RX FIFO
+        c.enqueue(Uint8Array.of(0x00, 0x0d, 0x0a));
+      },
+    }),
+    writable: new WritableStream({
+      write(pkt) {
+        const cmd = pkt[0];
+        if (cmd === 0x30) {
+          syncCalls++;
+          if (mode === 'delayed_dup_sync' && syncCalls === 1) {
+            // Simulate bootloader waking up right after attempt #1 times out (340ms > 320ms),
+            // delivering a late [0x14, 0x10] right as attempt #2 runs.
+            setTimeout(() => stream.enqueue(Uint8Array.of(0x14, 0x10)), 340);
+            return;
+          }
+          if (mode === 'delayed_dup_sync' && syncCalls === 2) {
+            // Bootloader also echoes an extra queued [0x14, 0x10] back-to-back!
+            stream.enqueue(Uint8Array.of(0x14, 0x10, 0x14, 0x10));
+            return;
+          }
+          stream.enqueue(Uint8Array.of(0x14, 0x10));
+        } else if (cmd === 0x75) {
+          if (mode === 'require_progmode' && !inProgMode) {
+            stream.enqueue(Uint8Array.of(0x15, 0x00, 0x00, 0x00, 0x00));
+          } else if (mode === 'bad_sig_frame') {
+            stream.enqueue(Uint8Array.of(0x15, 0xde, 0xad, 0xbe, 0xef));
+          } else if (mode === 'wrong_chip') {
+            stream.enqueue(Uint8Array.of(0x14, 0x1e, 0x94, 0x06, 0x10));
+          } else {
+            stream.enqueue(Uint8Array.of(0x14, 0x1e, 0x95, 0x0f, 0x10));
+          }
+        } else if (cmd === 0x50) {
+          inProgMode = true;
+          stream.enqueue(Uint8Array.of(0x14, 0x10));
+        } else if (cmd === 0x55) {
+          stream.enqueue(Uint8Array.of(0x14, 0x10));
+        } else if (cmd === 0x64) {
+          assert(state.locked);
+          state.pages++;
+          stream.enqueue(Uint8Array.of(0x14, 0x10));
+        } else if (cmd === 0x51) {
+          state.left = true;
+          inProgMode = false;
+          stream.enqueue(Uint8Array.of(0x14, 0x10));
+        }
+      },
+    }),
+  };
+  const run = () => flashAvrUno({
+    port,
+    hexBytes: encode(small),
+    cpu: 'atmega328',
+    baudRate: 115200,
+    beforeWrite() { state.locked = true; },
+  });
+  return { run, state };
+}
+
+test('STK500v1 drains pre-reset noise and delayed duplicate sync replies before reading signature', async () => {
+  const { run, state } = stk500v1Device('delayed_dup_sync');
+  await run();
+  assert.deepEqual(state, { pages: 1, locked: true, left: true, released: true });
+});
+
+test('STK500v1 falls back to STK_ENTER_PROGMODE before STK_READ_SIGN on strict bootloaders', async () => {
+  const { run, state } = stk500v1Device('require_progmode');
+  await run();
+  assert.deepEqual(state, { pages: 1, locked: true, left: true, released: true });
+});
+
+test('STK500v1 fails closed with raw hex on invalid signature frame and wrong chip', async () => {
+  const bad = stk500v1Device('bad_sig_frame');
+  await assert.rejects(bad.run(), /芯片签名响应无效（收到: 15 de ad be ef）/);
+  assert.equal(bad.state.pages, 0);
+  assert.equal(bad.state.locked, false);
+  assert.equal(bad.state.released, true);
+
+  const wrong = stk500v1Device('wrong_chip');
+  await assert.rejects(wrong.run(), /芯片不匹配.*1e 95 0f.*1e 94 06/);
+  assert.equal(wrong.state.pages, 0);
+  assert.equal(wrong.state.locked, false);
+  assert.equal(wrong.state.released, true);
+});

@@ -95,6 +95,31 @@ class BufferedReader {
     this.buf.length = 0;
   }
 
+  // Actively discard both buffered bytes and any already-in-flight/OS-queued RX bytes
+  // until the serial stream stays quiet for quietMs (bounded by maxMs), preserving the
+  // single pending reader promise so no subsequent reply bytes are lost or leaked.
+  async drain(quietMs = 45, maxMs = 180) {
+    this.buf.length = 0;
+    const hardDeadline = Date.now() + maxMs;
+    while (Date.now() < hardDeadline) {
+      const waitMs = Math.min(quietMs, hardDeadline - Date.now());
+      if (waitMs <= 0) break;
+      this.pending ??= this.reader.read();
+      let timer;
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve({ timeout: true }), waitMs);
+      });
+      const res = await Promise.race([this.pending, timeout]).finally(() => clearTimeout(timer));
+      if (res.timeout) break;
+      this.pending = null;
+      if (res.done) {
+        this.closed = true;
+        break;
+      }
+    }
+    this.buf.length = 0;
+  }
+
   async release() {
     try {
       await this.reader.cancel();
@@ -231,49 +256,96 @@ export async function flashAvrUno({ port, hexBytes, cpu = 'atmega328', baudRate 
     await sleep(120);
     await port.setSignals({ dataTerminalReady: true, requestToSend: true });
     await sleep(180);
-    br.clearBuffer();
+    await br.drain(40, 140);
 
-    // Sync with Optiboot
+    // Sync with Optiboot / STK500v1 bootloader
     let synced = false;
-    for (let attempt = 1; attempt <= 10; attempt++) {
+    for (let attempt = 1; attempt <= 12; attempt++) {
       try {
-        br.clearBuffer();
+        if (attempt > 1) await br.drain(25, 80);
         await send([STK_GET_SYNC, CRC_EOP]);
-        const resp = await br.readExact(2, 350);
+        const resp = await br.readExact(2, 320);
         if (resp[0] === STK_INSYNC && resp[1] === STK_OK) {
           synced = true;
           break;
         }
       } catch (_) {
-        await sleep(60);
+        await sleep(50);
       }
     }
     if (!synced) {
       throw new Error(`无法与 ${boardName} Bootloader 同步（请确认选择正确串口且波特率为 ${baudRate}）`);
     }
+
+    // Drain any delayed duplicate [0x14, 0x10] replies from earlier sync retries so they
+    // cannot shift the subsequent STK_READ_SIGN 5-byte frame, then confirm one clean sync.
+    for (let v = 0; v < 2; v++) {
+      await br.drain(45, 160);
+      await send([STK_GET_SYNC, CRC_EOP]);
+      const verify = await br.readExact(2, 400);
+      if (verify[0] === STK_INSYNC && verify[1] === STK_OK && br.buf.length === 0) break;
+    }
     onLog('[AVR] Optiboot 同步成功！');
 
-    // Fail closed before entering programming mode, even on a short or missing reply.
+    // Fail closed before writing, even on a short, misaligned, or missing signature reply.
+    const readSignature = async () => {
+      await send([STK_READ_SIGN, CRC_EOP]);
+      return br.readExact(5, 650);
+    };
+    const isValidSigFrame = (buf) => buf && buf.length === 5 && buf[0] === STK_INSYNC && buf[4] === STK_OK;
+    const leaveProgQuietly = async () => {
+      try { await send([STK_LEAVE_PROGMODE, CRC_EOP]); } catch (_) {}
+    };
+    let enteredProgMode = false;
     let sig;
     try {
-      await send([STK_READ_SIGN, CRC_EOP]);
-      sig = await br.readExact(5, 600);
+      sig = await readSignature();
+      if (!isValidSigFrame(sig)) {
+        // Retry once after draining + clean re-sync in case a stray byte or late sync reply arrived.
+        await br.drain(45, 160);
+        await send([STK_GET_SYNC, CRC_EOP]);
+        await br.readExact(2, 400);
+        sig = await readSignature();
+      }
+      if (!isValidSigFrame(sig)) {
+        // Strict STK500v1 bootloaders require STK_ENTER_PROGMODE (no flash write) before STK_READ_SIGN.
+        await br.drain(45, 160);
+        await send([STK_ENTER_PROGMODE, CRC_EOP]);
+        const enter = await br.readExact(2, 600);
+        if (enter[0] === STK_INSYNC && enter[1] === STK_OK) {
+          enteredProgMode = true;
+          sig = await readSignature();
+        }
+      }
     } catch {
-      throw new Error('无法读取 AVR 芯片签名，已停止烧录。请检查串口和引导程序。');
+      if (enteredProgMode) await leaveProgQuietly();
+      throw new Error('无法读取 AVR 芯片签名，已停止烧录。请检查串口、波特率及 D0/D1 外设连线。');
     }
-    if (sig[0] !== STK_INSYNC || sig[4] !== STK_OK) throw new Error('芯片签名响应无效，已停止烧录。');
+    if (!isValidSigFrame(sig)) {
+      if (enteredProgMode) await leaveProgQuietly();
+      const rawHex = Array.from(sig, b => b.toString(16).padStart(2, '0')).join(' ');
+      throw new Error(`芯片签名响应无效（收到: ${rawHex}），已停止烧录。如 D0/D1 接有串口外设模块请先拔掉，并核对处理器/引导程序。`);
+    }
     const hexSig = Array.from(sig.slice(1, 4), b => b.toString(16).padStart(2, '0')).join(' ');
     onLog('[AVR] 芯片签名: ' + hexSig);
     if (hexSig !== target.signature) {
+      if (enteredProgMode) await leaveProgQuietly();
       throw new Error('芯片不匹配：预期 ' + cpu + ' (' + target.signature + ')，实际 ' + hexSig + '。请核对板型及处理器。');
     }
-    beforeWrite();
+    try {
+      beforeWrite();
+    } catch (err) {
+      if (enteredProgMode) await leaveProgQuietly();
+      throw err;
+    }
 
-    // Enter programming mode
-    await send([STK_ENTER_PROGMODE, CRC_EOP]);
-    const enterResp = await br.readExact(2, 800);
-    if (enterResp[0] !== STK_INSYNC || enterResp[1] !== STK_OK) {
-      throw new Error('进入 AVR 编程模式失败');
+    // Enter programming mode (if not already entered during strict-STK500v1 fallback)
+    if (!enteredProgMode) {
+      await send([STK_ENTER_PROGMODE, CRC_EOP]);
+      const enterResp = await br.readExact(2, 800);
+      if (enterResp[0] !== STK_INSYNC || enterResp[1] !== STK_OK) {
+        throw new Error('进入 AVR 编程模式失败');
+      }
     }
 
     onLog(`[AVR] 开始写入 Flash (${image.length} 字节)...`);

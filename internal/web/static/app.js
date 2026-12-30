@@ -1,5 +1,5 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
-import { flashAvrUno, flashMega2560 } from '/static/avr-flasher.js?v=3';
+import { flashAvrUno, flashMega2560 } from '/static/avr-flasher.js?v=4';
 import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
