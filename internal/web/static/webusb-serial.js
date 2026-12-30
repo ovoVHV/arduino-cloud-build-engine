@@ -638,7 +638,7 @@ export function isIOSBrowser() {
 }
 
 export function getSerialTransportCapabilities() {
-  const hasWebSerial = typeof navigator !== 'undefined' && 'serial' in navigator;
+  const hasWebSerial = typeof navigator !== 'undefined' && typeof navigator.serial?.requestPort === 'function';
   const hasWebUSB = typeof navigator !== 'undefined' && 'usb' in navigator;
   const isSecure = typeof window !== 'undefined' ? Boolean(window.isSecureContext) : true;
   const androidOrHarmony = isAndroidOrHarmonyBrowser();

@@ -24,6 +24,20 @@ try {
         this.readable = new ReadableStream({ start(c) { input = c; } });
         this.writable = new WritableStream({ write(pkt) {
           sim.writes.push(pkt[0]);
+          if (pkt[0] === 27) {
+            const cmd = pkt[5];
+            const body = [cmd,0];
+            if (cmd === 1) body.push(8, ...new TextEncoder().encode('AVRISP_2'));
+            if (cmd === 27) body.push([30,152,1][pkt[9]],0);
+            if (cmd === 19) {
+              sim.mega = pkt.slice(15,-1);
+              sim.locked = document.querySelector('.editor-area').inert;
+            }
+            if (cmd === 20) body.push(...sim.mega,0);
+            const reply = [27,pkt[1],body.length >> 8,body.length & 255,14,...body];
+            input.enqueue(Uint8Array.of(...reply,reply.reduce((a,b)=>a^b)));
+            return;
+          }
           if (pkt[0] === 117 && sim.signature === null) return;
           input.enqueue(Uint8Array.from(pkt[0] === 117 ? [20,...sim.signature,16] : [20,16]));
         } });
@@ -52,13 +66,16 @@ try {
     {name:'Adafruit NeoPixel', header:'Adafruit_NeoPixel.h', category:'Display'},
     {name:'ESP32Servo', header:'ESP32Servo.h', architectures:['esp32']},
   ]}}));
-  let builds = 0, hold, offline = false;
+  let builds = 0, hold, offline = false, wrongCPU = false;
   await p.route(/\/v1\/jobs(?:[/?]|$)/, async r => {
     if (r.request().url().endsWith('/firmware')) return r.fulfill({body:hex});
     if (offline) return r.fulfill({status:502,body:'<html>Bad Gateway</html>'});
     builds++;
     if (hold) await hold;
+    const { fqbn, board_options } = r.request().postDataJSON();
+    const cpu = wrongCPU ? 'atmega1280' : board_options?.cpu;
     return r.fulfill({json:{job_id:'fixture',status:'succeeded',firmware_size:hex.length,
+      base_fqbn:fqbn, full_fqbn:fqbn + (cpu ? ':cpu=' + cpu : ''), arch_pool:fqbn.split(':')[1],
       firmware_sha256:sha,firmware_name:'firmware.hex',compile_ms:50}});
   });
   const click = s => p.click(s);
@@ -149,6 +166,22 @@ try {
   console.log('PASS verified reuse, mismatch, unreadable signature, matching device, stream loss, stale source/board');
 
   await board('arduino:avr:mega');
+  assert.match(await p.innerText('#flashBtn'), /烧录/);
+  assert.match(await p.innerText('#flashNotice'), /Mega 2560.*测试中/);
+  wrongCPU = true;
+  await flash();
+  assert.match(await p.innerText('#buildLog'), /处理器不匹配/);
+  wrongCPU = false;
+  p.once('dialog', d => d.dismiss());
+  await flash();
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[]);
+  p.once('dialog', d => d.accept());
+  await flash();
+  assert(await p.evaluate(()=>sim.locked && sim.mega.length === 256 && !document.querySelector('.editor-area').inert));
+  assert.match(await p.innerText('#headerRecovery'), /读回校验/);
+  await p.evaluate(()=>Object.defineProperty(navigator,'serial',{value:undefined,configurable:true}));
+  await board('arduino:avr:uno');
+  await board('arduino:avr:mega');
   assert.match(await p.innerText('#flashBtn'), /HEX/);
   const picks = await p.evaluate(()=>sim.picks);
   const fallback = p.waitForEvent('download');
@@ -166,7 +199,7 @@ try {
   await editor.waitFor();
   assert(!await p.isVisible('#surveyDialog'));
   assert.match(await editor.inputValue(), /PIN 8/);
-  console.log('PASS Mega download only, gateway outage, reload without interruption');
+  console.log('PASS Mega target check, cancel, write lock, verify, HEX fallback, gateway outage and reload');
 
   offline = false;
   await board('esp32:esp32:esp32s3');

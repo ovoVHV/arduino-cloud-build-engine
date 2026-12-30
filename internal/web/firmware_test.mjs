@@ -35,7 +35,14 @@ test('explicit chip identity and ability to upload are required', () => {
     assert.throws(() => checkEspChip(fqbn, 'ESP32-S31'));
   }
   const mega = 'arduino:avr:mega';
-  assert.match(flashRestriction(mega, {}, {supported:true}), /支持在线编译.*STK500v2.*HEX/);
+  const desktop = {supported:true,hasWebSerial:true,isSecure:true};
+  for (const opts of [{}, {cpu:'atmega2560'}]) {
+    assert.equal(flashRestriction(mega, opts, desktop), '');
+    for (const missing of [{hasWebSerial:false},{android:true},{ios:true},{isSecure:false}]) {
+      assert.match(flashRestriction(mega, opts, {...desktop,...missing}), /测试中.*HEX/);
+    }
+  }
+  assert.match(flashRestriction(mega, {cpu:'atmega328'}, desktop), /处理器/);
   assert.equal(flashRestriction(mega, {cpu:'atmega1280'}, {supported:true}), '');
   assert.match(flashRestriction('arduino:avr:uno', {}, {ios:true}), /iPhone/);
 });

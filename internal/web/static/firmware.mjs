@@ -15,12 +15,19 @@ export function sameBuild(a, b) {
     Object.keys(a.files).every(name => a.files[name] === b.files[name]);
 }
 
+export function isMega2560(fqbn, options) {
+  return fqbn === 'arduino:avr:mega' && (options.cpu === undefined || options.cpu === 'atmega2560');
+}
+
 export function flashRestriction(fqbn, options, caps) {
   if (fqbn.startsWith('STMicroelectronics:stm32:') && (!caps.hasWebSerial || caps.android || caps.ios || caps.isSecure === false)) {
     return 'STM32 测试中 · 串口烧录需要电脑 Chrome / Edge 的 Web Serial。可下载 BIN，写入地址 0x08000000。';
   }
-  if (fqbn === 'arduino:avr:mega' && options.cpu !== 'atmega1280') {
-    return 'Mega 2560 支持在线编译。网页暂未支持 STK500v2 直刷，可下载 HEX 用 avrdude 烧录。';
+  if (isMega2560(fqbn, options) && (!caps.hasWebSerial || !caps.supported || caps.android || caps.ios || caps.isSecure === false)) {
+    return 'Mega 2560 网页烧录测试中 · 请使用电脑 Chrome / Edge 的 Web Serial，当前可下载 HEX。';
+  }
+  if (fqbn === 'arduino:avr:mega' && !isMega2560(fqbn, options) && options.cpu !== 'atmega1280') {
+    return '无法确认 Mega 处理器，请核对板型。当前可下载 HEX。';
   }
   if (!caps.supported) return caps.ios
     ? 'iPhone / iPad 不支持 USB 直刷，可下载固件或换用电脑 Chrome / Edge。'

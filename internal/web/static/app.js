@@ -1,18 +1,18 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
-import { flashAvrUno } from '/static/avr-flasher.js?v=2';
+import { flashAvrUno, flashMega2560 } from '/static/avr-flasher.js?v=3';
 import { BLUE_PILL, BLUE_PILL_TARGET, flashBluePill } from './stm32-flasher.mjs';
-import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=4';
+import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
   getSerialTransportCapabilities,
   requestCompatSerialPort,
   getGrantedCompatSerialPorts,
   inspectUSBDevice,
   isSameCompatPort,
-} from '/static/webusb-serial.js?v=2';
+} from '/static/webusb-serial.js?v=3';
 import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from '/static/firmware.mjs?v=4';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isMega2560 } from '/static/firmware.mjs?v=5';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -496,6 +496,7 @@ function refreshFlashAction() {
   const uart = state.fqbn === BLUE_PILL;
   $('flashNotice').textContent = reason || (uart
     ? 'STM32 测试中 · 3.3V 串口：TX 接 PA10，RX 接 PA9，GND 共地。BOOT0=1、BOOT1=0，按复位后烧录。'
+    : isMega2560(state.fqbn, state.boardOptions) ? 'Mega 2560 网页烧录测试中 · STK500v2 · 写入后自动读回校验'
     : $('eraseAllChk').checked ? '本次烧录将整片擦除，清除旧分区和设备数据' : '');
   $('flashNotice').classList.toggle('hidden', !$('flashNotice').textContent);
 }
@@ -2096,7 +2097,8 @@ function renderLibraries(filter = '') {
   items.sort((a, b) => Number(compatible(b, state.fqbn)) - Number(compatible(a, state.fqbn)));
   const targetHeaders = includesIn(state.files[state.activeFile]);
   $('libTarget').textContent = '引入到 ' + state.activeFile;
-  $('libSource').textContent = builtin ? (state.fqbn.startsWith('arduino:avr:') ? 'AVR 常用自带库' : 'ESP32 常用自带库') : '预装第三方库';
+  const platform = state.fqbn === BLUE_PILL ? 'STM32' : state.fqbn.startsWith('arduino:avr:') ? 'AVR' : 'ESP32';
+  $('libSource').textContent = builtin ? platform + ' 常用自带库' : '预装第三方库';
   $('libCount').textContent = items.length === catalog.length ? catalog.length : items.length + ' / ' + catalog.length;
   if (items.length === 0) {
     const empty = document.createElement('div');
@@ -2739,6 +2741,14 @@ async function runCompile(withFlash = false) {
       submitData.arch_pool !== 'stm32' || submitData.core_version !== coreVer)) {
     setPipeline('submit', 'error');
     throw new Error('编译任务与所选 STM32 蓝板不匹配。');
+  }
+  if (target.baseFqbn === 'arduino:avr:mega') {
+    const cpu = target.boardOptions.cpu;
+    const full = target.baseFqbn + (cpu ? ':cpu=' + cpu : '');
+    if (submitData.base_fqbn !== target.baseFqbn || submitData.arch_pool !== 'avr' || submitData.full_fqbn !== full) {
+      setPipeline('submit', 'error');
+      throw new Error('编译任务与所选 Mega 处理器不匹配。');
+    }
   }
   const jobId = submitData.job_id;
   stopActiveJobTimer();
@@ -3439,6 +3449,12 @@ async function flashFirmwareToHardware(fw, request) {
   const { port, eraseAll, baudrate } = request;
   const wasConnected = state.serial.connected;
   assertFlashTarget(fw, request);
+  const mega = isMega2560(fw.baseFqbn, fw.boardOptions);
+  // Ask before resetting: the bootloader cannot wait for a confirmation dialog.
+  if (mega && !confirm('Mega 2560 网页烧录测试中，请确认开发板为 ATmega2560。\n' + describeSerialPort(port).detail +
+      '\n将覆盖原程序并读回校验。烧录期间请勿断开 USB。确认写入？')) {
+    throw new Error('已取消，未写入。');
+  }
   if (wasConnected) await disconnectSerial(false);
   assertFlashTarget(fw, request);
   // After the handshake, freeze edits for the physical write. Never abort a write midway on an edit.
@@ -3465,10 +3481,12 @@ async function flashFirmwareToHardware(fw, request) {
   setProgress(0, false);
 
   try {
-    if (fw.archPool === 'stm32') {
-      await flashBluePill({
+    if (fw.archPool === 'stm32' || mega) {
+      const flash = mega ? flashMega2560 : flashBluePill;
+      await flash({
         port, fw,
-        beforeWrite: pages => {
+        hexBytes: fw.bytes,
+        beforeWrite: mega ? beforeWrite : pages => {
           assertFlashTarget(fw, request);
           if (!confirm('网页烧录测试中，请核对板上丝印为 STM32F103C8T6 Blue Pill。\n' + describeSerialPort(port).detail +
               '\n检测到 0x0410 / 64 KiB，不能仅凭此区分具体型号。\n将从 0x08000000 擦写前 ' + pages +
@@ -3481,7 +3499,7 @@ async function flashFirmwareToHardware(fw, request) {
         onProgress: (phase, n, total) => {
           const pct = Math.round(100 * n / total);
           setProgress((phase === '写入' ? 0 : 50) + pct / 2, false);
-          setStage('STM32 ' + phase + ' ' + pct + '%', 'pill-amber');
+          setStage((mega ? 'Mega ' : 'STM32 ') + phase + ' ' + pct + '%', 'pill-amber');
         },
       });
     } else if (fw.archPool === 'avr') {
@@ -3576,7 +3594,8 @@ async function flashFirmwareToHardware(fw, request) {
     jobId: fw.jobId || '',
     meta: { transport: flashTransport },
   });
-  const result = fw.archPool === 'stm32' ? '已读回校验，请将 BOOT0 拨回 0 并按 RESET 运行' : '已写入 ' + fw.displayName + '，运行状态待确认';
+  const result = fw.archPool === 'stm32' ? '已读回校验，请将 BOOT0 拨回 0 并按 RESET 运行'
+    : mega ? 'Mega 2560 已写入并读回校验，运行状态待确认' : '已写入 ' + fw.displayName + '，运行状态待确认';
   showResultActions(result, sourceAction('查看串口输出', () => {
     switchConsoleTab('serial');
     if (!state.serial.connected && state.serial.port === port) connectSerial(port);
@@ -3625,9 +3644,9 @@ async function handleAction(withFlash) {
     switchConsoleTab('build');
     if (upload) {
       // Ask while the user gesture is still active. Never silently re-pick a detached device.
-      const stm = intended.fqbn === BLUE_PILL;
-      const selected = stm && state.serial.port?.isWebUSB ? null : state.serial.port;
-      request.port = selected || await selectSerialPort(false, stm ? 'webserial' : null, true);
+      const nativeOnly = intended.fqbn === BLUE_PILL || isMega2560(intended.fqbn, state.boardOptions);
+      const selected = nativeOnly && state.serial.port?.isWebUSB ? null : state.serial.port;
+      request.port = selected || await selectSerialPort(false, nativeOnly ? 'webserial' : null, true);
       if (!request.port) return;
       if (!sameBuild(intended, currentInputs())) throw new Error('项目已变化，请重新确认烧录目标。');
       if (request.eraseAll && !confirm('确认仅本次整片擦除？\n' + currentBoard().display_name + ' · ' +

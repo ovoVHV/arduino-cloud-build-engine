@@ -202,7 +202,10 @@ export function normalizeClientErrorCode(err) {
   if (name === 'networkerror' || msg.includes('failed to open') || msg.includes('busy') || msg.includes('claimed')) return 'port_busy_or_open_failed';
   if (msg.includes('not supported') || msg.includes('不支持') || msg.includes('ios') || msg.includes('iphone')) return 'browser_unsupported';
   if (msg.includes('sync') || msg.includes('timeout') || msg.includes('超时') || msg.includes('握手')) return 'sync_timeout';
-  if (msg.includes('mega 2560') || msg.includes('stk500v2')) return 'protocol_unsupported';
+  if (msg.includes('已取消')) return 'user_cancelled';
+  if (msg.includes('芯片不匹配')) return 'chip_mismatch';
+  if (msg.includes('读回校验失败')) return 'verify_failed';
+  if (msg.includes('stk500v2')) return 'protocol_error';
   return name ? name.slice(0, 40) : 'other_error';
 }
 

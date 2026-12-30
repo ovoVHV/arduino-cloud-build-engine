@@ -1,6 +1,4 @@
-// Pure-JS WebSerial STK500v1 (Optiboot) Flasher for Arduino Uno (ATmega328P)
-// Zero external dependencies — parses Intel HEX (.hex) and flashes 128-byte pages at 115200 baud.
-
+// AVR serial bootloaders: STK500v1 (Uno/Nano/Mega 1280) and STK500v2 (Mega 2560).
 const STK_OK = 0x10;
 const STK_INSYNC = 0x14;
 const CRC_EOP = 0x20;
@@ -22,54 +20,39 @@ const cpus = {
 };
 
 export function parseIntelHex(hexText, pageSize = 128, capacity = 131072) {
-  const lines = hexText.split(/\r?\n/);
-  const chunks = [];
-  let extLinear = 0;
-  let extSeg = 0;
-  let maxEnd = 0;
-
-  for (const raw of lines) {
+  const flash = new Uint8Array(capacity).fill(0xff);
+  const used = new Uint8Array(capacity);
+  let base = 0, maxEnd = 0, eof = false;
+  for (const raw of hexText.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    if (!line.startsWith(':')) throw new Error('Invalid Intel HEX line (missing :)');
-    const byteCount = parseInt(line.slice(1, 3), 16);
-    const addr = parseInt(line.slice(3, 7), 16);
-    const recType = parseInt(line.slice(7, 9), 16);
-    const dataHex = line.slice(9, 9 + byteCount * 2);
-    const checksum = parseInt(line.slice(9 + byteCount * 2, 11 + byteCount * 2), 16);
-
-    let sum = byteCount + ((addr >> 8) & 0xff) + (addr & 0xff) + recType;
-    const data = new Uint8Array(byteCount);
-    for (let i = 0; i < byteCount; i++) {
-      const b = parseInt(dataHex.slice(i * 2, i * 2 + 2), 16);
-      data[i] = b;
-      sum += b;
+    if (eof || !/^:[0-9a-f]{10,520}$/i.test(line) || line.length !== 11 + 2 * parseInt(line.slice(1, 3), 16)) {
+      throw new Error('Intel HEX 行格式或长度错误');
     }
-    if (((sum + checksum) & 0xff) !== 0) {
-      throw new Error('Intel HEX checksum mismatch');
-    }
-
-    if (recType === 0x00) {
-      const fullAddr = extLinear + extSeg + addr;
-      if (fullAddr < 0 || fullAddr + byteCount > capacity) throw new Error('固件超出目标芯片的 Flash 容量');
-      chunks.push({ addr: fullAddr, data });
-      if (fullAddr + byteCount > maxEnd) maxEnd = fullAddr + byteCount;
-    } else if (recType === 0x01) {
-      break;
-    } else if (recType === 0x02) {
-      extSeg = ((data[0] << 8) | data[1]) << 4;
-    } else if (recType === 0x04) {
-      extLinear = ((data[0] << 8) | data[1]) << 16;
+    const record = Uint8Array.from(line.slice(1).match(/../g), pair => parseInt(pair, 16));
+    if (record.reduce((sum, b) => sum + b, 0) & 255) throw new Error('Intel HEX 校验和错误');
+    const [length, hi, lo, type] = record;
+    const addr = hi * 256 + lo;
+    const data = record.subarray(4, -1);
+    if (type === 0) {
+      const start = base + addr;
+      if (!length || start + length > capacity) throw new Error('固件超出目标芯片的 Flash 应用区');
+      if (used.subarray(start, start + length).includes(1)) throw new Error('Intel HEX 数据重叠');
+      used.fill(1, start, start + length);
+      flash.set(data, start);
+      maxEnd = Math.max(maxEnd, start + length);
+    } else if (addr || length !== [0, 0, 2, 4, 2, 4][type]) {
+      throw new Error('Intel HEX 记录类型或参数无效');
+    } else if (type === 1) {
+      eof = true;
+    } else if (type === 2 || type === 4) {
+      base = (data[0] * 256 + data[1]) * (type === 2 ? 16 : 65536);
     }
   }
-
-  if (maxEnd === 0) throw new Error('Intel HEX contains no flash data');
-  const paddedLen = Math.ceil(maxEnd / pageSize) * pageSize;
-  const image = new Uint8Array(paddedLen);
-  image.fill(0xff);
-  for (const ch of chunks) {
-    image.set(ch.data, ch.addr);
+  if (!eof || !used[0] || !used[1] || (flash[0] === 255 && flash[1] === 255)) {
+    throw new Error('Intel HEX 缺少结束标记或有效复位向量');
   }
+  const image = flash.subarray(0, Math.ceil(maxEnd / pageSize) * pageSize);
   return { image, actualBytes: maxEnd, pageSize };
 }
 
@@ -87,13 +70,16 @@ class BufferedReader {
       if (remaining <= 0) {
         throw new Error(`STK500 read timeout (want ${count}B, got ${this.buf.length}B)`);
       }
-      const res = await Promise.race([
-        this.reader.read(),
-        sleep(remaining).then(() => ({ timeout: true })),
-      ]);
+      this.pending ??= this.reader.read();
+      let timer;
+      const timeout = new Promise(resolve => {
+        timer = setTimeout(() => resolve({ timeout: true }), remaining);
+      });
+      const res = await Promise.race([this.pending, timeout]).finally(() => clearTimeout(timer));
       if (res.timeout) {
         throw new Error(`STK500 read timeout (want ${count}B, got ${this.buf.length}B)`);
       }
+      this.pending = null;
       if (res.done) {
         this.closed = true;
         throw new Error('Serial stream closed unexpectedly');
@@ -116,6 +102,106 @@ class BufferedReader {
     try {
       this.reader.releaseLock();
     } catch (_) {}
+  }
+}
+
+const xor = bytes => bytes.reduce((a, b) => a ^ b, 0);
+
+function stk500v2(reader, writer) {
+  let sequence = 1;
+  return async (body, expected = 2) => {
+    const packet = Uint8Array.of(0x1b, sequence, body.length >> 8, body.length & 255, 0x0e, ...body, 0);
+    packet[packet.length - 1] = xor(packet);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('STK500v2 串口发送超时')), 2000);
+    });
+    await Promise.race([writer.write(packet), timeout]).finally(() => clearTimeout(timer));
+    // Only the first sign-on can be preceded by output from the old sketch.
+    let start = (await reader.readExact(1, 1500))[0];
+    if (body[0] === 1) {
+      const deadline = Date.now() + 1000;
+      for (let n = 0; start !== 0x1b && n < 4096; n++) {
+        start = (await reader.readExact(1, deadline - Date.now()))[0];
+      }
+    }
+    const header = await reader.readExact(4);
+    const [seq, hi, lo, token] = header;
+    if (start !== 0x1b || seq !== sequence || token !== 0x0e || hi * 256 + lo !== expected) {
+      throw new Error('STK500v2 响应帧不匹配，请核对开发板和引导程序。');
+    }
+    const reply = await reader.readExact(expected + 1);
+    if ((start ^ xor(header) ^ xor(reply)) || reply[0] !== body[0] || reply[1] !== 0 ||
+        ((body[0] === 0x1b || body[0] === 0x14) && reply[expected - 1] !== 0)) {
+      throw new Error('STK500v2 响应校验失败或指令被拒绝。');
+    }
+    sequence = (sequence + 1) & 255;
+    return reply.subarray(0, expected);
+  };
+}
+
+export async function flashMega2560({ port, hexBytes, beforeWrite, onLog = () => {}, onProgress = () => {} }) {
+  if (!port || port.isWebUSB) throw new Error('Mega 2560 测试中，请使用电脑 Web Serial。');
+  // The last 8 KiB belong to the bootloader, outside the application area.
+  const { image, pageSize } = parseIntelHex(new TextDecoder().decode(hexBytes), 256, 0x3e000);
+  await port.open({ baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1 });
+  let writer, reader;
+  try {
+    writer = port.writable.getWriter();
+    reader = new BufferedReader(port);
+    const command = stk500v2(reader, writer);
+    const load = offset => {
+      const word = offset / 2;
+      return command([6, 0x80, word >>> 16, (word >>> 8) & 255, word & 255]);
+    };
+    const readPage = async offset => {
+      await load(offset);
+      const reply = await command([0x14, 1, 0, 0x20], pageSize + 3);
+      return reply.subarray(2, -1);
+    };
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+    await sleep(120);
+    await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    await sleep(180);
+    const signOn = await command([1], 11);
+    if (signOn[2] !== 8 || String.fromCharCode(...signOn.subarray(3)) !== 'AVRISP_2') {
+      throw new Error('未识别到 Mega 2560 的 STK500v2 引导程序。');
+    }
+    await command([0x10, 200, 100, 25, 32, 0, 0x53, 3, 0xac, 0x53, 0, 0]);
+    const signature = [];
+    for (let i = 0; i < 3; i++) signature.push((await command([0x1b, 4, 0x30, 0, i, 0], 4))[2]);
+    if (signature.join() !== '30,152,1') throw new Error('芯片不匹配：需要 ATmega2560 (1E 98 01)，未写入。');
+    onLog('[AVR] Mega 2560 · STK500v2 · 1E 98 01 · 115200 baud');
+    // Some stock builds stop erasing at 240 KiB. Never start a write if
+    // any bit in the remaining application pages would need to be set.
+    for (let offset = 0x3c000; offset < image.length; offset += pageSize) {
+      const old = await readPage(offset);
+      if (old.some((b, i) => (~b & image[offset + i]) !== 0)) {
+        throw new Error('Mega 高地址区需要额外擦除，已停止。请下载 HEX 并使用 ISP 编程器。');
+      }
+    }
+    // The bootloader maintains a separate sequential erase cursor. No skipped
+    // pages or retries of writes with lost acknowledgements are safe here.
+    for (let offset = 0; offset < image.length; offset += pageSize) {
+      await load(offset);
+      if (offset === 0) beforeWrite();
+      const page = image.subarray(offset, offset + pageSize);
+      await command([0x13, 1, 0, 0xc1, 10, 0x40, 0x4c, 0x20, 0, 0, ...page]);
+      onProgress('写入', offset + pageSize, image.length);
+    }
+    // Verify after *all* writes so a wrapped high address cannot pass.
+    for (let offset = 0; offset < image.length; offset += pageSize) {
+      const page = await readPage(offset);
+      const bad = page.findIndex((b, i) => b !== image[offset + i]);
+      if (bad !== -1) throw new Error('Mega 2560 读回校验失败，地址 0x' + (offset + bad).toString(16) + '，请重新烧录。');
+      onProgress('校验', offset + pageSize, image.length);
+    }
+    await command([0x11, 1, 1]);
+    onLog('[AVR] 已逐字节读回校验 ' + image.length + ' 字节。');
+  } finally {
+    if (reader) await reader.release();
+    writer?.releaseLock();
+    try { await port.close(); } catch (_) {}
   }
 }
 

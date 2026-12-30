@@ -81,6 +81,7 @@ type CompileOutput struct {
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
+	bluePill        atomic.Pointer[bluePillSeed]
 	units           unitStore
 	environment     sync.Map
 	cfg             RunnerConfig
@@ -269,6 +270,10 @@ func resolveLimits(spec boards.Spec, override sandbox.Limits, defaultMaxLog int)
 // It performs defense-in-depth validation of JobID, normalized board/source inputs, tmpfs backing,
 // and workdir path containment even if called directly from queues or RPC layers.
 func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, error) {
+	return r.compile(ctx, in, nil)
+}
+
+func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePillSeed) (*CompileOutput, error) {
 	if in.Input == nil {
 		return nil, errors.New("CompileInput.Input cannot be nil")
 	}
@@ -346,6 +351,11 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	// Optional direct sandboxed fast-path (transparently falls back to full arduino-cli
 	// on any ineligible sketch, missing auto-prototype, or compile error).
 	compileStart := time.Now()
+	if capture == nil && validated.Spec.BaseFQBN == boards.BluePillF103C8 {
+		if err := r.restoreBluePill(validated, cacheDir); err != nil {
+			return nil, fmt.Errorf("reset compiler cache: %w", err)
+		}
+	}
 	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 {
 		if fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir); handled {
 			return fpOut, fpErr
@@ -421,6 +431,9 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	out.FirmwareBytes = fwBytes
 	out.FirmwareSize = int64(len(fwBytes))
 	out.SHA256 = hex.EncodeToString(sum[:])
+	if capture != nil {
+		return out, capture.collect(cacheDir)
+	}
 
 	// Warm up a cached dynamic FastPathProfile asynchronously ONLY when compile-affecting
 	// BoardOptions (CPUFreq, PSRAM, S3 FlashMode) are used; packaging-only options

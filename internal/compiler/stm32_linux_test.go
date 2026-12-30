@@ -22,7 +22,7 @@ func TestBluePillSandbox(t *testing.T) {
 	}
 	defer os.RemoveAll(tmp)
 	runner, err := NewRunner(RunnerConfig{
-		BaseDir: base, TmpBase: tmp, RequireTmpfs: true, CompileJobs: 1,
+		BaseDir: base, TmpBase: tmp, RequireTmpfs: true, CompileJobs: 2,
 		Sandbox: sandbox.Config{EnableBwrap: true, EnableCgroupV2: true},
 	})
 	if err != nil {
@@ -56,4 +56,30 @@ void loop() {
 		t.Fatalf("invalid Blue Pill vectors: %#x %#x", sp, reset)
 	}
 	t.Logf("BIN %d bytes, SP %#x, reset %#x, SHA256 %s, compile %s", len(b), sp, reset, out.SHA256, out.CompileTime)
+	runner.BindEnvironment(boards.BluePillF103C8, "sandbox-test")
+	if err := runner.PrepareBluePill(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	warm, err := runner.Compile(context.Background(), CompileInput{JobID: "bluepill-warm", Input: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warm.SHA256 != out.SHA256 {
+		t.Fatalf("warm firmware differs: %s", warm.SHA256)
+	}
+	t.Logf("seeded BIN identical, compile %s", warm.CompileTime)
+	in.Files["sketch.ino"] = "#include <Wire.h>\nvoid setup(){Wire.begin();}\nvoid loop(){delay(253);}\n"
+	wire, err := runner.Compile(context.Background(), CompileInput{JobID: "bluepill-wire", Input: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.bluePill.Store(nil)
+	baseline, err := runner.Compile(context.Background(), CompileInput{JobID: "bluepill-wire-baseline", Input: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire.SHA256 != baseline.SHA256 || wire.SHA256 == warm.SHA256 {
+		t.Fatal("Wire build mismatch or stale sketch")
+	}
+	t.Logf("Wire BIN identical, cold %s seeded %s", baseline.CompileTime, wire.CompileTime)
 }

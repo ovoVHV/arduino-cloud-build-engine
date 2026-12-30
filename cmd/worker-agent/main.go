@@ -109,6 +109,7 @@ func main() {
 	bomDir := flag.String("bom-dir", envOrDefault("ACBE_BOM_DIR", ""), "optional local BoM v3 manifest directory")
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
+	prewarmSTM32 := flag.Bool("stm32-prewarm", strings.EqualFold(os.Getenv("ACBE_STM32_PREWARM"), "true"), "prime isolated Blue Pill SDK objects after audit")
 	warmPresets := flag.Bool("warm-presets", strings.EqualFold(os.Getenv("ACBE_WARM_PRESETS"), "true"), "refresh S3 N16R8 and C3 SuperMini on the default core when idle")
 	incremental := flag.Bool("incremental", strings.EqualFold(os.Getenv("ACBE_INCREMENTAL"), "true"), "reuse scoped multi-file objects in bwrap")
 	adaptive := flag.Bool("adaptive-slots", strings.EqualFold(os.Getenv("ACBE_ADAPTIVE_SLOTS"), "true"), "reduce compile slots under sustained host pressure")
@@ -205,6 +206,10 @@ func main() {
 		log.Fatalf("create worker tmpfs subdir %s: %v", procTmpBase, err)
 	}
 
+	compileJobs := 1
+	if *prewarmSTM32 && len(pools) == 1 && pools[0] == boards.PoolSTM32 && *slots == 1 {
+		compileJobs = 2
+	}
 	newPoolRunner := func(runnerBaseDir, tmpSub string) *compiler.Runner {
 		tDir := procTmpBase
 		if tmpSub != "" {
@@ -222,7 +227,7 @@ func main() {
 			EnableSplitLink:           splitEnabled,
 			SplitLinkBoards:           splitAllowlist,
 			EnableHeuristicLibInherit: *enableHeuristicLibInherit,
-			CompileJobs:               1, // Phase-2 verified optimal per-slot parallelism
+			CompileJobs:               compileJobs,
 			Sandbox: sandbox.Config{
 				BaseDir:        runnerBaseDir,
 				EnableBwrap:    *enableBwrap,
@@ -413,6 +418,14 @@ func main() {
 			log.Fatal(res.err)
 		}
 		archPool := res.pool
+		if archPool == boards.PoolSTM32 && *prewarmSTM32 {
+			start := time.Now()
+			if err := baseRunner.PrepareBluePill(ctx); err != nil {
+				log.Printf("STM32 prewarm failed, using cold CLI builds: %v", err)
+			} else {
+				log.Printf("STM32 prewarm complete duration=%s", time.Since(start))
+			}
+		}
 		wid := *workerID
 		if wid != "" && len(pools) > 1 {
 			wid = fmt.Sprintf("%s-%s", wid, archPool)
