@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -268,9 +269,12 @@ func scanJob(row pgx.Row) (*Job, error) {
 	return &j, nil
 }
 
-const jobSelectCols = `
+// Keep scanJob's column order identical without fetching or decoding the
+// (potentially TOASTed) source JSON for HTTP status and event reads.
+const jobSelectPrefix = `
 	job_id, idempotency_key, base_fqbn, full_fqbn, arch_pool,
-	board_options, source_files, no_cache,
+	board_options, `
+const jobSelectSuffix = `, no_cache,
 	status, attempt, max_attempts,
 	worker_id, lease_token, lease_expires_at,
 	build_hash, environment_digest, cache_hit,
@@ -279,6 +283,9 @@ const jobSelectCols = `
 	compile_ms, log_tail, log_truncated, error_message,
 	created_at, started_at, finished_at, updated_at,
 	owner_id, request_hash, standard_link, link_mode, core_version`
+
+const jobSelectCols = jobSelectPrefix + "source_files" + jobSelectSuffix
+const jobMetadataCols = jobSelectPrefix + "NULL::jsonb" + jobSelectSuffix
 
 const (
 	pgLockQueueAdmission int32 = 728391001
@@ -378,7 +385,7 @@ func (p *PostgresRepository) CreateJobWithLimits(ctx context.Context, in *Job, l
 			board_options, source_files, no_cache, standard_link, status, attempt, max_attempts
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'queued', 0, $13)
 		ON CONFLICT (owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-		RETURNING `+jobSelectCols,
+		RETURNING `+jobMetadataCols,
 		in.JobID, idempPtr, in.OwnerID, in.RequestHash, in.BaseFQBN, in.FullFQBN, string(in.ArchPool), in.CoreVersion,
 		optsJSON, filesJSON, in.NoCache, in.StandardLink, maxAtt,
 	))
@@ -419,6 +426,9 @@ func (p *PostgresRepository) CreateJobWithLimits(ctx context.Context, in *Job, l
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}
+	// Only a fresh insert has the caller's source. Avoid returning and decoding
+	// the same JSON under the admission locks; retries use the stored job above.
+	created.SourceFiles = maps.Clone(in.SourceFiles)
 	return created, true, nil
 }
 
@@ -443,6 +453,10 @@ func (p *PostgresRepository) CountActiveByOwner(ctx context.Context, ownerID str
 
 func (p *PostgresRepository) GetJob(ctx context.Context, jobID string) (*Job, error) {
 	return scanJob(p.pool.QueryRow(ctx, `SELECT `+jobSelectCols+` FROM build_jobs WHERE job_id = $1`, jobID))
+}
+
+func (p *PostgresRepository) GetJobMetadata(ctx context.Context, jobID string) (*Job, error) {
+	return scanJob(p.pool.QueryRow(ctx, `SELECT `+jobMetadataCols+` FROM build_jobs WHERE job_id = $1`, jobID))
 }
 
 func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (*LeaseClaim, error) {
@@ -543,6 +557,19 @@ func (p *PostgresRepository) AppendEvent(ctx context.Context, jobID, eventType s
 	}
 	ev.Payload = json.RawMessage(payloadBytes)
 	return &ev, nil
+}
+
+func (p *PostgresRepository) ListEventHeaders(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error) {
+	rows, err := p.pool.Query(ctx, `SELECT seq, event_type FROM build_job_events
+		WHERE job_id = $1 AND seq > $2 ORDER BY seq`, jobID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (JobEvent, error) {
+		ev := JobEvent{JobID: jobID}
+		err := row.Scan(&ev.Seq, &ev.EventType)
+		return ev, err
+	})
 }
 
 func (p *PostgresRepository) ListEvents(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error) {

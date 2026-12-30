@@ -105,7 +105,7 @@ func TestSessionOwnershipIsolationAndScopedIdempotency(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv, err := NewServer(Config{
-		Repo:          repo,
+		Repo:          metadataOnlyRepo{repo},
 		Broker:        broker,
 		Storage:       store,
 		SessionSecret: "test-session-secret-0123456789abcdef",

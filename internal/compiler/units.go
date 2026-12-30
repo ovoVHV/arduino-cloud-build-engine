@@ -117,6 +117,15 @@ func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSess
 	return u
 }
 
+// Keep the direct compiler path for PCH builds. Caching a precompiled header
+// would require relaxing ccache's checks on time macros and definitions.
+func (u *unitSession) sketchCommand(bin string, args []string, pchHeader string) string {
+	if pchHeader != "" {
+		return formatShellCmd(bin, args)
+	}
+	return u.command(bin, args)
+}
+
 func (u *unitSession) command(bin string, args []string) string {
 	raw := formatShellCmd(bin, args)
 	if u == nil {

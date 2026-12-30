@@ -497,6 +497,13 @@ func formatJobResponse(j *jobs.Job, deduplicated bool, queuePos int) jobResponse
 	return jobResponse{Job: j, Deduplicated: deduplicated, QueuePosition: queuePos, URLs: urls}
 }
 
+func (s *Server) jobMetadata(ctx context.Context, id string) (*jobs.Job, error) {
+	if reader, ok := s.cfg.Repo.(jobs.JobMetadataReader); ok {
+		return reader.GetJobMetadata(ctx, id)
+	}
+	return s.cfg.Repo.GetJob(ctx, id)
+}
+
 func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	submitStart := time.Now()
 	if r.Method != http.MethodPost {
@@ -742,9 +749,13 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 	if waitDur > 0 && waitCh != nil && published && qPos <= 1 && !created.Status.IsTerminal() {
 		timer := time.NewTimer(waitDur)
 		defer timer.Stop()
+		listEvents := s.cfg.Repo.ListEvents
+		if reader, ok := s.cfg.Repo.(jobs.EventHeaderReader); ok {
+			listEvents = reader.ListEventHeaders
+		}
 		var lastSeq int64
 		checkFastWait := func() (done bool, terminal *jobs.Job) {
-			evs, lerr := s.cfg.Repo.ListEvents(r.Context(), created.JobID, lastSeq)
+			evs, lerr := listEvents(r.Context(), created.JobID, lastSeq)
 			if lerr != nil {
 				return true, nil
 			}
@@ -752,7 +763,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 				lastSeq = ev.Seq
 				switch ev.EventType {
 				case "succeeded", "failed", "cancelled":
-					if latest, gerr := s.cfg.Repo.GetJob(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
+					if latest, gerr := s.jobMetadata(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
 						return true, latest
 					}
 				case "compiling", "log":
@@ -777,7 +788,7 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 				case <-r.Context().Done():
 					break waitLoop
 				case <-timer.C:
-					if latest, gerr := s.cfg.Repo.GetJob(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
+					if latest, gerr := s.jobMetadata(r.Context(), created.JobID); gerr == nil && latest.Status.IsTerminal() {
 						created = latest
 						qPos = 0
 					}
@@ -858,7 +869,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 	if !ok {
 		return
 	}
-	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	j, err := s.jobMetadata(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")
@@ -886,7 +897,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID s
 	if !ok {
 		return
 	}
-	existing, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	existing, err := s.jobMetadata(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")
@@ -926,7 +937,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 	if !ok {
 		return
 	}
-	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	j, err := s.jobMetadata(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")
@@ -1043,7 +1054,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 		if len(evs) > 0 {
 			flusher.Flush()
 		}
-		j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+		j, err := s.jobMetadata(r.Context(), jobID)
 		if err != nil {
 			return true, "", err
 		}
@@ -1126,7 +1137,7 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return
 	}
-	j, err := s.cfg.Repo.GetJob(r.Context(), jobID)
+	j, err := s.jobMetadata(r.Context(), jobID)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")

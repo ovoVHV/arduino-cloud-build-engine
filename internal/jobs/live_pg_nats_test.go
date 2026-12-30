@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,55 @@ func liveNATSURL(t *testing.T) string {
 		t.Skip("ACBE_LIVE_NATS_URL not set; skipping live NATS JetStream integration test")
 	}
 	return u
+}
+
+func TestLivePostgresJobMetadata(t *testing.T) {
+	dsn := livePGDSN(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	repo, err := NewPostgresRepository(ctx, dsn, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	id := NewJobID()
+	const board = "arduino:avr:uno"
+	input := &Job{
+		JobID: id, OwnerID: "metadata-test", BaseFQBN: board, FullFQBN: board, ArchPool: boards.PoolAVR,
+		IdempotencyKey: id,
+		SourceFiles:    map[string]string{"sketch.ino": strings.Repeat("// source\n", 10000)},
+	}
+	created, fresh, err := repo.CreateJob(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE job_id = $1`, id)
+	input.SourceFiles["sketch.ino"] = "changed after create"
+	full, err := repo.GetJob(ctx, id)
+	if err != nil || !fresh || len(full.SourceFiles) == 0 || !reflect.DeepEqual(created, full) {
+		t.Fatalf("created job must match the stored source snapshot: %v", err)
+	}
+	retry, fresh, err := repo.CreateJob(ctx, input)
+	if err != nil || fresh || !reflect.DeepEqual(retry, full) {
+		t.Fatalf("retry must return the original source: %v", err)
+	}
+	if _, err := repo.AppendEvent(ctx, id, "log", map[string]string{"line": strings.Repeat("x", 16384)}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := repo.ListEvents(ctx, id, 0)
+	if err != nil || len(events) != 2 || len(events[1].Payload) < 16384 {
+		t.Fatalf("expected full queued and log events: %v", err)
+	}
+	headers, err := repo.ListEventHeaders(ctx, id, events[0].Seq)
+	want := JobEvent{Seq: events[1].Seq, JobID: id, EventType: "log"}
+	if err != nil || !reflect.DeepEqual(headers, []JobEvent{want}) {
+		t.Fatalf("expected only the log event header after cursor: %v", err)
+	}
+	full.SourceFiles = nil
+	meta, err := repo.GetJobMetadata(ctx, id)
+	if err != nil || !reflect.DeepEqual(meta, full) {
+		t.Fatalf("metadata must omit only source files: %v", err)
+	}
 }
 
 // TestLivePostgresJetStreamMaxDeliverRecovery verifies against a real PostgreSQL database and

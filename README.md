@@ -141,8 +141,10 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up --build
 |---|---|
 | `ACBE_PRESET_DIR=/var/cache/acbe-worker-presets` | 固定预设为默认内核上的 S3 N16R8（含 Adafruit NeoPixel）和 C3 SuperMini。独立目录保存分体底座、动态配置、预编译头和相关库。按环境和配置匹配，SHA-256 验证完成后通过目录重命名发布。缺失、损坏或不匹配时按正常流程生成，首次生成仍需时间。 |
 | `ACBE_WARM_PRESETS=true` | 空闲时刷新固定预设，约每 30 分钟选取至多 2 组额外板参。统计近 7 天、默认内核最近 512 条符合条件的成功记录，要求同组合至少 3 次、涉及至少 2 个任务所有者。只使用允许的板型和选项，试编内置代码。启用 cgroup v2 后，预热沙箱的 CPU 上限为 1 个逻辑核，权重为 10。单槽、繁忙、缩容或磁盘达到 85% 时跳过新的后台预热。 |
-| `ACBE_INCREMENTAL=true` | 在 bubblewrap 内使用 `/usr/bin/ccache` 4.x，复用额外的 `.cpp` 和 `.c` 编译单元。日志 `units=命中数/总数`。每次重新预处理。按任务所有者、环境和完整板参隔离，Runner 内存最多 32 MiB 结果数据，单组 4 MiB，20 分钟未使用在下次查询时清理。主 `.ino` 仍正常编译。强制标准链接、无用户标识或缺少 ccache 时跳过。 |
+| `ACBE_INCREMENTAL=true` | 工程包含额外的 `.cpp` 或 `.c` 时，在 bubblewrap 内使用 `/usr/bin/ccache` 4.x，每次重新预处理。未使用预编译头时，合并后的主 `.ino` 也参与复用。日志 `units=命中数/参与缓存的编译单元数`。按任务所有者、环境和完整板参隔离，Runner 内存最多 32 MiB 结果数据，单组 4 MiB，20 分钟未使用在下次查询时清理。强制标准链接、无用户标识或缺少 ccache 时跳过。 |
 | `ACBE_ADAPTIVE_SLOTS=true` | 每 2 秒读取 Linux 可用内存和 CPU、内存压力。持续过载时逐步降低准入并发，内存严重不足时降至 1 槽，连续 6 次采样恢复正常再逐槽增加，始终遵守 `-max-compiles`。已有任务自然完成。可从运维页和 `acbe_compile_slot_limit` 观察。 |
+
+同一 Worker 进程的同一架构池内，相同构建指纹的并发请求首次未命中固件缓存时，后续任务在申请编译槽前等待首个任务发布。等待期间保留各自租约和消费线程，完成后独立查询并校验固件，不共享用户日志。首个任务失败或等待超时且缓存仍未命中时，恢复正常编译。`no_cache` 和 `standard_link` 不参与合并。可用 `acbe_build_join_wait_seconds` 查看等待时间，成功复用时记录 `artifact_joined`。
 
 单独预建时，在与目标服务相同的工具链挂载和环境变量下执行 `acbe-worker-agent -prepare-presets -preset-dir /var/cache/acbe-worker-presets -runtime-gc report`。命令无需连接数据库或消息队列，无需创建用户任务。预建目录应位于沙箱与运行缓存目录之外，仅服务账户可写。回退时可分别关闭开关，清空 `ACBE_PRESET_DIR` 可停用恢复。更新常驻服务的 systemd 配置后需重新加载并重启服务。
 

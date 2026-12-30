@@ -163,6 +163,16 @@ type PoolQueueStats struct {
 	Running int `json:"running"`
 }
 
+// JobMetadataReader returns the same job, including its owner, without SourceFiles.
+type JobMetadataReader interface {
+	GetJobMetadata(ctx context.Context, jobID string) (*Job, error)
+}
+
+// EventHeaderReader provides ordered job IDs, sequences and types without log payloads.
+type EventHeaderReader interface {
+	ListEventHeaders(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error)
+}
+
 // QueueObserver is an optional Repository capability used by the Control Plane API
 // to expose live queue depth, per-job queue position, and backpressure protection.
 type QueueObserver interface {

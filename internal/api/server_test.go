@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -31,6 +32,21 @@ func shaHex(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
+// A full read must never be needed to authorize, stream or serve a build.
+type metadataOnlyRepo struct{ *jobs.MemoryRepository }
+
+func (r metadataOnlyRepo) GetJob(context.Context, string) (*jobs.Job, error) {
+	return nil, errors.New("unexpected full source read")
+}
+
+func (r metadataOnlyRepo) GetJobMetadata(ctx context.Context, id string) (*jobs.Job, error) {
+	j, err := r.MemoryRepository.GetJob(ctx, id)
+	if err == nil {
+		j.SourceFiles = nil
+	}
+	return j, err
+}
+
 func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	ctx := context.Background()
 	repo := jobs.NewMemoryRepository()
@@ -45,7 +61,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	reg := metrics.NewRegistry()
 
 	srv, err := NewServer(Config{
-		Repo:            repo,
+		Repo:            metadataOnlyRepo{repo},
 		Broker:          broker,
 		Storage:         store,
 		Metrics:         reg,
@@ -329,6 +345,20 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 	}
 }
 
+type headerOnlyWaitRepo struct{ metadataOnlyRepo }
+
+func (r headerOnlyWaitRepo) ListEvents(context.Context, string, int64) ([]jobs.JobEvent, error) {
+	return nil, errors.New("unexpected full log read while waiting")
+}
+
+func (r headerOnlyWaitRepo) ListEventHeaders(ctx context.Context, id string, after int64) ([]jobs.JobEvent, error) {
+	events, err := r.MemoryRepository.ListEvents(ctx, id, after)
+	for i := range events {
+		events[i].Payload = nil
+	}
+	return events, err
+}
+
 func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 	ctx := context.Background()
 	repo := jobs.NewMemoryRepository()
@@ -339,7 +369,7 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
 	srv, err := NewServer(Config{
-		Repo:     repo,
+		Repo:     headerOnlyWaitRepo{metadataOnlyRepo{repo}},
 		Broker:   broker,
 		Storage:  store,
 		SpoolDir: t.TempDir(),

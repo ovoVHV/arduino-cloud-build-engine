@@ -129,6 +129,8 @@ type Agent struct {
 	runtimes           map[string]*resolvedRuntime
 	defaultCoreVersion string
 
+	builds sync.Map // BuildHash -> chan struct{}, closed after publication or failure
+
 	verifiedBoMMu     sync.Mutex
 	verifiedBuildBoMs map[string]verifiedBoMRef
 }
@@ -700,7 +702,45 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 			"result":    reason,
 		}, 1)
 	} else {
+		// Register before lookup so a concurrent publication cannot be missed. Hot
+		// hits never wait; the channel shares no job data, logs or firmware bytes.
+		done := make(chan struct{})
+		pending, joined := a.builds.LoadOrStore(bm.BuildHash, done)
+		if !joined {
+			defer func() {
+				a.builds.Delete(bm.BuildHash)
+				close(done)
+			}()
+		}
 		cacheEntry, cacheErr := a.cfg.Repo.LookupCache(jobCtx, bm.BuildHash)
+		waited := joined && errors.Is(cacheErr, jobs.ErrNotFound)
+		if waited {
+			// Lease renewal continues while waiting outside the compile gate. A
+			// failed publisher or a timeout falls back to the normal build path.
+			start := time.Now()
+			timer := time.NewTimer(time.Duration(normIn.Spec.DefaultTimeoutSec) * time.Second)
+			select {
+			case <-pending.(chan struct{}):
+			case <-timer.C:
+			case <-jobCtx.Done():
+			}
+			timer.Stop()
+			a.cfg.Metrics.ObserveHistogram("acbe_build_join_wait_seconds", map[string]string{
+				"arch_pool": string(job.ArchPool),
+			}, time.Since(start).Seconds())
+			if jobCtx.Err() != nil {
+				stopHeartbeat()
+				if leaseLost.Load() {
+					_ = del.Ack()
+				} else {
+					a.failAndSettle(job, claim.LeaseToken, del, jobs.FailureResult{
+						ErrorMessage: "worker shutting down while waiting for cache publication", Retryable: true,
+					})
+				}
+				return nil
+			}
+			cacheEntry, cacheErr = a.cfg.Repo.LookupCache(jobCtx, bm.BuildHash)
+		}
 		if cacheErr == nil && cacheEntry != nil {
 			// NEVER trust cache index blindly: stream-verify stored artifact SHA-256 & exact size in A5!
 			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, io.Discard, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
@@ -747,6 +787,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 				})
 				if compErr == nil {
 					trace.Reason = "artifact"
+					if waited {
+						trace.Reason = "artifact_joined"
+					}
 					trace.Status = "cache"
 					a.recordTerminalSuccessMetrics(job, 0)
 					lm := cacheEntry.LinkMode

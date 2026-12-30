@@ -1125,13 +1125,12 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
 	}
 	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchSkipReason)
+	units := r.beginUnits(in, jobDir, len(prep.ExtraCPPFiles)+len(prep.ExtraCFiles))
 	userUnits = append(userUnits, compileUnitCmd{
 		SourcePath: cppHostPath,
-		Command:    formatShellCmd(prof.CompilerBin, compArgs),
+		Command:    units.sketchCommand(prof.CompilerBin, compArgs, pchHdr),
 	})
 
-	unitCount := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
-	units := r.beginUnits(in, jobDir, unitCount)
 	// Compile extra user .cpp files
 	for _, cppName := range prep.ExtraCPPFiles {
 		objWork := workOutDir + "/" + cppName + ".o"
@@ -1592,7 +1591,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 
 	if units != nil {
-		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), unitCount)
+		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), units.seq)
 	}
 	recordPlan := func(o *CompileOutput, reason string) {
 		if o == nil {
