@@ -553,6 +553,8 @@ func ClassifyBuildFailure(baseFQBN, coreVersion, errMsg, logTail, reqHash string
 		}
 	} else {
 		switch {
+		case strings.HasPrefix(lowErr, "fast-path link failed"):
+			diag.Category = "link_error"
 		case strings.Contains(lowErr, "timeout") || strings.Contains(lowErr, "deadline exceeded") || strings.Contains(lowLog, "timed out"):
 			diag.Category = "timeout"
 		case strings.Contains(lowErr, "lease") || strings.Contains(lowErr, "out of memory") || strings.Contains(lowErr, "no space left") ||

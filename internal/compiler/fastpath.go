@@ -825,8 +825,8 @@ func (r *Runner) AllowsSplitLink(fqbn string) bool {
 
 // tryCompileFastPath attempts direct sandboxed compilation + linking + pure-Go image packing.
 // Returns (output, true, err) when handled by fast-path (success, timeout/cancel, or unambiguous
-// fast user syntax error), or (nil, false, nil) when Runner should transparently fall back to
-// standard arduino-cli.
+// fast user syntax error). When not handled, the optional error is a sanitized
+// reason to report only if the standard CLI fallback runs out of time.
 func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {
 	overallT0 := time.Now()
 	allowSplit := !in.StandardLink && r.AllowsSplitLink(validated.Spec.BaseFQBN)
@@ -837,7 +837,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 			return out, true, err
 		}
 		if retry == fpRetryNone {
-			return nil, false, nil
+			return nil, false, err
 		}
 		switch retry {
 		case fpRetryFullLink:
@@ -1218,6 +1218,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		if !terminal && !(knownCompile && hasAnyOverriddenLib) {
 			if in.OnLogLine != nil {
 				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (phase=%s)", phase))
+			}
+			if phase == "link" {
+				return nil, false, fpRetryNone, linkFallbackReason(res.Logs)
 			}
 			return nil, false, fpRetryNone, nil
 		}
@@ -1653,6 +1656,20 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		firePostSuccessWarmups()
 	}
 	return o, h, fpRetryNone, e
+}
+
+func linkFallbackReason(logs string) error {
+	// Never expose symbol names, source fragments or host paths in the summary.
+	switch {
+	case strings.Contains(logs, "multiple definition of"):
+		return fmt.Errorf("fast-path link failed: multiple definition")
+	case strings.Contains(logs, "undefined reference to"):
+		return fmt.Errorf("fast-path link failed: undefined reference")
+	case strings.Contains(logs, "overflowed by"):
+		return fmt.Errorf("fast-path link failed: region overflow")
+	default:
+		return fmt.Errorf("fast-path link failed")
+	}
 }
 
 func (r *Runner) tryCompileFastPathV1(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, prof *FastPathProfile, jobDir, sketchDir, outDir string) (*CompileOutput, bool, error) {

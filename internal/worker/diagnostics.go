@@ -50,13 +50,17 @@ func failureClass(log string) string {
 	switch {
 	case strings.Contains(log, "No such file"):
 		return "缺少文件"
+	case strings.Contains(log, "multiple definition"):
+		return "链接符号重复定义"
 	case strings.Contains(log, "undefined reference"):
 		return "链接符号"
+	case strings.HasPrefix(log, "fast-path link failed"):
+		return "链接失败"
 	case strings.Contains(log, "was not declared"):
 		return "未声明标识符"
 	case strings.Contains(log, "expected "):
 		return "语法错误"
-	case strings.Contains(log, "timed out") || strings.Contains(log, "deadline exceeded"):
+	case strings.Contains(log, "compile timeout") || strings.Contains(log, "timed out") || strings.Contains(log, "deadline exceeded"):
 		return "编译超时"
 	default:
 		return "编译失败"

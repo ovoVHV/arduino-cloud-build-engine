@@ -16,6 +16,20 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
+func TestLinkFallbackReason(t *testing.T) {
+	for log, want := range map[string]string{
+		"ld: /private/Foo.cpp.o: multiple definition of 'privateName'": "multiple definition",
+		"ld: /private/foo: undefined reference to 'privateName'":       "undefined reference",
+		"ld: region 'privateName' overflowed by 3 bytes":               "region overflow",
+		"/private/other diagnostic":                                    "fast-path link failed",
+	} {
+		got := linkFallbackReason(log).Error()
+		if !strings.Contains(got, want) || strings.Contains(got, "private") {
+			t.Errorf("unexpected fallback reason: %s", got)
+		}
+	}
+}
+
 func TestCheckFastPathEligibilityAndCommentStripping(t *testing.T) {
 	prof := &FastPathProfile{
 		SchemaVersion:       1,

@@ -28,8 +28,8 @@ func TestResolveLibraryOwnDepsCombinationIndependentAndInvalidatesOnRealDepChang
 	// LibDep: real dependency of LibMain
 	writeLib("LibDep", "name=LibDep\narchitectures=*\n", "LibDep.h", "#pragma once\nint depVal();\n", "LibDep.cpp", "#include \"LibDep.h\"\nint depVal(){return 1;}\n")
 	// LibMain: depends on LibDep
-	writeLib("LibMain", "name=LibMain\narchitectures=*\ndepends=LibDep\n", "LibMain.h", "#pragma once\n#include <LibDep.h>\nint mainVal();\n", "LibMain.cpp", "#include \"LibMain.h\"\nint mainVal(){return depVal()+1;}\n")
-	// LibUnrelated: totally unrelated library in user/libraries
+	writeLib("LibMain", "name=LibMain\narchitectures=*\ndepends=LibDep, LibUnrelated (>=1.0)\n", "LibMain.h", "#pragma once\n#include <LibDep.h>\nint mainVal();\n", "LibMain.cpp", "#include \"LibMain.h\"\nint mainVal(){return depVal()+1;}\n")
+	// Installed for examples, but not required to build LibMain.
 	writeLib("LibUnrelated", "name=LibUnrelated\narchitectures=*\n", "LibUnrelated.h", "#pragma once\nint otherVal();\n", "LibUnrelated.cpp", "#include \"LibUnrelated.h\"\nint otherVal(){return 9;}\n")
 
 	spec, _ := boards.Lookup("esp32:esp32:esp32s3")
@@ -42,6 +42,22 @@ func TestResolveLibraryOwnDepsCombinationIndependentAndInvalidatesOnRealDepChang
 	libMain := reg1.pickBestLibrary("LibMain.h")
 	if libMain == nil {
 		t.Fatal("LibMain not found")
+	}
+	for _, tc := range []struct {
+		includes string
+		want     int
+	}{
+		{"#include <LibMain.h>\n", 2},
+		{"#include <LibMain.h>\n#include <LibUnrelated.h>\n", 3},
+	} {
+		res, err := ResolveSketchLibraries(map[string]string{"sketch.ino": tc.includes}, prof, spec, reg1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Libs) != tc.want || res.Libs[0].DirName != "LibMain" || res.Libs[1].DirName != "LibDep" ||
+			(tc.want == 3 && res.Libs[2].DirName != "LibUnrelated") {
+			t.Errorf("%q: got include flags %v", tc.includes, res.IncludeFlags)
+		}
 	}
 	inc1, hash1, err := ResolveLibraryOwnDeps(libMain, prof, spec, reg1)
 	if err != nil {

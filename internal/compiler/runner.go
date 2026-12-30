@@ -365,10 +365,13 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 			return nil, fmt.Errorf("reset compiler cache: %w", err)
 		}
 	}
+	var linkFailure error
 	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 {
-		if fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir); handled {
+		fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir)
+		if handled {
 			return fpOut, fpErr
 		}
+		linkFailure = fpErr
 		// Clean fast-path scratch artifacts before running standard arduino-cli
 		_ = os.Remove(filepath.Join(sketchDir, "sketch.ino.cpp"))
 		_ = os.Remove(filepath.Join(jobDir, "fastpath.sh"))
@@ -399,6 +402,15 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	}
 
 	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
+	// A failed link has already compiled the sketch and its libraries. Keep
+	// the compatibility retry inside the original budget, not another full one.
+	if linkFailure != nil {
+		limits.Timeout -= time.Since(compileStart)
+		if limits.Timeout <= 0 {
+			return &CompileOutput{JobID: in.JobID, FQBN: validated.FullFQBN, CompileTime: time.Since(compileStart)},
+				fmt.Errorf("%w; compile timeout before arduino-cli fallback", linkFailure)
+		}
+	}
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:     in.JobID,
 		JobDir:    jobDir,
@@ -418,6 +430,9 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		Usage:         parseMemoryUsage(execRes.Logs),
 	}
 
+	if linkFailure != nil && execRes.TimedOut {
+		return out, fmt.Errorf("%v; arduino-cli fallback: %w", linkFailure, execRes.Err)
+	}
 	if execRes.Err != nil {
 		return out, execRes.Err
 	}

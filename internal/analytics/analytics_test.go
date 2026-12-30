@@ -145,6 +145,16 @@ func TestDeviceAndAttributionParsing(t *testing.T) {
 }
 
 func TestFailureClassificationAndExports(t *testing.T) {
+	for message, want := range map[string]string{
+		"fast-path link failed: multiple definition; arduino-cli fallback: compile timeout exceeded (1m40s)": "link_error",
+		"compile timeout exceeded (2m0s)": "timeout",
+	} {
+		got := analytics.ClassifyBuildFailure("esp32:esp32:esp32s3", "3.3.13", message, "", "h0")
+		if got.Category != want {
+			t.Fatalf("%q: got %q, want %q", message, got.Category, want)
+		}
+	}
+
 	// Wrong board vs genuine missing library
 	wrong := analytics.ClassifyBuildFailure("arduino:avr:uno", "", "exit status 1", "sketch.ino:1:10: fatal error: WiFi.h: No such file or directory", "h1")
 	if wrong.Category != "wrong_board" || wrong.MissingHeader != "WiFi.h" {

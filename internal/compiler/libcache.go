@@ -37,7 +37,6 @@ type LibraryInfo struct {
 	PrecompiledLibDir   string
 	PrecompiledLibNames []string
 	LDFlags             []string
-	Depends             []string
 	Headers             map[string]bool // top-level header filenames and relative paths under IncludeDir
 	SourceFiles         []string        // sorted .c/.cpp/.cc/.cxx/.S/.s files to compile
 	AllScanFiles        []string        // headers + sources scanned for transitive #include deps
@@ -968,7 +967,6 @@ type LibraryRegistry struct {
 	Chip       string
 	Libs       []*LibraryInfo
 	ByKey      map[string]*LibraryInfo
-	ByName     map[string][]*LibraryInfo
 	ByHeader   map[string][]*LibraryInfo
 }
 
@@ -998,7 +996,6 @@ func cloneRegistryFreshHashes(src *LibraryRegistry) *LibraryRegistry {
 		Chip:       src.Chip,
 		Libs:       make([]*LibraryInfo, len(src.Libs)),
 		ByKey:      make(map[string]*LibraryInfo, len(src.ByKey)),
-		ByName:     make(map[string][]*LibraryInfo, len(src.ByName)),
 		ByHeader:   make(map[string][]*LibraryInfo, len(src.ByHeader)),
 	}
 	for i, orig := range src.Libs {
@@ -1006,12 +1003,6 @@ func cloneRegistryFreshHashes(src *LibraryRegistry) *LibraryRegistry {
 		cp.ContentHash = "" // Always verify resolved library files via fileSHACache (fail-closed)
 		dst.Libs[i] = &cp
 		dst.ByKey[cp.Key] = &cp
-		lowName := strings.ToLower(cp.Name)
-		dst.ByName[lowName] = append(dst.ByName[lowName], &cp)
-		lowDir := strings.ToLower(cp.DirName)
-		if lowDir != lowName {
-			dst.ByName[lowDir] = append(dst.ByName[lowDir], &cp)
-		}
 		for hdr := range cp.Headers {
 			dst.ByHeader[hdr] = append(dst.ByHeader[hdr], &cp)
 		}
@@ -1077,7 +1068,6 @@ func DiscoverLibraries(baseDir string, spec boards.Spec) (*LibraryRegistry, erro
 		TargetArch: arch,
 		Chip:       spec.Chip,
 		ByKey:      make(map[string]*LibraryInfo),
-		ByName:     make(map[string][]*LibraryInfo),
 		ByHeader:   make(map[string][]*LibraryInfo),
 	}
 
@@ -1131,12 +1121,6 @@ func scanLibraryRoot(rootDir, scope, targetArch, chip string, reg *LibraryRegist
 		}
 		reg.Libs = append(reg.Libs, info)
 		reg.ByKey[info.Key] = info
-		lowName := strings.ToLower(info.Name)
-		reg.ByName[lowName] = append(reg.ByName[lowName], info)
-		lowDir := strings.ToLower(info.DirName)
-		if lowDir != lowName {
-			reg.ByName[lowDir] = append(reg.ByName[lowDir], info)
-		}
 		for hdr := range info.Headers {
 			reg.ByHeader[hdr] = append(reg.ByHeader[hdr], info)
 		}
@@ -1182,18 +1166,6 @@ func inspectSingleLibrary(libDir, dirName, scope, targetArch, chip string) (*Lib
 		ArchScore:     archScore,
 		DotALinkage:   strings.EqualFold(strings.TrimSpace(props["dot_a_linkage"]), "true"),
 		Headers:       make(map[string]bool),
-	}
-
-	if depsRaw := strings.TrimSpace(props["depends"]); depsRaw != "" {
-		for _, dep := range strings.Split(depsRaw, ",") {
-			dep = strings.TrimSpace(dep)
-			if idx := strings.IndexByte(dep, '('); idx > 0 {
-				dep = strings.TrimSpace(dep[:idx])
-			}
-			if dep != "" {
-				info.Depends = append(info.Depends, dep)
-			}
-		}
 	}
 
 	// Check vendor precompiled=full / precompiled=true archives under IncludeDir/<chip>/
@@ -1640,20 +1612,8 @@ func ResolveSketchLibraries(
 		seenLib[lib.Key] = true
 		res.Libs = append(res.Libs, lib)
 
-		// Depth-first traversal matching arduino-cli's exact include/library link order!
-		for _, depName := range lib.Depends {
-			cands := reg.ByName[strings.ToLower(depName)]
-			if len(cands) > 0 {
-				best := cands[0]
-				for _, c := range cands[1:] {
-					if compareLibCandidate(c, best, depName) > 0 {
-						best = c
-					}
-				}
-				visitLib(best)
-			}
-		}
-
+		// library.properties "depends" is for installation, not linking. Only
+		// follow includes: multiple optional drivers can export the same symbols.
 		seenExternal := make(map[string]bool, 32)
 		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
 			fileDir := filepath.Dir(sf.path)
@@ -1858,19 +1818,6 @@ func ResolveLibraryOwnDeps(
 		}
 		seen[lib.Key] = true
 		closure = append(closure, lib)
-
-		for _, depName := range lib.Depends {
-			cands := reg.ByName[strings.ToLower(depName)]
-			if len(cands) > 0 {
-				best := cands[0]
-				for _, c := range cands[1:] {
-					if compareLibCandidate(c, best, depName) > 0 {
-						best = c
-					}
-				}
-				visit(best)
-			}
-		}
 
 		seenExternal := make(map[string]bool, 32)
 		for _, sf := range scanLibraryAllFiles(lib, baseDefsSig, defines) {
