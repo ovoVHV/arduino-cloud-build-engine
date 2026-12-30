@@ -1,12 +1,15 @@
 package compiler
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/bom"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
@@ -66,6 +69,80 @@ func TestBluePillIncrementalSandbox(t *testing.T) {
 	build("sess:A", "multi-usb", "252")
 }
 
+const pc13Blink = `void setup() { pinMode(PC13, OUTPUT); }
+void loop() {
+  digitalWrite(PC13, LOW);
+  delay(250);
+  digitalWrite(PC13, HIGH);
+  delay(750);
+}
+`
+
+// Use a separately prepared, read-only store. No owner or result cache: this
+// measures the first build for a new session, not an incremental rebuild.
+func TestBluePillPresetsSandbox(t *testing.T) {
+	base, dir := os.Getenv("ACBE_TEST_STM32_BASE"), os.Getenv("ACBE_TEST_STM32_PRESETS")
+	if base == "" || dir == "" {
+		t.Skip("set ACBE_TEST_STM32_BASE and ACBE_TEST_STM32_PRESETS after -prepare-presets")
+	}
+	tmp, err := os.MkdirTemp("/dev/shm", "acbe-presets-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	r, err := NewRunner(RunnerConfig{BaseDir: base, PresetDir: dir, TmpBase: tmp, RequireTmpfs: true, CompileJobs: 2,
+		Sandbox: sandbox.Config{EnableBwrap: true, EnableCgroupV2: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := boards.Lookup(boards.BluePillF103C8)
+	env, err := bom.CollectEnvironment(bom.CollectorOptions{BaseDir: base}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.BindEnvironment(spec.BaseFQBN, env.EnvironmentDigest)
+	ctx := context.Background()
+	if err := r.PrepareBluePill(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		opt  string
+		wire bool
+	}{{"o3std", false}, {"o0std", false}, {"o2lto", true}} {
+		code := pc13Blink
+		if tc.wire {
+			code = "#include <Wire.h>\n" + strings.Replace(code, "pinMode", "Wire.begin(); pinMode", 1)
+		}
+		in, err := boards.ValidateAndNormalize(spec.BaseFQBN, map[string]string{"opt": tc.opt}, code, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.loadBluePillSeed(&bluePillSeed{digest: env.EnvironmentDigest, fqbn: in.FullFQBN, wire: tc.wire}) {
+			t.Fatalf("missing preset %s Wire=%t", tc.opt, tc.wire)
+		}
+		build := func(mode string) *CompileOutput {
+			t.Helper()
+			out, err := r.Compile(ctx, CompileInput{JobID: "preset-" + tc.opt + "-" + mode, Input: in})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s Wire=%t %s %s BIN=%d SHA256=%s", tc.opt, tc.wire, mode, out.CompileTime, len(out.FirmwareBytes), out.SHA256)
+			return out
+		}
+		warm := build("seeded")
+		seeds := r.bluePill.Swap(nil)
+		cold := build("clean")
+		r.bluePill.Store(seeds)
+		if !bytes.Equal(warm.FirmwareBytes, cold.FirmwareBytes) {
+			t.Fatalf("%s clean and seeded firmware differ", tc.opt)
+		}
+		in.Files["sketch.ino"] = strings.Replace(code, "delay(250)", "delay(319)", 1)
+		if build("edit").SHA256 == warm.SHA256 {
+			t.Fatalf("%s returned stale sketch", tc.opt)
+		}
+	}
+}
+
 // Opt in on a provisioned Linux host; exercise the production CLI sandbox, not a mock compiler.
 func TestBluePillSandbox(t *testing.T) {
 	base := os.Getenv("ACBE_TEST_STM32_BASE")
@@ -84,14 +161,7 @@ func TestBluePillSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, err := boards.ValidateAndNormalize(boards.BluePillF103C8, nil, `void setup() { pinMode(PC13, OUTPUT); }
-void loop() {
-  digitalWrite(PC13, LOW);
-  delay(250);
-  digitalWrite(PC13, HIGH);
-  delay(750);
-}
-`, nil)
+	in, err := boards.ValidateAndNormalize(boards.BluePillF103C8, nil, pc13Blink, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

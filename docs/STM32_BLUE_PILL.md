@@ -23,9 +23,17 @@
 
 ## 独立 Linux 节点
 
-可选：仅在独立 STM32 worker 设置 `ACBE_STM32_PREWARM=true`（或 `-stm32-prewarm`）。通过 SDK 审计后，在接收任务前分别用固定空程序和 Wire 示例预热，单槽专用进程使用两个 CLI 编译线程。启动探针应为两次编译留出时间。仅在内存保存固定 SDK 对象与依赖索引，每次将一套副本写入独立沙箱。
+可选：仅在独立 STM32 worker 设置 `ACBE_STM32_PREWARM=true`（或 `-stm32-prewarm`）。通过 SDK 审计后，在接收任务前分别加载默认参数下的空程序和 Wire 预编文件。缺失时用固定示例重建这两套，启动探针应为两次编译留出时间。单槽专用进程使用两个 CLI 编译线程。
 
-默认参数的单文件工程可使用固定预热，直接包含 `Wire.h` 时优先使用 Wire 预热结果。首次使用新库组合、多文件工程或自定义配置可能需要完整编译。
+要加速切换优化等级后的首次编译，部署前在同一 SDK 安装路径离线生成各档预编文件。使用仅运维进程可写、沙箱不可见的专用目录，不放入 SDK、临时工作区或用户文件目录。无需连接数据库和消息队列，已有的有效文件会跳过。更换 SDK 后重新执行：
+
+```sh
+PRESETS=/var/lib/acbe/stm32-presets
+acbe-worker-agent -prepare-presets -preset-dir "$PRESETS" -base "$BASE" -pools stm32 -esp32-core-dirs= -require-precompiled=false -fastpath=false -splitlink-mode=off -slots 1 -stm32-prewarm -bwrap -cgroup -tmp /dev/shm/acbe-stm32 -require-tmpfs
+ACBE_TEST_STM32_BASE="$BASE" ACBE_TEST_STM32_PRESETS="$PRESETS" go test -count=1 -v -run '^TestBluePillPresetsSandbox$' ./internal/compiler
+```
+
+运行时在上述预热开关之外，将 `ACBE_PRESET_DIR`（或 `-preset-dir`）设为同一目录。只常驻默认两套，其余按需读取。按 SDK 审计摘要、安装路径、完整 FQBN 和是否直接包含 `Wire.h` 校验，只复制 SDK 对象和依赖索引到独立沙箱。勾选「重编」仍重新编译草图和链接固件。`-O3` 优先优化固件运行速度，不保证编译更快。损坏或未覆盖的组合不套用其他档位。新库组合、多文件工程、同时修改其他板参时首次可能需要完整编译。
 
 增量编译独立开关：STM32 worker 设置 `ACBE_INCREMENTAL=true`（或 `-incremental`），要求 bwrap、已审计的 SDK 和非空任务所有者。按所有者、环境、完整 FQBN、文件名和包含指令隔离。成功后只复用编译对象、归档和依赖索引，记录源码指纹，不保存源码文本或最终固件。改主程序、头文件或 C/C++ 文件时，CLI 在独立目录重建并重新链接；涉及底层依赖变化时可回退完整编译。每项上限 12 MiB，进程内共用 32 MiB LRU，20 分钟不使用后在下次查询时淘汰，重启清空。关闭上述开关并重启即可分别停用。
 

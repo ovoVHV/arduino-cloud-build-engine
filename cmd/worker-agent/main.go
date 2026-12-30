@@ -282,7 +282,12 @@ func main() {
 			if *presetDir == "" {
 				log.Fatal("prepare-presets requires a private preset directory")
 			}
-			if err := preparePresets(ctx, presetRunner, defaultESP32Core); err != nil {
+			if len(pools) == 1 && pools[0] == boards.PoolSTM32 {
+				err = baseRunner.PrepareBluePillPresets(ctx)
+			} else {
+				err = preparePresets(ctx, presetRunner, defaultESP32Core)
+			}
+			if err != nil {
 				log.Fatal(err)
 			}
 		}
