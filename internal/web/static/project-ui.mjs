@@ -1,7 +1,9 @@
 import {
   LEGACY_KEY, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
 } from './projects.mjs?v=2';
-import { trackEvent } from './telemetry.mjs?v=4';
+import { trackEvent } from './telemetry.mjs?v=5';
+import { exportArduinoZip, extractProjectFromZip, extractProjectEntries } from './zip.mjs?v=1';
+import { prepareStandaloneProject } from './resources.mjs?v=4';
 
 const $ = id => document.getElementById(id);
 const RECOVERY_PREFIX = 'ck-project-pending:';
@@ -10,8 +12,13 @@ const UNTITLED = '未命名项目';
 const blank = 'void setup() {\n  \n}\n\nvoid loop() {\n  \n}\n';
 
 function download(name, text, type) {
+  downloadBytes(name, new Blob([text], { type }));
+}
+
+function downloadBytes(name, data, type = 'application/octet-stream') {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.href = URL.createObjectURL(blob);
   a.download = name.replace(/[\\/:*?"<>|]/g, '_');
   document.body.append(a);
   a.click();
@@ -37,7 +44,7 @@ async function recoverInterrupted(db, active) {
   return active;
 }
 
-export function createProjectUI({ state, apply, toast }) {
+export function createProjectUI({ state, apply, toast, onImportHelpers }) {
   const dialog = $('projectsDialog');
   const title = $('projectTitle');
   let db, current, pending, saving, switching = false, error = '';
@@ -206,33 +213,174 @@ export function createProjectUI({ state, apply, toast }) {
     return change(() => db.save(data));
   }
 
-  async function importFile(file) {
-    if (!file) return;
+  function validateDecodedProject(data) {
+    const board = state.boards.find(b => b.base_fqbn === data.fqbn);
+    if (state.boards.length && !board) throw new Error('当前不支持此开发板，请检查项目文件');
+    if (board?.core_versions?.length && data.coreVersion &&
+        !board.core_versions.some(c => c.version === data.coreVersion))
+      throw new Error('此内核版本不可用，未导入');
+    if (board && Object.entries(data.boardOptions).some(([k, v]) =>
+      !board.options?.some(o => o.key === k && o.choices.some(c => c.value === v))))
+      throw new Error('项目包含当前开发板不支持的配置，未导入');
+    return data;
+  }
+
+  function exportCurrentZip(nameOverride) {
     try {
-      if (file.size > state.maxSourceBytes * 6 + 65536) throw new Error('项目文件过大');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-      let data;
-      if (/\.ino$/i.test(file.name)) {
-        if (file.size > state.maxSourceBytes) throw new Error('源码大小超限');
-        data = { ...read(file.name.slice(0, -4).slice(0, 64) || UNTITLED),
-          editorMode: 'code', blocksWorkspace: null,
-          files: { 'sketch.ino': text }, activeFile: 'sketch.ino' };
-      } else {
-        data = decodeProject(text, state);
-        const board = state.boards.find(b => b.base_fqbn === data.fqbn);
-        if (state.boards.length && !board) throw new Error('当前不支持此开发板，请检查项目文件');
-        if (board?.core_versions?.length && data.coreVersion &&
-            !board.core_versions.some(c => c.version === data.coreVersion))
-          throw new Error('此内核版本不可用，未导入');
-        if (board && Object.entries(data.boardOptions).some(([k, v]) =>
-          !board.options?.some(o => o.key === k && o.choices.some(c => c.value === v))))
-          throw new Error('项目包含当前开发板不支持的配置，未导入');
+      const targetName = (nameOverride != null ? nameOverride : (dialog.open ? title.value : current.name)) || current.name;
+      const data = read(targetName);
+      const { filename, bytes } = exportArduinoZip(data);
+      const fileCount = Object.keys(data.files || {}).length;
+      downloadBytes(filename, bytes, 'application/zip');
+      trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: fileCount, format: 'zip' } });
+      const msg = `已打包导出 ${filename}（含 ${fileCount} 个文件），解压后可直接用 Arduino IDE 打开`;
+      if (dialog.open) message(msg); else toast(msg);
+    } catch (err) {
+      if (dialog.open) message(err.message, true); else toast(err.message);
+    }
+  }
+
+  async function importFiles(fileList, { fromFolder = false } = {}) {
+    const list = Array.from(fileList || []).filter(Boolean);
+    if (!list.length) return;
+    const reportError = (err) => {
+      const txt = '导入失败 · ' + (err?.message || String(err));
+      if (dialog.open) message(txt, true); else toast(txt);
+    };
+    const commitNewProject = async (data, extraNote = '') => {
+      await create(data);
+      trackEvent('project_import', { boardFqbn: data.fqbn, meta: { file_count: Object.keys(data.files || {}).length } });
+      if (extraNote) toast(extraNote);
+    };
+
+    try {
+      const single = list.length === 1 && !fromFolder ? list[0] : null;
+
+      // 1. Full project backup (.ckproj.json / .json)
+      if (single && /\.json$/i.test(single.name)) {
+        if (single.size > state.maxSourceBytes * 6 + 65536) throw new Error('项目文件过大');
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(await single.arrayBuffer());
+        const data = validateDecodedProject(decodeProject(text, state));
+        await commitNewProject(data);
+        return;
       }
-      if (dialog.open) {
-        await create(data);
-        trackEvent('project_import', { boardFqbn: data.fqbn, meta: { file_count: Object.keys(data.files || {}).length } });
+
+      // 2. ZIP archive (.zip)
+      if (single && /\.zip$/i.test(single.name)) {
+        if (single.size > Math.max(state.maxSourceBytes * 8, 4 * 1024 * 1024)) throw new Error('ZIP 文件过大（上限 4 MB）');
+        const zipBytes = new Uint8Array(await single.arrayBuffer());
+        const fallback = single.name.replace(/\.zip$/i, '').slice(0, 64) || UNTITLED;
+        const extracted = await extractProjectFromZip(zipBytes, { maxSourceBytes: state.maxSourceBytes, fallbackName: fallback });
+        if (extracted.kind === 'ckproj') {
+          const data = validateDecodedProject(decodeProject(extracted.text, state));
+          await commitNewProject(data);
+          return;
+        }
+        if (extracted.hasSketch) {
+          const prepared = prepareStandaloneProject(extracted.entries, {
+            maxSourceFiles: state.maxSourceFiles,
+            maxSourceBytes: state.maxSourceBytes,
+            fallbackName: extracted.suggestedName || fallback,
+          });
+          const data = {
+            ...read(prepared.name),
+            editorMode: 'code',
+            blocksWorkspace: null,
+            files: prepared.files,
+            activeFile: 'sketch.ino',
+          };
+          const notes = [];
+          if (prepared.convertedGbk > 0) notes.push(`已自动将 ${prepared.convertedGbk} 个 GBK 文件转为 UTF-8`);
+          if (extracted.skippedOtherDirs > 0) notes.push(`已自动跳过 ${extracted.skippedOtherDirs} 个子目录杂文件`);
+          await commitNewProject(data, notes.length ? `已导入 ${prepared.name}（${notes.join('；')}）` : '');
+          return;
+        }
+        if (onImportHelpers) {
+          if (dialog.open) dialog.close();
+          await onImportHelpers(extracted.entries);
+          return;
+        }
+        throw new Error('ZIP 中未找到 .ino 主程序文件');
       }
-    } catch (err) { message('导入失败 · ' + err.message, true); }
+
+      // 3. Entire local folder (webkitdirectory or folder drag-drop)
+      if (fromFolder) {
+        const candidates = list.filter(f => /\.(ino|h|hpp|c|cpp|json)$/i.test(f.name) && f.size <= state.maxSourceBytes * 6 + 65536);
+        if (!candidates.length) throw new Error('所选文件夹中未找到 .ino / .h / .hpp / .c / .cpp 文件');
+        const rawEntries = await Promise.all(candidates.map(async f => ({
+          path: f._relPath || f.webkitRelativePath || f.name,
+          bytes: new Uint8Array(await f.arrayBuffer()),
+        })));
+        const firstRel = rawEntries[0].path.split('/')[0] || UNTITLED;
+        const extracted = extractProjectEntries(rawEntries, { fallbackName: firstRel });
+        if (extracted.kind === 'ckproj') {
+          const data = validateDecodedProject(decodeProject(extracted.text, state));
+          await commitNewProject(data);
+          return;
+        }
+        if (extracted.hasSketch) {
+          const prepared = prepareStandaloneProject(extracted.entries, {
+            maxSourceFiles: state.maxSourceFiles,
+            maxSourceBytes: state.maxSourceBytes,
+            fallbackName: extracted.suggestedName || firstRel,
+          });
+          const data = {
+            ...read(prepared.name),
+            editorMode: 'code',
+            blocksWorkspace: null,
+            files: prepared.files,
+            activeFile: 'sketch.ino',
+          };
+          const notes = [];
+          if (prepared.convertedGbk > 0) notes.push(`已自动将 ${prepared.convertedGbk} 个 GBK 文件转为 UTF-8`);
+          if (extracted.skippedOtherDirs > 0) notes.push(`已忽略 ${extracted.skippedOtherDirs} 个无关子目录文件`);
+          await commitNewProject(data, notes.length ? `已导入文件夹 ${prepared.name}（${notes.join('；')}）` : '');
+          return;
+        }
+        if (onImportHelpers) {
+          if (dialog.open) dialog.close();
+          await onImportHelpers(extracted.entries);
+          return;
+        }
+        throw new Error('所选文件夹中未找到 .ino 主程序文件');
+      }
+
+      // 4. Multi-select or single source files (.ino + .h + .hpp + .c + .cpp)
+      if (list.some(f => /\.(zip|json)$/i.test(f.name))) {
+        throw new Error('导入 .zip 或 .ckproj.json 时请每次选择单个压缩包/项目文件');
+      }
+      const rawItems = await Promise.all(list.map(async f => {
+        if (f.size > state.maxSourceBytes) throw new Error(`${f.name} 大小超过限制`);
+        return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+      }));
+      const hasIno = rawItems.some(it => /\.ino$/i.test(it.name));
+      if (hasIno) {
+        const prepared = prepareStandaloneProject(rawItems, {
+          maxSourceFiles: state.maxSourceFiles,
+          maxSourceBytes: state.maxSourceBytes,
+          fallbackName: UNTITLED,
+        });
+        const data = {
+          ...read(prepared.name),
+          editorMode: 'code',
+          blocksWorkspace: null,
+          files: prepared.files,
+          activeFile: 'sketch.ino',
+        };
+        await commitNewProject(data, prepared.convertedGbk > 0 ? `已导入 ${prepared.name}（已自动将 ${prepared.convertedGbk} 个 GBK 文件转为 UTF-8）` : '');
+        return;
+      }
+
+      // Helper files only (.h / .hpp / .c / .cpp) selected via "导入项目" -> add/update into current project
+      if (onImportHelpers) {
+        if (dialog.open) dialog.close();
+        await onImportHelpers(rawItems);
+        return;
+      }
+      throw new Error('请同时勾选主 .ino 文件，或使用左侧「导入本地文件」添加头文件');
+    } catch (err) {
+      reportError(err);
+    }
   }
 
   function wire() {
@@ -270,24 +418,31 @@ export function createProjectUI({ state, apply, toast }) {
     $('newProject').onclick = () => create({
       ...read(UNTITLED), editorMode: 'code', blocksWorkspace: null, files: { 'sketch.ino': blank }, activeFile: 'sketch.ino',
     });
+    $('exportZip').onclick = () => exportCurrentZip(title.value);
     $('exportProject').onclick = () => {
       try {
         const data = read(title.value);
         download(data.name + '.ckproj.json', encodeProject(data), 'application/json;charset=utf-8');
-        trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: Object.keys(data.files || {}).length } });
-        message('已请求下载完整项目，请检查浏览器下载记录');
+        trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: Object.keys(data.files || {}).length, format: 'ckproj' } });
+        message('已下载完整项目备份 (.ckproj.json)，含全部源码与板卡配置');
       } catch (err) { message(err.message, true); }
     };
     $('exportSource').onclick = () => {
       download(state.activeFile, state.files[state.activeFile], 'text/plain;charset=utf-8');
-      trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: 1 } });
-      message('已请求下载 ' + state.activeFile + '，仅含当前文件');
+      trackEvent('project_export', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: 1, format: 'single' } });
+      message('已下载 ' + state.activeFile + '（仅当前文件）');
     };
     $('importProject').onclick = () => $('projectInput').click();
     $('projectInput').onchange = e => {
-      const file = e.target.files[0];
+      const files = [...e.target.files];
       e.target.value = '';
-      importFile(file);
+      importFiles(files);
+    };
+    $('importFolder').onclick = () => $('folderInput').click();
+    $('folderInput').onchange = e => {
+      const files = [...e.target.files];
+      e.target.value = '';
+      importFiles(files, { fromFolder: true });
     };
     document.addEventListener('keydown', e => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key?.toLowerCase() === 's') {
@@ -330,5 +485,5 @@ export function createProjectUI({ state, apply, toast }) {
     return create({ ...read(name), editorMode: 'code', blocksWorkspace: null, files, activeFile: 'sketch.ino', ...extra });
   }
 
-  return { init, save, create, openSources };
+  return { init, save, create, openSources, exportZip: exportCurrentZip, importFiles, downloadText: download };
 }

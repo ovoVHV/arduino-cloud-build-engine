@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=49" />
+  <link rel="stylesheet" href="/static/styles.css?v=50" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -181,14 +181,19 @@
           <div class="sidebar-title">
             <strong>项目文件</strong>
             <span class="file-count-badge" id="fileCountBadge" title="文件数 / 单次编译上限">1 / 20</span>
+            <div class="sidebar-title-actions">
+              <button type="button" class="btn btn-icon btn-xs" id="exportZipQuickBtn" title="打包导出全部源码为 ZIP（Arduino IDE 可直接打开）" aria-label="导出源码 ZIP">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              </button>
               <button type="button" class="btn btn-icon btn-xs hidden" id="clearExtraFilesBtn" title="一键清理多余文件（仅保留 sketch.ino）">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
               </button>
+            </div>
           </div>
           <div class="source-tools">
             <button type="button" id="addFileBtn" title="新建 .h / .hpp / .cpp / .c / .ino 文件"><svg aria-hidden="true" class="lucide lucide-file-plus-2" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M11.35 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v5.35" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M14 19h6" /> <path d="M17 16v6" /> </svg>新建文件</button>
             <button type="button" id="addHeaderBtn" title="新建本项目的 .h 头文件"><svg aria-hidden="true" class="lucide lucide-file-code" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M10 12.5 8 15l2 2.5" /> <path d="m14 12.5 2 2.5-2 2.5" /> </svg>新建 .h</button>
-            <input type="file" id="sourceInput" accept=".h,.hpp,.ino,.cpp,.c" multiple hidden />
+            <input type="file" id="sourceInput" accept=".h,.hpp,.ino,.cpp,.c,.zip,.json" multiple hidden />
           </div>
           <div class="file-inline-new hidden" id="inlineNewFileRow">
             <input type="text" id="inlineNewFileInput" class="file-inline-input" maxlength="64" aria-label="新文件名" placeholder="如 helper.h 或 utils.cpp" autocomplete="off" spellcheck="false" />
@@ -197,9 +202,9 @@
           </div>
           <input type="text" id="fileSearch" class="file-search hidden" placeholder="筛选项目文件" aria-label="筛选项目文件" autocomplete="off" spellcheck="false" />
           <div class="file-list" id="fileList"></div>
-          <button type="button" id="importSourceBtn" title="选择或拖入一个或多个项目文件">
-            <svg aria-hidden="true" class="lucide lucide-file-up" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M12 12v6" /> <path d="m15 15-3-3-3 3" /> </svg><strong>导入本地文件</strong>
-            <small>.h · .hpp · .cpp · .c · .ino</small>
+          <button type="button" id="importSourceBtn" title="选择或拖入 .ino/.h/.cpp、.zip 压缩包或整个本地工程文件夹">
+            <svg aria-hidden="true" class="lucide lucide-file-up" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" /> <path d="M14 2v5a1 1 0 0 0 1 1h5" /> <path d="M12 12v6" /> <path d="m15 15-3-3-3 3" /> </svg><strong>导入本地文件 / ZIP</strong>
+            <small>.ino · .h · .cpp · .zip（支持拖入文件夹）</small>
           </button>
           <div class="local-headers" id="localHeaders"></div>
         </section>
@@ -688,13 +693,20 @@
       <button type="button" class="btn btn-primary" id="renameProject">保存名称</button>
       <button type="button" class="btn" id="copyProject">另存为</button>
     </div>
-    <div class="project-row project-transfers">
-      <button type="button" class="btn" id="exportProject">导出完整项目</button>
-      <button type="button" class="btn" id="exportSource">下载当前源码</button>
-      <button type="button" class="btn" id="importProject">导入项目</button>
-      <input id="projectInput" type="file" accept=".json,.ino" hidden />
+    <div class="project-transfer-group">
+      <div class="project-row project-transfers">
+        <button type="button" class="btn btn-primary" id="exportZip" title="按标准 Arduino 工程目录打包全部 .ino / .h / .cpp 为 .zip">导出源码 ZIP</button>
+        <button type="button" class="btn" id="exportProject" title="含全部源码、板卡配置与积木画布，用于本站跨设备恢复">备份完整项目</button>
+        <button type="button" class="btn" id="exportSource" title="仅下载当前编辑器打开的单个文件">下载当前文件</button>
+      </div>
+      <div class="project-row project-transfers">
+        <button type="button" class="btn" id="importProject" title="支持多选 .ino + .h + .cpp、.zip 压缩包或 .ckproj.json">导入项目 / 源码 / ZIP</button>
+        <button type="button" class="btn" id="importFolder" title="选择本地整个 Arduino 工程文件夹，自动导入全部 .ino/.h/.cpp">导入文件夹</button>
+        <input id="projectInput" type="file" accept=".json,.zip,.ino,.h,.hpp,.c,.cpp" multiple hidden />
+        <input id="folderInput" type="file" webkitdirectory multiple hidden />
+      </div>
     </div>
-    <p class="projects-note">完整项目（.ckproj.json）包含所有源码及板卡设置。也可导入单个 .ino 文件。导入会新建项目。</p>
+    <p class="projects-note">「导出源码 ZIP」含全部 .ino / .h / .cpp，桌面版 Arduino IDE 解压即开；「备份完整项目」(.ckproj.json) 额外保留板卡配置和积木。导入支持多选、.zip、整文件夹与 GBK 自动转 UTF-8。</p>
     <p id="projectMessage" role="status"></p>
     <div class="projects-header">
       <strong>本机项目</strong>
@@ -853,7 +865,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=56"></script>
+  <script type="module" src="/static/app.js?v=57"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>

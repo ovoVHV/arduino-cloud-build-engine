@@ -16,10 +16,10 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=6';
+import { createProjectUI } from '/static/project-ui.mjs?v=7';
 
-import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources,
-  matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=3';
+import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
+  prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=4';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 const SIDEBAR_KEY = 'ck.studio.sidebar.collapsed';
@@ -445,7 +445,12 @@ function loadTheme() {
   }
 }
 
-const projects = createProjectUI({ state, apply: applyProject, toast: showToast });
+const projects = createProjectUI({
+  state,
+  apply: applyProject,
+  toast: showToast,
+  onImportHelpers: importHelperRawItems,
+});
 function currentInputs() {
   const board = currentBoard();
   const effectiveState = (state.editorMode === 'blocks' && state.blocksProtectedCode && blocksStudio)
@@ -1161,6 +1166,7 @@ function updateCursorInfo() {
 
 const FILE_NAME_RE = SOURCE_NAME;
 const RENAME_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>';
+const DOWNLOAD_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 const TAB_CHECK_SVG = '<svg class="tab-pop-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
 function sortedFileNames() {
@@ -1369,7 +1375,12 @@ function showHeaderRecovery(name) {
 function renderLocalHeaders() {
   const box = $('localHeaders');
   box.replaceChildren();
-  const includes = includesIn(state.files['sketch.ino']);
+  const includes = new Map();
+  for (const src of Object.values(state.files)) {
+    for (const [name, kind] of includesIn(src || '')) {
+      if (!includes.has(name) || kind === 'local') includes.set(name, kind);
+    }
+  }
   const recovery = $('headerRecovery');
   if (Object.hasOwn(state.files, recovery.dataset.header)) recovery.classList.add('hidden');
   for (const [name, kind] of includes) {
@@ -1392,6 +1403,15 @@ function renderLocalHeaders() {
 
 function addSources(entries) {
   state.files[state.activeFile] = $('codeEditor').value;
+  for (const name of Object.keys(entries)) {
+    const low = name.toLowerCase();
+    for (const existing of Object.keys(state.files)) {
+      if (existing !== name && existing.toLowerCase() === low) {
+        delete state.files[existing];
+        if (state.activeFile === existing) state.activeFile = name;
+      }
+    }
+  }
   Object.assign(state.files, entries);
   state.activeFile = Object.keys(entries)[0];
   state.activeLine = 1;
@@ -1404,35 +1424,126 @@ function addSources(entries) {
   $('codeEditor').focus();
 }
 
-async function importSources(batch) {
+async function importHelperRawItems(rawItems) {
+  if (!rawItems?.length) return;
+  const decoded = {};
+  let convertedGbk = 0;
+  for (const item of rawItems) {
+    const { text, encoding } = decodeSourceBytes(item.bytes, item.name);
+    if (encoding === 'gbk') convertedGbk++;
+    decoded[item.name] = text;
+  }
+  const names = Object.keys(decoded);
+  const dupNames = names.filter(n => hasFileCaseInsensitive(n));
+  let allowOverwrite = false;
+  if (dupNames.length > 0) {
+    if (!confirm(`以下文件在当前项目中已存在，是否覆盖更新？\n${dupNames.join('、')}`)) return;
+    allowOverwrite = true;
+  }
+  checkSourceNames(state.files, names, state.maxSourceFiles, { allowOverwrite });
+  const merged = { ...state.files };
+  for (const name of names) {
+    const low = name.toLowerCase();
+    for (const ex of Object.keys(merged)) {
+      if (ex !== name && ex.toLowerCase() === low) delete merged[ex];
+    }
+    merged[name] = decoded[name];
+  }
+  const totalBytes = Object.values(merged).reduce((n, t) => n + new TextEncoder().encode(t).length, 0);
+  if (totalBytes > state.maxSourceBytes) {
+    throw new Error('项目总大小超过 ' + Math.floor(state.maxSourceBytes / 1024) + ' KB，未导入');
+  }
+  addSources(decoded);
+  const gbkTip = convertedGbk > 0 ? `（已自动将 ${convertedGbk} 个 GBK 转为 UTF-8）` : '';
+  const verb = dupNames.length > 0 ? '已导入/更新 ' : '已导入 ';
+  showToast((names.length === 1 ? verb + names[0] : verb + names.length + ' 个文件') + gbkTip);
+}
+
+async function collectDroppedFiles(dataTransfer) {
+  const items = dataTransfer?.items ? [...dataTransfer.items] : [];
+  const entries = items.map(it => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null)).filter(Boolean);
+  if (!entries.length) {
+    return { files: [...(dataTransfer?.files || [])], fromFolder: false };
+  }
+  const hasDir = entries.some(en => en.isDirectory);
+  if (!hasDir) {
+    return { files: [...(dataTransfer?.files || [])], fromFolder: false };
+  }
+  const collected = [];
+  const walk = async (entry, prefix = '') => {
+    if (collected.length >= 300) return;
+    if (entry.isFile) {
+      const file = await new Promise((res, rej) => entry.file(res, rej));
+      Object.defineProperty(file, '_relPath', { value: prefix + entry.name, configurable: true });
+      collected.push(file);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const chunk = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!chunk.length) break;
+        for (const child of chunk) {
+          await walk(child, prefix + entry.name + '/');
+        }
+      }
+    }
+  };
+  for (const en of entries) await walk(en, '');
+  return { files: collected, fromFolder: true };
+}
+
+async function importSources(batch, { fromFolder = false } = {}) {
   if (!batch.length || $('importChoice').open) return;
   try {
+    // Route folder drops, .zip archives, and .ckproj.json backups through unified project importer
+    if (fromFolder || (batch.length === 1 && /\.(zip|json)$/i.test(batch[0].name))) {
+      await projects.importFiles(batch, { fromFolder });
+      return;
+    }
+    if (batch.some(f => /\.(zip|json)$/i.test(f.name))) {
+      throw new Error('请单独拖入或选择 .zip / .ckproj.json 文件');
+    }
     const original = state.files;
     const hasSketch = batch.some(file => /\.ino$/i.test(file.name));
-    let entries = await readSources(batch, state, hasSketch);
     if (hasSketch) {
-      const entry = sketchEntry(entries);
-      if (entry) {
-        const dialog = $('importChoice');
-        const conflict = Object.keys(entries).some(name => hasFileCaseInsensitive(name));
-        $('appendSource').disabled = conflict;
-        $('importDetail').textContent = entry + ' · ' + batch.length + ' 个文件。新项目会保留原工程。' +
-          (conflict ? '当前项目存在同名文件，无法追加。' : '追加可能导致 setup 或 loop 重复定义。');
-        dialog.returnValue = 'cancel';
-        const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
-        dialog.showModal();
-        const choice = await decision;
-        if (original !== state.files) throw new Error('项目已切换，请重新导入');
-        if (choice === 'new') {
-          await projects.openSources(entry.slice(0, -4), asSketch(entries, entry));
-          return;
+      const rawItems = await Promise.all(batch.map(async f => {
+        if (f.size > state.maxSourceBytes) throw new Error(`${f.name} 大小超限`);
+        return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+      }));
+      const prepared = prepareStandaloneProject(rawItems, {
+        maxSourceFiles: state.maxSourceFiles,
+        maxSourceBytes: state.maxSourceBytes,
+        fallbackName: '导入项目',
+      });
+      const dialog = $('importChoice');
+      const appendOk = rawItems.every(it => SOURCE_NAME.test(it.name) && it.name.length <= 64 && !hasFileCaseInsensitive(it.name));
+      $('appendSource').disabled = !appendOk;
+      $('importDetail').textContent = prepared.originalEntry + ' · ' + batch.length + ' 个文件。新项目会保留原工程。' +
+        (!appendOk ? '含中文文件名或与当前项目重名，请作为新项目打开。' : '追加可能导致 setup 或 loop 重复定义。');
+      dialog.returnValue = 'cancel';
+      const decision = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), { once: true }));
+      dialog.showModal();
+      const choice = await decision;
+      if (original !== state.files) throw new Error('项目已切换，请重新导入');
+      if (choice === 'new') {
+        await projects.openSources(prepared.name, prepared.files);
+        if (prepared.convertedGbk > 0) {
+          showToast(`已导入 ${prepared.name}（已自动将 ${prepared.convertedGbk} 个 GBK 文件转为 UTF-8）`);
         }
-        if (choice !== 'append') return;
+        return;
       }
-      entries = await readSources(batch, state);
+      if (choice !== 'append') return;
+      const entries = await readSources(batch, state);
+      addSources(entries);
+      showToast(batch.length === 1 ? '已导入 ' + batch[0].name : '已导入 ' + batch.length + ' 个文件');
+      return;
     }
-    addSources(entries);
-    showToast(batch.length === 1 ? '已导入 ' + batch[0].name : '已导入 ' + batch.length + ' 个文件');
+
+    const rawItems = await Promise.all(batch.map(async f => {
+      if (f.size > state.maxSourceBytes) throw new Error(`${f.name} 大小超限`);
+      return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+    }));
+    if (original !== state.files) throw new Error('项目已切换，请重新导入');
+    await importHelperRawItems(rawItems);
   } catch (err) {
     showToast(err.message || '文件读取失败，请重新选择');
   }
@@ -1758,10 +1869,23 @@ function renderFileListAndTabs() {
         row.appendChild(eb);
       }
 
-      if (name !== 'sketch.ino') {
-        const acts = document.createElement('div');
-        acts.className = 'file-item-actions';
+      const acts = document.createElement('div');
+      acts.className = 'file-item-actions';
 
+      const dl = document.createElement('button');
+      dl.type = 'button';
+      dl.className = 'file-act-btn file-dl';
+      dl.title = `下载 ${name}`;
+      dl.innerHTML = DOWNLOAD_SVG;
+      dl.onclick = (e) => {
+        e.stopPropagation();
+        state.files[state.activeFile] = $('codeEditor').value;
+        projects.downloadText(name, state.files[name] ?? '', 'text/plain;charset=utf-8');
+        showToast(`已下载 ${name}`);
+      };
+      acts.appendChild(dl);
+
+      if (name !== 'sketch.ino') {
         const ren = document.createElement('button');
         ren.type = 'button';
         ren.className = 'file-act-btn file-rename';
@@ -1786,8 +1910,8 @@ function renderFileListAndTabs() {
 
         acts.appendChild(ren);
         acts.appendChild(del);
-        row.appendChild(acts);
       }
+      row.appendChild(acts);
       list.appendChild(row);
       if (isActive) activeRowEl = row;
     }
@@ -4292,6 +4416,10 @@ function wireEvents() {
   };
 
   $('addFileBtn').onclick = () => openInlineNewFile();
+  $('exportZipQuickBtn')?.addEventListener('click', () => {
+    state.files[state.activeFile] = $('codeEditor').value;
+    projects.exportZip();
+  });
   $('clearExtraFilesBtn')?.addEventListener('click', () => clearExtraFiles());
   $('inlineNewFileOk')?.addEventListener('click', () => confirmInlineNewFile());
   $('inlineNewFileCancel')?.addEventListener('click', () => closeInlineNewFile());
@@ -4323,10 +4451,15 @@ function wireEvents() {
     drop.classList.add('drop-active');
   };
   drop.ondragleave = e => { if (!drop.contains(e.relatedTarget)) drop.classList.remove('drop-active'); };
-  drop.ondrop = e => {
+  drop.ondrop = async e => {
     e.preventDefault();
     drop.classList.remove('drop-active');
-    importSources([...e.dataTransfer.files]);
+    try {
+      const { files, fromFolder } = await collectDroppedFiles(e.dataTransfer);
+      importSources(files, { fromFolder });
+    } catch {
+      importSources([...e.dataTransfer.files]);
+    }
   };
 
   // Mouse wheel horizontal scrolling for overflowing editor tabs

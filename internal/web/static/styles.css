@@ -1540,7 +1540,9 @@ input[type="text"]:focus {
   color: var(--text-dim);
 }
 .sidebar-title strong { font-weight: 600; color: var(--text); font-size: 12px; letter-spacing: 0.01em; }
-#clearExtraFilesBtn { margin-left: auto; color: var(--text-dim); }
+.sidebar-title-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; }
+#exportZipQuickBtn, #clearExtraFilesBtn { color: var(--text-dim); }
+#exportZipQuickBtn:hover { color: var(--accent); }
 .source-tools { padding: 0 10px 9px; gap: 6px; }
 .source-tools button { flex: 1; height: 29px; background: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-ctrl); }
 .source-tools svg { width: 14px; height: 14px; color: var(--accent); }
@@ -3460,8 +3462,9 @@ input[type="text"].tab-pop-search:focus {
   font: 14px var(--sans);
 }
 #projectTitle:focus { outline: 2px solid var(--accent-ring); border-color: var(--accent); }
-.project-transfers { margin-top: 10px; flex-wrap: wrap; }
-.project-transfers .btn { flex: 1; }
+.project-transfer-group { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.project-transfers { margin-top: 0; flex-wrap: wrap; }
+.project-transfers .btn { flex: 1; min-width: 112px; white-space: nowrap; }
 #projectMessage { font-size: 13px; color: var(--accent); margin-bottom: 12px; overflow-wrap: anywhere; }
 #projectMessage.error, #projectsDialog .project-delete { color: var(--red); }
 .local-project { margin-top: 9px; border-top: 1px solid var(--border); padding-top: 9px; }
