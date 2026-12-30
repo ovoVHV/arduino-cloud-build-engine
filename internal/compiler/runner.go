@@ -81,7 +81,7 @@ type CompileOutput struct {
 
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
-	bluePill        atomic.Pointer[bluePillSeed]
+	bluePill        atomic.Pointer[bluePillSeeds]
 	units           unitStore
 	environment     sync.Map
 	cfg             RunnerConfig

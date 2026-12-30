@@ -421,9 +421,9 @@ func main() {
 		if archPool == boards.PoolSTM32 && *prewarmSTM32 {
 			start := time.Now()
 			if err := baseRunner.PrepareBluePill(ctx); err != nil {
-				log.Printf("STM32 prewarm failed, using cold CLI builds: %v", err)
+				log.Printf("STM32 prewarm incomplete, falling back for missing profiles: %v", err)
 			} else {
-				log.Printf("STM32 prewarm complete duration=%s", time.Since(start))
+				log.Printf("STM32 prewarm complete profiles=base,Wire duration=%s", time.Since(start))
 			}
 		}
 		wid := *workerID

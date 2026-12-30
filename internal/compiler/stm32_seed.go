@@ -3,6 +3,7 @@ package compiler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,33 +12,56 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
+// Adding Wire changes the CLI's include search path, invalidating even the
+// SrcWrapper objects. Keep each profile's objects and discovery indexes together.
+type bluePillSeeds struct {
+	base, wire *bluePillSeed
+}
+
 // A process-local snapshot, populated only by a fixed, trusted sketch. No job
 // ever gets a writable mapping or link to another job's compiler cache.
 type bluePillSeed struct {
 	digest, fqbn string
+	wire         bool
 	files        map[string][]byte
 }
 
 func (r *Runner) PrepareBluePill(ctx context.Context) error {
-	digest, _ := r.environment.Load(boards.BluePillF103C8)
-	if !r.cfg.Sandbox.EnableBwrap || digest == nil || digest == "" {
+	value, _ := r.environment.Load(boards.BluePillF103C8)
+	digest, _ := value.(string)
+	if !r.cfg.Sandbox.EnableBwrap || digest == "" {
 		return errors.New("Blue Pill prewarm requires an audited bwrap environment")
 	}
-	input, err := boards.ValidateAndNormalize(boards.BluePillF103C8, nil, "void setup() {}\nvoid loop() {}\n", nil)
+	base := &bluePillSeed{digest: digest}
+	if err := r.prepareBluePillSeed(ctx, base); err != nil {
+		return fmt.Errorf("base: %w", err)
+	}
+	wire := &bluePillSeed{digest: digest, wire: true}
+	if err := r.prepareBluePillSeed(ctx, wire); err != nil {
+		r.bluePill.Store(&bluePillSeeds{base: base})
+		return fmt.Errorf("Wire (base still available): %w", err)
+	}
+	r.bluePill.Store(&bluePillSeeds{base: base, wire: wire})
+	return nil
+}
+
+func (r *Runner) prepareBluePillSeed(ctx context.Context, seed *bluePillSeed) error {
+	id, code := "bluepill-prewarm", "void setup() {}\nvoid loop() {}\n"
+	if seed.wire {
+		id, code = "bluepill-wire-prewarm", "#include <Wire.h>\nvoid setup(){Wire.begin();}\nvoid loop(){}\n"
+	}
+	input, err := boards.ValidateAndNormalize(boards.BluePillF103C8, nil, code, nil)
 	if err != nil {
 		return err
 	}
-	seed := &bluePillSeed{digest: digest.(string), fqbn: input.FullFQBN}
-	if _, err := r.compile(ctx, CompileInput{JobID: "bluepill-prewarm", Input: input}, seed); err != nil {
-		return err
-	}
-	r.bluePill.Store(seed)
-	return nil
+	seed.fqbn = input.FullFQBN
+	_, err = r.compile(ctx, CompileInput{JobID: id, Input: input}, seed)
+	return err
 }
 
 // CLI dependency indexes use stable /work paths inside bwrap. Preserve the
 // indexes alongside the SDK objects, never the sketch or its build products.
-func sdkFile(name string) bool {
+func (s *bluePillSeed) sdkFile(name string) bool {
 	parts := strings.Split(filepath.ToSlash(name), "/")
 	if len(parts) < 3 {
 		return false
@@ -52,8 +76,10 @@ func sdkFile(name string) bool {
 	case "includes.cache", "libraries.cache", "build.options.json":
 		return len(parts) == 3
 	case "core", "libraries":
-		if parts[2] == "libraries" && (len(parts) < 5 || parts[3] != "SrcWrapper") {
-			return false
+		if parts[2] == "libraries" {
+			if len(parts) < 5 || !(parts[3] == "SrcWrapper" || s.wire && parts[3] == "Wire") {
+				return false
+			}
 		}
 		ext := filepath.Ext(name)
 		return ext == ".o" || ext == ".d" || filepath.Base(name) == "core.a"
@@ -69,7 +95,7 @@ func (s *bluePillSeed) collect(cache string) error {
 			return err
 		}
 		name, err := filepath.Rel(cache, path)
-		if err != nil || !sdkFile(name) {
+		if err != nil || !s.sdkFile(name) {
 			return err
 		}
 		info, err := entry.Info()
@@ -92,8 +118,21 @@ func (s *bluePillSeed) collect(cache string) error {
 func (r *Runner) restoreBluePill(in *boards.NormalizedInput, cache string) error {
 	// Extra project headers may override HAL configuration. Let CLI rebuild
 	// those projects from scratch instead of assuming the SDK is unchanged.
-	s := r.bluePill.Load()
-	if s == nil || !r.cfg.Sandbox.EnableBwrap || len(in.Files) != 1 || in.FullFQBN != s.fqbn {
+	seeds := r.bluePill.Load()
+	if seeds == nil || !r.cfg.Sandbox.EnableBwrap || len(in.Files) != 1 {
+		return nil
+	}
+	s := seeds.base
+	// A hint only: CLI still resolves all includes and builds the sketch afresh.
+	if seeds.wire != nil {
+		for _, ref := range extractActiveIncludes(in.Files["sketch.ino"], nil) {
+			if !ref.Conditional && ref.Header == "Wire.h" {
+				s = seeds.wire
+				break
+			}
+		}
+	}
+	if s == nil || in.FullFQBN != s.fqbn {
 		return nil
 	}
 	if digest, _ := r.environment.Load(in.Spec.BaseFQBN); digest != s.digest {

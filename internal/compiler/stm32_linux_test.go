@@ -73,7 +73,7 @@ void loop() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner.bluePill.Store(nil)
+	seeds := runner.bluePill.Swap(nil)
 	baseline, err := runner.Compile(context.Background(), CompileInput{JobID: "bluepill-wire-baseline", Input: in})
 	if err != nil {
 		t.Fatal(err)
@@ -82,4 +82,14 @@ void loop() {
 		t.Fatal("Wire build mismatch or stale sketch")
 	}
 	t.Logf("Wire BIN identical, cold %s seeded %s", baseline.CompileTime, wire.CompileTime)
+	runner.bluePill.Store(seeds)
+	in.Files["sketch.ino"] = "#include <Wire.h>\nvoid setup(){Wire.begin();}\nvoid loop(){Wire.requestFrom(0x48, 1); delay(254);}\n"
+	edited, err := runner.Compile(context.Background(), CompileInput{JobID: "bluepill-wire-edited", Input: in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.SHA256 == wire.SHA256 {
+		t.Fatal("Wire edit returned stale firmware")
+	}
+	t.Logf("Wire edit compile %s SHA256 %s", edited.CompileTime, edited.SHA256)
 }

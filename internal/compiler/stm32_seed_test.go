@@ -38,7 +38,7 @@ func TestBluePillSeedIsolation(t *testing.T) {
 	if err := seed.collect(cache); err != nil || len(seed.files) != 4 {
 		t.Fatalf("collect: %v, count=%d", err, len(seed.files))
 	}
-	r.bluePill.Store(seed)
+	r.bluePill.Store(&bluePillSeeds{base: seed})
 	check := func(enabled bool) {
 		t.Helper()
 		dst := t.TempDir()
@@ -62,6 +62,37 @@ func TestBluePillSeedIsolation(t *testing.T) {
 	}
 	check(true)
 	check(true)
+	in.Files["sketch.ino"] = "#include <Wire.h>\nvoid setup(){}\nvoid loop(){}"
+	check(true) // Without a Wire profile, ordinary CLI discovery still works.
+	wire := &bluePillSeed{digest: "one", fqbn: in.FullFQBN, wire: true}
+	if err := wire.collect(cache); err != nil || len(wire.files) != 5 {
+		t.Fatalf("Wire collect: %v, count=%d", err, len(wire.files))
+	}
+	if wire.sdkFile("sketches/abc/libraries/Other/spi.o") {
+		t.Fatal("unrelated library allowed in Wire profile")
+	}
+	r.bluePill.Store(&bluePillSeeds{base: seed, wire: wire})
+	for _, tc := range []struct {
+		source   string
+		wantWire bool
+	}{
+		{"#include <Wire.h>\n", true},
+		{"# include \"Wire.h\"\n", true},
+		{"// #include <Wire.h>\n", false},
+		{"#if 0\n#include <Wire.h>\n#endif\n", false},
+		{"#include <SPI.h>\n", false},
+	} {
+		in.Files["sketch.ino"] = tc.source + "void setup(){}\nvoid loop(){}"
+		dst := t.TempDir()
+		if err := r.restoreBluePill(in, dst); err != nil {
+			t.Fatal(err)
+		}
+		_, err := os.Stat(filepath.Join(dst, "sketches/abc/libraries/Wire/foo.o"))
+		if (err == nil) != tc.wantWire {
+			t.Errorf("%q: Wire profile want %t, stat: %v", tc.source, tc.wantWire, err)
+		}
+	}
+	in.Files["sketch.ino"] = "#include <Wire.h>\nvoid setup(){}\nvoid loop(){}"
 	in.Files["hal_conf_extra.h"] = "// custom HAL"
 	check(false)
 	delete(in.Files, "hal_conf_extra.h")
