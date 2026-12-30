@@ -18,11 +18,19 @@ const (
 )
 
 type queueStatusPayload struct {
-	TimestampMS   int64                                  `json:"ts"`
-	MaxQueueDepth int                                    `json:"max_queue_depth"`
-	TotalQueued   int                                    `json:"total_queued"`
-	TotalRunning  int                                    `json:"total_running"`
+	TimestampMS   int64                                   `json:"ts"`
+	MaxQueueDepth int                                     `json:"max_queue_depth"`
+	TotalQueued   int                                     `json:"total_queued"`
+	TotalRunning  int                                     `json:"total_running"`
 	Pools         map[boards.ArchPool]jobs.PoolQueueStats `json:"pools"`
+}
+
+func queueTotals(stats map[boards.ArchPool]jobs.PoolQueueStats) (queued, running int) {
+	for _, pool := range stats {
+		queued += pool.Queued
+		running += pool.Running
+	}
+	return
 }
 
 func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPayload, string, error) {
@@ -30,6 +38,9 @@ func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPaylo
 		boards.PoolAVR:         {},
 		boards.PoolESP32RISCV:  {},
 		boards.PoolESP32Xtensa: {},
+	}
+	if s.cfg.EnableSTM32 {
+		pools[boards.PoolSTM32] = jobs.PoolQueueStats{}
 	}
 	if obs, ok := s.cfg.Repo.(jobs.QueueObserver); ok {
 		stats, err := obs.QueueStats(ctx)
@@ -40,8 +51,7 @@ func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPaylo
 			pools[k] = v
 		}
 	}
-	totQ := pools[boards.PoolAVR].Queued + pools[boards.PoolESP32RISCV].Queued + pools[boards.PoolESP32Xtensa].Queued
-	totR := pools[boards.PoolAVR].Running + pools[boards.PoolESP32RISCV].Running + pools[boards.PoolESP32Xtensa].Running
+	totQ, totR := queueTotals(pools)
 	snap := queueStatusPayload{
 		TimestampMS:   s.nowFunc().UnixMilli(),
 		MaxQueueDepth: s.cfg.MaxQueueDepth,
@@ -50,7 +60,8 @@ func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPaylo
 		Pools:         pools,
 	}
 	// Deterministic key over counts only so unchanged ticks don't spam clients.
-	sig := fmt.Sprintf("%d:%d|%d:%d|%d:%d",
+	sig := fmt.Sprintf("%d:%d|%d:%d|%d:%d|%d:%d",
+		pools[boards.PoolSTM32].Queued, pools[boards.PoolSTM32].Running,
 		pools[boards.PoolAVR].Queued, pools[boards.PoolAVR].Running,
 		pools[boards.PoolESP32RISCV].Queued, pools[boards.PoolESP32RISCV].Running,
 		pools[boards.PoolESP32Xtensa].Queued, pools[boards.PoolESP32Xtensa].Running,

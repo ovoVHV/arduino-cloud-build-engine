@@ -346,7 +346,7 @@ func (r *Runner) Compile(ctx context.Context, in CompileInput) (*CompileOutput, 
 	// Optional direct sandboxed fast-path (transparently falls back to full arduino-cli
 	// on any ineligible sketch, missing auto-prototype, or compile error).
 	compileStart := time.Now()
-	if r.cfg.EnableFastPath {
+	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 {
 		if fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir); handled {
 			return fpOut, fpErr
 		}

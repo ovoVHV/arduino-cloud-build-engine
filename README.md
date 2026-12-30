@@ -34,6 +34,7 @@
 | 开发板 | Base FQBN | 架构池 | 内核版本 | 产物 / 烧录方式 |
 | --- | --- | --- | --- | --- |
 | Arduino Uno / Nano / Mega | `arduino:avr:{uno,nano,mega}` | `avr` | `1.8.8` | `.hex` / STK500v1 |
+| [STM32F103C8T6 Blue Pill](docs/STM32_BLUE_PILL.md)（实验，默认关闭） | `STMicroelectronics:stm32:GenF1` | `stm32` | `2.12.0` | `.bin` (`0x08000000`) / Web Serial + 3.3V USB-TTL |
 | ESP32 / S2 / S3 | `esp32:esp32:{esp32,esp32s2,esp32s3}` | `esp32_xtensa` | `3.3.13`（默认） / `4.0.0` | `.merged.bin` (`0x0`) / `esptool-js` |
 | ESP32-C3 / C5 / C6 | `esp32:esp32:{esp32c3,esp32c5,esp32c6}` | `esp32_riscv` | `3.3.13`（默认） / `4.0.0` | `.merged.bin` (`0x0`) / `esptool-js` |
 

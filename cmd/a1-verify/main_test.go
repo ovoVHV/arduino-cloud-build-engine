@@ -55,10 +55,10 @@ func TestEnvironmentGoldenCoversAllSupportedBoards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadEnvironmentGolden: %v", err)
 	}
-	if fx.EnvironmentID != "single-node-production-4c4g" || len(targets) != len(boards.SupportedFQBNs()) {
+	if fx.EnvironmentID != "single-node-production-4c4g" || len(targets) != len(boards.DefaultFQBNs()) {
 		t.Fatalf("unexpected environment golden metadata: id=%q targets=%d", fx.EnvironmentID, len(targets))
 	}
-	for _, fqbn := range boards.SupportedFQBNs() {
+	for _, fqbn := range boards.DefaultFQBNs() {
 		target := targets[fqbn]
 		if target.FQBN != fqbn {
 			t.Fatalf("missing target %s", fqbn)

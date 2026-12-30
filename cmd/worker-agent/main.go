@@ -60,8 +60,8 @@ func parsePools(poolSingle, poolsCSV string) ([]boards.ArchPool, error) {
 		if p == "" {
 			continue
 		}
-		if p != boards.PoolAVR && p != boards.PoolESP32Xtensa && p != boards.PoolESP32RISCV {
-			return nil, fmt.Errorf("unsupported arch pool %q (allowed: avr, esp32_xtensa, esp32_riscv)", p)
+		if p != boards.PoolAVR && p != boards.PoolSTM32 && !p.IsESP32() {
+			return nil, fmt.Errorf("unsupported arch pool %q (allowed: avr, esp32_xtensa, esp32_riscv, stm32)", p)
 		}
 		if !seen[p] {
 			seen[p] = true
@@ -79,7 +79,7 @@ func parsePools(poolSingle, poolsCSV string) ([]boards.ArchPool, error) {
 // and shared-gate multi-pool mode (-pools avr,esp32_xtensa,esp32_riscv -max-compiles 4)
 // for single-server 4C4G deployments without OOM risk.
 func main() {
-	poolFlag := flag.String("pool", envOrDefault("ACBE_ARCH_POOL", "esp32_xtensa"), "single architecture pool: avr | esp32_xtensa | esp32_riscv")
+	poolFlag := flag.String("pool", envOrDefault("ACBE_ARCH_POOL", "esp32_xtensa"), "single architecture pool: avr | esp32_xtensa | esp32_riscv | stm32")
 	poolsFlag := flag.String("pools", envOrDefault("ACBE_ARCH_POOLS", ""), "optional comma-separated architecture pools sharing one host compile gate (e.g. avr,esp32_xtensa,esp32_riscv)")
 	workerID := flag.String("worker-id", envOrDefault("ACBE_WORKER_ID", ""), "unique worker identifier prefix (defaults to hostname-pool-pid)")
 	slots := flag.Int("slots", envIntOrDefault("ACBE_SLOTS", 2), "concurrent consumer slots per pool")

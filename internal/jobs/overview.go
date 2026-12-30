@@ -23,7 +23,7 @@ func (p *PostgresRepository) Overview(ctx context.Context) (Snapshot, error) {
  count(*) filter(where status='succeeded' and created_at>=now()-interval '24h'),
  count(*) filter(where status='failed'),count(*) filter(where status='cancelled'),
  count(*) filter(where cache_hit),count(*) filter(where link_mode='split-link' and not cache_hit and status='succeeded'),
- count(*) filter(where arch_pool<>'avr' and not cache_hit and not standard_link and status='succeeded'),
+ count(*) filter(where arch_pool in ('esp32_riscv','esp32_xtensa') and not cache_hit and not standard_link and status='succeeded'),
  coalesce(percentile_cont(.95) within group(order by extract(epoch from started_at-created_at)) filter(where status='succeeded'),0),
  coalesce(percentile_cont(.95) within group(order by extract(epoch from finished_at-created_at)) filter(where status='succeeded'),0)
  FROM build_jobs WHERE created_at>=now()-interval '24h' OR status IN ('queued','running')`).Scan(&s.Queue, &s.Running, &s.ActiveOwners, &s.Total, &s.Success, &s.Failures, &s.Cancelled, &s.Hits, &s.Split, &s.Eligible, &s.Queue95, &s.End95)

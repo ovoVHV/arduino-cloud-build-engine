@@ -23,6 +23,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
 		{"/static/editor-assist.mjs", http.StatusOK, "computeEditorKeyEdit"},
 		{"/static/avr-flasher.js", http.StatusOK, "flashAvrUno"},
+		{"/static/stm32-flasher.mjs", http.StatusOK, "flashBluePill"},
 		{"/static/webusb-serial.js", http.StatusOK, "WebUSBSerialPort"},
 		{"/static/templates.js", http.StatusOK, "TEMPLATES"},
 		{"/static/styles.css", http.StatusOK, "--tok-kw:"},

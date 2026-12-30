@@ -1,5 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno } from '/static/avr-flasher.js?v=2';
+import { BLUE_PILL, BLUE_PILL_TARGET, flashBluePill } from './stm32-flasher.mjs';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=4';
 import {
   getSerialTransportCapabilities,
@@ -8,17 +9,17 @@ import {
   inspectUSBDevice,
   isSameCompatPort,
 } from '/static/webusb-serial.js?v=2';
-import { TEMPLATES } from '/static/templates.js?v=7';
+import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from '/static/firmware.mjs?v=3';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from '/static/firmware.mjs?v=4';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
 import { createProjectUI } from '/static/project-ui.mjs?v=6';
 
 import { boardLibraries, checkSourceNames, includesIn, isHeader, missingHeader, readSources,
-  matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=2';
+  matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=3';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 const SIDEBAR_KEY = 'ck.studio.sidebar.collapsed';
@@ -450,7 +451,7 @@ function currentInputs() {
   const effectiveState = (state.editorMode === 'blocks' && state.blocksProtectedCode && blocksStudio)
     ? { ...state, files: { 'sketch.ino': blocksStudio.getCode() || '' } }
     : state;
-  return buildInputs(effectiveState, activeCoreVersionForBoard(board), board?.arch_pool !== 'avr' && $('standardLinkChk').checked);
+  return buildInputs(effectiveState, activeCoreVersionForBoard(board), isEspBoard(board) && $('standardLinkChk').checked);
 }
 
 function savePersisted() {
@@ -492,7 +493,10 @@ function refreshFlashAction() {
   btn.querySelector('span').textContent = reason ? '下载 ' + ext : '烧录';
   btn.title = reason || '校验固件并烧录到所选设备';
   btn.classList.toggle('download-only', !!reason);
-  $('flashNotice').textContent = reason || ($('eraseAllChk').checked ? '本次烧录将整片擦除，清除旧分区和设备数据' : '');
+  const uart = state.fqbn === BLUE_PILL;
+  $('flashNotice').textContent = reason || (uart
+    ? 'STM32 测试中 · 3.3V 串口：TX 接 PA10，RX 接 PA9，GND 共地。BOOT0=1、BOOT1=0，按复位后烧录。'
+    : $('eraseAllChk').checked ? '本次烧录将整片擦除，清除旧分区和设备数据' : '');
   $('flashNotice').classList.toggle('hidden', !$('flashNotice').textContent);
 }
 
@@ -503,7 +507,7 @@ function applyProject(data, initial = false) {
   state.boardOptions = { ...data.boardOptions };
   state.files = { ...data.files };
   state.activeFile = data.activeFile;
-  state.editorMode = data.editorMode === 'blocks' ? 'blocks' : 'code';
+  state.editorMode = data.editorMode === 'blocks' && state.fqbn !== BLUE_PILL ? 'blocks' : 'code';
   state.blocksWorkspace = data.blocksWorkspace || null;
   state.blocksProtectedCode = false;
   state.blocksEditedSinceEnter = false;
@@ -714,6 +718,10 @@ async function ensureBlocksStudio() {
 }
 
 async function setEditorMode(mode, { fromProject = false, silent = false, forceKeepCode = false } = {}) {
+  if (mode === 'blocks' && state.fqbn === BLUE_PILL) {
+    if (!silent) showToast('STM32 蓝板目前仅支持代码模式');
+    return;
+  }
   const next = mode === 'blocks' ? 'blocks' : 'code';
   if (state.writing) return;
 
@@ -830,7 +838,13 @@ function currentBoard() {
   return state.boards.find((b) => b.base_fqbn === state.fqbn) || null;
 }
 
+function isEspBoard(board) {
+  const pool = board?.arch_pool ?? board?.archPool;
+  return pool === 'esp32_xtensa' || pool === 'esp32_riscv';
+}
+
 function activeCoreVersionForBoard(b) {
+  if (b?.arch_pool === 'stm32') return b.default_core_version;
   if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
   if (state.editorMode === 'blocks') {
     if (state.coreVersion && String(state.coreVersion).startsWith('3.') && b.core_versions.some((c) => c.version === state.coreVersion)) {
@@ -1851,10 +1865,10 @@ function activeMenusForBoard(b) {
 
 function updateUploadOptionHighlights() {
   const b = currentBoard();
-  const isAvr = !b || b.arch_pool === 'avr';
-  const baudMod = !isAvr && Boolean($('flashBaudSelect')?.value && $('flashBaudSelect').value !== '460800');
-  const eraseMod = !isAvr && Boolean($('eraseAllChk')?.checked);
-  const stdMod = !isAvr && Boolean($('standardLinkChk')?.checked);
+  const esp = isEspBoard(b);
+  const baudMod = esp && Boolean($('flashBaudSelect')?.value && $('flashBaudSelect').value !== '460800');
+  const eraseMod = esp && Boolean($('eraseAllChk')?.checked);
+  const stdMod = esp && Boolean($('standardLinkChk')?.checked);
   $('espFlashOptsWrap')?.classList.toggle('is-modified', baudMod);
   $('eraseAllWrap')?.classList.toggle('is-modified', eraseMod);
   $('stdLinkWrap')?.classList.toggle('is-modified', stdMod);
@@ -1863,23 +1877,35 @@ function updateUploadOptionHighlights() {
 
 function updateFqbnPreview() {
   const b = currentBoard();
-  if (!b) return;
+  const unavailable = !b && state.fqbn === BLUE_PILL && state.boards.length > 0;
+  if (!state.busy) $('compileBtn').disabled = $('flashBtn').disabled = unavailable;
+  if (!b) {
+    if (unavailable) {
+      $('flashNotice').textContent = 'STM32 编译暂未启用。工程已保留，可继续编辑或导出。';
+      $('flashNotice').classList.remove('hidden');
+      $('fqbnPreview').textContent = BLUE_PILL_TARGET;
+      $('toggleOptsBtn').disabled = true;
+      $('optionsDrawer').classList.remove('open');
+      syncCoreControls();
+    }
+    return;
+  }
   refreshFlashAction();
   const entries = Object.entries(state.boardOptions).sort((a, c) => a[0].localeCompare(c[0]));
   const fqbnStr = entries.length
     ? `${b.base_fqbn}:${entries.map(([k, v]) => `${k}=${v}`).join(',')}`
     : b.base_fqbn;
-  $('fqbnPreview').textContent = fqbnStr;
+  $('fqbnPreview').textContent = b.base_fqbn === BLUE_PILL ? BLUE_PILL_TARGET : fqbnStr;
 
-  const isAvr = b.arch_pool === 'avr';
+  const esp = isEspBoard(b);
   const menus = activeMenusForBoard(b);
-  const hasOpts = menus.length > 0 || !isAvr;
+  const hasOpts = menus.length > 0 || esp;
   $('toggleOptsBtn').disabled = !hasOpts;
   if (!hasOpts) $('optionsDrawer').classList.remove('open');
-  $('espFlashSection')?.classList.toggle('hidden', isAvr);
-  $('espFlashOptsWrap')?.classList.toggle('hidden', isAvr);
-  $('eraseAllWrap')?.classList.toggle('hidden', isAvr);
-  $('stdLinkWrap')?.classList.toggle('hidden', isAvr);
+  $('espFlashSection')?.classList.toggle('hidden', !esp);
+  $('espFlashOptsWrap')?.classList.toggle('hidden', !esp);
+  $('eraseAllWrap')?.classList.toggle('hidden', !esp);
+  $('stdLinkWrap')?.classList.toggle('hidden', !esp);
 
   const extraCount = updateUploadOptionHighlights();
   const totalMod = entries.length + extraCount;
@@ -2155,6 +2181,7 @@ function formatEtaText(sec) {
 
 function estimatePoolEta(pool, queued, statsByPool) {
   if (queued <= 0) return '无需排队';
+  if (pool === 'stm32') return '等待编译';
   const avrQ = statsByPool.avr?.queued || 0;
   const rvQ = statsByPool.esp32_riscv?.queued || 0;
   const totRun =
@@ -2212,20 +2239,14 @@ function applyQueueSnapshot(statsByPool, maxDepth = 500, tsMs = Date.now()) {
   queueFailCount = 0;
   lastQueueEventAt = Date.now();
   queueLastStats = {
+    ...(statsByPool?.stm32 ? { stm32: statsByPool.stm32 } : {}),
     avr: { queued: statsByPool?.avr?.queued || 0, running: statsByPool?.avr?.running || 0 },
     esp32_riscv: { queued: statsByPool?.esp32_riscv?.queued || 0, running: statsByPool?.esp32_riscv?.running || 0 },
     esp32_xtensa: { queued: statsByPool?.esp32_xtensa?.queued || 0, running: statsByPool?.esp32_xtensa?.running || 0 },
   };
   queueLastMaxDepth = maxDepth || 500;
 
-  const totalQueued =
-    queueLastStats.avr.queued +
-    queueLastStats.esp32_riscv.queued +
-    queueLastStats.esp32_xtensa.queued;
-  const totalRunning =
-    queueLastStats.avr.running +
-    queueLastStats.esp32_riscv.running +
-    queueLastStats.esp32_xtensa.running;
+  const { totalQueued, totalRunning } = queueTotals(queueLastStats);
 
   const qPill = $('queuePill');
   if (totalQueued === 0 && totalRunning === 0) {
@@ -2260,18 +2281,19 @@ function markQueueDisconnected(hardOffline = false) {
   setQueueConnBadge('offline');
 }
 
+function queueTotals(pools) {
+  const stats = Object.values(pools);
+  return {
+    totalQueued: stats.reduce((n, pool) => n + (pool?.queued || 0), 0),
+    totalRunning: stats.reduce((n, pool) => n + (pool?.running || 0), 0),
+  };
+}
+
 function renderQueuePopover(statsByPool, maxDepth = 500, tsMs = null) {
   const rows = $('qpRows');
   const cap = $('qpCapText');
   if (!rows || !cap) return;
-  const totalQueued =
-    (statsByPool.avr?.queued || 0) +
-    (statsByPool.esp32_riscv?.queued || 0) +
-    (statsByPool.esp32_xtensa?.queued || 0);
-  const totalRunning =
-    (statsByPool.avr?.running || 0) +
-    (statsByPool.esp32_riscv?.running || 0) +
-    (statsByPool.esp32_xtensa?.running || 0);
+  const { totalQueued, totalRunning } = queueTotals(statsByPool);
   cap.textContent = `总排队 ${totalQueued} / ${maxDepth} · 编译中 ${totalRunning}`;
   const upd = $('qpUpdatedAt');
   if (upd && tsMs) upd.textContent = `实时 · ${formatClockHMS(tsMs)}`;
@@ -2281,6 +2303,7 @@ function renderQueuePopover(statsByPool, maxDepth = 500, tsMs = null) {
     { key: 'esp32_riscv', label: 'ESP32 RISC-V (C3 / C5 / C6)', prio: '中优先', cls: 'is-rv' },
     { key: 'esp32_xtensa', label: 'ESP32 Xtensa (ESP32 / S2 / S3)', prio: '标准', cls: 'is-xt' },
   ];
+  if (statsByPool.stm32) defs.push({ key: 'stm32', label: 'STM32 (Blue Pill)', prio: '标准', cls: 'is-xt' });
   const scaleMax = Math.max(4, totalQueued + totalRunning, ...defs.map((d) => (statsByPool[d.key]?.queued || 0) + (statsByPool[d.key]?.running || 0)));
   rows.innerHTML = '';
   for (const d of defs) {
@@ -2470,14 +2493,15 @@ async function refreshBoards(initial = false) {
         if (b.base_fqbn === state.fqbn) opt.selected = true;
         sel.appendChild(opt);
       }
-      if (!state.boards.some((b) => b.base_fqbn === state.fqbn) && state.boards.length > 0) {
+      if (state.fqbn !== BLUE_PILL && !currentBoard() && state.boards.length > 0) {
         state.fqbn = state.boards[0].base_fqbn;
-        sel.value = state.fqbn;
       }
-      const poolSub = { avr: 'AVR', esp32_riscv: 'RISC-V', esp32_xtensa: 'Xtensa' };
+      sel.value = state.fqbn;
+      const poolSub = { avr: 'AVR', esp32_riscv: 'RISC-V', esp32_xtensa: 'Xtensa', stm32: 'UART' };
+      const groupRank = { avr: 1, stm32: 2 };
       const sortedBoards = [...state.boards].sort((a, b) => {
-        const ga = a.arch_pool === 'avr' ? 1 : 0;
-        const gb = b.arch_pool === 'avr' ? 1 : 0;
+        const ga = groupRank[a.arch_pool] || 0;
+        const gb = groupRank[b.arch_pool] || 0;
         if (ga !== gb) return ga - gb;
         return (a.display_name || a.base_fqbn).localeCompare(b.display_name || b.base_fqbn);
       });
@@ -2487,7 +2511,8 @@ async function refreshBoards(initial = false) {
           sortedBoards.map((b) => ({
             value: b.base_fqbn,
             label: b.display_name || b.base_fqbn,
-            group: b.arch_pool === 'avr' ? 'Arduino AVR' : 'ESP32 系列',
+            shortLabel: b.base_fqbn === BLUE_PILL ? 'STM32F103C8T6' : undefined,
+            group: b.arch_pool === 'avr' ? 'Arduino AVR' : b.arch_pool === 'stm32' ? 'STM32 系列' : 'ESP32 系列',
             sub: poolSub[b.arch_pool] || '',
           })),
           state.fqbn,
@@ -2496,6 +2521,7 @@ async function refreshBoards(initial = false) {
       sanitizeOptionsForBoard(currentBoard());
       renderOptionsDrawer();
       updateFqbnPreview();
+      syncTemplatePickerForMode();
     }
   } catch (_) {
     queueFailCount++;
@@ -2545,17 +2571,18 @@ function syncTemplatePickerForMode() {
     if (lbl) lbl.textContent = '积木范例';
   } else {
     sel.innerHTML = '<option value="">示例</option>';
-    for (const t of TEMPLATES) {
+    const templates = TEMPLATES.filter(t => t.fqbn !== BLUE_PILL || state.boards.some(b => b.base_fqbn === BLUE_PILL));
+    for (const t of templates) {
       const opt = document.createElement('option');
       opt.value = t.id;
       opt.textContent = t.name;
       sel.appendChild(opt);
     }
     ctrl.setItems(
-      TEMPLATES.map((t) => ({
+      templates.map((t) => ({
         value: t.id,
         label: t.name,
-        sub: t.id === 'serial_heartbeat' ? '当前板型' : t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
+        sub: t.id === 'serial_heartbeat' ? '当前板型' : t.fqbn === BLUE_PILL ? 'STM32' : t.fqbn.includes('avr') ? 'AVR' : t.fqbn.split(':').pop().toUpperCase(),
       })),
       '',
     );
@@ -2681,7 +2708,7 @@ async function runCompile(withFlash = false) {
   }
   appendBuildLog(`[提交] ${board.display_name}${coreVer ? ` · Core ${coreVer}` : ''} · ${$('fqbnPreview').textContent}`, 'log-line-info');
 
-  const stdLink = board.arch_pool !== 'avr' && Boolean($('standardLinkChk')?.checked);
+  const stdLink = inputs.standardLink;
   const payload = {
     fqbn: target.baseFqbn,
     core_version: coreVer || undefined,
@@ -2708,6 +2735,11 @@ async function runCompile(withFlash = false) {
     throw new Error(submitData.error || `提交失败 HTTP ${submitResp.status}`);
   }
 
+  if (target.archPool === 'stm32' && (submitData.base_fqbn !== BLUE_PILL || submitData.full_fqbn !== BLUE_PILL_TARGET ||
+      submitData.arch_pool !== 'stm32' || submitData.core_version !== coreVer)) {
+    setPipeline('submit', 'error');
+    throw new Error('编译任务与所选 STM32 蓝板不匹配。');
+  }
   const jobId = submitData.job_id;
   stopActiveJobTimer();
   const streamedLogLines = new Set();
@@ -2745,7 +2777,7 @@ async function runCompile(withFlash = false) {
       const s = tracker.lastSnap;
       const etaTxt = s?.eta_sec ? formatEtaText(s.eta_sec) : '估算中...';
       const metaTxt = s
-        ? `进度：已前进 ${passed}/${tracker.initialPos} 位  ·  全站排队 ${s.total_queued}（AVR ${s.avr_queued} / RISC-V ${s.riscv_queued} / Xtensa ${s.xtensa_queued}） ·  编译中 ${s.total_running}`
+        ? `进度：已前进 ${passed}/${tracker.initialPos} 位  ·  全站排队 ${s.total_queued}（AVR ${s.avr_queued} / RISC-V ${s.riscv_queued} / Xtensa ${s.xtensa_queued}${s.stm32_queued ? ' / STM32 ' + s.stm32_queued : ''}） ·  编译中 ${s.total_running}`
         : `当前池：${board.arch_pool}  ·  正在同步实时排队进度...`;
       setProgress(stripPct, false);
       setStage(`排队第 ${pos} 位`, 'pill-amber');
@@ -3332,6 +3364,7 @@ async function hardResetPort(port, archPool = 'esp32') {
 }
 
 async function resetBoardHardware(fromSerialTab = false) {
+  if (state.fqbn === BLUE_PILL) return showToast('请按蓝板上的 RESET 键复位');
   if (state.busy) {
     showToast('当前正在编译或烧录，请稍候');
     return;
@@ -3432,7 +3465,26 @@ async function flashFirmwareToHardware(fw, request) {
   setProgress(0, false);
 
   try {
-    if (fw.archPool === 'avr') {
+    if (fw.archPool === 'stm32') {
+      await flashBluePill({
+        port, fw,
+        beforeWrite: pages => {
+          assertFlashTarget(fw, request);
+          if (!confirm('网页烧录测试中，请核对板上丝印为 STM32F103C8T6 Blue Pill。\n' + describeSerialPort(port).detail +
+              '\n检测到 0x0410 / 64 KiB，不能仅凭此区分具体型号。\n将从 0x08000000 擦写前 ' + pages +
+              ' 页，覆盖原程序和可能存在的自定义引导程序。确认写入？')) {
+            throw new Error('已取消，未擦除或写入。');
+          }
+          beforeWrite();
+        },
+        onLog: line => appendBuildLog(line, 'log-line-info'),
+        onProgress: (phase, n, total) => {
+          const pct = Math.round(100 * n / total);
+          setProgress((phase === '写入' ? 0 : 50) + pct / 2, false);
+          setStage('STM32 ' + phase + ' ' + pct + '%', 'pill-amber');
+        },
+      });
+    } else if (fw.archPool === 'avr') {
       const cpu = fw.boardOptions.cpu || 'atmega328';
       let baudRate = 115200;
       if (cpu === 'atmega328old' || cpu === 'atmega1280') baudRate = 57600;
@@ -3449,7 +3501,7 @@ async function flashFirmwareToHardware(fw, request) {
           setStage(`AVR 烧录 ${pct}%`, 'pill-amber');
         },
       });
-    } else {
+    } else if (isEspBoard(fw)) {
       const transport = new Transport(port, false);
       const terminal = {
         clean() {},
@@ -3503,7 +3555,7 @@ async function flashFirmwareToHardware(fw, request) {
       } finally {
         try { await transport.disconnect(); } catch (_) {}
       }
-    }
+    } else throw new Error('该架构没有可用的烧录器。');
   } catch (err) {
     setPipeline('flash', 'error');
     trackEvent('flash_failed', {
@@ -3524,7 +3576,8 @@ async function flashFirmwareToHardware(fw, request) {
     jobId: fw.jobId || '',
     meta: { transport: flashTransport },
   });
-  showResultActions('已写入 ' + fw.displayName + '，运行状态待确认', sourceAction('查看串口输出', () => {
+  const result = fw.archPool === 'stm32' ? '已读回校验，请将 BOOT0 拨回 0 并按 RESET 运行' : '已写入 ' + fw.displayName + '，运行状态待确认';
+  showResultActions(result, sourceAction('查看串口输出', () => {
     switchConsoleTab('serial');
     if (!state.serial.connected && state.serial.port === port) connectSerial(port);
   }));
@@ -3562,7 +3615,7 @@ async function handleAction(withFlash) {
   const upload = withFlash && !downloadOnly;
   if (upload && state.serial.connecting) return showToast('串口正在连接，请连接完成后再烧录。');
   const controls = ['compileBtn', 'flashBtn', 'resetBoardBtn', 'selectPortBtn', 'serialConnectBtn', 'serialSwitchPortBtn', 'eraseAllChk'];
-  const request = { eraseAll: upload && $('eraseAllChk').checked,
+  const request = { eraseAll: upload && isEspBoard(currentBoard()) && $('eraseAllChk').checked,
     baudrate: Number($('flashBaudSelect').value) || 460800 };
   const intended = currentInputs();
   state.busy = true;
@@ -3572,7 +3625,9 @@ async function handleAction(withFlash) {
     switchConsoleTab('build');
     if (upload) {
       // Ask while the user gesture is still active. Never silently re-pick a detached device.
-      request.port = state.serial.port || await selectSerialPort(false, null, true);
+      const stm = intended.fqbn === BLUE_PILL;
+      const selected = stm && state.serial.port?.isWebUSB ? null : state.serial.port;
+      request.port = selected || await selectSerialPort(false, stm ? 'webserial' : null, true);
       if (!request.port) return;
       if (!sameBuild(intended, currentInputs())) throw new Error('项目已变化，请重新确认烧录目标。');
       if (request.eraseAll && !confirm('确认仅本次整片擦除？\n' + currentBoard().display_name + ' · ' +
@@ -3700,7 +3755,7 @@ async function connectSerial(existingPort = null) {
     const port = existingPort || await requestCompatSerialPort();
     const baud = parseInt($('serialBaudSelect').value, 10) || 115200;
     await port.open({ baudRate: baud });
-    if (currentBoard()?.arch_pool !== 'avr') {
+    if (isEspBoard(currentBoard())) {
       // Ensure EN=HIGH & IO0=HIGH so opening Serial Monitor never holds ESP32 in reset/bootloader.
       try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     }
@@ -4016,7 +4071,8 @@ function wireEvents() {
 
   dropdownRegistry.set('board', mountDropdown($('boardPicker'), {
     selectEl: $('boardSelect'),
-    menuMinWidth: 236,
+    placeholder: '板型不可用',
+    menuMinWidth: 320,
   }));
   dropdownRegistry.set('core', mountDropdown($('corePicker'), {
     selectEl: $('coreSelect'),
@@ -4042,6 +4098,11 @@ function wireEvents() {
 
   $('boardSelect').onchange = () => {
     const prevBoard = state.fqbn;
+    if ($('boardSelect').value === BLUE_PILL && state.editorMode === 'blocks') {
+      $('boardSelect').value = prevBoard;
+      dropdownRegistry.get('board')?.setValue(prevBoard);
+      return showToast('请先切换到代码模式，再选择 STM32 蓝板');
+    }
     state.fqbn = $('boardSelect').value;
     if (prevBoard !== state.fqbn) {
       clearErase();

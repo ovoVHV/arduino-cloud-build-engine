@@ -50,7 +50,7 @@ func auditPools(ctx context.Context, pools []boards.ArchPool, base string, cores
 				out <- result
 			}()
 			targets := cores
-			multi := pool != boards.PoolAVR && len(cores) > 0
+			multi := pool.IsESP32() && len(cores) > 0
 			if !multi {
 				targets = []coreSpec{{BaseDir: base}}
 			} else {

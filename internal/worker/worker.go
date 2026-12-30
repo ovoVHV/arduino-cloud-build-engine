@@ -165,7 +165,7 @@ func NewAgent(cfg Config) (*Agent, error) {
 		}
 		cfg.WorkerID = fmt.Sprintf("%s-%s-%d", host, cfg.ArchPool, os.Getpid())
 	}
-	if cfg.ArchPool != boards.PoolAVR && cfg.ArchPool != boards.PoolESP32Xtensa && cfg.ArchPool != boards.PoolESP32RISCV {
+	if cfg.ArchPool != boards.PoolAVR && cfg.ArchPool != boards.PoolSTM32 && !cfg.ArchPool.IsESP32() {
 		return nil, fmt.Errorf("worker: invalid arch_pool %q", cfg.ArchPool)
 	}
 	if cfg.Slots <= 0 {

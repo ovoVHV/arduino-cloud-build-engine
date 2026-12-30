@@ -65,7 +65,7 @@ func loadEnvironmentGolden(path string) (*environmentGoldenFixture, map[string]e
 		}
 		targets[target.FQBN] = target
 	}
-	for _, fqbn := range boards.SupportedFQBNs() {
+	for _, fqbn := range boards.DefaultFQBNs() {
 		if _, ok := targets[fqbn]; !ok {
 			return nil, nil, fmt.Errorf("environment golden %s is missing supported target %s", path, fqbn)
 		}
@@ -183,7 +183,7 @@ func main() {
 
 	if *mode == "audit" || *mode == "all" {
 		fmt.Println("=== [1] A1.1 BoM v3 Fail-Closed Audit across all supported boards ===")
-		for _, fqbn := range boards.SupportedFQBNs() {
+		for _, fqbn := range boards.DefaultFQBNs() {
 			spec, _ := boards.Lookup(fqbn)
 			t0 := time.Now()
 			env, err := bom.CollectEnvironment(bom.CollectorOptions{

@@ -16,7 +16,12 @@ const (
 	PoolAVR         ArchPool = "avr"
 	PoolESP32Xtensa ArchPool = "esp32_xtensa"
 	PoolESP32RISCV  ArchPool = "esp32_riscv"
+	PoolSTM32       ArchPool = "stm32"
+	BluePillF103C8           = "STMicroelectronics:stm32:GenF1"
+	STM32Core                = "2.12.0"
 )
+
+func (p ArchPool) IsESP32() bool { return p == PoolESP32Xtensa || p == PoolESP32RISCV }
 
 // Spec defines a frozen, verified board target in the compatibility matrix.
 type Spec struct {
@@ -39,8 +44,16 @@ type Spec struct {
 	DefaultTimeoutSec int      `json:"default_timeout_sec"`
 }
 
-// Frozen Phase-2/Phase-3A supported board matrix (AVR + ESP32/S3/C3).
+// The STM32 pool is opt-in and only supports the pinned 64 KiB Blue Pill target.
 var matrix = map[string]Spec{
+	BluePillF103C8: {
+		BaseFQBN: BluePillF103C8, ArchPool: PoolSTM32, Chip: "stm32f103c8",
+		VariantName: "STM32F1xx/F103C8T_F103CB(T-U)", Ext: ".bin",
+		PlatSubdir:      "data/packages/STMicroelectronics/hardware/stm32",
+		CompilerSubdir:  "data/packages/STMicroelectronics/tools/xpack-arm-none-eabi-gcc",
+		CompilerBinName: "arm-none-eabi-g++", LinkerBinName: "arm-none-eabi-ld", ObjcopyBinName: "arm-none-eabi-objcopy",
+		DefaultMemMaxMB: 1024, DefaultCPUQuota: 200, DefaultTasksMax: 96, DefaultTimeoutSec: 180,
+	},
 	"arduino:avr:uno": {
 		BaseFQBN:          "arduino:avr:uno",
 		ArchPool:          PoolAVR,
@@ -345,6 +358,17 @@ func SupportedFQBNs() []string {
 	return out
 }
 
+// DefaultFQBNs is the baseline matrix audited by the single-node golden fixture.
+func DefaultFQBNs() []string {
+	var out []string
+	for _, id := range SupportedFQBNs() {
+		if matrix[id].ArchPool != PoolSTM32 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // NormalizedInput is a validated, canonicalized build request ready for BoM hashing and compilation.
 type NormalizedInput struct {
 	Spec         Spec
@@ -362,6 +386,9 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 
 	normOpts := make(map[string]string, len(opts))
 	fullFQBN := spec.BaseFQBN
+	if spec.BaseFQBN == BluePillF103C8 {
+		fullFQBN += ":pnum=BLUEPILL_F103C8,upload_method=serialMethod"
+	}
 	if len(opts) > 0 {
 		if _, hasMenus := chipDefaultMenuValues[spec.Chip]; !hasMenus {
 			return nil, fmt.Errorf("board_options are not supported for %s", spec.BaseFQBN)
@@ -406,6 +433,11 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 		hasIno := false
 		totalSize := 0
 		for name, content := range files {
+			// STM32duino's prebuild hook turns build_opt.h into a compiler response
+			// file and creates requiredLibraries.cpp itself. Neither is user code.
+			if spec.ArchPool == PoolSTM32 && (strings.EqualFold(name, "build_opt.h") || strings.EqualFold(name, "requiredLibraries.cpp")) {
+				return nil, fmt.Errorf("reserved STM32 build filename %q", name)
+			}
 			if !safeFileNameRe.MatchString(name) || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
 				return nil, fmt.Errorf("invalid source filename %q", name)
 			}

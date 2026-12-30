@@ -53,7 +53,7 @@ try {
     {name:'ESP32Servo', header:'ESP32Servo.h', architectures:['esp32']},
   ]}}));
   let builds = 0, hold, offline = false;
-  await p.route('**/v1/jobs**', async r => {
+  await p.route(/\/v1\/jobs(?:[/?]|$)/, async r => {
     if (r.request().url().endsWith('/firmware')) return r.fulfill({body:hex});
     if (offline) return r.fulfill({status:502,body:'<html>Bad Gateway</html>'});
     builds++;

@@ -83,6 +83,7 @@ func main() {
 	rateIPBurst := flag.Int("rate-limit-ip-burst", envIntOrDefault("ACBE_RATE_LIMIT_IP_BURST", 120), "per-IP job submit burst")
 	maxActiveOwner := flag.Int("max-active-per-owner", envIntOrDefault("ACBE_MAX_ACTIVE_PER_OWNER", 3), "max concurrent queued+running builds per browser session (0 disables)")
 	maxActiveTenant := flag.Int("max-active-per-tenant", envIntOrDefault("ACBE_MAX_ACTIVE_PER_TENANT", 50), "max concurrent queued+running builds per API-key tenant (0 disables)")
+	enableSTM32 := flag.Bool("stm32", strings.EqualFold(os.Getenv("ACBE_ENABLE_STM32"), "true"), "enable Blue Pill submissions (requires an audited stm32 worker)")
 	esp32CoresRaw := flag.String("esp32-cores", envOrDefault("ACBE_ESP32_CORES", ""), "optional comma-separated selectable ESP32 core versions (first is default, e.g. 3.3.13,4.0.0)")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
 	defaultStaleQueued := 60 * time.Second
@@ -204,6 +205,7 @@ func main() {
 		MaxActivePerOwner:      *maxActiveOwner,
 		MaxActivePerTenant:     *maxActiveTenant,
 		ESP32CoreVersions:      esp32Cores,
+		EnableSTM32:            *enableSTM32,
 	})
 	if err != nil {
 		log.Fatalf("init API server: %v", err)

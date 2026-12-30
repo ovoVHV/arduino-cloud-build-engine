@@ -16,8 +16,11 @@ export function sameBuild(a, b) {
 }
 
 export function flashRestriction(fqbn, options, caps) {
+  if (fqbn.startsWith('STMicroelectronics:stm32:') && (!caps.hasWebSerial || caps.android || caps.ios || caps.isSecure === false)) {
+    return 'STM32 测试中 · 串口烧录需要电脑 Chrome / Edge 的 Web Serial。可下载 BIN，写入地址 0x08000000。';
+  }
   if (fqbn === 'arduino:avr:mega' && options.cpu !== 'atmega1280') {
-    return 'Mega 2560 暂不支持浏览器直刷，请下载 HEX 并用 avrdude 烧录。';
+    return 'Mega 2560 支持在线编译。网页暂未支持 STK500v2 直刷，可下载 HEX 用 avrdude 烧录。';
   }
   if (!caps.supported) return caps.ios
     ? 'iPhone / iPad 不支持 USB 直刷，可下载固件或换用电脑 Chrome / Edge。'
@@ -37,6 +40,7 @@ export function checkEspChip(fqbn, detected) {
 
 export function firmwareFilename(name, fw) {
   const project = name.replace(/[\\/:*?"<>|]/g, '_');
+  if (fw.archPool === 'stm32') return project + '-STM32F103C8T6.bin';
   const ext = fw.archPool === 'avr' ? '.hex' : (fw.name.endsWith('.merged.bin') ? '.merged.bin' : '.bin');
   return project + '-' + fw.baseFqbn.split(':').pop() + ext;
 }
@@ -59,7 +63,7 @@ async function fetchVerified(fw) {
     throw new Error('任务缺少有效的固件摘要或长度');
   }
   const cached = verified.get(expected);
-  if (cached && cached.length === fw.size) {
+  if (cached && cached.length === fw.size && fw.archPool !== 'stm32') {
     fw.delivery = { local: true };
     return cached.slice();
   }
@@ -69,6 +73,10 @@ async function fetchVerified(fw) {
   const resp = await fetch(`/v1/jobs/${fw.jobId}/firmware`);
   if (!resp.ok) throw new Error(`下载固件失败 HTTP ${resp.status}`);
   const header = resp.headers.get('X-Firmware-SHA256');
+  if (fw.archPool === 'stm32' && (resp.headers.get('X-Flash-Offset') !== fw.flashOffset ||
+      resp.headers.get('X-Firmware-Ext') !== '.bin' || resp.headers.get('X-Core-Version') !== fw.coreVersion)) {
+    throw new Error('STM32 固件写入地址、格式或内核版本不匹配。');
+  }
   if (header && header !== expected) throw new Error('下载响应与任务的 SHA-256 不一致');
   const bytes = new Uint8Array(await resp.arrayBuffer());
   if (bytes.length !== fw.size) throw new Error('固件长度与任务不一致');

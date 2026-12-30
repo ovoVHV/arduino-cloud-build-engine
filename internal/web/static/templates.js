@@ -22,6 +22,22 @@ void loop() {
     },
   },
   {
+    id: 'bluepill_blink',
+    name: 'Blue Pill 板载灯闪烁 · PC13（测试中）',
+    fqbn: 'STMicroelectronics:stm32:GenF1',
+    options: {},
+    files: {
+      'sketch.ino': `void setup() { pinMode(PC13, OUTPUT); }
+void loop() {
+  digitalWrite(PC13, LOW);
+  delay(250);
+  digitalWrite(PC13, HIGH);
+  delay(750);
+}
+`,
+    },
+  },
+  {
     id: 'esp32_wifi_webserver',
     name: 'ESP32 WiFi + WebServer',
     fqbn: 'esp32:esp32:esp32s3',

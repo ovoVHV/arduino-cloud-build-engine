@@ -32,6 +32,8 @@ type OptionPreset struct {
 // DisplayName returns a human-readable display name for a supported BaseFQBN.
 func DisplayName(baseFQBN string) string {
 	switch baseFQBN {
+	case BluePillF103C8:
+		return "STM32F103C8T6 Blue Pill（测试中）"
 	case "arduino:avr:uno":
 		return "Arduino Uno (AVR)"
 	case "arduino:avr:nano":
@@ -398,7 +400,7 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 // aligned with official arduino-avr 1.8.8 and esp32 3.3.13 / 4.0.0 boards.txt definitions.
 func OptionsSchemaForCore(baseFQBN, coreVersion string) ([]OptionMenuSpec, []OptionPreset) {
 	spec, ok := Lookup(baseFQBN)
-	if !ok || spec.Chip == "avr" {
+	if !ok || spec.Chip == "avr" || spec.ArchPool == PoolSTM32 {
 		return nil, nil
 	}
 

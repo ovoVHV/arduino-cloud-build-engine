@@ -161,6 +161,8 @@ func FriendlyTrafficClassDesc(tc string) string {
 
 func FriendlyArchLabel(pool string) string {
 	switch pool {
+	case "stm32":
+		return "STM32 Cortex-M3"
 	case "avr":
 		return "AVR 8位芯片"
 	case "esp32_xtensa":

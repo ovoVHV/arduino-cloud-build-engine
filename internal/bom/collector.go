@@ -545,6 +545,9 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		return nil, fmt.Errorf("bom: platform dir (%s): %w", spec.PlatSubdir, err)
 	}
 	m.CoreVersion = platVer
+	if spec.ArchPool == boards.PoolSTM32 && platVer != boards.STM32Core {
+		return nil, fmt.Errorf("bom: expected STM32 core %s, found %s", boards.STM32Core, platVer)
+	}
 
 	// 2a. Platform configs
 	for _, reqCfg := range []string{"boards.txt", "platform.txt"} {
@@ -569,7 +572,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 
 	// 2b. Core source files & Precompiled Headers (.gch)
 	coreSubName := "esp32"
-	if spec.ArchPool == boards.PoolAVR {
+	if !spec.ArchPool.IsESP32() {
 		coreSubName = "arduino"
 	}
 	coreDir := filepath.Join(platVerDir, "cores", coreSubName)
@@ -630,13 +633,36 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	}
 
 	// 4. Architecture-specific SDK, linker scripts, esptool / objcopy, bootloaders, and tool scripts
-	if spec.ArchPool == boards.PoolAVR {
+	if !spec.ArchPool.IsESP32() {
 		objBin := filepath.Join(compVerDir, "bin", spec.ObjcopyBinName)
 		objTool, err := opts.Batch.inspectToolStrict(baseDir, spec.ObjcopyBinName, objBin, []string{"--version"}, opts.SkipVersionExec)
 		if err != nil {
-			return nil, fmt.Errorf("bom: avr-objcopy binary: %w", err)
+			return nil, fmt.Errorf("bom: %s binary: %w", spec.ObjcopyBinName, err)
 		}
 		m.Objcopy = &objTool
+		if spec.ArchPool == boards.PoolSTM32 {
+			// STM32duino compiles HAL, CMSIS and startup code outside cores/arduino.
+			tools := filepath.Join(baseDir, "data/packages/STMicroelectronics/tools")
+			for _, dir := range []string{
+				filepath.Join(platVerDir, "system/STM32F1xx"),
+				filepath.Join(platVerDir, "system/Drivers/STM32F1xx_HAL_Driver"),
+				filepath.Join(platVerDir, "system/Drivers/CMSIS/Device/ST/STM32F1xx"),
+				filepath.Join(platVerDir, "system/Middlewares/ST/STM32_USB_Device_Library/Core"),
+				filepath.Join(platVerDir, "system/extras"),
+				filepath.Join(tools, "CMSIS/6.2.0/CMSIS/Core/Include"),
+				filepath.Join(tools, "CMSIS_DSP/1.16.2/Include"),
+				filepath.Join(tools, "CMSIS_DSP/1.16.2/PrivateInclude"),
+			} {
+				files, err := opts.Batch.walkAndHashStrict(baseDir, dir, "sdk_flag", func(string, fs.DirEntry) bool { return true })
+				if err != nil {
+					return nil, fmt.Errorf("bom: STM32 SDK %s: %w", dir, err)
+				}
+				if len(files) == 0 {
+					return nil, fmt.Errorf("bom: empty STM32 SDK directory %s", dir)
+				}
+				m.SDKFlags = append(m.SDKFlags, files...)
+			}
+		}
 	} else {
 		_, sdkVerDir, err := resolveSingleVersionDir(filepath.Join(baseDir, spec.SDKSubdir))
 		if err != nil {
@@ -873,7 +899,7 @@ func ComputeBuildManifestWithPolicy(env *EnvironmentManifest, in *boards.Normali
 		return nil, err
 	}
 	policy := ""
-	if in.Spec.ArchPool != boards.PoolAVR {
+	if in.Spec.ArchPool.IsESP32() {
 		policy = "standard"
 		if allowSplit {
 			policy = "split-allowed"

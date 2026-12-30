@@ -5,6 +5,7 @@ import { SOURCE_NAME } from './projects.mjs?v=1';
 export function boardLibraries(fqbn) {
   const common = ['Wire', 'SPI', 'EEPROM'];
   const names = fqbn.startsWith('arduino:avr:') ? [...common, 'SoftwareSerial', 'HID']
+    : fqbn.startsWith('STMicroelectronics:stm32:') ? [...common, 'SoftwareSerial', 'Servo', 'IWatchdog']
     : fqbn.startsWith('esp32:esp32:') ? [
       'WiFi', 'WebServer', 'HTTPClient', 'Preferences', ...common, 'LittleFS',
       'SD', 'SD_MMC', 'SPIFFS', 'FS', 'FFat', 'Ticker', 'Network', 'NetworkClientSecure',

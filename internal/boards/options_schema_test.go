@@ -7,14 +7,14 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 	for _, fqbn := range SupportedFQBNs() {
 		spec, _ := Lookup(fqbn)
 		cores := []string{""}
-		if spec.ArchPool != PoolAVR {
+		if spec.ArchPool.IsESP32() {
 			cores = []string{"", "3.3.13", "4.0.0"}
 		}
 		for _, coreVer := range cores {
 			menus, presets := OptionsSchemaForCore(fqbn, coreVer)
-			if spec.Chip == "avr" {
+			if spec.Chip == "avr" || spec.ArchPool == PoolSTM32 {
 				if len(menus) != 0 || len(presets) != 0 {
-					t.Fatalf("expected no options schema for AVR Uno %s", fqbn)
+					t.Fatalf("expected no options schema for %s", fqbn)
 				}
 				continue
 			}

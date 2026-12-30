@@ -35,7 +35,7 @@ test('explicit chip identity and ability to upload are required', () => {
     assert.throws(() => checkEspChip(fqbn, 'ESP32-S31'));
   }
   const mega = 'arduino:avr:mega';
-  assert.match(flashRestriction(mega, {}, {supported:true}), /HEX/);
+  assert.match(flashRestriction(mega, {}, {supported:true}), /支持在线编译.*STK500v2.*HEX/);
   assert.equal(flashRestriction(mega, {cpu:'atmega1280'}, {supported:true}), '');
   assert.match(flashRestriction('arduino:avr:uno', {}, {ios:true}), /iPhone/);
 });
@@ -48,6 +48,26 @@ test('board and CPU options are frozen at submit time', () => {
   board.base_fqbn = 'arduino:avr:uno';
   assert.equal(target.boardOptions.cpu, 'atmega328old');
   assert.equal(target.baseFqbn, 'arduino:avr:nano');
+});
+
+test('STM32 downloads require matching offset, extension and core even after a cache hit', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'crypto', original);
+    else delete globalThis.crypto;
+  });
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value:webcrypto });
+  const fw = { ...firmware('stm32'), archPool:'stm32', coreVersion:'2.12.0', flashOffset:'0x08000000' };
+  const headers = { 'X-Firmware-Ext':'.bin', 'X-Core-Version':fw.coreVersion, 'X-Flash-Offset':fw.flashOffset };
+  t.mock.method(globalThis, 'fetch', async () => new Response('stm32', { headers }));
+  const verify = () => ensureFirmware({ ...fw }, () => {});
+  await verify();
+  for (const key of Object.keys(headers)) {
+    const good = headers[key];
+    headers[key] = 'wrong';
+    await assert.rejects(verify(), /STM32/);
+    headers[key] = good;
+  }
 });
 
 test('only verified downloads are eligible for reuse', async t => {

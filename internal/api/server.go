@@ -55,6 +55,7 @@ type Config struct {
 	MaxActivePerOwner      int                 // max concurrent queued+running jobs per guest session (<=0 disables)
 	MaxActivePerTenant     int                 // max concurrent queued+running jobs per API-key tenant (<=0 disables)
 	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
+	EnableSTM32            bool                // expose only after provisioning a dedicated STM32 worker
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
@@ -138,6 +139,7 @@ type sseQueueSnapshot struct {
 	AVRQueued    int    `json:"avr_queued"`
 	RISCVQueued  int    `json:"riscv_queued"`
 	XtensaQueued int    `json:"xtensa_queued"`
+	STM32Queued  int    `json:"stm32_queued,omitempty"`
 	TotalQueued  int    `json:"total_queued"`
 	TotalRunning int    `json:"total_running"`
 	ETASec       int    `json:"eta_sec"`
@@ -163,6 +165,8 @@ func estimateQueueWaitSec(pool boards.ArchPool, ahead int, stats map[boards.Arch
 	switch pool {
 	case boards.PoolAVR:
 		work = float64(ahead)*wAVR + 1.5
+	case boards.PoolSTM32:
+		return 0 // Separate worker; no calibrated ETA yet.
 	case boards.PoolESP32RISCV:
 		work = float64(avrQ)*wAVR + float64(ahead)*wRISCV + 3.0
 	default:
@@ -337,7 +341,10 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		OptionsByCore      map[string][]boards.OptionMenuSpec `json:"options_by_core,omitempty"`
 		Presets            []boards.OptionPreset              `json:"presets,omitempty"`
 	}
-	fqbns := boards.SupportedFQBNs()
+	fqbns := boards.DefaultFQBNs()
+	if s.cfg.EnableSTM32 {
+		fqbns = append(fqbns, boards.BluePillF103C8)
+	}
 	out := make([]boardEntry, 0, len(fqbns))
 	for _, f := range fqbns {
 		spec, _ := boards.Lookup(f)
@@ -347,7 +354,10 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		}
 		var coreOpts []boards.CoreOption
 		defaultCore := ""
-		if spec.ArchPool != boards.PoolAVR && len(s.esp32Cores) > 0 {
+		if spec.ArchPool == boards.PoolSTM32 {
+			offset = "0x08000000"
+			defaultCore = boards.STM32Core
+		} else if spec.ArchPool.IsESP32() && len(s.esp32Cores) > 0 {
 			coreOpts = s.esp32Cores
 			defaultCore = s.defaultESP32Core
 		}
@@ -449,6 +459,15 @@ type submitJobRequest struct {
 
 func (s *Server) resolveRequestedCoreVersion(spec boards.Spec, raw string) (string, error) {
 	v := strings.TrimSpace(raw)
+	if spec.ArchPool == boards.PoolSTM32 {
+		if !s.cfg.EnableSTM32 {
+			return "", errors.New("STM32 compilation is not enabled")
+		}
+		if v != "" && v != boards.STM32Core {
+			return "", fmt.Errorf("unsupported STM32 core_version %q (supported: %s)", v, boards.STM32Core)
+		}
+		return boards.STM32Core, nil
+	}
 	if spec.ArchPool == boards.PoolAVR {
 		if v == "" || v == "1.8.8" {
 			return "", nil
@@ -553,6 +572,10 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if norm.Spec.ArchPool == boards.PoolSTM32 && req.StandardLink {
+		writeJSONError(w, http.StatusBadRequest, "standard_link is an ESP32 option")
+		return
+	}
 	resolvedCore, err := s.resolveRequestedCoreVersion(norm.Spec, req.CoreVersion)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1007,8 +1030,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 		stats := s.cachedQueueStats(r.Context())
 		ahead := pos - 1
 		ps := stats[j.ArchPool]
-		totQ := stats[boards.PoolAVR].Queued + stats[boards.PoolESP32RISCV].Queued + stats[boards.PoolESP32Xtensa].Queued
-		totR := stats[boards.PoolAVR].Running + stats[boards.PoolESP32RISCV].Running + stats[boards.PoolESP32Xtensa].Running
+		totQ, totR := queueTotals(stats)
 		snap := sseQueueSnapshot{
 			Position:     pos,
 			Ahead:        ahead,
@@ -1018,6 +1040,7 @@ func (s *Server) handleJobEventsSSE(w http.ResponseWriter, r *http.Request, jobI
 			AVRQueued:    stats[boards.PoolAVR].Queued,
 			RISCVQueued:  stats[boards.PoolESP32RISCV].Queued,
 			XtensaQueued: stats[boards.PoolESP32Xtensa].Queued,
+			STM32Queued:  stats[boards.PoolSTM32].Queued,
 			TotalQueued:  totQ,
 			TotalRunning: totR,
 			ETASec:       estimateQueueWaitSec(j.ArchPool, ahead, stats),
@@ -1257,6 +1280,9 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("X-Firmware-Ext", ".merged.bin")
 	} else if strings.HasSuffix(fwName, ".hex") {
 		w.Header().Set("X-Firmware-Ext", ".hex")
+	} else if j.ArchPool == boards.PoolSTM32 && strings.HasSuffix(fwName, ".bin") {
+		w.Header().Set("X-Firmware-Ext", ".bin")
+		w.Header().Set("X-Flash-Offset", "0x08000000")
 	}
 
 	if gzipEligible {

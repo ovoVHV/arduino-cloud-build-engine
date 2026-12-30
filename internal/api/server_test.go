@@ -518,6 +518,56 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 	}
 }
 
+func TestSTM32Admission(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		repo := jobs.NewMemoryRepository()
+		broker := queue.NewMemoryBroker(8)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store, EnableSTM32: enabled,
+			ESP32CoreVersions: []boards.CoreOption{{Version: "3.3.13"}}, SpoolDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		list := httptest.NewRecorder()
+		srv.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/v1/boards", nil))
+		if strings.Contains(list.Body.String(), boards.BluePillF103C8) != enabled {
+			t.Fatal("unexpected Blue Pill visibility")
+		}
+		post := func(extras string) *httptest.ResponseRecorder {
+			w := httptest.NewRecorder()
+			body := `{"fqbn":"STMicroelectronics:stm32:GenF1","code":"void setup(){} void loop(){}"` + extras + `}`
+			srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
+			return w
+		}
+		for _, bad := range []string{`,"core_version":"3.3.13"`, `,"standard_link":true`, `,"board_options":{"pnum":"OTHER"}`, `,"files":{"sketch.ino":"a","BUILD_OPT.h":"x"}`, `,"files":{"sketch.ino":"a","requiredLibraries.cpp":"x"}`} {
+			if w := post(bad); w.Code != http.StatusBadRequest {
+				t.Fatalf("accepted invalid STM32 configuration %s: %s", bad, w.Body.String())
+			}
+		}
+		w := post("")
+		if !enabled {
+			if w.Code != http.StatusBadRequest {
+				t.Fatal("disabled pool accepted a direct submission")
+			}
+			continue
+		}
+		var j jobs.Job
+		if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &j) != nil || j.ArchPool != boards.PoolSTM32 ||
+			j.CoreVersion != boards.STM32Core || j.FullFQBN != "STMicroelectronics:stm32:GenF1:pnum=BLUEPILL_F103C8,upload_method=serialMethod" {
+			t.Fatalf("unexpected STM32 submission: %d %s", w.Code, w.Body.String())
+		}
+		snap, _, err := srv.buildQueueStatusSnapshot(context.Background())
+		if err != nil || snap.TotalQueued != 1 || snap.Pools[boards.PoolSTM32].Queued != 1 {
+			t.Fatalf("STM32 queue: %+v %v", snap, err)
+		}
+	}
+}
+
 func TestBoardsEndpointExposesSourceLimits(t *testing.T) {
 	repo := jobs.NewMemoryRepository()
 	broker := queue.NewMemoryBroker(8)

@@ -91,6 +91,8 @@ type BoardsResponse struct {
 
 func FriendlyArchPool(arch string) string {
 	switch strings.ToLower(arch) {
+	case "stm32":
+		return "STM32 (Blue Pill)"
 	case "avr":
 		return "AVR (Uno / Nano / Mega)"
 	case "xtensa", "esp32_xtensa":
