@@ -28,7 +28,17 @@ try {
   assert.match(await page.textContent('#templateSelect option[value=bluepill_blink]'), /测试中/);
   assert.equal(await page.inputValue('#boardSelect'), 'STMicroelectronics:stm32:GenF1');
   assert(await page.isHidden('#espFlashSection'));
-  assert(await page.isDisabled('#toggleOptsBtn'));
+  assert(await page.isEnabled('#toggleOptsBtn'));
+  await page.click('#toggleOptsBtn');
+  assert.equal(await page.locator('#optionsGrid .opt-row').count(),5);
+  assert.match(await page.innerText('#coreSegSection'), /USART1/);
+  await page.getByRole('button',{name:'调试', exact:true}).click();
+  assert.match(await page.textContent('#fqbnPreview'), /serialMethod,dbg=enable_sym,opt=ogstd$/);
+  assert.equal(await page.textContent('#optsCountBadge'), '2');
+  if (process.env.STUDIO_TEST_SCREEN) await page.screenshot({path:process.env.STUDIO_TEST_SCREEN + '.config.png'});
+  await page.click('#resetOptsBtn');
+  assert(await page.isHidden('#optsCountBadge'));
+  await page.click('#closeOptsBtn');
   const nextJob = page.waitForResponse(r => r.url().includes('/v1/jobs?') && r.request().method() === 'POST');
   await page.click('#compileBtn');
   const job = await (await nextJob).json();
@@ -54,6 +64,11 @@ try {
   assert.deepEqual(Buffer.from(state.bytes).subarray(0, bin.length), bin);
   assert.deepEqual(errors, []);
   console.log('Blue Pill UI: verified', bin.length, 'bytes;', state.pages, 'simulated pages');
+  await page.click('#toggleOptsBtn');
+  await page.getByRole('button',{name:'速度优先',exact:true}).click();
+  await page.click('#closeOptsBtn');
+  assert(await page.isDisabled('#downloadBtn'));
+  await page.waitForFunction(() => document.querySelector('#fqbnPreview').textContent.endsWith(',opt=o2std'));
   if (process.env.STUDIO_TEST_SCREEN) await page.screenshot({path:process.env.STUDIO_TEST_SCREEN});
   await page.route('**/v1/boards', async route => {
     const res = await route.fetch();
@@ -72,6 +87,7 @@ try {
   await page.reload();
   await page.waitForSelector('#boardSelect option:checked[value="STMicroelectronics:stm32:GenF1"]',{state:'attached'});
   assert(await page.isEnabled('#compileBtn'));
+  assert.match(await page.textContent('#fqbnPreview'), /,opt=o2std$/);
   console.log('Blue Pill saved project: no silent board change when service disabled');
   const phone = await browser.newPage({ viewport:{width:390,height:844}, isMobile:true, hasTouch:true,
     userAgent:'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36' });

@@ -565,6 +565,11 @@ func TestSTM32Admission(t *testing.T) {
 		if err != nil || snap.TotalQueued != 1 || snap.Pools[boards.PoolSTM32].Queued != 1 {
 			t.Fatalf("STM32 queue: %+v %v", snap, err)
 		}
+		w = post(`,"board_options":{"rtlib":"nanofp","opt":"o2std"}`)
+		if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &j) != nil ||
+			j.FullFQBN != boards.BluePillF103C8+":pnum=BLUEPILL_F103C8,upload_method=serialMethod,opt=o2std,rtlib=nanofp" {
+			t.Fatalf("STM32 options: %d %s", w.Code, w.Body.String())
+		}
 	}
 }
 

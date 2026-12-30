@@ -214,6 +214,11 @@ var matrix = map[string]Spec{
 
 // Strict allowlist for optional FQBN board menu options (full ESP32 Core 4.0.0 menu coverage).
 var allowedOptionKeys = map[string]*regexp.Regexp{
+	"xserial":         regexp.MustCompile("^(generic|none|disabled)$"),
+	"usb":             regexp.MustCompile("^(none|CDCgen|CDC|HID)$"),
+	"opt":             regexp.MustCompile("^(o[s123](std|lto)|o[g0]std)$"),
+	"dbg":             regexp.MustCompile("^(none|enable_sym|enable_log|enable_all)$"),
+	"rtlib":           regexp.MustCompile("^(nano|nanofp|nanofs|nanofps|full)$"),
 	"PartitionScheme": regexp.MustCompile(`^[a-zA-Z0-9_]+$`),
 	"FlashMode":       regexp.MustCompile(`^(qio|qio120|dio|qout|dout|opi)$`),
 	"FlashFreq":       regexp.MustCompile(`^(40|80)$`),
@@ -254,6 +259,7 @@ func IsAVRChip(chip string) bool {
 // Per-chip default menu values directly matching arduino:avr 1.8.8 & ESP32 Core 4.0.0 boards.txt.
 // Any option matching its chip's default value is a no-op for compilation.
 var chipDefaultMenuValues = map[string]map[string]string{
+	"stm32f103c8": {"xserial": "generic", "usb": "none", "opt": "osstd", "dbg": "none", "rtlib": "nano"},
 	"avr_nano": {
 		"cpu": "atmega328",
 	},
@@ -422,7 +428,11 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 			normOpts[k] = val
 			parts = append(parts, k+"="+val)
 		}
-		fullFQBN = spec.BaseFQBN + ":" + strings.Join(parts, ",")
+		if spec.BaseFQBN == BluePillF103C8 {
+			fullFQBN += "," + strings.Join(parts, ",")
+		} else {
+			fullFQBN += ":" + strings.Join(parts, ",")
+		}
 	}
 
 	normFiles := make(map[string]string)

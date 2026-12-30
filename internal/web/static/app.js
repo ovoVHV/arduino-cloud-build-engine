@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno, flashMega2560 } from '/static/avr-flasher.js?v=3';
-import { BLUE_PILL, BLUE_PILL_TARGET, flashBluePill } from './stm32-flasher.mjs';
+import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
   getSerialTransportCapabilities,
@@ -1896,12 +1896,13 @@ function updateFqbnPreview() {
   const fqbnStr = entries.length
     ? `${b.base_fqbn}:${entries.map(([k, v]) => `${k}=${v}`).join(',')}`
     : b.base_fqbn;
-  $('fqbnPreview').textContent = b.base_fqbn === BLUE_PILL ? BLUE_PILL_TARGET : fqbnStr;
+  $('fqbnPreview').textContent = b.base_fqbn === BLUE_PILL ? bluePillTarget(state.boardOptions) : fqbnStr;
 
   const esp = isEspBoard(b);
   const menus = activeMenusForBoard(b);
   const hasOpts = menus.length > 0 || esp;
   $('toggleOptsBtn').disabled = !hasOpts;
+  $('toggleOptsBtn').title = b.base_fqbn === BLUE_PILL ? '配置串口、USB、编译优化、调试与运行库' : '板卡与烧录配置';
   if (!hasOpts) $('optionsDrawer').classList.remove('open');
   $('espFlashSection')?.classList.toggle('hidden', !esp);
   $('espFlashOptsWrap')?.classList.toggle('hidden', !esp);
@@ -1934,6 +1935,17 @@ function renderOptionsDrawer() {
   if (uploadSlot) uploadSlot.innerHTML = '';
   presetRow.innerHTML = '';
   renderCoreSegmentedSection();
+  if (b?.base_fqbn === BLUE_PILL) {
+    const section = $('coreSegSection');
+    section.classList.remove('hidden');
+    const title = document.createElement('strong');
+    title.className = 'core-seg-title';
+    title.textContent = 'STM32F103C8T6 · Blue Pill · ' + b.default_core_version;
+    const info = document.createElement('span');
+    info.className = 'core-seg-note';
+    info.textContent = '64 KiB Flash · 20 KiB RAM · USART1 烧录 · 0x08000000';
+    section.replaceChildren(title, info);
+  }
   const menus = activeMenusForBoard(b);
   if (!b || menus.length === 0) return;
 
@@ -2015,9 +2027,9 @@ function renderOptionsDrawer() {
   };
 
   const groups = [
-    { title: '存储与核心', match: (c) => c === 'flash' || c === 'hardware' },
-    { title: 'USB 配置', match: (c) => c === 'usb' },
-    { title: '运行与调试', match: (c) => c === 'runtime' },
+    { title: b.base_fqbn === BLUE_PILL ? '串口与 USB' : '存储与核心', match: c => c === 'flash' || c === 'hardware' || (b.base_fqbn === BLUE_PILL && c === 'usb') },
+    { title: 'USB 配置', match: c => b.base_fqbn !== BLUE_PILL && c === 'usb' },
+    { title: b.base_fqbn === BLUE_PILL ? '编译与调试' : '运行与调试', match: c => c === 'runtime' },
   ];
   const uploadMenus = menus.filter((m) => m.category === 'upload');
   const activeGroups = groups
@@ -2043,6 +2055,7 @@ function renderOptionsDrawer() {
 function sanitizeOptionsForBoard(b) {
   const menus = activeMenusForBoard(b);
   if (!b || menus.length === 0) {
+    if (!b && state.fqbn === BLUE_PILL) return;
     state.boardOptions = {};
     return;
   }
@@ -2737,7 +2750,7 @@ async function runCompile(withFlash = false) {
     throw new Error(submitData.error || `提交失败 HTTP ${submitResp.status}`);
   }
 
-  if (target.archPool === 'stm32' && (submitData.base_fqbn !== BLUE_PILL || submitData.full_fqbn !== BLUE_PILL_TARGET ||
+  if (target.archPool === 'stm32' && (submitData.base_fqbn !== BLUE_PILL || submitData.full_fqbn !== bluePillTarget(target.boardOptions) ||
       submitData.arch_pool !== 'stm32' || submitData.core_version !== coreVer)) {
     setPipeline('submit', 'error');
     throw new Error('编译任务与所选 STM32 蓝板不匹配。');
@@ -2984,6 +2997,7 @@ async function runCompile(withFlash = false) {
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
   const fwRecord = {
     ...target, jobId, inputs, coreVersion: coreVer,
+    fullFqbn: submitData.full_fqbn,
     size: job.firmware_size,
     name: job.firmware_name || `firmware${target.ext}`,
     sha256: job.firmware_sha256,

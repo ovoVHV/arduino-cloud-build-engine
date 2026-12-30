@@ -2,6 +2,18 @@
 // No mass erase, option-byte operations, protection changes or arbitrary addresses.
 export const BLUE_PILL = 'STMicroelectronics:stm32:GenF1';
 export const BLUE_PILL_TARGET = BLUE_PILL + ':pnum=BLUEPILL_F103C8,upload_method=serialMethod';
+
+export function bluePillTarget(options) {
+  let target = BLUE_PILL_TARGET;
+  for (const key of Object.keys(options).sort()) {
+    const value = options[key];
+    if (!['dbg', 'opt', 'rtlib', 'usb', 'xserial'].includes(key) || typeof value !== 'string' || !/^[a-zA-Z0-9_]+$/.test(value)) {
+      throw new Error('STM32 板卡参数无效，请恢复默认配置。');
+    }
+    target += ',' + key + '=' + value;
+  }
+  return target;
+}
 const BASE = 0x08000000;
 const CAPACITY = 64 * 1024;
 const PAGE = 1024;
@@ -11,7 +23,7 @@ const xor = bytes => bytes.reduce((a, b) => a ^ b, 0);
 
 export function checkBluePillImage(fw) {
   if (fw.baseFqbn !== BLUE_PILL || fw.archPool !== 'stm32' || fw.ext !== '.bin' ||
-      fw.flashOffset !== '0x08000000' || Object.keys(fw.boardOptions).length) {
+      fw.flashOffset !== '0x08000000' || fw.fullFqbn !== bluePillTarget(fw.boardOptions)) {
     throw new Error('目标不是 STM32F103C8T6 蓝板或写入地址不匹配。');
   }
   const bytes = fw.bytes;

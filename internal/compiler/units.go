@@ -25,9 +25,10 @@ type unitRecord struct {
 	digest [32]byte
 }
 type unitEntry struct {
-	files map[string]unitRecord
-	bytes int
-	last  time.Time
+	files   map[string]unitRecord
+	sources map[string][32]byte // STM32 source fingerprints, never source contents
+	bytes   int
+	last    time.Time
 }
 type unitStore struct {
 	mu      sync.Mutex
@@ -57,7 +58,11 @@ func (s *unitStore) load(key [32]byte) *unitEntry {
 	return v
 }
 func (s *unitStore) put(key [32]byte, e *unitEntry) {
-	if e.bytes <= 0 || e.bytes > unitLimit {
+	s.putBounded(key, e, unitLimit)
+}
+
+func (s *unitStore) putBounded(key [32]byte, e *unitEntry, limit int) {
+	if e.bytes <= 0 || e.bytes > limit || e.bytes > unitBudget {
 		return
 	}
 	s.mu.Lock()

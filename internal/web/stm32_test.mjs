@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BLUE_PILL, flashBluePill } from './static/stm32-flasher.mjs';
+import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './static/stm32-flasher.mjs';
 import { flashRestriction, firmwareFilename } from './static/firmware.mjs';
 import { simulatedBluePill } from './stm32-device.fixture.mjs';
 
@@ -9,7 +9,7 @@ function image(size = 1025) {
   const view = new DataView(bytes.buffer);
   view.setUint32(0, 0x20005000, true);
   view.setUint32(4, 0x08000081, true);
-  return { bytes, size, baseFqbn: BLUE_PILL, boardOptions: {}, archPool: 'stm32', ext: '.bin', flashOffset: '0x08000000' };
+  return { bytes, size, baseFqbn: BLUE_PILL, fullFqbn: BLUE_PILL_TARGET, boardOptions: {}, archPool: 'stm32', ext: '.bin', flashOffset: '0x08000000' };
 }
 const run = (port, fw, beforeWrite = () => {}) => flashBluePill({ port, fw, beforeWrite, onLog() {}, onProgress() {} });
 
@@ -19,6 +19,19 @@ test('Blue Pill: only native desktop Web Serial; BIN download fallback', () => {
     assert.match(flashRestriction(BLUE_PILL, {}, { ...caps, supported: true }), /BIN/);
   }
   assert.equal(firmwareFilename('blink', image()), 'blink-STM32F103C8T6.bin');
+});
+
+test('Blue Pill options must match the submitted target before opening the port', async () => {
+  const fw = { ...image(), boardOptions: { usb:'CDCgen', opt:'o2std' } };
+  const port = simulatedBluePill();
+  await assert.rejects(run(port, fw));
+  assert.equal(port.readable, undefined);
+  assert.throws(() => bluePillTarget({opt:'osstd,pnum=OTHER'}));
+  assert.throws(() => bluePillTarget({upload_method:'dfuMethod'}));
+  fw.fullFqbn = bluePillTarget(fw.boardOptions);
+  assert.equal(fw.fullFqbn, BLUE_PILL_TARGET + ',opt=o2std,usb=CDCgen');
+  await run(port, fw);
+  assert.equal(port.written, 1028);
 });
 
 test('Blue Pill: page erase, aligned blocks, fragmented readback, unchanged other pages', async () => {

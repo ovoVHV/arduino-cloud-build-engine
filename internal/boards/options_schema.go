@@ -69,7 +69,31 @@ type menuMeta struct {
 	choices  func(chip, coreVersion string) []OptionChoice
 }
 
+func fixedChoices(choices ...OptionChoice) func(string, string) []OptionChoice {
+	return func(_, _ string) []OptionChoice { return append([]OptionChoice(nil), choices...) }
+}
+
 var orderedMenuMetas = []menuMeta{
+	{key: "xserial", label: "硬件串口", category: "hardware", fastPath: "dynamic_profile", choices: fixedChoices(
+		OptionChoice{"generic", "启用 Serial"}, OptionChoice{"none", "仅独立串口"}, OptionChoice{"disabled", "关闭硬件串口"},
+	)},
+	{key: "usb", label: "USB 功能", category: "usb", fastPath: "dynamic_profile", choices: fixedChoices(
+		OptionChoice{"none", "关闭"}, OptionChoice{"CDCgen", "CDC 作为 Serial"}, OptionChoice{"CDC", "CDC 仅 SerialUSB"}, OptionChoice{"HID", "HID 键盘与鼠标"},
+	)},
+	{key: "opt", label: "编译优化", category: "runtime", fastPath: "dynamic_profile", choices: fixedChoices(
+		OptionChoice{"osstd", "最小体积 (-Os)"}, OptionChoice{"oslto", "最小体积 (-Os + LTO)"},
+		OptionChoice{"o1std", "基础优化 (-O1)"}, OptionChoice{"o1lto", "基础优化 (-O1 + LTO)"},
+		OptionChoice{"o2std", "速度优先 (-O2)"}, OptionChoice{"o2lto", "速度优先 (-O2 + LTO)"},
+		OptionChoice{"o3std", "最高优化 (-O3)"}, OptionChoice{"o3lto", "最高优化 (-O3 + LTO)"},
+		OptionChoice{"ogstd", "方便调试 (-Og)"}, OptionChoice{"o0std", "关闭优化 (-O0)"},
+	)},
+	{key: "dbg", label: "调试信息", category: "runtime", fastPath: "dynamic_profile", choices: fixedChoices(
+		OptionChoice{"none", "关闭"}, OptionChoice{"enable_sym", "调试符号 (-g)"}, OptionChoice{"enable_log", "内核日志"}, OptionChoice{"enable_all", "日志与调试符号"},
+	)},
+	{key: "rtlib", label: "C 运行库", category: "runtime", fastPath: "dynamic_profile", choices: fixedChoices(
+		OptionChoice{"nano", "Newlib Nano"}, OptionChoice{"nanofp", "Nano + 浮点 printf"}, OptionChoice{"nanofs", "Nano + 浮点 scanf"},
+		OptionChoice{"nanofps", "Nano + 浮点输入输出"}, OptionChoice{"full", "标准 Newlib"},
+	)},
 	{
 		key: "cpu", label: "处理器 (Processor)", category: "hardware", fastPath: "dynamic_profile",
 		choices: func(chip, _ string) []OptionChoice {
@@ -400,7 +424,7 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 // aligned with official arduino-avr 1.8.8 and esp32 3.3.13 / 4.0.0 boards.txt definitions.
 func OptionsSchemaForCore(baseFQBN, coreVersion string) ([]OptionMenuSpec, []OptionPreset) {
 	spec, ok := Lookup(baseFQBN)
-	if !ok || spec.Chip == "avr" || spec.ArchPool == PoolSTM32 {
+	if !ok || spec.Chip == "avr" {
 		return nil, nil
 	}
 
@@ -480,6 +504,13 @@ func ValidateOptionsForCore(baseFQBN, coreVersion string, opts map[string]string
 
 func presetsForChip(chip string) []OptionPreset {
 	switch chip {
+	case "stm32f103c8":
+		return []OptionPreset{
+			{ID: "stm32_size", Label: "节省空间", Options: map[string]string{"opt": "oslto"}},
+			{ID: "stm32_speed", Label: "速度优先", Options: map[string]string{"opt": "o2std"}},
+			{ID: "stm32_usb", Label: "USB 串口", Options: map[string]string{"usb": "CDCgen"}},
+			{ID: "stm32_debug", Label: "调试", Options: map[string]string{"dbg": "enable_sym", "opt": "ogstd"}},
+		}
 	case "avr_nano":
 		return []OptionPreset{
 			{ID: "nano_new", Label: "ATmega328P 新版 (115200)", Options: map[string]string{}},

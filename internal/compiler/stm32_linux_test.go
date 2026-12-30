@@ -10,6 +10,62 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
+// Exercise a combination not covered by any fixed warmup. Check both changes
+// against clean builds with the same approved board options and no owner.
+func TestBluePillIncrementalSandbox(t *testing.T) {
+	base := os.Getenv("ACBE_TEST_STM32_BASE")
+	if base == "" {
+		t.Skip("set ACBE_TEST_STM32_BASE to a dedicated STM32 SDK")
+	}
+	tmp, err := os.MkdirTemp("/dev/shm", "acbe-incr-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	runner, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: true, Incremental: true, CompileJobs: 2, Sandbox: sandbox.Config{EnableBwrap: true, EnableCgroupV2: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.BindEnvironment(boards.BluePillF103C8, "sandbox-test")
+	options := map[string]string{"opt": "o2std", "rtlib": "nanofp"}
+	files := map[string]string{
+		"app.h":   "#pragma once\nint waitTime();\n#define VALUE 32\n",
+		"app.cpp": "#include \"app.h\"\nint waitTime(){return VALUE;}\n",
+	}
+	build := func(owner, job, delay string) *CompileOutput {
+		t.Helper()
+		files["sketch.ino"] = "#include <Wire.h>\n#include <SPI.h>\n#include \"app.h\"\nvoid setup(){Wire.begin();SPI.begin();}\nvoid loop(){delay(waitTime()+" + delay + ");}\n"
+		in, err := boards.ValidateAndNormalize(boards.BluePillF103C8, options, "", files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := runner.Compile(context.Background(), CompileInput{OwnerID: owner, JobID: job, Input: in})
+		if err != nil {
+			if out != nil {
+				t.Log(out.Logs)
+			}
+			t.Fatal(err)
+		}
+		t.Logf("%s: %s SHA256 %s", job, out.CompileTime, out.SHA256)
+		return out
+	}
+	initial := build("sess:A", "multi-initial", "251")
+	if len(runner.units.entries) != 1 {
+		t.Fatal("missing snapshot")
+	}
+	edited := build("sess:A", "multi-edit", "252")
+	if edited.SHA256 == initial.SHA256 || edited.SHA256 != build("", "multi-clean", "252").SHA256 {
+		t.Fatal("sketch edit differs from cold build")
+	}
+	files["app.h"] = "#pragma once\nint waitTime();\n#define VALUE 43\n"
+	header := build("sess:A", "multi-header", "252")
+	if header.SHA256 == edited.SHA256 || header.SHA256 != build("", "multi-header-clean", "252").SHA256 {
+		t.Fatal("header edit differs from cold build")
+	}
+	options = map[string]string{"usb": "CDCgen", "xserial": "none", "opt": "oslto", "dbg": "enable_sym"}
+	build("sess:A", "multi-usb", "252")
+}
+
 // Opt in on a provisioned Linux host; exercise the production CLI sandbox, not a mock compiler.
 func TestBluePillSandbox(t *testing.T) {
 	base := os.Getenv("ACBE_TEST_STM32_BASE")

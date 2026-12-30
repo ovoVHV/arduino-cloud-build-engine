@@ -351,8 +351,17 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	// Optional direct sandboxed fast-path (transparently falls back to full arduino-cli
 	// on any ineligible sketch, missing auto-prototype, or compile error).
 	compileStart := time.Now()
+	var incremental *stm32Session
 	if capture == nil && validated.Spec.BaseFQBN == boards.BluePillF103C8 {
-		if err := r.restoreBluePill(validated, cacheDir); err != nil {
+		incremental = r.stm32Session(in.OwnerID, validated, cacheDir)
+		restored, err := incremental.restore()
+		if err != nil {
+			return nil, fmt.Errorf("restore STM32 cache: %w", err)
+		}
+		if !restored {
+			err = r.restoreBluePill(validated, cacheDir)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("reset compiler cache: %w", err)
 		}
 	}
@@ -434,11 +443,15 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	if capture != nil {
 		return out, capture.collect(cacheDir)
 	}
+	if incremental != nil {
+		incremental.commit(ctx)
+		out.CompileTime = time.Since(compileStart)
+	}
 
 	// Warm up a cached dynamic FastPathProfile asynchronously ONLY when compile-affecting
 	// BoardOptions (CPUFreq, PSRAM, S3 FlashMode) are used; packaging-only options
 	// (FlashSize, FlashFreq, PartitionScheme, non-S3 FlashMode) run zero-cold-start on base profile.
-	if r.cfg.EnableFastPath && len(validated.BoardOptions) > 0 {
+	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 && len(validated.BoardOptions) > 0 {
 		compileOpts, _ := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
 		if len(compileOpts) > 0 {
 			if compOnly, err := boards.ValidateAndNormalize(validated.Spec.BaseFQBN, compileOpts, "", validated.Files); err == nil {

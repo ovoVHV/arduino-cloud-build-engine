@@ -12,7 +12,7 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 		}
 		for _, coreVer := range cores {
 			menus, presets := OptionsSchemaForCore(fqbn, coreVer)
-			if spec.Chip == "avr" || spec.ArchPool == PoolSTM32 {
+			if spec.Chip == "avr" {
 				if len(menus) != 0 || len(presets) != 0 {
 					t.Fatalf("expected no options schema for %s", fqbn)
 				}
@@ -54,6 +54,19 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 					t.Errorf("preset %s (%s, core=%q) rejected by core validator: %v", fqbn, p.ID, coreVer, err)
 				}
 			}
+		}
+	}
+}
+
+func TestBluePillMenuTarget(t *testing.T) {
+	const sketch = "void setup(){} void loop(){}"
+	in, err := ValidateAndNormalize(BluePillF103C8, map[string]string{"usb": "CDCgen", "rtlib": "nanofp", "opt": "o2std"}, sketch, nil)
+	if err != nil || in.FullFQBN != BluePillF103C8+":pnum=BLUEPILL_F103C8,upload_method=serialMethod,opt=o2std,rtlib=nanofp,usb=CDCgen" {
+		t.Fatalf("incorrect Blue Pill target: %+v %v", in, err)
+	}
+	for key, val := range map[string]string{"usb": "HS", "xusb": "HS", "pnum": "OTHER", "upload_method": "dfuMethod", "opt": "osstd,pnum=OTHER", "cpu": "atmega1280", "dbg": "all", "rtlib": "newlib"} {
+		if _, err := ValidateAndNormalize(BluePillF103C8, map[string]string{key: val}, sketch, nil); err == nil {
+			t.Errorf("accepted %s=%s", key, val)
 		}
 	}
 }

@@ -2,6 +2,10 @@
 
 首版仅支持 64 KiB Flash、20 KiB SRAM 的 STM32F103C8T6 Blue Pill，使用 STM32duino 2.12.0、代码模式、串口 ROM 引导程序。默认关闭。已做 Windows 和 Linux 沙箱编译、浏览器模拟串口测试；实板仍需验收。
 
+## 板卡配置
+
+在「配置」中设置硬件串口（xserial）、USB 功能（usb）、编译优化（opt）、调试信息（dbg）和 C 运行库（rtlib）。预设会替换当前的板参组合。USB 功能控制程序运行时的 USB 外设，网页烧录仍使用 USART1，不能通过修改参数切换到 DFU 或改写引导区偏移。
+
 ## 实板验收
 
 1. 选一块允许覆盖原程序的测试板，核对丝印和容量。使用桌面 Chrome / Edge 的 HTTPS 或 localhost 页面，在「示例」中打开「Blue Pill 板载灯闪烁 · PC13」。先编译并下载 BIN。
@@ -21,7 +25,9 @@
 
 可选：仅在独立 STM32 worker 设置 `ACBE_STM32_PREWARM=true`（或 `-stm32-prewarm`）。通过 SDK 审计后，在接收任务前分别用固定空程序和 Wire 示例预热，单槽专用进程使用两个 CLI 编译线程。启动探针应为两次编译留出时间。仅在内存保存固定 SDK 对象与依赖索引，每次将一套副本写入独立沙箱。
 
-单文件工程直接包含 `Wire.h` 时优先使用 Wire 预热结果，其他情况或 Wire 预热失败时使用基础预热。CLI 仍重新解析依赖并编译用户代码，额外库可能触发底层重编。多文件工程、环境摘要不符或基础预热失败时使用普通 CLI。每次重启重新生成，关闭该选项并重启即可停用。
+默认参数的单文件工程可使用固定预热，直接包含 `Wire.h` 时优先使用 Wire 预热结果。首次使用新库组合、多文件工程或自定义配置可能需要完整编译。
+
+增量编译独立开关：STM32 worker 设置 `ACBE_INCREMENTAL=true`（或 `-incremental`），要求 bwrap、已审计的 SDK 和非空任务所有者。按所有者、环境、完整 FQBN、文件名和包含指令隔离。成功后只复用编译对象、归档和依赖索引，记录源码指纹，不保存源码文本或最终固件。改主程序、头文件或 C/C++ 文件时，CLI 在独立目录重建并重新链接；涉及底层依赖变化时可回退完整编译。每项上限 12 MiB，进程内共用 32 MiB LRU，20 分钟不使用后在下次查询时淘汰，重启清空。关闭上述开关并重启即可分别停用。
 
 在独立的干净目录准备已校验的 Linux Arduino CLI（本地验证版本 1.4.1）。不要覆盖现有 AVR 或 ESP32 工具链。以下为预置步骤，联网安装仅在准备阶段进行：
 
@@ -40,9 +46,9 @@ INDEX=https://raw.githubusercontent.com/stm32duino/BoardManagerFiles/main/packag
 
 ```sh
 acbe-worker-agent -audit-only -base "$BASE" -pools stm32 -esp32-core-dirs= -require-precompiled=false -fastpath=false -splitlink-mode=off
-ACBE_TEST_STM32_BASE="$BASE" go test -count=1 -v -run '^TestBluePillSandbox$' ./internal/compiler
+ACBE_TEST_STM32_BASE="$BASE" go test -count=1 -v -run '^TestBluePill(Incremental)?Sandbox$' ./internal/compiler
 ```
 
-审计通过后，沿用测试环境的数据库、NATS、存储、tmpfs 和独立监听端口配置，使用同一组参数去掉 `-audit-only`，另加 `-slots 1 -max-compiles 1 -bwrap -cgroup`。确认订阅正常后仅在测试 API 设置 `ACBE_ENABLE_STM32=true` 或 `-stm32`。接口仅接收基础 FQBN `STMicroelectronics:stm32:GenF1`，服务端固定追加 `:pnum=BLUEPILL_F103C8,upload_method=serialMethod`，不支持自定义板参、标准链接开关或保留文件名 `build_opt.h`、`requiredLibraries.cpp`。
+审计通过后，沿用测试环境的数据库、NATS、存储、tmpfs 和独立监听端口配置，使用同一组参数去掉 `-audit-only`，另加 `-slots 1 -max-compiles 1 -bwrap -cgroup`。确认订阅正常后仅在测试 API 设置 `ACBE_ENABLE_STM32=true` 或 `-stm32`。接口仅接收基础 FQBN `STMicroelectronics:stm32:GenF1`，服务端固定追加 `:pnum=BLUEPILL_F103C8,upload_method=serialMethod`，仅追加受支持的五组板参，不支持自定义目标、标准链接开关或保留文件名 `build_opt.h`、`requiredLibraries.cpp`。
 
 先在隔离环境验证冷编译、缓存命中、固件下载及串口模拟。设置 `STUDIO_TEST_PORT` 为本机测试端口，`CHROME_BIN` 为浏览器路径，安装 playwright-core 后执行 `node internal/web/stm32.browser.mjs`。该测试创建真实的本地编译任务，但串口是模拟的。实板验收前应保留“测试中”标识。回退时先停接 STM32 新任务，再等队列及在途任务清空后停专用节点。
