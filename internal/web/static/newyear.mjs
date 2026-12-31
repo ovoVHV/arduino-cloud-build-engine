@@ -1,6 +1,4 @@
-// Non-intrusive New Year countdown pill + cinema-grade 3D physics Canvas fireworks
-// + frameless luxury "2027 元旦快乐" Hero stage + studio Web Audio SFX (stereo sky reverb).
-// Uses Beijing Time (UTC+8) and activates automatically from Dec 25 through Jan 3.
+import { buildShow, drawFans, drawYear, GREETING_AT, reflectRiver, riverfront, SHORE, SHOW_END, yearStars } from './newyear-scene.mjs?v=1';
 
 const CST_OFFSET_MS = 8 * 3600 * 1000;
 const CELEBRATE_DAYS = 3; // Jan 1, Jan 2, Jan 3 (inclusive)
@@ -93,7 +91,7 @@ class NewYearAudio {
         const master = ctx.createGain();
         master.gain.value = 0.72;
         comp.connect(master).connect(ctx.destination);
-        this.master = comp;
+        this.master = master;
 
         // Dry & stereo outdoor night-sky reverb send buses
         this.dryBus = ctx.createGain();
@@ -155,6 +153,20 @@ class NewYearAudio {
       }
     }
     return ir;
+  }
+
+  setEnabled(enabled) {
+    this.enabled = enabled;
+    if (enabled) this.unlock();
+    if (this.master) {
+      this.master.gain.setTargetAtTime(enabled ? 0.72 : 0, this.ctx.currentTime, 0.018);
+    }
+  }
+
+  close() {
+    if (!this.ctx) return;
+    this.ctx.close().catch(() => {});
+    this.ctx = this.master = this.dryBus = this.wetBus = this.reverb = this.noiseBuf = null;
   }
 
   unlock() {
@@ -477,7 +489,7 @@ const SHOW_THEMES = [
   { primary: '#fb7185', secondary: '#fbbf24', morph: '#fffbeb', core: '#fffbeb', glow: '#f97316', trail: '#fdba74' },
 ];
 
-class CinemaFireworks {
+export class CinemaFireworks {
   constructor(audio) {
     this.audio = audio;
     this.canvas = null;
@@ -485,7 +497,12 @@ class CinemaFireworks {
     this.rafId = 0;
     this.running = false;
     this.stopAt = 0;
-    this.scheduledTimers = [];
+    this.elapsed = 0;
+    this.cues = [];
+    this.stars = [];
+    this.sky = null;
+    this.mirror = null;
+    this.onGreeting = null;
     this.rockets = [];
     this.particles = [];
     this.flashes = [];
@@ -531,18 +548,39 @@ class CinemaFireworks {
     this.canvas = c;
     this.ctx = c.getContext('2d', { alpha: true });
     this.resize();
-    this._seedAmbientEmbers();
     window.addEventListener('resize', this._onResize);
   }
 
   resize() {
     if (!this.canvas || !this.ctx) return;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.w = window.innerWidth;
-    this.h = window.innerHeight;
+    const oldW = this.w, oldH = this.h;
+    this.w = Math.max(1, window.innerWidth);
+    this.h = Math.max(1, window.innerHeight);
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2600000 / (this.w * this.h)));
     this.canvas.width = Math.floor(this.w * this.dpr);
     this.canvas.height = Math.floor(this.h * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (oldW && oldH) {
+      for (const r of this.rockets) {
+        r.sx *= this.w / oldW;
+        r.sy *= this.h / oldH;
+        r.tx *= this.w / oldW;
+        r.ty *= this.h / oldH;
+        r.hx.length = r.hy.length = 0;
+      }
+      for (const p of this.particles) {
+        p.x *= this.w / oldW;
+        p.y *= this.h / oldH;
+        p.hx.length = p.hy.length = 0;
+      }
+      this.flashes.length = this.horizonGlows.length = 0;
+    }
+    this.sky = riverfront(this.w, this.h, this.dpr);
+    const buffer = document.createElement('canvas');
+    buffer.width = Math.ceil(this.w / 3);
+    buffer.height = Math.min(128, Math.ceil(this.h * 0.15));
+    this.mirror = buffer.getContext('2d');
+    this._seedAmbientEmbers();
   }
 
   _seedAmbientEmbers() {
@@ -561,13 +599,9 @@ class CinemaFireworks {
     }
   }
 
-  clearScheduled() {
-    for (const id of this.scheduledTimers) clearTimeout(id);
-    this.scheduledTimers.length = 0;
-  }
-
   unmount() {
-    this.clearScheduled();
+    this.cues.length = this.stars.length = 0;
+    this.sky = this.mirror = this.onGreeting = this.onDone = null;
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = 0;
     this.running = false;
@@ -584,13 +618,6 @@ class CinemaFireworks {
     }
   }
 
-  schedule(delayMs, fn) {
-    const id = setTimeout(() => {
-      if (this.running) fn();
-    }, delayMs);
-    this.scheduledTimers.push(id);
-  }
-
   // Launch an angled mortar shell from bottom to (targetXRatio, targetYRatio)
   launchShell({
     xRatio = 0.16 + Math.random() * 0.68,
@@ -599,30 +626,26 @@ class CinemaFireworks {
     style = null,
     themeIdx = null,
     scale = 1,
+    flight = 700 + Math.random() * 200,
     silent = false,
     whistle = false,
   } = {}) {
     const tx = xRatio * this.w;
     const ty = yRatio * this.h;
     const sx = (launchXRatio != null ? launchXRatio : xRatio + (Math.random() - 0.5) * 0.11) * this.w;
-    const sy = this.h + 14;
-
-    const flightFrames = 36 + Math.random() * 13;
-    const gravity = 0.18;
+    const sy = this.h * SHORE - 3;
+    const flightFrames = flight * 0.06;
     const vx = (tx - sx) / flightFrames;
-    const vy = (ty - sy - 0.5 * gravity * flightFrames * flightFrames) / flightFrames;
 
     const styles = ['brocade', 'peony3d', 'crossette', 'saturn', 'willow_glitter', 'palm', 'kamuro_spiral'];
     const chosenStyle = style || styles[Math.floor(Math.random() * styles.length)];
     const theme = SHOW_THEMES[themeIdx != null ? themeIdx % SHOW_THEMES.length : Math.floor(Math.random() * SHOW_THEMES.length)];
-    const vpScale = Math.max(0.78, Math.min(1.55, Math.min(this.w, this.h) / 640));
+    const vpScale = Math.min(1.65, this.h / 735, this.w / 790);
 
     this.rockets.push({
       x: sx,
       y: sy,
-      vx,
-      vy,
-      gravity,
+      sx, sy, tx, ty, vx,
       age: 0,
       fuse: flightFrames,
       wobblePhase: Math.random() * Math.PI * 2,
@@ -640,10 +663,8 @@ class CinemaFireworks {
 
   // Launch a custom shell straight to user-clicked sky coordinates (x, y)
   launchAtPoint(clientX, clientY) {
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
-    this.mount();
-    this.stopAt = Math.max(this.stopAt, performance.now() + 5200);
-    this._ensureLoop();
+    if (!this.running || this.rockets.length >= 12) return;
+    this.stopAt = Math.max(this.stopAt, this.elapsed + 3600);
     const xRatio = Math.max(0.08, Math.min(0.92, clientX / Math.max(1, this.w)));
     const yRatio = Math.max(0.1, Math.min(0.62, clientY / Math.max(1, this.h)));
     const styles = ['brocade', 'peony3d', 'crossette', 'saturn', 'kamuro_spiral', 'palm'];
@@ -1012,90 +1033,75 @@ class CinemaFireworks {
   }
 
   launchExtraSalvo() {
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
-    this.mount();
-    this.stopAt = Math.max(this.stopAt, performance.now() + 6400);
-    this._ensureLoop();
-    const styles = ['brocade', 'crossette', 'saturn', 'kamuro_spiral', 'palm', 'peony3d'];
-    const s1 = styles[Math.floor(Math.random() * styles.length)];
-    const s2 = styles[(Math.floor(Math.random() * styles.length) + 2) % styles.length];
-    this.launchShell({ xRatio: 0.2 + Math.random() * 0.12, yRatio: 0.18 + Math.random() * 0.14, style: s1, scale: 1.1, whistle: true });
-    this.schedule(180, () => this.launchShell({ xRatio: 0.68 + Math.random() * 0.12, yRatio: 0.16 + Math.random() * 0.14, style: s2, scale: 1.1 }));
-    this.schedule(360, () => this.launchShell({ xRatio: 0.44 + Math.random() * 0.12, yRatio: 0.14 + Math.random() * 0.1, style: 'brocade', themeIdx: 0, scale: 1.22 }));
+    if (!this.running || this.rockets.length >= 10 || this.cues.some(c => c.extra)) return;
+    this.stopAt = Math.max(this.stopAt, this.elapsed + 4000);
+    const color = 1 + Math.floor(Math.random() * 5);
+    for (const [delay, x, style] of [[0, 0.24, 'peony3d'], [140, 0.76, 'peony3d'], [340, 0.5, 'brocade']]) {
+      this.cues.push({
+        extra: true, time: this.elapsed + delay, xRatio: x, yRatio: x === 0.5 ? 0.28 : 0.4,
+        launchXRatio: 0.5, style, themeIdx: x === 0.5 ? 0 : color, scale: 0.85, flight: 810,
+      });
+    }
+    this.cues.sort((a, b) => a.time - b.time);
   }
 
-  startShow({ onDone = null } = {}) {
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-      onDone?.();
+  startShow({ year, reduced, onGreeting, onDone }) {
+    this.unmount();
+    if (reduced) {
+      onGreeting();
+      onDone();
       return;
     }
-    this.onDone = onDone;
-    this.clearScheduled();
     this.mount();
-    this.stopAt = performance.now() + 15400;
+    if (!this.ctx) {
+      this.unmount();
+      onGreeting();
+      onDone();
+      return;
+    }
+    this.elapsed = 0;
+    this.stopAt = SHOW_END;
+    this.onGreeting = onGreeting;
+    this.onDone = onDone;
+    this.stars = yearStars(year);
+    this.cues = buildShow();
     this._ensureLoop();
-
-    // Wave 1 (0.0s): Grand Opening 5-Shell Symmetrical Fan Volley
-    const opening = [
-      { d: 0, x: 0.14, y: 0.34, lx: 0.32, style: 'peony3d', t: 1, sc: 1.08, w: false },
-      { d: 90, x: 0.28, y: 0.20, lx: 0.40, style: 'brocade', t: 0, sc: 1.15, w: false },
-      { d: 180, x: 0.50, y: 0.14, lx: 0.50, style: 'brocade', t: 0, sc: 1.30, w: true },
-      { d: 270, x: 0.72, y: 0.20, lx: 0.60, style: 'brocade', t: 0, sc: 1.15, w: false },
-      { d: 360, x: 0.86, y: 0.34, lx: 0.68, style: 'peony3d', t: 2, sc: 1.08, w: false },
-    ];
-    for (const s of opening) {
-      this.schedule(s.d, () => this.launchShell({
-        xRatio: s.x, yRatio: s.y, launchXRatio: s.lx, style: s.style, themeIdx: s.t, scale: s.sc, whistle: s.w,
-      }));
-    }
-
-    // Wave 2 (2.2s): Twin Framing Crossettes + Tilted Saturn
-    this.schedule(2200, () => this.launchShell({ xRatio: 0.18, yRatio: 0.24, style: 'crossette', themeIdx: 3, scale: 1.12 }));
-    this.schedule(2420, () => this.launchShell({ xRatio: 0.82, yRatio: 0.24, style: 'crossette', themeIdx: 2, scale: 1.12 }));
-    this.schedule(2750, () => this.launchShell({ xRatio: 0.50, yRatio: 0.16, style: 'saturn', themeIdx: 1, scale: 1.18, whistle: true }));
-
-    // Wave 3 (4.6s): Golden Tourbillon Spirals + Golden Palms
-    this.schedule(4600, () => this.launchShell({ xRatio: 0.25, yRatio: 0.20, style: 'kamuro_spiral', themeIdx: 0, scale: 1.16 }));
-    this.schedule(4860, () => this.launchShell({ xRatio: 0.75, yRatio: 0.20, style: 'kamuro_spiral', themeIdx: 5, scale: 1.16 }));
-    this.schedule(5250, () => this.launchShell({ xRatio: 0.13, yRatio: 0.34, style: 'palm', themeIdx: 0, scale: 1.04 }));
-    this.schedule(5420, () => this.launchShell({ xRatio: 0.87, yRatio: 0.34, style: 'palm', themeIdx: 4, scale: 1.04 }));
-
-    // Wave 4 (7.2s): Color-Morphing Jewel Peonies + High Crossette Crown
-    this.schedule(7200, () => this.launchShell({ xRatio: 0.20, yRatio: 0.19, style: 'peony3d', themeIdx: 4, scale: 1.16 }));
-    this.schedule(7440, () => this.launchShell({ xRatio: 0.80, yRatio: 0.19, style: 'peony3d', themeIdx: 2, scale: 1.16 }));
-    this.schedule(7780, () => this.launchShell({ xRatio: 0.50, yRatio: 0.15, style: 'crossette', themeIdx: 0, scale: 1.24, whistle: true }));
-
-    // Wave 5 (10.1s): Grand Finale Sweeping Volley + 3-Shell Imperial Gold Kamuro Sky
-    const finale = [
-      { d: 10100, x: 0.14, y: 0.30, style: 'peony3d', t: 1, sc: 1.08, w: false },
-      { d: 10280, x: 0.28, y: 0.21, style: 'saturn', t: 3, sc: 1.10, w: false },
-      { d: 10460, x: 0.72, y: 0.21, style: 'saturn', t: 2, sc: 1.10, w: false },
-      { d: 10640, x: 0.86, y: 0.30, style: 'willow_glitter', t: 4, sc: 1.08, w: false },
-      { d: 11150, x: 0.23, y: 0.17, style: 'brocade', t: 0, sc: 1.28, w: false },
-      { d: 11320, x: 0.77, y: 0.17, style: 'brocade', t: 0, sc: 1.28, w: false },
-      { d: 11520, x: 0.50, y: 0.14, style: 'brocade', t: 0, sc: 1.40, w: true },
-    ];
-    for (const s of finale) {
-      this.schedule(s.d, () => this.launchShell({
-        xRatio: s.x, yRatio: s.y, style: s.style, themeIdx: s.t, scale: s.sc, whistle: s.w,
-      }));
-    }
   }
 
   _ensureLoop() {
     if (this.running) return;
     this.running = true;
     this.lastFrameMs = performance.now();
+    let nextFrame = this.lastFrameMs;
 
     const frame = (now) => {
       if (!this.ctx || !this.running) return;
-      const dt = Math.min(2.0, Math.max(0.4, (now - this.lastFrameMs) / 16.667));
+      // Cap work at 60 fps, keeping frame-counted trails long on 120/144 Hz screens.
+      if (now < nextFrame - 1) {
+        this.rafId = requestAnimationFrame(frame);
+        return;
+      }
+      nextFrame = Math.max(nextFrame + 1000 / 60, now + 1);
+      // One show clock for shells, lettering and curtain call. A sleeping tab
+      // must never release the entire remaining program on the first frame back.
+      const step = Math.min(64, Math.max(0, now - this.lastFrameMs));
       this.lastFrameMs = now;
-      this.wind = Math.sin(now * 0.00055) * 0.022;
+      const dt = step * 0.06;
+      this.elapsed += step;
+      this.wind = Math.sin(this.elapsed * 0.00055) * 0.011;
+      while (this.cues.length && this.cues[0].time <= this.elapsed) {
+        this.launchShell(this.cues.shift());
+      }
+      if (this.elapsed >= GREETING_AT && this.onGreeting) {
+        this.onGreeting();
+        this.onGreeting = null;
+      }
 
       const ctx = this.ctx;
-      ctx.clearRect(0, 0, this.w, this.h);
+      const shore = this.h * SHORE;
+      ctx.drawImage(this.sky, 0, 0, this.w, shore);
       ctx.globalCompositeOperation = 'lighter';
+      ctx.lineCap = 'round';
 
       // 0. Ambient colored horizon reflections at bottom edge
       for (let i = this.horizonGlows.length - 1; i >= 0; i--) {
@@ -1106,15 +1112,15 @@ class CinemaFireworks {
           continue;
         }
         ctx.globalAlpha = hg.life * hg.life * 0.14;
-        const grad = ctx.createRadialGradient(hg.x, this.h, 0, hg.x, this.h, hg.radius);
+        const grad = ctx.createRadialGradient(hg.x, shore, 0, hg.x, shore, hg.radius);
         grad.addColorStop(0, hg.color);
         grad.addColorStop(1, 'rgba(0,0,0,0)');
         ctx.fillStyle = grad;
-        ctx.fillRect(hg.x - hg.radius, this.h - hg.radius, hg.radius * 2, hg.radius);
+        ctx.fillRect(hg.x - hg.radius, shore - hg.radius, hg.radius * 2, hg.radius);
       }
 
       // 1. Subtle floating champagne stardust embers
-      const emberFade = now > this.stopAt ? Math.max(0, 1 - (now - this.stopAt) / 2600) : 1;
+      const emberFade = Math.min(1, (this.stopAt - this.elapsed) / 1000);
       if (emberFade > 0.01) {
         for (const e of this.embers) {
           e.x += e.vx * dt + this.wind * 2.2;
@@ -1155,14 +1161,14 @@ class CinemaFireworks {
       for (let i = this.rockets.length - 1; i >= 0; i--) {
         const r = this.rockets[i];
         r.age += dt;
-        r.x += (r.vx + Math.sin(r.age * 0.45 + r.wobblePhase) * 0.34) * dt;
-        r.y += r.vy * dt;
-        r.vy += r.gravity * dt;
+        const u = Math.min(1, r.age / r.fuse);
+        const sway = Math.sin(r.age * 0.28 + r.wobblePhase) * 1.2 * Math.sin(u * Math.PI);
+        r.x = r.sx + (r.tx - r.sx) * u + sway;
+        r.y = r.sy + (r.ty - r.sy) * (u + 0.48 * u * (1 - u));
         r.hx.push(r.x);
         r.hy.push(r.y);
         if (r.hx.length > 10) { r.hx.shift(); r.hy.shift(); }
 
-        ctx.lineCap = 'round';
         for (let k = 1; k < r.hx.length; k++) {
           const frac = k / r.hx.length;
           ctx.globalAlpha = frac * frac * 0.65;
@@ -1204,7 +1210,7 @@ class CinemaFireworks {
         const spr = this.getGlowSprite('#ffd166');
         ctx.drawImage(spr, r.x - 10, r.y - 10, 20, 20);
 
-        if (r.age >= r.fuse || r.vy >= -0.4) {
+        if (u >= 1) {
           this.detonate(r);
           this.rockets.splice(i, 1);
         }
@@ -1265,7 +1271,7 @@ class CinemaFireworks {
 
         p.hx.push(p.x);
         p.hy.push(p.y);
-        if (p.hx.length > p.trailLen) {
+        if (p.hx.length > (p.glitter ? p.trailLen + 9 : p.trailLen)) {
           p.hx.shift();
           p.hy.shift();
         }
@@ -1282,19 +1288,19 @@ class CinemaFireworks {
         // Authentic Hanabi mid-flight color morph!
         const activeColor = (p.morphColor && p.life < 0.48) ? p.morphColor : p.color;
 
-        const hLen = p.hx.length;
-        if (hLen > 1) {
-          ctx.lineCap = 'round';
-          for (let k = 1; k < hLen; k++) {
-            const frac = k / hLen;
-            ctx.globalAlpha = alpha * frac * frac * 0.74;
-            ctx.strokeStyle = frac > 0.75 ? activeColor : p.trailColor;
-            ctx.lineWidth = Math.max(0.45, p.size * frac * 0.92);
-            ctx.beginPath();
-            ctx.moveTo(p.hx[k - 1], p.hy[k - 1]);
-            ctx.lineTo(p.hx[k], p.hy[k]);
-            ctx.stroke();
-          }
+        // Batch each tapered tail into three continuous strokes, not 22.
+        const last = p.hx.length - 1;
+        const stride = Math.ceil(last / 3);
+        for (let k = 0; k < last; k += stride) {
+          const end = Math.min(k + stride, last);
+          const frac = (end + k + 1) / (2 * (last + 1));
+          ctx.globalAlpha = alpha * frac * frac * 0.87;
+          ctx.strokeStyle = end === last ? activeColor : p.trailColor;
+          ctx.lineWidth = Math.max(0.45, p.size * frac * 0.95);
+          ctx.beginPath();
+          ctx.moveTo(p.hx[k], p.hy[k]);
+          for (let j = k + 1; j <= end; j++) ctx.lineTo(p.hx[j], p.hy[j]);
+          ctx.stroke();
         }
 
         const sprColor = (p.glitter && twinkle > 1.1) ? '#ffffff' : activeColor;
@@ -1304,15 +1310,20 @@ class CinemaFireworks {
         ctx.drawImage(spr, p.x - sz / 2, p.y - sz / 2, sz, sz);
       }
 
+      drawFans(ctx, this.elapsed, this.w, this.h, this.getGlowSprite('#ffab24'));
+      drawYear(ctx, this.stars, this.elapsed, this.w, this.h,
+        this.getGlowSprite('#ffae36'), this.getGlowSprite('#fff3cb'));
       ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'source-over';
+      reflectRiver(ctx, this.mirror, this.w, this.h, this.elapsed);
 
-      const doneSpawning = now >= this.stopAt && this.rockets.length === 0;
+      const doneSpawning = this.elapsed >= this.stopAt && this.rockets.length === 0;
       const doneParticles = this.particles.length === 0 && this.flashes.length === 0 && this.horizonGlows.length === 0;
       if (doneSpawning && doneParticles) {
         const cb = this.onDone;
         this.onDone = null;
-        this.unmount();
+        this.running = false;
+        this.rafId = 0;
         cb?.();
         return;
       }
@@ -1356,7 +1367,12 @@ function initNewYearUI() {
   let heroEl = null;
   let dockEl = null;
   let popoverEl = null;
-  let autoDismissTimer = 0;
+  let staticTimer = 0;
+  let hidden = false;
+  let skipMidnight = false;
+  let fired = false;
+  let focusBeforeShow = null;
+  try { fired = localStorage.getItem(firedKey) === '1'; } catch {}
   let lastHudSec = -1;
 
   const isCompactViewport = () => window.innerWidth <= 720;
@@ -1375,7 +1391,6 @@ function initNewYearUI() {
       ev.stopPropagation();
       audio.unlock();
       fireworks.launchAtPoint(ev.clientX, ev.clientY);
-      scheduleAutoDismiss(14000);
     });
     document.body.appendChild(el);
     void el.offsetWidth;
@@ -1395,7 +1410,12 @@ function initNewYearUI() {
   }
 
   function dismissCelebration() {
-    if (autoDismissTimer) { clearTimeout(autoDismissTimer); autoDismissTimer = 0; }
+    if (countdownEl && !simDeadlineMs) {
+      skipMidnight = true;
+      try { localStorage.setItem(firedKey, '1'); } catch {}
+    }
+    clearTimeout(staticTimer);
+    audio.close();
     simDeadlineMs = 0;
     lastHudSec = -1;
     if (countdownEl) { countdownEl.remove(); countdownEl = null; }
@@ -1408,20 +1428,17 @@ function initNewYearUI() {
     if (dockEl) {
       const d = dockEl;
       dockEl = null;
+      d.inert = true;
       d.classList.add('ny-dock-out');
       setTimeout(() => d.remove(), 360);
     }
     fireworks.unmount();
     removeBackdrop();
+    focusBeforeShow?.focus({ preventScroll: true });
+    focusBeforeShow = null;
   }
 
-  function showLuxuryHero(year) {
-    if (countdownEl) { countdownEl.remove(); countdownEl = null; }
-    if (heroEl) heroEl.remove();
-    if (dockEl) dockEl.remove();
-
-    ensureBackdrop(true);
-
+  function showGreeting(year) {
     const stage = document.createElement('div');
     stage.className = 'ny-hero-stage';
     stage.setAttribute('role', 'status');
@@ -1467,62 +1484,76 @@ function initNewYearUI() {
           <span class="ny-wish-dot"></span>
           <span>愿 ${year} 每一次编译 0 Error · 每一次烧录一把过</span>
         </div>
-        <div class="ny-sky-hint">点击夜空任意处可定点放烟花 · 按 Esc 随时返回代码</div>
       </div>
     `;
     document.body.appendChild(stage);
     heroEl = stage;
+  }
 
+  function showDock(year) {
     const dock = document.createElement('div');
     dock.className = 'ny-dock';
+    dock.setAttribute('role', 'group');
+    dock.setAttribute('aria-label', `${year} 元旦烟花秀`);
     dock.innerHTML = `
-      <button type="button" class="ny-dock-btn ny-dock-gold" id="nyDockReplay">🎆 再放一轮</button>
-      <button type="button" class="ny-dock-btn" id="nyDockBurst">✨ 齐射三发</button>
-      <button type="button" class="ny-dock-btn" id="nyDockSound" aria-pressed="${audio.enabled ? 'true' : 'false'}">${audio.enabled ? '🔊 音效开' : '🔇 静音'}</button>
-      <button type="button" class="ny-dock-btn ny-dock-close" id="nyDockClose" title="收起特效 (Esc)">收起 ✕</button>
+      <button type="button" class="ny-dock-btn" id="nyDockReplay" title="重新播放" aria-label="重新播放"><svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg></button>
+      <button type="button" class="ny-dock-btn ny-dock-gold" id="nyDockBurst" title="齐射三发"><svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg>齐射三发</button>
+      <button type="button" class="ny-dock-btn" id="nyDockSound" aria-label="音效" aria-pressed="${audio.enabled}">
+        <svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></svg>
+        <svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>
+      </button>
+      <button type="button" class="ny-dock-btn ny-dock-close" id="nyDockClose" title="收起 (Esc)" aria-label="收起"><svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     `;
     dock.onclick = (ev) => ev.stopPropagation();
     dock.querySelector('#nyDockReplay').onclick = () => {
-      audio.unlock();
-      triggerNewYearShow(year, { markFired: false, userGesture: true });
+      audio.close();
+      triggerNewYearShow(year, { userGesture: true });
     };
     dock.querySelector('#nyDockBurst').onclick = () => {
       audio.unlock();
       fireworks.launchExtraSalvo();
-      scheduleAutoDismiss();
     };
-    dock.querySelector('#nyDockSound').onclick = (ev) => {
-      audio.enabled = !audio.enabled;
-      if (audio.enabled) audio.unlock();
-      const btn = ev.currentTarget;
-      btn.textContent = audio.enabled ? '🔊 音效开' : '🔇 静音';
-      btn.setAttribute('aria-pressed', audio.enabled ? 'true' : 'false');
+    const sound = dock.querySelector('#nyDockSound');
+    sound.title = audio.enabled ? '静音' : '开启音效';
+    sound.onclick = () => {
+      audio.setEnabled(!audio.enabled);
+      sound.title = audio.enabled ? '静音' : '开启音效';
+      sound.setAttribute('aria-pressed', String(audio.enabled));
     };
-    dock.querySelector('#nyDockClose').onclick = dismissCelebration;
+    const close = dock.querySelector('#nyDockClose');
+    close.onclick = dismissCelebration;
     document.body.appendChild(dock);
     dockEl = dock;
-  }
-
-  function scheduleAutoDismiss(ms = 19500) {
-    if (autoDismissTimer) clearTimeout(autoDismissTimer);
-    autoDismissTimer = setTimeout(() => {
-      dismissCelebration();
-    }, ms);
+    close.focus({ preventScroll: true });
   }
 
   function triggerNewYearShow(year, { markFired = false, userGesture = false } = {}) {
-    if (userGesture) audio.unlock();
     if (markFired) {
+      fired = true;
       try { localStorage.setItem(firedKey, '1'); } catch {}
     }
-    showLuxuryHero(year);
+    closePopover();
+    clearTimeout(staticTimer);
+    focusBeforeShow ??= document.activeElement;
+    countdownEl?.remove();
+    heroEl?.remove();
+    dockEl?.remove();
+    countdownEl = heroEl = dockEl = null;
+    lastHudSec = -1;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    ensureBackdrop(!reduced);
+    if (!userGesture && audio.ctx?.state !== 'running') audio.setEnabled(false);
+    if (userGesture) audio.unlock();
+    showDock(year);
     audio.playMidnightChime();
     fireworks.startShow({
+      year, reduced,
+      onGreeting: () => showGreeting(year),
       onDone: () => {
-        scheduleAutoDismiss(2600);
+        if (reduced || !fireworks.canvas) staticTimer = setTimeout(dismissCelebration, 4800);
+        else dismissCelebration();
       },
     });
-    scheduleAutoDismiss(21000);
   }
 
   function updateFinalCountdownHud(secLeft, year) {
@@ -1531,16 +1562,16 @@ function initNewYearUI() {
         countdownEl.remove();
         countdownEl = null;
         lastHudSec = -1;
-        if (!heroEl) removeBackdrop();
+        if (!dockEl) removeBackdrop();
       }
       return;
     }
 
+    if (dockEl || (!simDeadlineMs && skipMidnight)) return;
     ensureBackdrop(false);
     if (!countdownEl) {
       const el = document.createElement('div');
       el.className = 'ny-cd-stage';
-      el.setAttribute('aria-hidden', 'true');
       el.innerHTML = `
         <div class="ny-cd-ring-wrap">
           <svg class="ny-cd-svg" viewBox="0 0 180 180">
@@ -1551,9 +1582,13 @@ function initNewYearUI() {
           <div class="ny-cd-num"></div>
         </div>
         <div class="ny-cd-sub">倒数迎接 ${year} 元旦 · 北京时间</div>
+        <button type="button" class="ny-dock-btn" title="收起 (Esc)" aria-label="收起倒计时"><svg class="lucide" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
       `;
+      el.querySelector('button').onclick = dismissCelebration;
       document.body.appendChild(el);
       countdownEl = el;
+      focusBeforeShow ??= document.activeElement;
+      el.querySelector('button').focus({ preventScroll: true });
     }
 
     if (lastHudSec !== secLeft) {
@@ -1621,11 +1656,13 @@ function initNewYearUI() {
     pop.querySelector('#nySim5sBtn').onclick = () => {
       closePopover();
       audio.unlock();
-      simDeadlineMs = Date.now() + 5200;
+      simDeadlineMs = Date.now() + 5000;
       tick();
     };
     pop.querySelector('#nyHidePillBtn').onclick = () => {
       closePopover();
+      hidden = true;
+      clearInterval(ticker);
       dismissCelebration();
       pill.classList.add('hidden');
       if (mobileRow) mobileRow.classList.add('hidden');
@@ -1646,7 +1683,7 @@ function initNewYearUI() {
       return { active: true, phase: 'countdown', targetYear, remainingMs: rem, simulated: true };
     }
     const p = getNewYearPhase(Date.now());
-    if (!p.active && demoQuery) {
+    if (demoQuery) {
       return { active: true, phase: 'celebrate', targetYear, remainingMs: 0 };
     }
     return p;
@@ -1660,9 +1697,9 @@ function initNewYearUI() {
   }
 
   function tick() {
+    if (hidden) return;
     const snap = currentSnapshot();
     if (snap.phase === 'sim_done') {
-      updateFinalCountdownHud(0, snap.targetYear);
       triggerNewYearShow(snap.targetYear, { markFired: false, userGesture: true });
       tick();
       return;
@@ -1694,12 +1731,10 @@ function initNewYearUI() {
       pill.classList.remove('is-final');
       pill.classList.add('is-celebrate');
       pill.title = `${snap.targetYear} 元旦快乐！点击再看一场烟花盛典`;
-      updateFinalCountdownHud(0, snap.targetYear);
-
-      let alreadyFired = false;
-      try { alreadyFired = localStorage.getItem(firedKey) === '1'; } catch {}
-      if (lastPhase === 'countdown' || !alreadyFired) {
-        triggerNewYearShow(snap.targetYear, { markFired: true, userGesture: false });
+      if (!demoQuery && !skipMidnight && (lastPhase === 'countdown' || !fired)) {
+        triggerNewYearShow(snap.targetYear, { markFired: true });
+      } else {
+        updateFinalCountdownHud(0, snap.targetYear);
       }
     }
 
@@ -1716,7 +1751,7 @@ function initNewYearUI() {
   }
   document.addEventListener('click', closePopover);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && (heroEl || countdownEl || popoverEl)) {
+    if (e.key === 'Escape' && (dockEl || countdownEl || popoverEl)) {
       closePopover();
       dismissCelebration();
     }
@@ -1726,8 +1761,9 @@ function initNewYearUI() {
     if (!document.hidden) tick();
   });
 
+  const ticker = setInterval(tick, 200);
   tick();
-  setInterval(tick, 200);
+  if (demoQuery) triggerNewYearShow(targetYear);
 }
 
 if (typeof document !== 'undefined') {

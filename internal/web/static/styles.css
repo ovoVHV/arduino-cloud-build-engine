@@ -4739,29 +4739,26 @@ input[type="text"].bf-search:focus {
   50% { box-shadow: 0 0 0 4px rgba(244, 63, 94, 0); }
 }
 
-/* Theatrical Night-Sky Veil (non-blocking, dissolves cleanly after show) */
+/* Full-screen stage during playback only. */
 .ny-backdrop {
   position: fixed;
   inset: 0;
   z-index: 9990;
-  pointer-events: none;
+  pointer-events: auto;
   opacity: 0;
-  background:
-    radial-gradient(ellipse 68% 42% at 50% 18%, rgba(251, 191, 36, 0.09) 0%, transparent 66%),
-    radial-gradient(ellipse 80% 60% at 50% 45%, rgba(11, 15, 36, 0.62) 0%, rgba(3, 6, 18, 0.84) 100%);
-  backdrop-filter: blur(2.5px) saturate(1.08);
-  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+  background: linear-gradient(#020512, #17102e);
+  transition: opacity 0.35s ease;
 }
 .ny-backdrop.ny-in { opacity: 1; }
 .ny-backdrop.ny-sky-click { pointer-events: auto; cursor: crosshair; }
 .ny-backdrop.ny-fade-out { opacity: 0; pointer-events: none; transition-duration: 0.5s; }
 
-/* Full-Viewport Transparent 60fps HDR Fireworks Canvas */
+/* The scene is painted at the current visual viewport size. */
 .ny-canvas {
   position: fixed;
   inset: 0;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
   z-index: 9992;
 }
@@ -4779,6 +4776,7 @@ input[type="text"].bf-search:focus {
   align-items: center;
   gap: 18px;
 }
+.ny-cd-stage button { pointer-events: auto; }
 .ny-cd-ring-wrap {
   position: relative;
   width: 184px;
@@ -4845,14 +4843,14 @@ input[type="text"].bf-search:focus {
   color: #fef3c7;
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.16em;
-  backdrop-filter: blur(10px);
+  letter-spacing: 0;
+  white-space: nowrap;
 }
 
 /* Flagship Liquid-Gold "2027 · 元旦快乐" Hero Celebration Stage */
 .ny-hero-stage {
   position: fixed;
-  top: 47%;
+  top: 39%;
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 9994;
@@ -4961,15 +4959,14 @@ input[type="text"].bf-search:focus {
 }
 .ny-eyebrow-txt {
   font: 700 12px/1 var(--sans);
-  letter-spacing: 0.42em;
-  padding-left: 0.42em;
+  letter-spacing: 0;
   color: #fde68a;
   text-shadow: 0 0 16px rgba(251, 191, 36, 0.55);
   animation: nyEyebrowIn 0.7s ease 0.1s both;
 }
 @keyframes nyEyebrowIn {
-  from { opacity: 0; letter-spacing: 0.65em; }
-  to { opacity: 1; letter-spacing: 0.42em; }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .ny-year-wrap {
@@ -4999,9 +4996,9 @@ input[type="text"].bf-search:focus {
 .ny-year-num {
   display: inline-block;
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-  font-size: clamp(68px, 13.5vw, 138px);
+  font-size: 112px;
   font-weight: 900;
-  letter-spacing: -0.025em;
+  letter-spacing: 0;
   background: linear-gradient(
     112deg,
     #d97706 0%,
@@ -5036,7 +5033,7 @@ input[type="text"].bf-search:focus {
   display: inline-flex;
   align-items: center;
   gap: 0.34em;
-  font-size: clamp(28px, 4.6vw, 48px);
+  font-size: 38px;
   font-weight: 800;
   line-height: 1.15;
 }
@@ -5065,7 +5062,7 @@ input[type="text"].bf-search:focus {
   color: #f8fafc;
   font-size: 13.5px;
   font-weight: 500;
-  letter-spacing: 0.04em;
+  letter-spacing: 0;
   animation: nyWishIn 0.65s cubic-bezier(0.22, 1, 0.36, 1) 0.68s both;
 }
 @keyframes nyWishIn {
@@ -5085,77 +5082,51 @@ input[type="text"].bf-search:focus {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.75); }
 }
-.ny-sky-hint {
-  margin-top: 12px;
-  font-size: 11.5px;
-  letter-spacing: 0.08em;
-  color: rgba(226, 232, 240, 0.62);
-  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
-  animation: nyWishIn 0.7s ease 1.05s both;
-}
-
-/* Interactive Bottom Floating Control Dock (only interactive element during show) */
+/* Keep the river visible on both sides of the controls. */
 .ny-dock {
   position: fixed;
-  bottom: 34px;
+  bottom: max(20px, env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
   z-index: 9996;
-  pointer-events: auto;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 8px;
-  max-width: calc(100vw - 20px);
-  padding: 6px 8px;
-  border-radius: 999px;
-  background: rgba(11, 15, 32, 0.82);
-  border: 1px solid rgba(251, 191, 36, 0.34);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(14px);
-  animation: nyDockIn 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.78s both;
-  transition: opacity 0.32s ease, transform 0.32s ease;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 28px;
+  background: rgba(5, 7, 20, 0.86);
+  border: 1px solid rgba(255, 238, 216, 0.22);
+  transition: opacity 0.25s ease;
 }
-.ny-dock.ny-dock-out {
-  opacity: 0;
-  transform: translateX(-50%) translateY(14px);
-}
-@keyframes nyDockIn {
-  from { opacity: 0; transform: translateX(-50%) translateY(18px); }
-  to { opacity: 1; transform: translateX(-50%) translateY(0); }
-}
+.ny-dock.ny-dock-out { opacity: 0; pointer-events: none; }
 .ny-dock-btn {
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
-  color: #f1f5f9;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: transform 0.14s ease, background 0.18s ease, border-color 0.18s ease;
-}
-.ny-dock-btn:hover {
-  background: rgba(255, 255, 255, 0.17);
-  border-color: rgba(253, 224, 71, 0.55);
-  transform: translateY(-1px);
-}
-.ny-dock-gold {
-  background: linear-gradient(135deg, #e11d48, #f59e0b);
-  border-color: transparent;
-  color: #ffffff;
-  box-shadow: 0 4px 14px rgba(245, 158, 11, 0.35);
-}
-.ny-dock-gold:hover {
-  background: linear-gradient(135deg, #f43f5e, #fbbf24);
-  border-color: transparent;
-}
-.ny-dock-close {
-  color: #cbd5e1;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
   background: transparent;
-  border-color: rgba(255, 255, 255, 0.12);
+  color: #fff5e8;
+  cursor: pointer;
 }
+.ny-dock-btn .lucide { width: 18px; height: 18px; }
+.ny-dock-btn:hover { background: #ffffff20; }
+.ny-dock-btn:focus-visible { outline: 2px solid #fff8df; outline-offset: 1px; }
+.ny-dock-gold {
+  width: 112px;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 22px;
+  color: #301b16;
+  background: #ffdc8e;
+}
+.ny-dock-gold:hover { background: #fff0c4; }
+#nyDockSound[aria-pressed="false"] svg:first-child,
+#nyDockSound[aria-pressed="true"] svg:last-child { display: none; }
 
 /* Statusbar Mini Popover */
 .ny-popover {
@@ -5248,15 +5219,31 @@ input[type="text"].bf-search:focus {
 
 @media (max-width: 720px) {
   .sb-ny-pill { padding: 0 6px; font-size: 10.5px; height: 18px; }
-  .ny-hero-card { padding: 20px 18px 18px; border-radius: 22px; }
+  .ny-hero-card { padding: 12px; }
+  .ny-year-num { font-size: 82px; }
+  .ny-cn-title { font-size: 28px; margin-bottom: 12px; }
   .ny-rule { width: 26px; }
-  .ny-eyebrow-txt { font-size: 10.5px; letter-spacing: 0.3em; padding-left: 0.3em; }
-  .ny-wish-pill { font-size: 12px; padding: 7px 14px; }
-  .ny-dock { bottom: 18px; gap: 5px; padding: 5px 6px; flex-wrap: wrap; justify-content: center; border-radius: 18px; }
-  .ny-dock-btn { height: 28px; padding: 0 10px; font-size: 11.5px; }
+  .ny-eyebrow-txt { font-size: 11px; }
+  .ny-wish-pill { font-size: 12px; padding: 7px 10px; line-height: 1.6; text-wrap: balance; }
+  .ny-dock { gap: 2px; }
   .ny-cd-ring-wrap { width: 152px; height: 152px; }
   .ny-cd-num { font-size: 68px; }
   .ny-popover { bottom: 14px; right: 12px; left: 12px; width: auto; max-width: 320px; margin: 0 auto; }
+}
+@media (max-height: 520px) {
+  .ny-cd-stage { top: 50%; gap: 8px; }
+  .ny-cd-ring-wrap { width: 132px; height: 132px; }
+  .ny-hero-card { padding: 0; }
+  .ny-hero-aura { width: 260px; height: 260px; }
+  .ny-year-num { font-size: 66px; }
+  .ny-cn-title { font-size: 24px; margin-bottom: 8px; }
+  .ny-wish-pill { padding: 5px 10px; font-size: 12px; }
+  .ny-dock { bottom: max(6px, env(safe-area-inset-bottom)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ny-hero-stage *, .ny-hero-aura::before, .ny-cd-stage *, .sb-ny-pill, .ny-popover { animation: none !important; }
+  .ny-hero-stage, .ny-backdrop, .ny-dock { transition: none; }
+  #nyDockReplay, #nyDockBurst { display: none; }
 }
 .mm-ny-item {
   border-color: rgba(251, 191, 36, 0.42) !important;
