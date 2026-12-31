@@ -166,7 +166,27 @@ func main() {
 
 	var webHandler http.Handler
 	if *serveWeb {
-		webHandler = web.Handler()
+		libRoot := *librariesDir
+		webHandler = web.HandlerWithOptions(web.HandlerOptions{
+			LibrariesProvider: func() []web.SEOLibrary {
+				if libRoot == "" {
+					return nil
+				}
+				src := api.ScanLibrariesDir(libRoot)
+				out := make([]web.SEOLibrary, 0, len(src))
+				for _, l := range src {
+					out = append(out, web.SEOLibrary{
+						Name:          l.Name,
+						Version:       l.Version,
+						Header:        l.Header,
+						Category:      l.Category,
+						Sentence:      l.Sentence,
+						Architectures: l.Architectures,
+					})
+				}
+				return out
+			},
+		})
 	}
 
 	if *sessionSecret == "" && !*requireAuth {

@@ -20,6 +20,17 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/", http.StatusOK, `application/ld+json`},
 		{"/robots.txt", http.StatusOK, "Sitemap: https://goodicc.shop/sitemap.xml"},
 		{"/sitemap.xml", http.StatusOK, "<loc>https://goodicc.shop/</loc>"},
+		{"/sitemap.xml", http.StatusOK, "<loc>https://goodicc.shop/arduino-online/</loc>"},
+		{"/sitemap.xml", http.StatusOK, "<loc>https://goodicc.shop/esp32-online/</loc>"},
+		{"/sitemap.xml", http.StatusOK, "<loc>https://goodicc.shop/libraries/</loc>"},
+		{"/arduino-online/", http.StatusOK, "Arduino 在线编译与网页烧录 IDE"},
+		{"/esp32-online/", http.StatusOK, "ESP32 在线编译与 WebSerial 网页烧录 IDE"},
+		{"/arduino-blocks/", http.StatusOK, "图形化积木编程"},
+		{"/mobile-otg/", http.StatusOK, "WebUSB"},
+		{"/stm32-online/", http.StatusOK, "STM32F103C8T6"},
+		{"/libraries/", http.StatusOK, "U8g2lib.h"},
+		{"/arduino-online", http.StatusMovedPermanently, ""},
+		{"/libraries", http.StatusMovedPermanently, ""},
 		{"/static/og-cover.png", http.StatusOK, ""},
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
 		{"/static/projects.mjs", http.StatusOK, "openProjects"},
@@ -52,5 +63,41 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		if tc.wantContain != "" && !strings.Contains(rec.Body.String(), tc.wantContain) {
 			t.Errorf("GET %s: body missing %q", tc.path, tc.wantContain)
 		}
+	}
+}
+
+func TestSEOPagesDynamicLibrariesAndCanonicalRedirects(t *testing.T) {
+	h := HandlerWithOptions(HandlerOptions{
+		LibrariesProvider: func() []SEOLibrary {
+			return []SEOLibrary{
+				{Name: "CustomSensorLib", Version: "1.2.3", Header: "CustomSensor.h", Sentence: "Test sensor", Architectures: []string{"esp32", "avr"}},
+			}
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/libraries/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /libraries/: status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"CustomSensorLib",
+		"#include &lt;CustomSensor.h&gt;",
+		`rel="canonical" href="https://goodicc.shop/libraries/"`,
+		`"FAQPage"`,
+		`"BreadcrumbList"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /libraries/: missing %q", want)
+		}
+	}
+
+	reqRedir := httptest.NewRequest(http.MethodGet, "/arduino-online", nil)
+	recRedir := httptest.NewRecorder()
+	h.ServeHTTP(recRedir, reqRedir)
+	if recRedir.Code != http.StatusMovedPermanently || recRedir.Header().Get("Location") != "/arduino-online/" {
+		t.Fatalf("GET /arduino-online: got status=%d loc=%q, want 301 /arduino-online/", recRedir.Code, recRedir.Header().Get("Location"))
 	}
 }

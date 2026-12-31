@@ -55,6 +55,11 @@ func (c *libraryCatalog) List() []LibraryInfo {
 	return out
 }
 
+// ScanLibrariesDir reads installed Arduino libraries from root for API and SEO pages.
+func ScanLibrariesDir(root string) []LibraryInfo {
+	return scanLibrariesDir(root)
+}
+
 func scanLibrariesDir(root string) []LibraryInfo {
 	entries, err := os.ReadDir(root)
 	if err != nil {

@@ -4826,7 +4826,20 @@ async function init() {
   }
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
-  const urlMode = new URLSearchParams(window.location.search).get('mode');
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlBoard = urlParams.get('board');
+  if (urlBoard && state.boards.some((b) => b.base_fqbn === urlBoard)) {
+    state.fqbn = urlBoard;
+    state.boardOptions = {};
+    const matchedBoard = currentBoard();
+    if (matchedBoard?.default_core_version) state.coreVersion = matchedBoard.default_core_version;
+    renderBoardPicker();
+    renderOptionsDrawer();
+    updateFqbnPreview();
+    renderLibraryList();
+    renderLocalHeaders();
+  }
+  const urlMode = urlParams.get('mode');
   if (urlMode === 'blocks' || state.editorMode === 'blocks') {
     setEditorMode('blocks', { fromProject: true, silent: true });
   }
