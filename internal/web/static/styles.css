@@ -4697,3 +4697,236 @@ input[type="text"].bf-search:focus {
     max-height: calc(100dvh - 46px);
   }
 }
+
+/* ==================== New Year Countdown Pill & Fireworks ==================== */
+.sb-ny-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.44);
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.16), rgba(245, 158, 11, 0.2));
+  color: #fbbf24;
+  font: 600 11px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.15s ease, border-color 0.2s ease, background 0.2s ease;
+}
+[data-theme="light"] .sb-ny-pill {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.1), rgba(245, 158, 11, 0.15));
+  border-color: rgba(217, 119, 6, 0.48);
+  color: #b45309;
+}
+.sb-ny-pill:hover {
+  transform: translateY(-0.5px);
+  border-color: rgba(251, 191, 36, 0.85);
+}
+.sb-ny-pill.is-final {
+  border-color: #f43f5e;
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.3), rgba(245, 158, 11, 0.3));
+  animation: nyPulse 0.85s ease-in-out infinite;
+}
+.sb-ny-pill.is-celebrate {
+  border-color: rgba(251, 191, 36, 0.72);
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.22), rgba(251, 191, 36, 0.24));
+}
+@keyframes nyPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.42); }
+  50% { box-shadow: 0 0 0 4px rgba(244, 63, 94, 0); }
+}
+
+.ny-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 9990;
+}
+
+.ny-hud {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 9992;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 24px 12px;
+  border-radius: 16px;
+  background: rgba(15, 23, 42, 0.74);
+  border: 1px solid rgba(251, 191, 36, 0.52);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.32);
+}
+.ny-hud-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #fde68a;
+}
+.ny-hud-num {
+  font: 800 44px/1.05 var(--mono);
+  font-variant-numeric: tabular-nums;
+  background: linear-gradient(135deg, #fffbeb, #fbbf24 55%, #fb7185);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.ny-hud-pop { animation: nyHudPop 0.36s cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes nyHudPop {
+  0% { transform: translateX(-50%) scale(0.84); opacity: 0.65; }
+  65% { transform: translateX(-50%) scale(1.06); opacity: 1; }
+  100% { transform: translateX(-50%) scale(1); opacity: 1; }
+}
+
+.ny-banner {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9995;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 24px);
+  padding: 11px 16px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.9), rgba(30, 27, 75, 0.9));
+  border: 1px solid rgba(251, 191, 36, 0.58);
+  color: #fffbeb;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38), 0 0 24px rgba(251, 191, 36, 0.18);
+  backdrop-filter: blur(12px);
+  animation: nyBannerIn 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.ny-banner.ny-out {
+  opacity: 0;
+  transform: translateX(-50%) translateY(-10px);
+}
+@keyframes nyBannerIn {
+  from { opacity: 0; transform: translateX(-50%) translateY(-14px) scale(0.95); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+}
+.ny-banner-ico { font-size: 22px; line-height: 1; }
+.ny-banner-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ny-banner-txt strong { font-size: 14px; font-weight: 700; color: #fde68a; }
+.ny-banner-txt span { font-size: 12px; color: #e2e8f0; }
+.ny-banner-close {
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.ny-banner-close:hover { background: rgba(255, 255, 255, 0.22); }
+
+.ny-popover {
+  position: fixed;
+  right: 12px;
+  bottom: 34px;
+  z-index: 9994;
+  width: min(272px, calc(100vw - 24px));
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid rgba(251, 191, 36, 0.44);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+  color: var(--text);
+  animation: nyPopIn 0.18s ease-out;
+}
+@keyframes nyPopIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.ny-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.ny-pop-x {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 16px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+.ny-pop-time {
+  font: 800 24px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  padding: 6px 0;
+  color: #fbbf24;
+}
+[data-theme="light"] .ny-pop-time { color: #d97706; }
+.ny-pop-sub {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  text-align: center;
+  margin-bottom: 10px;
+}
+.ny-pop-actions {
+  display: flex;
+  gap: 7px;
+}
+.ny-pop-btn {
+  flex: 1;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ny-pop-btn:hover { border-color: rgba(251, 191, 36, 0.72); }
+.ny-pop-pri {
+  background: linear-gradient(135deg, #f43f5e, #f59e0b);
+  border-color: transparent;
+  color: #fff;
+}
+.ny-pop-hide {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  padding: 4px 0 0;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.ny-pop-hide:hover { color: var(--text); text-decoration: underline; }
+
+@media (max-width: 720px) {
+  .sb-ny-pill { padding: 0 6px; font-size: 10.5px; height: 18px; }
+  .ny-banner { top: 48px; padding: 9px 12px; }
+  .ny-banner-txt strong { font-size: 13px; }
+  .ny-popover { bottom: 14px; right: 12px; left: 12px; width: auto; max-width: 320px; margin: 0 auto; }
+}
+.mm-ny-item {
+  border-color: rgba(251, 191, 36, 0.42) !important;
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.12), rgba(251, 191, 36, 0.14)) !important;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="light"] .mm-ny-item {
+  border-color: rgba(217, 119, 6, 0.45) !important;
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.08), rgba(245, 158, 11, 0.12)) !important;
+}
+.mm-ny-item strong { color: #fde68a; }
+[data-theme="light"] .mm-ny-item strong { color: #b45309; }
