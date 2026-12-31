@@ -16,6 +16,11 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		wantContain string
 	}{
 		{"/", http.StatusOK, "CK Arduino Studio"},
+		{"/", http.StatusOK, `rel="canonical" href="https://goodicc.shop/"`},
+		{"/", http.StatusOK, `application/ld+json`},
+		{"/robots.txt", http.StatusOK, "Sitemap: https://goodicc.shop/sitemap.xml"},
+		{"/sitemap.xml", http.StatusOK, "<loc>https://goodicc.shop/</loc>"},
+		{"/static/og-cover.png", http.StatusOK, ""},
 		{"/static/app.js", http.StatusOK, "ESPLoader"},
 		{"/static/projects.mjs", http.StatusOK, "openProjects"},
 		{"/static/project-ui.mjs", http.StatusOK, "createProjectUI"},

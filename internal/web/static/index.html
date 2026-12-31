@@ -3,12 +3,71 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
-  <title>CK Arduino Studio (Alpha) · 在线编译与 WebSerial 烧录</title>
+  <title>CK Arduino Studio - 免费在线 Arduino / ESP32 / STM32 云端编译、图形化积木编程与网页烧录 IDE</title>
+  <meta name="description" content="CK Arduino Studio 是免安装、免登录的在线 Arduino / ESP32 / STM32 云端编译与网页烧录 IDE。支持 Arduino Uno/Nano/Mega、ESP32/S3/C3/C5/C6 与 STM32 Blue Pill，内置 140+ 常用库、Mixly 风格图形化积木编程、电脑 WebSerial 与安卓手机 OTG 直连烧录、多文件 ZIP 导入导出。" />
+  <meta name="keywords" content="Arduino在线编译,ESP32在线编译,Arduino网页版IDE,ESP32网页烧录,在线Arduino IDE,免安装Arduino,WebSerial烧录,手机OTG烧录Arduino,手机烧录ESP32,Arduino图形化编程,ESP32积木编程,网页版Mixly,Blockly Arduino,Arduino Uno在线编译,Arduino Nano烧录,ESP32-S3在线编译,ESP32-C3在线编译,ESP32-C6,STM32在线编译,CH340 WebUSB,Arduino云编译,CK Arduino Studio" />
+  <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large" />
+  <meta name="application-name" content="CK Arduino Studio" />
+  <meta name="theme-color" content="#0d1117" />
+  <link rel="canonical" href="https://goodicc.shop/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:site_name" content="CK Arduino Studio" />
+  <meta property="og:url" content="https://goodicc.shop/" />
+  <meta property="og:title" content="CK Arduino Studio - 在线 Arduino / ESP32 / STM32 云端编译与网页烧录 IDE" />
+  <meta property="og:description" content="免安装免登录！支持 Arduino Uno/Nano/Mega、ESP32 全系列与 STM32 Blue Pill 云端秒级编译，内置 140+ 预装库、图形化积木编程与电脑/手机 OTG 网页直刷。" />
+  <meta property="og:image" content="https://goodicc.shop/static/og-cover.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="CK Arduino Studio - 在线 Arduino / ESP32 / STM32 云端编译与网页烧录 IDE" />
+  <meta name="twitter:description" content="免安装免登录！支持 Arduino、ESP32 全系列与 STM32 云端秒编、图形化积木编程与浏览器/手机 OTG 直连烧录。" />
+  <meta name="twitter:image" content="https://goodicc.shop/static/og-cover.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    "name": "CK Arduino Studio",
+    "alternateName": ["Arduino 在线编译", "ESP32 在线编译与网页烧录 IDE", "网页版 Arduino IDE"],
+    "url": "https://goodicc.shop/",
+    "image": "https://goodicc.shop/static/og-cover.png",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, macOS, Linux, Android, HarmonyOS",
+    "inLanguage": "zh-CN",
+    "isAccessibleForFree": true,
+    "description": "免安装、免登录的在线 Arduino / ESP32 / STM32 云端编译与浏览器 WebSerial / WebUSB 烧录 IDE，内置 140+ 常用第三方库与图形化积木编程。",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "CNY"
+    },
+    "featureList": [
+      "免安装免登录在线云端编译 Arduino / ESP32 / STM32",
+      "支持 Arduino Uno、Nano、Mega 2560、ESP32、ESP32-S2、ESP32-S3、ESP32-C3、ESP32-C5、ESP32-C6 与 STM32F103C8 Blue Pill",
+      "支持 ESP32 Arduino Core 3.3.13 与 4.0.0 双内核在线切换",
+      "内置 140+ 常用显示屏、传感器、蓝牙、红外与音频驱动库",
+      "Mixly 风格图形化积木编程并实时生成 Arduino C++ 代码",
+      "电脑 WebSerial 与安卓手机 OTG WebUSB（CH340/CP2102/FT232/CDC）直接烧录固件与串口监视",
+      "支持多文件工程及标准 Arduino 源码 ZIP 与本地文件夹导入导出"
+    ]
+  }
+  </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=50" />
+  <link rel="stylesheet" href="/static/styles.css?v=51" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
+  <h1 class="sr-only">CK Arduino Studio — 免费在线 Arduino、ESP32、STM32 云端编译、图形化积木编程与网页烧录 IDE</h1>
+  <noscript>
+    <section style="max-width:760px;margin:32px auto;padding:20px 24px;font-family:sans-serif;line-height:1.7;background:#111827;color:#e5e7eb;border-radius:12px;">
+      <h2>CK Arduino Studio — 在线 Arduino / ESP32 / STM32 云端编译与网页烧录 IDE</h2>
+      <p>本站提供免安装、免登录的在线嵌入式开发工作台，请开启浏览器 JavaScript 后使用完整编辑器、云端编译与网页烧录功能。</p>
+      <ul>
+        <li><strong>支持开发板</strong>：Arduino Uno、Arduino Nano（含旧引导程序）、Arduino Mega 2560、ESP32、ESP32-S2、ESP32-S3、ESP32-C3、ESP32-C5、ESP32-C6、STM32F103C8 Blue Pill。</li>
+        <li><strong>核心能力</strong>：秒级云端编译、ESP32 Core 3.3.13 / 4.0.0 双内核切换、140+ 预装常用库（U8g2、Adafruit_GFX、FastLED、IRremote、NimBLE、ArduinoJson、DFPlayer 等）、图形化积木编程、电脑 WebSerial 与安卓手机 OTG WebUSB 直连烧录、串口监视器及多文件 ZIP 导入导出。</li>
+      </ul>
+    </section>
+  </noscript>
   <div class="app">
     <header class="topbar">
       <div class="top-left">
@@ -815,7 +874,7 @@
         <h2 id="guideTitle">CK Arduino Studio 快速上手</h2>
         <button type="button" class="btn btn-icon" id="closeGuideBtn" aria-label="关闭指南">×</button>
       </div>
-      <p class="projects-note">免安装、免登录的在线 Arduino / ESP32 云端编译与浏览器直刷工作台。</p>
+      <p class="projects-note">免安装、免登录的在线 Arduino / ESP32 / STM32 云端编译、图形化积木编程与浏览器直刷工作台。</p>
       <div class="guide-steps">
         <div class="guide-step">
           <span class="guide-num">1</span>
@@ -853,8 +912,8 @@
           <span>如使用芯片原生 USB 口，请在「配置」里开启 <code>USB CDC On Boot</code> 后重新编译烧录。</span>
         </div>
         <div class="guide-faq-item">
-          <strong>工程保存与换机备份</strong>
-          <span>项目自动保存在本机浏览器，清理缓存或换设备前可在「项目 → 导出完整项目」下载 <code>.ckproj.json</code> 备份。</span>
+          <strong>工程保存、ZIP 导入与换机备份</strong>
+          <span>项目自动保存在本机浏览器。支持在「项目」中导出标准 Arduino 源码 <code>.zip</code>（含全部 <code>.ino/.h/.cpp</code>，桌面版 Arduino IDE 解压即开）或 <code>.ckproj.json</code> 完整备份，也支持直接导入多文件、ZIP 压缩包或本地工程文件夹。</span>
         </div>
       </div>
       <div class="modal-actions">
@@ -865,7 +924,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=57"></script>
+  <script type="module" src="/static/app.js?v=58"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>

@@ -11,6 +11,28 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
+const robotsTxt = `User-agent: *
+Allow: /
+Disallow: /ops/
+Disallow: /v1/
+Disallow: /metrics
+Disallow: /healthz
+Disallow: /readyz
+
+Sitemap: https://goodicc.shop/sitemap.xml
+`
+
+const sitemapXML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://goodicc.shop/</loc>
+    <lastmod>2026-12-31</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>
+`
+
 // Handler serves the embedded zero-CDN Arduino Cloud Web IDE and WebSerial Flasher.
 func Handler() http.Handler {
 	sub, err := fs.Sub(staticFS, "static")
@@ -25,6 +47,24 @@ func Handler() http.Handler {
 			return
 		}
 		clean := path.Clean("/" + r.URL.Path)
+		if clean == "/robots.txt" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(robotsTxt))
+			}
+			return
+		}
+		if clean == "/sitemap.xml" {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(sitemapXML))
+			}
+			return
+		}
 		if clean == "/" || clean == "/index.html" {
 			data, err := fs.ReadFile(sub, "index.html")
 			if err != nil {

@@ -16,10 +16,10 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=7';
+import { createProjectUI } from '/static/project-ui.mjs?v=8';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
-  prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=4';
+  prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=5';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 const SIDEBAR_KEY = 'ck.studio.sidebar.collapsed';

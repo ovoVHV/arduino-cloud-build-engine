@@ -5,6 +5,12 @@ import { boardLibraries, includesIn, readSources, missingHeader, matchesLibrary,
 test('hardware aliases and architecture metadata guide library selection', () => {
   for (const q of ['灯带', '彩灯', 'ws2812']) assert(matchesLibrary({name:'Adafruit NeoPixel'}, q));
   assert(matchesLibrary({name:'ESP32Servo'}, '舵机'));
+  assert(matchesLibrary({name:'ESP32-BLE-Gamepad'}, '蓝牙手柄'));
+  assert(matchesLibrary({name:'DFRobotDFPlayerMini'}, '语音播报'));
+  assert(matchesLibrary({name:'Adafruit MLX90614 Library'}, '体温'));
+  assert(matchesLibrary({name:'IRremote'}, '红外遥控'));
+  assert(matchesLibrary({name:'TFT_eSPI'}, '彩屏'));
+  assert(matchesLibrary({name:'HX711'}, '电子秤'));
   assert(compatible({}, 'arduino:avr:uno'));
   assert(compatible({architectures:['*']}, 'arduino:avr:uno'));
   assert(!compatible({architectures:['esp32']}, 'arduino:avr:uno'));
