@@ -1892,15 +1892,49 @@ func ResolveLibraryOwnDeps(
 
 // Singleflight group to deduplicate concurrent on-demand library compilations.
 type libFlightCall struct {
-	wg  sync.WaitGroup
-	art *CompiledLibraryArtifact
-	err error
+	done      chan struct{}
+	art       *CompiledLibraryArtifact
+	err       error
+	cancelled bool
 }
 
 var (
 	libFlightMu    sync.Mutex
 	libFlightCalls = make(map[string]*libFlightCall)
 )
+
+// A cancelled sketch must neither wait for another user's library nor
+// force unrelated waiters down the CLI path when it owns the build.
+func joinLibraryFlight(ctx context.Context, dir string) (*libFlightCall, bool) {
+	for ctx.Err() == nil {
+		libFlightMu.Lock()
+		call := libFlightCalls[dir]
+		if call == nil {
+			call = &libFlightCall{done: make(chan struct{})}
+			libFlightCalls[dir] = call
+			libFlightMu.Unlock()
+			return call, true
+		}
+		libFlightMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return &libFlightCall{err: ctx.Err()}, false
+		case <-call.done:
+			if !call.cancelled {
+				return call, false
+			}
+		}
+	}
+	return &libFlightCall{err: ctx.Err()}, false
+}
+
+func (call *libFlightCall) finish(ctx context.Context, dir string) {
+	libFlightMu.Lock()
+	defer libFlightMu.Unlock()
+	call.cancelled = call.err != nil && ctx.Err() != nil
+	delete(libFlightCalls, dir)
+	close(call.done)
+}
 
 // resolveRuntimeCacheRoot chooses a writable persistent root for on-demand compiled libraries
 // and dynamic FQBN profiles. Prefers BaseDir/precompiled-cores/fastpath-runtime (already
@@ -2024,23 +2058,11 @@ func (r *Runner) EnsureLibraryCompiled(
 	}
 
 	// 5. On-demand singleflight compilation inside sandbox
-	libFlightMu.Lock()
-	if call, exists := libFlightCalls[cacheKey]; exists {
-		libFlightMu.Unlock()
-		call.wg.Wait()
+	call, owner := joinLibraryFlight(ctx, finalDir)
+	if !owner {
 		return call.art, call.err
 	}
-	call := &libFlightCall{}
-	call.wg.Add(1)
-	libFlightCalls[cacheKey] = call
-	libFlightMu.Unlock()
-
-	defer func() {
-		call.wg.Done()
-		libFlightMu.Lock()
-		delete(libFlightCalls, cacheKey)
-		libFlightMu.Unlock()
-	}()
+	defer call.finish(ctx, finalDir)
 
 	// Re-check disk inside singleflight
 	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
@@ -2193,26 +2215,11 @@ func (r *Runner) deriveIncrementalLibrarySingleflight(
 		return art, true
 	}
 
-	libFlightMu.Lock()
-	if call, exists := libFlightCalls[cacheKey]; exists {
-		libFlightMu.Unlock()
-		call.wg.Wait()
-		if call.err == nil && call.art != nil {
-			return call.art, true
-		}
-		return nil, false
+	call, owner := joinLibraryFlight(ctx, finalDir)
+	if !owner {
+		return call.art, call.err == nil && call.art != nil
 	}
-	call := &libFlightCall{}
-	call.wg.Add(1)
-	libFlightCalls[cacheKey] = call
-	libFlightMu.Unlock()
-
-	defer func() {
-		call.wg.Done()
-		libFlightMu.Lock()
-		delete(libFlightCalls, cacheKey)
-		libFlightMu.Unlock()
-	}()
+	defer call.finish(ctx, finalDir)
 
 	if art, ok := loadRuntimeLibArtifact(finalDir, lib, extraBind); ok {
 		call.art = art

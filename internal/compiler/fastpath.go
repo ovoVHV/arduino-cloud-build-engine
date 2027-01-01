@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -1294,18 +1294,6 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// successful user objects for linking; on a warm hit use one sandbox as usual.
 	var userResult sandbox.ExecResult
 	if len(lightCold) > 0 || len(heavyCold) > 0 {
-		userResult, err = runScript("user-" + in.JobID)
-		if err != nil {
-			return nil, false, fpRetryNone, nil
-		}
-		if userResult.Err != nil {
-			return failure(userResult)
-		}
-		limits.Timeout = max(time.Nanosecond, limits.Timeout-userResult.Duration)
-		startScript()
-
-		// Pass 2: build light libraries concurrently. Heavy libraries use their
-		// own load-aware pool and run one at a time to bound peak memory.
 		libCtx, cancelLibs := context.WithCancel(ctx)
 		defer cancelLibs()
 
@@ -1355,40 +1343,56 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			}
 		}
 
-		if len(lightCold) == 1 {
-			compileSlot(lightCold[0])
-		} else if len(lightCold) > 1 {
-			conc, _ := r.parallelCompileBudget(len(lightCold))
-			if conc > 3 {
-				conc = 3
-			}
-			if conc < 1 {
-				conc = 1
-			}
-			sem := make(chan struct{}, conc)
-			var wg sync.WaitGroup
+		// Only overlap independently resolved SDK libraries. User code keeps
+		// its own sandbox and diagnostics; the link order is unchanged.
+		var waitEarly func()
+		if !isDynProfile && !hasAnyOverriddenLib && !resolved.HasUnconditionalMiss && !resolved.HasConditionalUnknown {
+			sources := 0
+			independent := true
 			for _, idx := range lightCold {
-				if libCtx.Err() != nil {
-					break
-				}
-				wg.Add(1)
-				sem <- struct{}{}
-				r.activeSubBuilds.Add(1)
-				go func(i int) {
-					defer wg.Done()
-					defer r.activeSubBuilds.Add(-1)
-					defer func() { <-sem }()
-					compileSlot(i)
-				}(idx)
+				sources += len(slots[idx].lib.SourceFiles)
+				independent = independent && slots[idx].depErr == nil
 			}
-			wg.Wait()
+			if n := r.lightOverlap(len(prep.SketchCPPContent), userWorkers, len(lightCold), sources); independent && n > 0 {
+				sort.SliceStable(lightCold, func(i, j int) bool {
+					return len(slots[lightCold[i]].lib.SourceFiles) > len(slots[lightCold[j]].lib.SourceFiles)
+				})
+				r.activeSubBuilds.Add(int32(userWorkers))
+				waitEarly = r.startLightLibraries(libCtx, lightCold, n, compileSlot)
+			}
 		}
 
+		userResult, err = runScript("user-" + in.JobID)
+		if waitEarly != nil {
+			r.activeSubBuilds.Add(-int32(userWorkers))
+			if err != nil || userResult.Err != nil {
+				cancelLibs()
+			}
+			waitEarly()
+		}
+		if err != nil {
+			return nil, false, fpRetryNone, nil
+		}
+		if userResult.Err != nil {
+			return failure(userResult)
+		}
+		limits.Timeout = max(time.Nanosecond, limits.Timeout-userResult.Duration)
+		startScript()
+
+		if waitEarly == nil && len(lightCold) > 0 {
+			conc, _ := r.parallelCompileBudget(len(lightCold))
+			wait := r.startLightLibraries(libCtx, lightCold, min(3, conc), compileSlot)
+			wait()
+		}
+		// Heavy libraries always wait for a successful sketch.
 		for _, idx := range heavyCold {
 			if libCtx.Err() != nil {
 				break
 			}
 			compileSlot(idx)
+		}
+		if ctx.Err() != nil {
+			return nil, true, fpRetryNone, ctx.Err()
 		}
 	}
 
@@ -1396,7 +1400,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	for i := range slots {
 		sl := &slots[i]
 		lib := sl.lib
-		if sl.err != nil {
+		if sl.err != nil || (!sl.overridden && sl.art == nil) {
 			// Library incompatible for chip or compile error -> transparent arduino-cli fallback
 			if in.OnLogLine != nil {
 				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (lib=%s)", lib.DirName))

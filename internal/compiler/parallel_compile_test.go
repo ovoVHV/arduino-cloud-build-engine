@@ -2,15 +2,136 @@ package compiler
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
+
+func TestLightOverlapAdmission(t *testing.T) {
+	r := &Runner{}
+	if r.lightOverlap(minSoloBytes, 2, 3, 9) != 0 {
+		t.Fatal("missing load signal")
+	}
+	load := 1
+	r.cfg.Load = func() int { return load }
+	for _, input := range [][4]int{
+		{minSoloBytes - 1, 1, 2, 2}, {minSoloBytes, 3, 2, 2}, {minSoloBytes, 1, 0, 0},
+		{minSoloBytes, 1, 4, 4}, {minSoloBytes, 1, 3, 13},
+		{minSoloBytes, 2, 1, 8}, {minSoloBytes, 1, 2, 4},
+	} {
+		if r.lightOverlap(input[0], input[1], input[2], input[3]) != 0 {
+			t.Fatalf("admitted %v", input)
+		}
+	}
+	want := 0
+	if runtime.NumCPU() >= 4 {
+		want = 2
+	}
+	if got := r.lightOverlap(minSoloBytes, 2, 3, 9); got != want {
+		t.Fatalf("got %d slots, want %d", got, want)
+	}
+	load = 2
+	if r.lightOverlap(minSoloBytes, 2, 3, 9) != 0 {
+		t.Fatal("busy runner")
+	}
+	load = 1
+	r.cfg.Sandbox.Background = true
+	if r.lightOverlap(minSoloBytes, 2, 3, 9) != 0 {
+		t.Fatal("background runner")
+	}
+}
+
+func TestLightLibrariesBudgetAndCancel(t *testing.T) {
+	r := &Runner{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan int, 3)
+	r.activeSubBuilds.Store(2)
+	wait := r.startLightLibraries(ctx, []int{1, 2, 0}, 2, func(idx int) {
+		n, _ := r.parallelCompileBudget(8)
+		if n != 1 {
+			t.Errorf("overcommitted nested group: %d", n)
+		}
+		started <- idx
+		<-ctx.Done()
+	})
+	if a, b := <-started, <-started; a == b || a == 0 || b == 0 {
+		t.Fatalf("unexpected order %d %d", a, b)
+	}
+	cancel()
+	wait()
+	if len(started) != 0 || r.activeSubBuilds.Load() != 2 {
+		t.Fatal("queued work started after cancellation or reservation leaked")
+	}
+}
+
+type observedWait struct {
+	context.Context
+	joined chan struct{}
+	seen   atomic.Bool
+}
+
+func (w *observedWait) Done() <-chan struct{} {
+	if !w.seen.Swap(true) {
+		close(w.joined)
+	}
+	return w.Context.Done()
+}
+
+func TestLibraryFlightCancellation(t *testing.T) {
+	for _, mode := range []string{"owner", "waiter", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			key := t.TempDir()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			first, owner := joinLibraryFlight(ctx, key)
+			if !owner {
+				t.Fatal("first caller should build")
+			}
+			peer, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			w := &observedWait{Context: peer, joined: make(chan struct{})}
+			result := make(chan *libFlightCall, 1)
+			go func() {
+				got, owns := joinLibraryFlight(w, key)
+				if owns {
+					got.finish(w, key)
+				}
+				result <- got
+			}()
+			select {
+			case <-w.joined:
+			case <-peer.Done():
+				t.Fatal("waiter did not join")
+			}
+			if mode == "waiter" {
+				stop()
+				if got := <-result; got.err != context.Canceled {
+					t.Fatalf("cancelled waiter: %v", got.err)
+				}
+				first.finish(ctx, key)
+				return
+			}
+			if mode == "owner" {
+				cancel()
+				first.err = ctx.Err()
+			}
+			first.finish(ctx, key)
+			got := <-result
+			if got.err != nil || (got == first) != (mode == "success") {
+				t.Fatalf("wrong owner or error: shared=%t err=%v", got == first, got.err)
+			}
+		})
+	}
+}
 
 func TestEmitParallelCompileCommands_LPTOrdering(t *testing.T) {
 	dir := t.TempDir()

@@ -2,12 +2,14 @@ package compiler
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // compileUnitCmd describes one independent C/C++/asm compilation command that can
@@ -48,11 +50,6 @@ func (r *Runner) parallelCompileBudget(unitCount int) (workers int, cpuQuotaPct 
 				load = l
 			}
 		}
-		if r != nil {
-			if sub := int(r.activeSubBuilds.Load()); sub > load {
-				load = sub
-			}
-		}
 		if load >= 2 {
 			scaled := ncpu / load
 			if scaled < 1 {
@@ -63,6 +60,11 @@ func (r *Runner) parallelCompileBudget(unitCount int) (workers int, cpuQuotaPct 
 			}
 			if scaled < maxW {
 				maxW = scaled
+			}
+		}
+		if r != nil {
+			if sub := int(r.activeSubBuilds.Load()); sub > 1 {
+				maxW = min(maxW, max(1, min(4, ncpu)/sub))
 			}
 		}
 	}
@@ -82,6 +84,51 @@ func (r *Runner) parallelCompileBudget(unitCount int) (workers int, cpuQuotaPct 
 		// Leave small OS/DB/NATS headroom on 4-core hosts while saturating all 4 cores.
 		return maxW, maxW*100 - 20
 	}
+}
+
+// Reserve the sketch's workers before admitting small independent libraries.
+// No speculative work on busy runners, on small sketches or in background jobs.
+func (r *Runner) lightOverlap(sketchBytes, userWorkers, libraries, sources int) int {
+	if sketchBytes < minSoloBytes || userWorkers > 2 || libraries < 1 || libraries > 3 || sources > 12 ||
+		r.cfg.Sandbox.Background || r.cfg.Load == nil || r.cfg.Load() > 1 || r.activeSubBuilds.Load() != 0 {
+		return 0
+	}
+	// One or two multi-source libraries normally use all four workers.
+	// Don't serialize their sources for a possibly cached sketch.
+	if libraries < 3 && sources > libraries {
+		return 0
+	}
+	total, _ := r.parallelCompileBudget(4)
+	if total < 4 {
+		return 0
+	}
+	return min(2, libraries, total-userWorkers)
+}
+
+// Reserve the whole group before starting any goroutine, so nested source
+// pools see the same budget even if the first library starts immediately.
+func (r *Runner) startLightLibraries(ctx context.Context, indices []int, workers int, compile func(int)) func() {
+	var wg sync.WaitGroup
+	queue := make(chan int, len(indices))
+	for _, idx := range indices {
+		queue <- idx
+	}
+	close(queue)
+	r.activeSubBuilds.Add(int32(workers))
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer r.activeSubBuilds.Add(-1)
+			for idx := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				compile(idx)
+			}
+		}()
+	}
+	return wg.Wait
 }
 
 // emitParallelCompileCommands appends POSIX shell commands to script that execute units
