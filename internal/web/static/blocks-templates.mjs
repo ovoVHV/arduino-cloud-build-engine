@@ -1,7 +1,7 @@
 // Curated Mixly-grade graphical block templates (10 ready-to-run classroom & IoT templates).
 // Every template compiles cleanly on its target board via CK Arduino Studio cloud compiler.
 
-import { getBoardProfile } from './blocks-boards.mjs?v=1';
+import { getBoardProfile } from './blocks-boards.mjs?v=2';
 
 const num = (n) => ({ block: { type: 'math_number', fields: { NUM: n } } });
 const txt = (s) => ({ block: { type: 'text', fields: { TEXT: s } } });

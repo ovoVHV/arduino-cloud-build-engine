@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
-import { getBoardProfile, getPinOptionsForBoard } from './static/blocks-boards.mjs';
+import { getBoardProfile, getPinOptionsForBoard, supportsBlocks } from './static/blocks-boards.mjs';
 import { createArduinoGenerator, buildToolbox, searchToolboxBlocks, sanitizeCppIdentifier } from './static/blocks-arduino.mjs';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './static/blocks-templates.mjs';
 
@@ -24,6 +24,18 @@ function generateFromJson(wsJson, fqbn) {
     Blockly.Events.enable();
   }
 }
+
+test('blocks use explicit profiles and never borrow Uno or S3 pins', () => {
+  for (const id of ['arduino:avr:micro', 'arduino:avr:pro', 'esp32:esp32:XIAO_ESP32C3',
+    'esp32:esp32:esp32cam', 'esp32:esp32:future', 'esp8266:esp8266:d1_mini',
+    'arduino:mbed_rp2040:pico', 'STMicroelectronics:stm32:GenF1', 'constructor', '']) {
+    assert.equal(supportsBlocks(id), false);
+    assert.throws(() => getBoardProfile(id), RangeError);
+    assert.throws(() => createStarterWorkspace(id), RangeError);
+  }
+  assert.equal(getBoardProfile('arduino:avr:nano:cpu=atmega328old').label, 'Arduino Nano');
+  assert(BLOCK_TEMPLATES.every(t => !t.fqbn || supportsBlocks(t.fqbn)));
+});
 
 test('board profiles adapt pins, servo headers, toolbox IoT visibility, and instant keyword search', () => {
   const uno = getBoardProfile('arduino:avr:uno');

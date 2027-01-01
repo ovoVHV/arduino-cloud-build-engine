@@ -3608,7 +3608,11 @@ input[type="text"].tab-pop-search:focus {
   flex-shrink: 0;
 }
 
-.mode-btn:hover {
+.mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.mode-btn:hover:not(:disabled) {
   color: var(--text);
 }
 

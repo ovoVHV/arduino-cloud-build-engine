@@ -1,7 +1,7 @@
 // CK Arduino Studio — Mixly-grade universal Blockly blocks, clean Arduino C++ generator,
 // board-aware dynamic toolbox (12 categories, 120+ blocks), and instant keyword search.
 
-import { getBoardProfile, getPinOptionsForBoard } from './blocks-boards.mjs?v=1';
+import { getBoardProfile, getPinOptionsForBoard } from './blocks-boards.mjs?v=2';
 import {
   registerPeripheralBlocks,
   registerPeripheralGenerators,

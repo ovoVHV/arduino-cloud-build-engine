@@ -56,6 +56,56 @@ try {
     if (id === pico) assert.match(await page.textContent('#libSource'), /Pico/);
     if (id.includes('renesas_uno')) assert.match(await page.textContent('#libSource'), /UNO R4/);
   }
+  step = 'block profile isolation';
+  const supported = [
+    ...['uno', 'nano', 'mega'].map(id => 'arduino:avr:' + id),
+    ...['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32s2', 'esp32s3'].map(id => 'esp32:esp32:' + id),
+  ].sort();
+  const options = () => page.locator('#boardSelect option').evaluateAll(nodes => nodes.map(n => n.value).sort());
+  await page.selectOption('#boardSelect', nano, { force: true });
+  await page.click('#modeBlocksBtn');
+  await page.waitForFunction(() => document.querySelector('#blocksBoardHint').textContent.includes('Nano'));
+  assert.deepEqual(await options(), supported);
+  await picker.click();
+  assert.equal(await page.innerText('.bp-count'), '9 款');
+  assert.deepEqual(await grid.evaluateAll(nodes => nodes.map(n => n.dataset.fqbn).sort()), supported);
+  assert.equal(await page.locator('.bp-card[data-fqbn="' + d1 + '"]').count(), 0);
+  assert.equal(await page.locator('.bp-fam-btn').count(), 3);
+  for (const q of ['D1', 'XIAO', 'Micro', 'Pico', '蓝丸', 'UNO R4']) {
+    await search.fill(q);
+    assert.equal(await grid.count(), 0, q);
+    await search.press('Enter');
+    assert.equal(await current(), nano);
+  }
+  await search.fill('C3');
+  await search.press('Enter');
+  const c3 = 'esp32:esp32:esp32c3';
+  assert.equal(await current(), c3);
+  assert.match(await page.textContent('#blocksBoardHint'), /ESP32-C3/);
+  await page.evaluate(id => {
+    const select = document.querySelector('#boardSelect');
+    select.add(new Option('Pico', id));
+    select.value = id;
+    select.dispatchEvent(new Event('change'));
+  }, pico);
+  assert.equal(await current(), c3);
+  assert.deepEqual(await options(), supported);
+  await page.click('#modeCodeBtn');
+  assert.deepEqual(await options(), [...ids].sort());
+  const source = await page.inputValue('#codeEditor');
+  await page.selectOption('#boardSelect', pico, { force: true });
+  assert(await page.isDisabled('#modeBlocksBtn'));
+  assert.equal(await page.inputValue('#codeEditor'), source);
+  await picker.click();
+  assert.equal(await page.locator('.is-quick .bp-card[data-fqbn="' + d1 + '"]').count(), 1);
+  await page.click('.bp-close');
+  step = 'code-only board link requesting blocks';
+  await page.goto('http://127.0.0.1:' + port + '/?board=' + d1 + '&mode=blocks');
+  await page.waitForSelector('#boardSelect option', { state: 'attached' });
+  assert.equal(await current(), d1);
+  assert(await page.isDisabled('#modeBlocksBtn'));
+  assert.equal(await page.getAttribute('#modeCodeBtn', 'aria-selected'), 'true');
+  assert.deepEqual(await options(), [...ids].sort());
   step = 'keyboard during write lock';
   await page.evaluate(() => { document.querySelector('.top-center').inert = true; });
   await page.keyboard.press('Control+Shift+b');

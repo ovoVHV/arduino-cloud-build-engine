@@ -286,11 +286,14 @@ const PROFILES = {
   },
 };
 
+export function supportsBlocks(fqbn) {
+  return typeof fqbn === 'string' && Object.hasOwn(PROFILES, fqbn);
+}
+
 export function getBoardProfile(fqbn) {
   const key = String(fqbn || '').split(':').slice(0, 3).join(':');
-  if (PROFILES[key]) return PROFILES[key];
-  if (key.startsWith('arduino:avr:')) return PROFILES['arduino:avr:uno'];
-  return PROFILES['esp32:esp32:esp32s3'];
+  if (!supportsBlocks(key)) throw new RangeError('当前开发板没有积木引脚配置');
+  return PROFILES[key];
 }
 
 export function getPinOptionsForBoard(fqbn, kind = 'digital', currentValue = '') {

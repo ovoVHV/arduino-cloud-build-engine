@@ -1,9 +1,9 @@
 // Lazy-loaded graphical block programming workspace for CK Arduino Studio.
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
-import { getBoardProfile } from './blocks-boards.mjs?v=1';
-import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=4';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=5';
+import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=2';
+import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=5';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=6';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -95,6 +95,7 @@ export async function createBlocksStudio({
   boardHintEl,
   unsyncedBannerEl,
   getFqbn,
+  isActive = () => true,
   getTheme,
   onCodeGenerated,
   onDraftChanged,
@@ -106,6 +107,7 @@ export async function createBlocksStudio({
   const Blockly = await loadBlocklyRuntime();
   const themes = buildThemes(Blockly);
   const generator = createArduinoGenerator(Blockly, getFqbn);
+  const templates = BLOCK_TEMPLATES.filter(t => !t.fqbn || supportsBlocks(t.fqbn));
 
   const isCompact = () => window.innerWidth <= 960;
   let workspace = null;
@@ -160,6 +162,7 @@ export async function createBlocksStudio({
   function scheduleSync(commitToProject, { fromUserEdit = false } = {}) {
     clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
+      if (!isActive()) return;
       emitCode(commitToProject, { fromUserEdit });
       if (commitToProject) onWorkspaceChanged?.(draftProtected);
     }, 110);
@@ -227,7 +230,7 @@ export async function createBlocksStudio({
   function populateTemplateSelect() {
     if (!templateSelectEl) return;
     templateSelectEl.innerHTML = '<option value="">积木范例…</option>';
-    for (const t of BLOCK_TEMPLATES) {
+    for (const t of templates) {
       const opt = document.createElement('option');
       opt.value = t.id;
       opt.textContent = `${t.name} [${t.badge}]`;
@@ -236,12 +239,8 @@ export async function createBlocksStudio({
     templateSelectEl.onchange = () => {
       const id = templateSelectEl.value;
       if (!id) return;
-      const tpl = BLOCK_TEMPLATES.find((x) => x.id === id);
       templateSelectEl.value = '';
-      if (!tpl) return;
-      const targetFqbn = tpl.fqbn || getFqbn();
-      const wsJson = tpl.buildWorkspace(targetFqbn);
-      onSelectTemplate?.(tpl, wsJson);
+      selectTemplateById(id);
     };
   }
 
@@ -279,6 +278,7 @@ export async function createBlocksStudio({
 
   function loadWorkspace(wsJson, { preserveExistingCode = false } = {}) {
     if (!workspace) return;
+    clearTimeout(syncTimer);
     suppressChange = true;
     Blockly.Events.disable();
     try {
@@ -384,7 +384,8 @@ export async function createBlocksStudio({
   mount();
 
   function selectTemplateById(id) {
-    const tpl = BLOCK_TEMPLATES.find((x) => x.id === id);
+    if (!isActive()) return false;
+    const tpl = templates.find((x) => x.id === id);
     if (!tpl) return false;
     const targetFqbn = tpl.fqbn || getFqbn();
     const wsJson = tpl.buildWorkspace(targetFqbn);
@@ -425,7 +426,7 @@ export async function createBlocksStudio({
     toggleCodePreview,
     selectTemplateById,
     searchBlocks,
-    templates: BLOCK_TEMPLATES,
+    templates,
     getCode: () => lastCode,
     isDirty: () => dirtySinceLoad,
     isDraftProtected: () => draftProtected,
