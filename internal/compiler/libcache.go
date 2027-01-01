@@ -2045,7 +2045,7 @@ func (r *Runner) EnsureLibraryCompiled(
 	safeName := sanitizeCacheToken(lib.DirName)
 	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
 	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
-	if safeName == "Adafruit_NeoPixel" {
+	if safeName == "Adafruit_NeoPixel" || safeName == "U8g2" {
 		_ = r.auxSeed(prof.Chip, finalDir, false)
 	}
 	extraBind := ""
@@ -2103,7 +2103,7 @@ func (r *Runner) lookupCachedLibraryArtifact(
 	safeName := sanitizeCacheToken(lib.DirName)
 	cacheKey := fmt.Sprintf("%s_%s_%s", prof.Chip, safeName, hex.EncodeToString(keyHash[:])[:20])
 	finalDir := filepath.Join(cacheRoot, "libs", cacheKey)
-	if safeName == "Adafruit_NeoPixel" {
+	if safeName == "Adafruit_NeoPixel" || safeName == "U8g2" {
 		_ = r.auxSeed(prof.Chip, finalDir, false)
 	}
 	extraBind := ""
@@ -2167,7 +2167,7 @@ func (r *Runner) EnsureLibraryCompiledIncremental(
 	}
 	// 2. Check if baseProf already has a verified artifact AND we can safely derive incrementally.
 	if baseProf != nil && dynProf != nil && baseProf != dynProf && !boards.IsAVRChip(spec.Chip) {
-		if affectedIdx, ok := findAffectedLibrarySources(baseProf, dynProf, spec, compileOpts, lib, ownIncFlags, reg); ok {
+		if affectedIdx, ok := r.affectedLibrarySources(baseProf, dynProf, spec, compileOpts, lib, ownIncFlags, ownDepHash, reg); ok {
 			if len(affectedIdx) == 0 {
 				if baseArt, hit := r.lookupCachedLibraryArtifact(baseProf, lib, ownDepHash); hit {
 					return baseArt, true, nil

@@ -1706,7 +1706,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			o.seedPCH = filepath.Dir(pchHdr)
 		}
 		for _, art := range libArts {
-			if art != nil && filepath.Base(art.ArchivePath) == "libAdafruit_NeoPixel.a" {
+			if art != nil && (filepath.Base(art.ArchivePath) == "libAdafruit_NeoPixel.a" || filepath.Base(art.ArchivePath) == "libU8g2.a") {
 				o.seedLib = filepath.Dir(art.ArchivePath)
 			}
 		}

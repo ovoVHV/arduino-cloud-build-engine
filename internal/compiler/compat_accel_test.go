@@ -10,6 +10,60 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
+func TestAuditedLibraryReuse(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "display.cpp")
+	if err := os.WriteFile(src, []byte("int pin;"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRunner(RunnerConfig{BaseDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := boards.Lookup("esp32:esp32:esp32s3")
+	base, dyn := &FastPathProfile{}, &FastPathProfile{}
+	lib := &LibraryInfo{Key: "user:Display", Scope: "user", ContentHash: "a", SourceFiles: []string{src}}
+	opts := map[string]string{"CDCOnBoot": "cdc", "PSRAM": "opi"}
+	deps := "wire"
+	check := func(want bool) {
+		t.Helper()
+		indices, ok := r.affectedLibrarySources(base, dyn, spec, opts, lib, nil, deps, &LibraryRegistry{})
+		if ok != want || len(indices) != 0 {
+			t.Fatalf("ok=%v indices=%v want=%v", ok, indices, want)
+		}
+	}
+	check(true)
+	if len(r.libReuse.keys) != 0 {
+		t.Fatal("memoized without audit")
+	}
+	r.BindEnvironment(spec.BaseFQBN, "sdk1")
+	check(true)
+	// A missing source makes every fresh scan fail, distinguishing real memo hits.
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	lib.ContentHash = "b"
+	check(false)
+	lib.ContentHash, deps = "a", "spi"
+	check(false)
+	deps, opts["PSRAM"] = "wire", "qspi"
+	check(false)
+	opts["PSRAM"], dyn.CompileArgs = "opi", []string{"-DCHANGED"}
+	check(false)
+	dyn.CompileArgs = nil
+	check(true)
+	r.BindEnvironment(spec.BaseFQBN, "sdk2")
+	check(false)
+	if err := os.WriteFile(src, []byte("Serial.begin(9600);"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := r.affectedLibrarySources(base, dyn, spec, opts, lib, nil, deps, &LibraryRegistry{})
+	if !ok || len(got) != 1 || got[0] != 0 || len(r.libReuse.keys) != 1 {
+		t.Fatalf("affected units must not be memoized: %v, %v", got, ok)
+	}
+}
+
 func TestCheckPreIncludePCHConflict_StudentCodePatterns(t *testing.T) {
 	base := t.TempDir()
 	spec, ok := boards.Lookup("esp32:esp32:esp32s3")

@@ -795,6 +795,40 @@ func canIncrementalDeriveLibraries(spec boards.Spec, compileOpts map[string]stri
 	return true
 }
 
+// Cache only a successful "no affected units" analysis for audited SDK libraries.
+// The archive itself still goes through the normal digest checks on every lookup.
+type libraryReuseMemo struct {
+	mu   sync.Mutex
+	keys map[[32]byte]bool
+}
+
+func (r *Runner) affectedLibrarySources(base, dyn *FastPathProfile, spec boards.Spec, opts map[string]string,
+	lib *LibraryInfo, inc []string, deps string, reg *LibraryRegistry) ([]int, bool) {
+	m := r.libReuse
+	env, audited := r.environment.Load(spec.BaseFQBN)
+	if m == nil || !audited || env == "" || reg == nil || lib.Scope != "user" || lib.ContentHash == "" || deps == "" {
+		return findAffectedLibrarySources(base, dyn, spec, opts, lib, inc, reg)
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %q %q %q %q %q", env, spec.BaseFQBN,
+		profileCompileSignature(base), profileCompileSignature(dyn), opts, lib.Key, lib.ContentHash, deps, inc)))
+	m.mu.Lock()
+	hit := m.keys[key]
+	m.mu.Unlock()
+	if hit {
+		return nil, true
+	}
+	idx, ok := findAffectedLibrarySources(base, dyn, spec, opts, lib, inc, reg)
+	if ok && len(idx) == 0 {
+		m.mu.Lock()
+		if m.keys == nil || len(m.keys) >= 256 {
+			m.keys = make(map[[32]byte]bool)
+		}
+		m.keys[key] = true
+		m.mu.Unlock()
+	}
+	return idx, ok
+}
+
 // findAffectedLibrarySources computes the exact conservative subset of indices in lib.SourceFiles
 // whose compiled object output can differ between baseProf and dynProf under audited compileOpts.
 // Works for both user:* and core:* libraries (e.g. U8g2 1/134, core:BLE 2/30, core:WiFi 1/8).

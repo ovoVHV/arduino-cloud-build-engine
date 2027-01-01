@@ -16,6 +16,10 @@ func TestPresetApprovalAndOptions(t *testing.T) {
 	if err != nil || c3.FullFQBN != "esp32:esp32:esp32c3:CDCOnBoot=cdc" {
 		t.Fatalf("C3 %v %v", c3, err)
 	}
+	oled, err := oledPreset.input("3.3.13")
+	if err != nil || oled.FullFQBN != s3.FullFQBN || oledPreset.id == hotPresets[0].id {
+		t.Fatalf("OLED seed must share S3 options, not the refresh slot: %v %v", oled, err)
+	}
 	r, err := compiler.NewRunner(compiler.RunnerConfig{BaseDir: t.TempDir(), TmpBase: t.TempDir(), EnableSplitLink: true, EnableFastPath: true, SplitLinkBoards: map[string]bool{s3.Spec.BaseFQBN: true}})
 	if err != nil {
 		t.Fatal(err)

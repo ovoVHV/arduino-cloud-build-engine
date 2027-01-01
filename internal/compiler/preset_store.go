@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
@@ -25,6 +26,11 @@ const maxSeedBytes = 64 << 20
 
 var pchFiles = []string{"meta.json", "combo.h", "combo.h.gch"}
 var pixelFiles = []string{"meta.json", "libAdafruit_NeoPixel.a"}
+var oledFiles = []string{"meta.json", "libU8g2.a"}
+
+func oledArchive(chip, dir string) bool {
+	return chip == "esp32s3" && strings.HasPrefix(filepath.Base(dir), "esp32s3_U8g2_")
+}
 
 func (r *Runner) presetPath(chip string) string {
 	if r.cfg.PresetDir == "" || (chip != "esp32s3" && chip != "esp32c3") {
@@ -246,6 +252,10 @@ func (r *Runner) auxSeed(chip, dir string, save bool) error {
 	switch kind {
 	case "libs":
 		names = pixelFiles
+		if oledArchive(chip, dir) {
+			names = oledFiles
+			kind = "libs.u8g2"
+		}
 	case "pch":
 	default:
 		return nil

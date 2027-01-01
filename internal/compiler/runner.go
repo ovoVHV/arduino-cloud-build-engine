@@ -82,6 +82,7 @@ type CompileOutput struct {
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
 	bluePill        atomic.Pointer[bluePillSeeds]
+	libReuse        *libraryReuseMemo
 	units           unitStore
 	environment     sync.Map
 	cfg             RunnerConfig
@@ -140,7 +141,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.Sandbox.BaseDir == "" {
 		cfg.Sandbox.BaseDir = cfg.BaseDir
 	}
-	return &Runner{cfg: cfg}, nil
+	return &Runner{cfg: cfg, libReuse: &libraryReuseMemo{}}, nil
 }
 
 var isProcessAliveFunc = isProcessAlive

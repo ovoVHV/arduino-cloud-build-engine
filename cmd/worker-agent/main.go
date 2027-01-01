@@ -266,8 +266,12 @@ func main() {
 	}()
 
 	defaultESP32Core := ""
+	fixedPresets := hotPresets
 	if len(esp32CoreSpecs) > 0 {
 		defaultESP32Core = esp32CoreSpecs[0].Version
+		if info, err := os.Stat(filepath.Join(esp32CoreSpecs[0].BaseDir, "user", "libraries", "U8g2", "src", "U8g2lib.h")); err == nil && info.Mode().IsRegular() {
+			fixedPresets = append(fixedPresets, oledPreset)
+		}
 	}
 	audits := auditPools(ctx, pools, *baseDir, esp32CoreSpecs, baseRunner, esp32RunnersByVer, *requirePrecompiled, *enableAVR32U4, *enableModels, *auditParallel)
 	presetRunner := baseRunner
@@ -287,7 +291,7 @@ func main() {
 			if len(pools) == 1 && pools[0] == boards.PoolSTM32 {
 				err = baseRunner.PrepareBluePillPresets(ctx)
 			} else {
-				err = preparePresets(ctx, presetRunner, defaultESP32Core)
+				err = preparePresets(ctx, presetRunner, defaultESP32Core, fixedPresets)
 			}
 			if err != nil {
 				log.Fatal(err)
@@ -484,7 +488,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			refreshPresets(ctx, presetRunner, defaultESP32Core, gate, pgRepo)
+			refreshPresets(ctx, presetRunner, defaultESP32Core, gate, pgRepo, fixedPresets)
 		}()
 	}
 	wg.Wait()

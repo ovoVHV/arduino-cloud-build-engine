@@ -8,6 +8,45 @@ import (
 	"time"
 )
 
+func TestOLEDSeedIsIndependentAndAudited(t *testing.T) {
+	root := t.TempDir()
+	r := &Runner{cfg: RunnerConfig{BaseDir: root, PresetDir: filepath.Join(root, "seeds")}}
+	const board = "esp32:esp32:esp32s3"
+	r.BindEnvironment(board, "one")
+	snapshot := func(name string, files []string) string {
+		dir := filepath.Join(root, "libs", "esp32s3_"+name+"_abc")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte(name), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.auxSeed("esp32s3", dir, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	pixel := snapshot("Adafruit_NeoPixel", pixelFiles)
+	oled := snapshot("U8g2", oledFiles)
+	r.BindEnvironment(board, "two")
+	_ = r.auxSeed("esp32s3", oled, false)
+	if _, err := os.Stat(oled); !os.IsNotExist(err) {
+		t.Fatal("restored a stale SDK snapshot")
+	}
+	r.BindEnvironment(board, "one")
+	for dir, file := range map[string]string{pixel: "libAdafruit_NeoPixel.a", oled: "libU8g2.a"} {
+		_ = r.auxSeed("esp32s3", dir, false)
+		if _, err := os.Stat(filepath.Join(dir, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPrivatePresetAtomicRestore(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")

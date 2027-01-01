@@ -31,6 +31,7 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 		return 0, err
 	}
 	digest, _ := r.environment.Load(input.Spec.BaseFQBN)
+	seed.libReuse = r.libReuse
 	seed.BindEnvironment(input.Spec.BaseFQBN, digest.(string))
 	for pass := 0; pass < 2; pass++ {
 		if err := ctx.Err(); err != nil {
@@ -54,6 +55,11 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 					return 0, e
 				}
 				defer unpin()
+				// The display PCH exceeds the snapshot limit. Save only the archive
+				// in its own slot; never replace the basic board PCH or NeoPixel.
+				if oledArchive(input.Spec.Chip, out.seedLib) {
+					return out.CompileTime, r.auxSeed(input.Spec.Chip, out.seedLib, true)
+				}
 				for _, dir := range []string{out.seedPCH, out.seedLib} {
 					if err := r.auxSeed(input.Spec.Chip, dir, true); err != nil {
 						return 0, err

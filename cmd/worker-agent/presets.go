@@ -24,10 +24,17 @@ void loop(){ delay(100); }`},
 	{"c3_supermini", "esp32:esp32:esp32c3", "void setup(){ Serial.begin(115200); } void loop(){ delay(100); }"},
 }
 
+var oledPreset = hotPreset{"s3_n16r8/u8g2", "esp32:esp32:esp32s3", `#include <Wire.h>
+#include <U8g2lib.h>
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+void setup(){ oled.begin(); oled.clearBuffer(); oled.setFont(u8g2_font_6x10_tr); oled.drawStr(0, 10, "CK"); oled.sendBuffer(); }
+void loop(){ delay(100); }`}
+
 func (p hotPreset) input(version string) (*boards.NormalizedInput, error) {
+	boardPreset, _, _ := strings.Cut(p.id, "/")
 	_, presets := boards.OptionsSchemaForCore(p.fqbn, version)
 	for _, option := range presets {
-		if option.ID == p.id {
+		if option.ID == boardPreset {
 			return boards.ValidateAndNormalize(p.fqbn, option.Options, p.code, nil)
 		}
 	}
@@ -36,7 +43,7 @@ func (p hotPreset) input(version string) (*boards.NormalizedInput, error) {
 
 // Never create a user job or publish a seed firmware. Refresh by normal use
 // within GC's one-hour grace period. The pressure policy still takes priority.
-func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gate *worker.PriorityCompileGate, repo *jobs.PostgresRepository) {
+func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gate *worker.PriorityCompileGate, repo *jobs.PostgresRepository, fixedPresets []hotPreset) {
 	var learnAt time.Time
 	var learned []*boards.NormalizedInput
 	next := make(map[string]time.Time)
@@ -64,15 +71,15 @@ func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gat
 				}
 			}
 		}
-		for i := 0; i < len(hotPresets)+len(learned); i++ {
+		for i := 0; i < len(fixedPresets)+len(learned); i++ {
 			if ctx.Err() != nil {
 				return
 			}
-			fixed := i < len(hotPresets)
+			fixed := i < len(fixedPresets)
 			var id string
 			var in *boards.NormalizedInput
 			if fixed {
-				p := hotPresets[i]
+				p := fixedPresets[i]
 				id = p.id
 				if !r.CanWarmPreset(p.fqbn) {
 					continue
@@ -83,7 +90,7 @@ func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gat
 					continue
 				}
 			} else {
-				in = learned[i-len(hotPresets)]
+				in = learned[i-len(fixedPresets)]
 				id = "learned/" + in.FullFQBN
 			}
 			if time.Now().Before(next[id]) {
@@ -113,8 +120,8 @@ func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gat
 	}
 }
 
-func preparePresets(ctx context.Context, r *compiler.Runner, version string) error {
-	for _, p := range hotPresets {
+func preparePresets(ctx context.Context, r *compiler.Runner, version string, fixedPresets []hotPreset) error {
+	for _, p := range fixedPresets {
 		in, err := p.input(version)
 		if err != nil {
 			return err
