@@ -13,9 +13,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: go test ./...
+      - name: Linux tests
+        shell: bash
+        run: |
+          if ! go test ./... 2>&1 | tee "$RUNNER_TEMP/go-tests"; then
+            grep -E '^(--- FAIL|FAIL|# |[^ ]+\.go:[0-9]+:| +[^ ]+_test\.go:[0-9]+:)' "$RUNNER_TEMP/go-tests" | head -20 | cut -c1-340 | sed 's/^/::error::/' || true
+            exit 1
+          fi
       - run: node --test internal/web/*_test.mjs
+        if: always()
       - run: go build ./cmd/api-server ./cmd/worker-agent
+        if: always()
   toolchains:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -52,4 +60,11 @@ jobs:
           ACBE_TEST_AVR_MATRIX_BASE="$BASE" go test -count=1 -v -run '^TestAVRMatrixCLI$' ./internal/compiler
       - name: Verify Blue Pill cache reuse and BIN
         if: matrix.target == 'stm32'
-        run: ACBE_TEST_BLUEPILL_CLI_BASE="$BASE" go test -count=1 -timeout=15m -v -run '^TestBluePillMultiFileCLI$' ./internal/compiler
+        shell: bash
+        run: |
+          export ACBE_TEST_BLUEPILL_CLI_BASE="$BASE"
+          if ! go test -count=1 -timeout=15m -v -run '^TestBluePillMultiFileCLI$' ./internal/compiler 2>&1 | tee "$RUNNER_TEMP/stm32-tests"; then
+            tail -15 "$RUNNER_TEMP/stm32-tests" | cut -c1-340 | sed 's/^/::error::/'
+            exit 1
+          fi
+          grep -E 'calls|reused| bytes' "$RUNNER_TEMP/stm32-tests" | sed 's/^/::notice::/'
