@@ -864,6 +864,17 @@
       <span id="telemetryOptStatus">已开启匿名体验统计（不收集源码与串口数据）</span>
     </label>
   </dialog>
+  <dialog id="caterinaDialog" class="ck-dialog" aria-labelledby="caterinaTitle" aria-describedby="caterinaNote">
+    <div class="ck-dialog-inner">
+      <div class="projects-header"><h2 id="caterinaTitle"></h2></div>
+      <p class="projects-note" id="caterinaNote"></p>
+      <div class="mode-switch-actions">
+        <button type="button" class="btn btn-primary" id="caterinaContinue"></button>
+        <button type="button" class="btn btn-ghost" id="caterinaCancel" autofocus>取消</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="modeSwitchDialog" class="ck-dialog" aria-labelledby="modeSwitchTitle">
     <form method="dialog" class="ck-dialog-inner">
       <div class="projects-header">
@@ -948,7 +959,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=62"></script>
+  <script type="module" src="/static/app.js?v=63"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
   <script type="module" src="/static/newyear.mjs?v=5"></script>
 </body>

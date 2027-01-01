@@ -28,6 +28,17 @@ jobs:
           bash -n deploy/scripts/activate-extended.sh
       - run: node --test internal/web/*_test.mjs
         if: always()
+      - name: Check Leonardo and Micro in Chrome with simulated Web Serial
+        shell: bash
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.51.1
+          export STUDIO_TEST_PORT=18286 CHROME_BIN="$(command -v google-chrome)"
+          go build -o "$RUNNER_TEMP/api-test" ./cmd/api-server
+          "$RUNNER_TEMP/api-test" -addr "127.0.0.1:$STUDIO_TEST_PORT" -avr-32u4 &
+          api_pid=$!
+          trap 'kill "$api_pid" || true' EXIT
+          curl -fsS --retry 5 --retry-connrefused "http://127.0.0.1:$STUDIO_TEST_PORT/healthz"
+          node internal/web/caterina.browser.mjs
       - run: go build ./cmd/api-server ./cmd/worker-agent
         if: always()
   esp-symbols:

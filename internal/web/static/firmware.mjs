@@ -53,6 +53,7 @@ export function proConfig(options) {
 }
 
 export function flashHint(id, options) {
+  if (isAVR32U4(id)) return '烧录测试中 · Caterina · 首次复位后需选择新出现的启动串口，未出现可按 RESET';
   if (id === PRO) return '烧录测试中 · ' + proConfig(options).label + ' · 使用匹配电压、带 DTR 的 USB 转串口模块';
   if (id === MINIMA) return '烧录测试中 · 双击 RESET 进入 DFU 后选择 UNO R4 Minima USB 设备';
   if (id === R4_WIFI) return '烧录测试中 · 使用 UNO R4 WiFi 板载 USB 串口，写入主控 RA4M1';
@@ -78,7 +79,9 @@ export function flashRestriction(fqbn, options, caps) {
     return '网页烧录测试中 · 请使用电脑 Chrome / Edge 的 Web Serial，当前可下载固件。';
   }
   if ((isBoardModel(fqbn) && fqbn !== PRO || fqbn.startsWith('esp8266:')) && !espModels.has(fqbn)) return '该型号仅支持下载固件。';
-  if (isAVR32U4(fqbn)) return 'ATmega32U4 · 支持编译和下载 HEX，暂不支持网页烧录。';
+  if (isAVR32U4(fqbn) && (!desktop || !caps.hasWebSerial || !caps.supported)) {
+    return 'ATmega32U4 烧录测试中 · 请使用电脑 Chrome / Edge 的 Web Serial，当前可下载 HEX。';
+  }
   if (fqbn.startsWith('STMicroelectronics:stm32:') && (!caps.hasWebSerial || caps.android || caps.ios || caps.isSecure === false)) {
     return 'STM32 测试中 · 串口烧录需要电脑 Chrome / Edge 的 Web Serial。可下载 BIN，写入地址 0x08000000。';
   }
@@ -154,7 +157,7 @@ async function fetchVerified(fw) {
     throw new Error('任务缺少有效的固件摘要或长度');
   }
   const cached = verified.get(expected);
-  const strict = fw.archPool === 'stm32' || fw.archPool === 'extended' || isBoardModel(fw.baseFqbn);
+  const strict = fw.archPool === 'stm32' || fw.archPool === 'extended' || isBoardModel(fw.baseFqbn) || isAVR32U4(fw.baseFqbn);
   if (cached && cached.length === fw.size && !strict) {
     fw.delivery = { local: true };
     return cached.slice();

@@ -44,10 +44,14 @@ test('model search tolerates punctuation and only supported models get a serial 
   assert.equal(firmwareFilename('Demo', {baseFqbn, boardOptions:{cpu:'8MHzatmega328'}}), 'Demo-pro-8MHzatmega328.hex');
 });
 
-test('32U4 boards offer HEX instead of the Uno transport', () => {
+test('32U4 boards require desktop Web Serial and keep HEX fallback', () => {
+  const desktop = {supported:true,hasWebSerial:true,isSecure:true};
   for (const board of ['leonardo', 'micro']) {
     const baseFqbn = 'arduino:avr:' + board;
-    assert.match(flashRestriction(baseFqbn, {}, {supported:true,hasWebSerial:true,isSecure:true}), /ATmega32U4.*HEX/);
+    assert.equal(flashRestriction(baseFqbn, {}, desktop), '');
+    for (const missing of [{hasWebSerial:false},{android:true},{ios:true},{isSecure:false},{supported:false}]) {
+      assert.match(flashRestriction(baseFqbn, {}, {...desktop,...missing}), /ATmega32U4.*HEX/);
+    }
     assert.equal(firmwareFilename('Pulse', {baseFqbn,archPool:'avr'}), 'Pulse-' + board + '.hex');
   }
 });

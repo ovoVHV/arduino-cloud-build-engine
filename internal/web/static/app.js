@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
-import { flashAvrUno, flashMega2560 } from '/static/avr-flasher.js?v=5';
-import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=1';
+import { flashAvrUno, flashMega2560, flashCaterina, caterinaMode, caterinaBootPort, caterinaFilters } from '/static/avr-flasher.js?v=6';
+import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=2';
 import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
@@ -14,7 +14,7 @@ import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel, boardMatches,
-  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO } from '/static/firmware.mjs?v=8';
+  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO } from '/static/firmware.mjs?v=9';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -2705,7 +2705,7 @@ async function refreshBoards(initial = false) {
             shortLabel: b.base_fqbn === BLUE_PILL ? 'STM32F103C8T6' : undefined,
             chip: b.chip,
             group: groups[groupRank(b)],
-            sub: isAVR32U4(b.base_fqbn) ? '仅下载' : isBoardModel(b.base_fqbn) || isExtended(b.base_fqbn) ? '烧录测试中' : poolSub[b.arch_pool] || '',
+            sub: isAVR32U4(b.base_fqbn) || isBoardModel(b.base_fqbn) || isExtended(b.base_fqbn) ? '烧录测试中' : poolSub[b.arch_pool] || '',
           })),
           state.fqbn,
         );
@@ -2932,7 +2932,7 @@ async function runCompile(withFlash = false) {
     setPipeline('submit', 'error');
     throw new Error('编译任务与所选 STM32 蓝板不匹配。');
   }
-  if (target.baseFqbn === 'arduino:avr:mega' || isBoardModel(target.baseFqbn) || isExtended(target.baseFqbn)) {
+  if (target.baseFqbn === 'arduino:avr:mega' || isAVR32U4(target.baseFqbn) || isBoardModel(target.baseFqbn) || isExtended(target.baseFqbn)) {
     const cpu = target.boardOptions.cpu;
     const full = target.baseFqbn + (cpu ? ':cpu=' + cpu : '');
     if (submitData.base_fqbn !== target.baseFqbn || submitData.arch_pool !== target.archPool || submitData.full_fqbn !== full ||
@@ -3173,7 +3173,7 @@ async function runCompile(withFlash = false) {
   if (network) appendBuildLog('[提交链路] ' + network, 'log-line-info');
   const compileMs = job.cache_hit ? 0 : job.compile_ms;
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
-  if ((isBoardModel(target.baseFqbn) || isExtended(target.baseFqbn)) &&
+  if ((isAVR32U4(target.baseFqbn) || isBoardModel(target.baseFqbn) || isExtended(target.baseFqbn)) &&
       ((job.job_id ?? (via === 'SSE' ? jobId : '')) !== jobId || job.firmware_name !== 'firmware' + target.ext ||
        (job.arch_pool && job.arch_pool !== target.archPool) || (job.core_version && job.core_version !== coreVer) ||
        (job.base_fqbn && job.base_fqbn !== target.baseFqbn) || (job.full_fqbn && job.full_fqbn !== submitData.full_fqbn))) {
@@ -3626,6 +3626,48 @@ async function resetBoardHardware(fromSerialTab = false) {
   }
 }
 
+// Keep the Web Serial picker in a click handler, even after a long cloud build.
+function caterinaPrompt(title, note, label, filters, selected) {
+  const dialog = $('caterinaDialog');
+  const proceed = $('caterinaContinue');
+  $('caterinaTitle').textContent = title;
+  $('caterinaNote').textContent = note;
+  proceed.textContent = label;
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      dialog.close();
+      reject(new Error('已取消，未写入。'));
+    };
+    $('caterinaCancel').onclick = dialog.oncancel = cancel;
+    proceed.onclick = () => {
+      dialog.close();
+      resolve(selected || navigator.serial.requestPort({ filters }));
+    };
+    dialog.showModal();
+  });
+}
+
+async function selectCaterinaTarget(fw, request) {
+  const current = state.serial.port;
+  const selected = caterinaMode(current, fw.baseFqbn) ? current : null;
+  const description = selected ? describeSerialPort(selected).detail + '。' : '只连接目标板，选择它的 USB 串口。';
+  const port = await caterinaPrompt(fw.displayName, description +
+    '将覆盖原程序并读回校验。复位后如需再次授权，请选新出现的启动串口。列表为空时按 RESET。',
+    selected ? '确认烧录' : '选择串口并烧录', caterinaFilters(fw.baseFqbn), selected);
+  if (current !== state.serial.port || !caterinaMode(port, fw.baseFqbn) || port.connected === false) {
+    throw new Error('设备已改变或板型不符，请重新选择。');
+  }
+  if (!sameBuild(request.intended, currentInputs()) || state.lastFirmware !== fw) throw new Error('工程已变化，请重新编译。');
+  if (current !== port) {
+    if (state.serial.connected) await disconnectSerial(false);
+    chooseDevice(port);
+    updateSerialUI();
+  }
+  request.port = port;
+}
+
+let caterinaResetPort = null;
+
 function assertFlashTarget(fw, { port, eraseAll, intended }) {
   if (!port || (![PICO, MINIMA].includes(fw.baseFqbn) && port !== state.serial.port)) throw new Error('设备已改变或断开，请重新选择。');
   if (!sameBuild(intended, fw.inputs) || fw.baseFqbn !== intended.fqbn) throw new Error('烧录目标已改变，请重试。');
@@ -3651,6 +3693,7 @@ async function flashFirmwareToHardware(fw, request) {
   const wasConnected = !direct && state.serial.connected;
   assertFlashTarget(fw, request);
   const id = fw.baseFqbn;
+  const caterina = isAVR32U4(id);
   if (isBoardModel(id) || isExtended(id)) {
     const device = direct ? (port.productName || port.name || 'USB') : describeSerialPort(port).detail;
     const note = id === PRO ? proConfig(fw.boardOptions).label : id.startsWith('esp') ? '同一芯片可能用于多款板，请核对丝印和容量。' : '';
@@ -3696,12 +3739,29 @@ async function flashFirmwareToHardware(fw, request) {
         setProgress(pct, false);
         setStage('写入 ' + pct + '%', 'pill-amber');
       } });
-    } else if (fw.archPool === 'stm32' || mega) {
-      const flash = mega ? flashMega2560 : flashBluePill;
+    } else if (fw.archPool === 'stm32' || mega || caterina) {
+      const flash = caterina ? flashCaterina : mega ? flashMega2560 : flashBluePill;
+      if (caterina) {
+        caterinaResetPort = port;
+        setStage('等待启动串口', 'pill-amber');
+        const boot = await caterinaBootPort({
+          port, fqbn: id, serial: navigator.serial,
+          checkTarget: () => assertFlashTarget(fw, request),
+          authorize: filters => caterinaPrompt('授权启动串口', fw.displayName +
+            ' 已请求复位。请选新出现的串口；若列表空白，在选择窗口打开时按一下板上的 RESET。', '选择启动串口', filters),
+        });
+        assertFlashTarget(fw, request);
+        if (boot.connected === false) throw new Error('启动串口已断开，请按 RESET 重试。');
+        request.port = boot;
+        chooseDevice(boot);
+        caterinaResetPort = boot;
+        updateSerialUI();
+        setStage('正在核对芯片', 'pill-amber');
+      }
       await flash({
-        port, fw,
+        port: request.port, fw,
         hexBytes: fw.bytes,
-        beforeWrite: mega ? beforeWrite : pages => {
+        beforeWrite: mega || caterina ? beforeWrite : pages => {
           assertFlashTarget(fw, request);
           if (!confirm('网页烧录测试中，请核对板上丝印为 STM32F103C8T6 Blue Pill。\n' + describeSerialPort(port).detail +
               '\n检测到 0x0410 / 64 KiB，不能仅凭此区分具体型号。\n将从 0x08000000 擦写前 ' + pages +
@@ -3714,7 +3774,7 @@ async function flashFirmwareToHardware(fw, request) {
         onProgress: (phase, n, total) => {
           const pct = Math.round(100 * n / total);
           setProgress((phase === '写入' ? 0 : 50) + pct / 2, false);
-          setStage((mega ? 'Mega ' : 'STM32 ') + phase + ' ' + pct + '%', 'pill-amber');
+          setStage((caterina ? 'AVR ' : mega ? 'Mega ' : 'STM32 ') + phase + ' ' + pct + '%', 'pill-amber');
         },
       });
     } else if (fw.archPool === 'avr') {
@@ -3799,6 +3859,12 @@ async function flashFirmwareToHardware(fw, request) {
       meta: { transport: flashTransport, error_code: normalizeClientErrorCode(err) },
     });
     throw err;
+  } finally {
+    if (caterina) {
+      if (state.serial.port === caterinaResetPort) chooseDevice(null);
+      caterinaResetPort = null;
+      updateSerialUI();
+    }
   }
 
   setPipeline('flash', 'done');
@@ -3810,6 +3876,11 @@ async function flashFirmwareToHardware(fw, request) {
     jobId: fw.jobId || '',
     meta: { transport: flashTransport },
   });
+  if (caterina) {
+    showResultActions(fw.displayName + ' 已写入并读回校验，重启后可重新连接串口。',
+      sourceAction('连接运行串口', () => { switchConsoleTab('serial'); connectSerial(); }));
+    return;
+  }
   if (direct) {
     showResultActions(id === PICO ? 'UF2 已写入，请确认 Pico 自动重启。' : 'DFU 传输完成，请复位确认程序运行。');
     return;
@@ -3856,6 +3927,7 @@ async function handleAction(withFlash) {
   const controls = ['compileBtn', 'flashBtn', 'resetBoardBtn', 'selectPortBtn', 'serialConnectBtn', 'serialSwitchPortBtn', 'eraseAllChk'];
   const intended = currentInputs();
   const direct = [PICO, MINIMA].includes(intended.fqbn);
+  const caterina = isAVR32U4(intended.fqbn);
   const request = { intended, eraseAll: upload && isEspBoard(currentBoard()) && !isBoardModel(intended.fqbn) && $('eraseAllChk').checked,
     baudrate: isExtended(intended.fqbn) || isBoardModel(intended.fqbn) ? 115200 : Number($('flashBaudSelect').value) || 460800 };
   state.busy = true;
@@ -3863,7 +3935,7 @@ async function handleAction(withFlash) {
   let flashing = false;
   try {
     switchConsoleTab('build');
-    if (upload) {
+    if (upload && !caterina) {
       // Ask while the user gesture is still active. Never silently re-pick a detached device.
       if (direct) {
         try {
@@ -3903,6 +3975,7 @@ async function handleAction(withFlash) {
       flashing = true;
       $('headerRecovery').classList.add('hidden');
       $('queueCard').classList.add('hidden');
+      if (caterina) await selectCaterinaTarget(fw, request);
       await flashFirmwareToHardware(fw, request);
     }
     if (fw.bytes && state.lastFirmware === fw) document.dispatchEvent(new Event('studio:success'));
@@ -3917,6 +3990,7 @@ async function handleAction(withFlash) {
     if (flashing) {
       setPipeline('flash', 'error');
       if (direct) showResultActions(message, sourceAction('下载固件', downloadLastFirmware));
+      else if (caterina) showResultActions(message, sourceAction('重试烧录', () => handleAction(true)), sourceAction('下载 HEX', downloadLastFirmware));
       else showResultActions(message, sourceAction('重新选口', () => selectSerialPort()), sourceAction('USB 诊断', openUsbDiagModal));
     } else if (network) {
       setPipeline('submit', 'error');
@@ -4951,6 +5025,7 @@ async function init() {
 
   if ('serial' in navigator) {
     navigator.serial.addEventListener('disconnect', async (ev) => {
+      if (ev.target === caterinaResetPort) return;
       if (state.serial.port && !state.serial.port.isWebUSB && ev.target === state.serial.port) {
         await disconnectSerial(true);
         showToast('串口设备已拔出');

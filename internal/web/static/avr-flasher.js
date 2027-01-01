@@ -1,4 +1,4 @@
-// AVR serial bootloaders: STK500v1 (Uno/Nano/Mega 1280) and STK500v2 (Mega 2560).
+// AVR serial bootloaders: STK500v1 (Uno/Nano/Mega 1280), STK500v2 (Mega 2560), AVR109 (32U4).
 const STK_OK = 0x10;
 const STK_INSYNC = 0x14;
 const CRC_EOP = 0x20;
@@ -57,7 +57,8 @@ export function parseIntelHex(hexText, pageSize = 128, capacity = 131072) {
 }
 
 class BufferedReader {
-  constructor(port) {
+  constructor(port, protocol = 'STK500') {
+    this.protocol = protocol;
     this.reader = port.readable.getReader();
     this.buf = [];
     this.closed = false;
@@ -68,7 +69,7 @@ class BufferedReader {
     while (this.buf.length < count) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new Error(`STK500 read timeout (want ${count}B, got ${this.buf.length}B)`);
+        throw new Error(`${this.protocol} read timeout (want ${count}B, got ${this.buf.length}B)`);
       }
       this.pending ??= this.reader.read();
       let timer;
@@ -77,7 +78,7 @@ class BufferedReader {
       });
       const res = await Promise.race([this.pending, timeout]).finally(() => clearTimeout(timer));
       if (res.timeout) {
-        throw new Error(`STK500 read timeout (want ${count}B, got ${this.buf.length}B)`);
+        throw new Error(`${this.protocol} read timeout (want ${count}B, got ${this.buf.length}B)`);
       }
       this.pending = null;
       if (res.done) {
@@ -127,6 +128,126 @@ class BufferedReader {
     try {
       this.reader.releaseLock();
     } catch (_) {}
+  }
+}
+
+// ArduinoCore-avr boards.txt: the sketch and Caterina enumerate separately.
+function bootIds(fqbn) {
+  if (fqbn === 'arduino:avr:leonardo') return [[0x2341, 0x36], [0x2a03, 0x36]];
+  if (fqbn === 'arduino:avr:micro') return [[0x2341, 0x37], [0x2a03, 0x37], [0x2341, 0x237]];
+  throw new Error('不支持的 Caterina 板型。');
+}
+
+export function caterinaFilters(fqbn, bootOnly = false) {
+  return bootIds(fqbn).flatMap(([usbVendorId, pid]) =>
+    (bootOnly ? [pid] : [pid, pid | 0x8000]).map(usbProductId => ({ usbVendorId, usbProductId })));
+}
+
+export function caterinaMode(port, fqbn) {
+  if (!port?.getInfo || port.isWebUSB) return null;
+  const { usbVendorId: vid, usbProductId: pid } = port.getInfo();
+  for (const [vendor, boot] of bootIds(fqbn)) {
+    if (vid !== vendor) continue;
+    if (pid === boot) return 'boot';
+    if (pid === (boot | 0x8000)) return 'sketch';
+  }
+  return null;
+}
+
+export async function caterinaBootPort({ port, fqbn, serial, authorize, checkTarget }) {
+  const mode = caterinaMode(port, fqbn);
+  if (!mode) throw new Error('串口与所选板型不匹配，请连接官方 Leonardo 或 Micro。');
+  if (mode === 'boot') return port;
+  const before = await serial.getPorts();
+  if (!before.includes(port)) throw new Error('原串口已断开，请重新选口。');
+  const known = before.filter(p => caterinaMode(p, fqbn));
+  checkTarget();
+  await port.open({ baudRate: 1200 });
+  try {
+    await port.setSignals({ dataTerminalReady: true });
+    await port.setSignals({ dataTerminalReady: false });
+  } finally {
+    // The sketch can detach before the host finishes closing the port.
+    try { await port.close(); } catch (_) {}
+  }
+
+  // Only auto-follow an unambiguous, newly enumerated, already granted port.
+  // A first visit needs a fresh user gesture to grant the bootloader port.
+  const deadline = Date.now() + 1600;
+  while (known.length === 1 && Date.now() < deadline) {
+    const ports = (await serial.getPorts()).filter(p => caterinaMode(p, fqbn));
+    if (ports.length > 1) break;
+    if (ports.length === 1 && ports[0] !== port && caterinaMode(ports[0], fqbn) === 'boot') {
+      checkTarget();
+      return ports[0];
+    }
+    await sleep(80);
+  }
+  checkTarget();
+  const boot = await authorize(caterinaFilters(fqbn, true));
+  if (before.includes(boot) || caterinaMode(boot, fqbn) !== 'boot') {
+    throw new Error('不是本次复位后的启动串口。请只连接目标板，再按 RESET 重试。');
+  }
+  return boot;
+}
+
+export async function flashCaterina({ port, fw, beforeWrite, onLog = () => {}, onProgress = () => {} }) {
+  if (caterinaMode(port, fw.baseFqbn) !== 'boot' || fw.archPool !== 'avr' || fw.ext !== '.hex' ||
+      fw.fullFqbn !== fw.baseFqbn) throw new Error('启动串口或固件与目标板型不匹配。');
+  // The top 4 KiB of the 32U4 are reserved for the bootloader.
+  const { image, pageSize } = parseIntelHex(new TextDecoder().decode(fw.bytes), 128, 0x7000);
+  await port.open({ baudRate: 57600 });
+  let reader, writer;
+  try {
+    reader = new BufferedReader(port, 'AVR109');
+    writer = port.writable.getWriter();
+    const command = async (cmd, args = [], count = 1) => {
+      const packet = Uint8Array.of(cmd.charCodeAt(0), ...args);
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('AVR109 串口发送超时')), 2000);
+      });
+      await Promise.race([writer.write(packet), timeout]).finally(() => clearTimeout(timer));
+      const data = await reader.readExact(count, 1500);
+      if (reader.buf.length || (count === 1 && data[0] !== 13)) {
+        throw new Error('AVR109 响应无效：' + cmd);
+      }
+      return data;
+    };
+    // Caterina transmits only seven characters of its eight-character name.
+    if (String.fromCharCode(...await command('S', [], 7)) !== 'CATERIN') {
+      throw new Error('未识别到 Caterina 引导程序，请按 RESET 重试。');
+    }
+    const [block, high, low] = await command('b', [], 3);
+    if (block !== 0x59 || high !== 0 || low !== pageSize) throw new Error('AVR109 不支持 128 字节页。');
+    await command('P');
+    const [sig3, sig2, sig1] = await command('s', [], 3);
+    if (sig1 !== 0x1e || sig2 !== 0x95 || sig3 !== 0x87) {
+      throw new Error('芯片不匹配：需要 ATmega32U4 (1E 95 87)，未写入。');
+    }
+    onLog('[AVR] Caterina · AVR109 · ATmega32U4 · 57600 baud');
+    const address = offset => command('A', [offset >> 9, (offset >> 1) & 255]);
+    // Caterina erases just the addressed page on B. Never issue chip erase.
+    for (let offset = 0; offset < image.length; offset += pageSize) {
+      await address(offset);
+      if (!offset) beforeWrite();
+      await command('B', [0, pageSize, 0x46, ...image.subarray(offset, offset + pageSize)]);
+      onProgress('写入', offset + pageSize, image.length);
+    }
+    for (let offset = 0; offset < image.length; offset += pageSize) {
+      await address(offset);
+      const page = await command('g', [0, pageSize, 0x46], pageSize);
+      const bad = page.findIndex((v, i) => v !== image[offset + i]);
+      if (bad !== -1) throw new Error('AVR109 读回校验失败：0x' + (offset + bad).toString(16) + '，请重新烧录。');
+      onProgress('校验', offset + pageSize, image.length);
+    }
+    await command('L');
+    await command('E');
+    onLog('[AVR] 已读回校验 ' + image.length + ' 字节，正在重启。');
+  } finally {
+    if (reader) await reader.release();
+    writer?.releaseLock();
+    try { await port.close(); } catch (_) {}
   }
 }
 
