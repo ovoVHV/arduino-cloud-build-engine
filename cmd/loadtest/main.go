@@ -125,9 +125,12 @@ func makeSketch(mode string, userID, users int, runNonce string) (fqbn string, c
 	}
 }
 
-func runOneUser(ctx context.Context, transport *http.Transport, apiBase, apiKey string, userID int, payload submitReq) (res userResult) {
+func newUserClient(transport *http.Transport) *http.Client {
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Transport: transport, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: transport, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func runOneUser(ctx context.Context, client *http.Client, apiBase, apiKey string, userID int, payload submitReq) (res userResult) {
 	applyAuth := func(req *http.Request) {
 		if token := os.Getenv("ACBE_TRAFFIC_TOKEN"); token != "" {
 			req.Header.Set("X-ACBE-Traffic-Token", token)
@@ -339,6 +342,12 @@ func main() {
 		phases = []string{"first", "artifact", "recompile", "cpp-edit"}
 	}
 	var baseline []userResult
+	// Incremental objects are scoped to an owner. Share the transport, never
+	// the session, and keep that user's cookies through all four passes.
+	clients := make([]*http.Client, *users)
+	for i := range clients {
+		clients[i] = newUserClient(transport)
+	}
 	for _, phase := range phases {
 		bypass := *noCache
 		if *cycle {
@@ -364,7 +373,7 @@ func main() {
 				readyWG.Done()
 				<-startBarrier
 				payload := phaseRequest(phase, fqbn, code, bypass)
-				results[uid] = runOneUser(ctx, transport, base, *apiKey, uid, payload)
+				results[uid] = runOneUser(ctx, clients[uid], base, *apiKey, uid, payload)
 				if *cycle {
 					checkPhase(phase, &results[uid], baseline)
 				}

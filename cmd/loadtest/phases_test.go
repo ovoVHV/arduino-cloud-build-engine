@@ -82,7 +82,7 @@ func TestLoadtestResponseValidation(t *testing.T) {
 			defer ts.Close()
 			tr := &http.Transport{}
 			defer tr.CloseIdleConnections()
-			got := runOneUser(context.Background(), tr, ts.URL, "", 0, submitReq{FQBN: "arduino:avr:uno"})
+			got := runOneUser(context.Background(), newUserClient(tr), ts.URL, "", 0, submitReq{FQBN: "arduino:avr:uno"})
 			if (got.Err == nil) != (variant == "success") || got.EndToEndMS <= 0 {
 				t.Fatalf("%+v", got)
 			}
@@ -90,5 +90,30 @@ func TestLoadtestResponseValidation(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+func TestCycleSessionIsolation(t *testing.T) {
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	first, second := newUserClient(tr), newUserClient(tr)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := r.Cookie("test-owner")
+		if err != nil {
+			http.SetCookie(w, &http.Cookie{Name: "test-owner", Value: "a", Path: "/"})
+			http.Error(w, "new", http.StatusTooManyRequests)
+			return
+		}
+		http.Error(w, "returning", http.StatusTooManyRequests)
+	}))
+	defer ts.Close()
+	for _, tc := range []struct {
+		client *http.Client
+		want   string
+	}{{first, "new"}, {first, "returning"}, {second, "new"}} {
+		got := runOneUser(context.Background(), tc.client, ts.URL, "", 0, submitReq{})
+		if got.Err == nil || !strings.Contains(got.Err.Error(), "body="+tc.want) {
+			t.Fatal("session isolation", got.Err)
+		}
 	}
 }
