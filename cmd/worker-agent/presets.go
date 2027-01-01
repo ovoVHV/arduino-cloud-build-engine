@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/worker"
 )
 
@@ -41,13 +41,42 @@ func (p hotPreset) input(version string) (*boards.NormalizedInput, error) {
 	return nil, fmt.Errorf("unknown preset %s", p.id)
 }
 
+type presetTarget struct {
+	runner  *compiler.Runner
+	version string
+	fixed   []hotPreset
+	start   time.Duration
+}
+
+// Other SDKs may not ship the default SDK's NeoPixel or display libraries.
+// Seed just the two board profiles there. Each runner persists under its own
+// SDK key; staggered refreshes still have to acquire the one shared idle slot.
+func presetPlan(specs []coreSpec, runners map[string]*compiler.Runner, fallback *compiler.Runner, fixed []hotPreset) []presetTarget {
+	if len(specs) == 0 {
+		return []presetTarget{{fallback, "", fixed, 3 * time.Second}}
+	}
+	plan := make([]presetTarget, 0, len(specs))
+	for i, spec := range specs {
+		presets := fixed
+		if i != 0 {
+			presets = append([]hotPreset(nil), hotPresets...)
+			for k := range presets {
+				presets[k].code = "void setup(){Serial.begin(115200);} void loop(){delay(100);}"
+			}
+		}
+		plan = append(plan, presetTarget{runners[spec.Version], spec.Version, presets, 3*time.Second + time.Duration(i)*20*time.Second})
+	}
+	return plan
+}
+
 // Never create a user job or publish a seed firmware. Refresh by normal use
 // within GC's one-hour grace period. The pressure policy still takes priority.
-func refreshPresets(ctx context.Context, r *compiler.Runner, version string, gate *worker.PriorityCompileGate, repo *jobs.PostgresRepository, fixedPresets []hotPreset) {
+func refreshPresets(ctx context.Context, target presetTarget, gate *worker.PriorityCompileGate, repo *jobs.PostgresRepository) {
+	r, version, fixedPresets := target.runner, target.version, target.fixed
 	var learnAt time.Time
 	var learned []*boards.NormalizedInput
 	next := make(map[string]time.Time)
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(target.start)
 	defer timer.Stop()
 	for {
 		select {

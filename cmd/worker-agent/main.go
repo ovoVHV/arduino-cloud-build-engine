@@ -112,7 +112,7 @@ func main() {
 	leaseDur := flag.Duration("lease", 45*time.Second, "job lease duration")
 	metricsAddr := flag.String("metrics-addr", envOrDefault("ACBE_METRICS_ADDR", ":9091"), "worker /metrics & /healthz listen address")
 	prewarmSTM32 := flag.Bool("stm32-prewarm", strings.EqualFold(os.Getenv("ACBE_STM32_PREWARM"), "true"), "prime isolated Blue Pill SDK objects after audit")
-	warmPresets := flag.Bool("warm-presets", strings.EqualFold(os.Getenv("ACBE_WARM_PRESETS"), "true"), "refresh S3 N16R8 and C3 SuperMini on the default core when idle")
+	warmPresets := flag.Bool("warm-presets", strings.EqualFold(os.Getenv("ACBE_WARM_PRESETS"), "true"), "refresh S3 N16R8 and C3 SuperMini on each configured core when idle")
 	incremental := flag.Bool("incremental", strings.EqualFold(os.Getenv("ACBE_INCREMENTAL"), "true"), "reuse scoped multi-file objects in bwrap")
 	adaptive := flag.Bool("adaptive-slots", strings.EqualFold(os.Getenv("ACBE_ADAPTIVE_SLOTS"), "true"), "reduce compile slots under sustained host pressure")
 	prepare := flag.Bool("prepare-presets", false, "audit and seed fixed presets offline without connecting to PostgreSQL or NATS")
@@ -501,11 +501,13 @@ func main() {
 		}()
 	}
 	if *warmPresets && capCompiles >= 2 && *enableFastPath && splitEnabled {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			refreshPresets(ctx, presetRunner, defaultESP32Core, gate, pgRepo, fixedPresets)
-		}()
+		for _, target := range presetPlan(esp32CoreSpecs, esp32RunnersByVer, presetRunner, fixedPresets) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				refreshPresets(ctx, target, gate, pgRepo)
+			}()
+		}
 	}
 	wg.Wait()
 	close(errCh)

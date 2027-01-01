@@ -33,6 +33,8 @@
 
 在主 Worker 的默认 ESP32 SDK 中安装 U8g2 后，可用 `-prepare-presets -preset-dir "$PRESETS" -runtime-gc report` 离线预建。需沿用正式服务的 SDK 映射、板卡挂载、沙箱配置以及允许 S3 和 C3 的 Split-Link 策略。命令不领取线上任务。确认日志出现 `prebuilt preset s3_n16r8/u8g2`，私有目录出现 `*.seed.libs.u8g2`。未安装该库的 SDK 仍只处理原有固定预设。
 
+离线预建仍针对默认 SDK。在线启用 `ACBE_WARM_PRESETS=true` 后，每套已配置的 ESP32 Core 会错峰刷新 S3 N16R8 和 C3 SuperMini；非默认 SDK 的固定示例不依赖 NeoPixel 或 U8g2。所有版本共享同一个空闲槽，受白名单、环境审计、前台负载和 85% 磁盘压力限制。按版本查找 `preset s3_n16r8 core=... ready` 及 `preset c3_supermini core=... ready`；快照按 SDK 路径和环境摘要隔离。
+
 设置 `ACBE_WARM_PRESETS=true` 和 `ACBE_PRESET_DIR` 后，主进程空闲时会刷新预设。OLED 只持久化库归档和元数据，不将大型 PCH 复制到快照。进程重启会清空兼容性分析结果，空闲试编可以提前填充。使用只读目录或遇到磁盘压力时，应先检查可用空间和服务账户权限，不要删除运行中的 SDK。
 
 同一构建有时会产生不同的二进制，例如动态底座首次预热前后。对象内容冲突时，Worker 单独存放新产物，保留校验通过的旧索引。如果另一任务抢先提交了不同产物，当前任务带原租约再次提交，只关联自己的产物，不改索引或写入自愈事件。`acbe_artifact_index_preserved_total` 统计保留索引的交付。
