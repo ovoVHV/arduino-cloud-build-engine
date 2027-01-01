@@ -127,16 +127,20 @@ func checkMergedLayout(input *boards.NormalizedInput, data []byte) error {
 	if len(data) < 0x8000+espPartitionTableSize || uint64(len(data)) > limit {
 		return fmt.Errorf("invalid ESP32 merged image length for %dMB flash", mb)
 	}
+	hasApp := false
 	for pos := 0x8000; pos < 0x8000+espPartitionTableSize; pos += espPartitionEntrySize {
 		rec := data[pos : pos+espPartitionEntrySize]
 		magic := binary.LittleEndian.Uint16(rec)
-		if pos > 0x8000 && (magic == 0xebeb || magic == 0xffff) {
+		if hasApp && (magic == 0xebeb || magic == 0xffff) {
 			return nil
 		}
 		start := uint64(binary.LittleEndian.Uint32(rec[4:]))
 		size := uint64(binary.LittleEndian.Uint32(rec[8:]))
-		if magic != 0x50aa || size == 0 || start+size > limit {
+		if magic != 0x50aa || size == 0 || start < espDefaultTableEndAddr || start+size > limit {
 			return fmt.Errorf("invalid or out-of-range ESP32 partition at %#x for %dMB flash", pos, mb)
+		}
+		if rec[2] == 0 && start == 0x10000 {
+			hasApp = true
 		}
 	}
 	return fmt.Errorf("unterminated ESP32 partition table")

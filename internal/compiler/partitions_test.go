@@ -4,7 +4,29 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"testing"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
+
+func TestWholeMergedTableLimit(t *testing.T) {
+	input, err := boards.ValidateAndNormalize("esp32:esp32:esp32s3", nil, "void setup(){}", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 0x10020)
+	copy(data[0x8000:], []byte{0xaa, 0x50, 0, 0, 0, 0, 1, 0, 0, 0, 16, 0})
+	copy(data[0x8020:], []byte{0xaa, 0x50, 1, 0, 0, 0, 63, 0, 0, 0, 1, 0})
+	copy(data[0x8040:], []byte{0xeb, 0xeb})
+	if err := checkMergedLayout(input, data); err != nil {
+		t.Fatal(err)
+	}
+	for _, start := range []uint32{0x3f0001, 0xfffffff0} {
+		binary.LittleEndian.PutUint32(data[0x8024:], start)
+		if checkMergedLayout(input, data) == nil {
+			t.Fatal("accepted data partition past flash")
+		}
+	}
+}
 
 func TestCompilePartitionCSVAndBoardOptionSplit(t *testing.T) {
 	const hugeAppCSV = `# Name,   Type, SubType, Offset,  Size, Flags

@@ -5,6 +5,8 @@ import "testing"
 func TestFlashLayout(t *testing.T) {
 	const id = "esp32:esp32:esp32s3"
 	for _, opts := range []map[string]string{
+		{"FlashMode": "opi"}, {"FlashMode": "opi", "PSRAM": "enabled"},
+		{"DFUOnBoot": "dfu"}, {"MSCOnBoot": "msc", "USBMode": "hwcdc"},
 		{"FlashSize": "4M", "PartitionScheme": "app3M_fat9M_16MB"},
 		{"PartitionScheme": "default_8MB"}, {"FlashSize": "2M"},
 		{"FlashSize": "16M", "PartitionScheme": "app13M_data7M_32MB"},

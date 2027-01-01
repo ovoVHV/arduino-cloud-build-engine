@@ -29,6 +29,16 @@ func validateFlashLayout(spec Spec, opts map[string]string) error {
 	if !IsMenuSupportedOnChip(spec.ProfileKey(), "PartitionScheme") {
 		return nil
 	}
+	if spec.Chip == "esp32s3" {
+		// Both supported SDKs ship opi_opi, not opi_qspi. Disabled PSRAM
+		// also selects qspi in boards.txt.
+		if opts["FlashMode"] == "opi" && opts["PSRAM"] != "opi" {
+			return fmt.Errorf("ESP32-S3 FlashMode=opi requires PSRAM=opi")
+		}
+		if (opts["MSCOnBoot"] == "msc" || opts["DFUOnBoot"] == "dfu") && opts["USBMode"] != "default" {
+			return fmt.Errorf("ESP32-S3 USB MSC/DFU requires USBMode=default (USB-OTG)")
+		}
+	}
 	scheme := opts["PartitionScheme"]
 	if scheme == "" {
 		scheme = DefaultBoardOptionValue(spec.Chip, "PartitionScheme")

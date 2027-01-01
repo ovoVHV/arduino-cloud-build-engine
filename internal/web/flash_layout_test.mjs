@@ -7,6 +7,10 @@ test('reject oversized layouts even when FlashSize or PartitionScheme is implici
   assert.throws(() => validateBoardLayout(menus,{PartitionScheme:'fatflash'}), /16 MB/);
   assert.throws(() => validateBoardLayout(menus,{FlashSize:'2M'}));
   validateBoardLayout(menus,{PartitionScheme:'fatflash', FlashSize:'16M'});
+  menus.push({key:'USBMode',default:'hwcdc'});
+  assert.throws(() => validateBoardLayout(menus,{DFUOnBoot:'dfu'}), /USB-OTG/);
+  assert.throws(() => validateBoardLayout(menus,{FlashMode:'opi'}), /OPI PSRAM/);
+  validateBoardLayout(menus,{DFUOnBoot:'dfu',USBMode:'default',FlashMode:'opi',PSRAM:'opi'});
 });
 
 test('generic ESP images: verify boot address, full table and physical capacity before writing', async () => {

@@ -379,6 +379,10 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	if err := store.WriteEventSync(ctx, event); err != nil {
 		t.Fatal(err)
 	}
+	event.EventID, event.OwnerHash = "dl_other_owner", "other"
+	if err := store.WriteEventSync(ctx, event); err != nil {
+		t.Fatal(err)
+	}
 	var count int
 	if err := repo.Pool().QueryRow(ctx, "SELECT download_count FROM analytics_build_facts WHERE job_id=$1 AND downloaded", fact.JobID).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("download race: %d %v", count, err)

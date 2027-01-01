@@ -42,6 +42,14 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 						hasDefault = true
 					}
 					opts := map[string]string{m.Key: ch.Value}
+					if spec.Chip == "esp32s3" {
+						if opts["FlashMode"] == "opi" {
+							opts["PSRAM"] = "opi"
+						}
+						if opts["MSCOnBoot"] == "msc" || opts["DFUOnBoot"] == "dfu" {
+							opts["USBMode"] = "default"
+						}
+					}
 					if m.Key == "FlashSize" && ch.Value == "2M" {
 						opts["PartitionScheme"] = "minimal"
 					}

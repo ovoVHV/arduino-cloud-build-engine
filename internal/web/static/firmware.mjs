@@ -111,6 +111,14 @@ export function checkEspChip(fqbn, detected) {
 export function validateBoardLayout(menus, options) {
   const partitions = menus.find(m => m.key === 'PartitionScheme');
   if (!partitions) return;
+  const usbMode = menus.find(m => m.key === 'USBMode');
+  if (usbMode && (options.MSCOnBoot === 'msc' || options.DFUOnBoot === 'dfu') &&
+      (options.USBMode ?? usbMode.default) !== 'default') {
+    throw new Error('启用 MSC 或 DFU 前，请将 USB 模式切换为 USB-OTG (TinyUSB)。');
+  }
+  if (options.FlashMode === 'opi' && options.PSRAM !== 'opi') {
+    throw new Error('OPI Flash 需要 OPI PSRAM。请核对模组规格，常见 N16R8 的 Flash 模式为 QIO。');
+  }
   const scheme = options.PartitionScheme ?? partitions.default;
   const required = partitions.min_flash_mb?.[scheme];
   const size = options.FlashSize ?? menus.find(m => m.key === 'FlashSize')?.default;

@@ -183,6 +183,8 @@ printf '%s  blink.hex\n' "$digest" | sha256sum --check -
 
 - 单文件也可传 `code`。多文件用 `files`，必须含非空的 `sketch.ino`，最多 20 个文件、合计 512 KiB。支持 `.ino`、`.h`、`.hpp`、`.c`、`.cpp`；不接收目录路径或平台保留的构建文件。
 - `fqbn` 传基础板型，选项放在 `board_options`，内核用 `core_version`。用 `no_cache: true` 跳过成品缓存，用 `standard_link: true` 对照 ESP32 标准链接。
+- ESP32 的分区菜单通过 `min_flash_mb` 提供每个选项需要的最小容量。不要为通过校验虚增 Flash；请按实物选择分区。S3 的 MSC/DFU 需要 USB-OTG，OPI Flash 仅支持 OPI PSRAM 组合。烧录前若读不出容量或芯片不符，将停止写入。
+- `sketch.ino.cpp` 是 Arduino 的中间文件名，请给自行编写的 C++ 文件使用其他名称。
 - `GET /v1/boards` 的兼容响应不一定列出全部板型。新版 IDE 同时发送 `X-ACBE-AVR32U4: download`、`X-ACBE-Board-Models: download`、`X-ACBE-Extended: flash-v1`，且服务端仍须启用对应组。请求头中的 `download` 是历史兼容值，不决定当前浏览器能否烧录。
 - 收到 `202` 时继续跟踪原任务；不要循环 POST。多租户模式下，提交、查询和下载均使用同一授权身份。
 
@@ -209,6 +211,8 @@ node --test internal/web/*_test.mjs
 ```
 
 浏览器测试使用 Node.js、Chromium 和 Playwright，完整启动命令见[验证工作流](.github/workflows/board-validation.yml)。真实 SDK 测试需独立工具链；[模拟器回归](tools/board-regress/README.md)和[实板验收](tools/board-regress/HARDWARE.md)回答不同问题。不要在生产环境做破坏性缓存测试。
+
+工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；分析测试要求数据库名以 `acbe_test_` 开头。指定 `ACBE_TEST_LAYOUT_SDK` 后可在带隔离工具链的 Linux 环境运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`，检查宏和分区表；实际链接模式以日志为准。
 
 反馈问题时请提供板型、内核、选项、最小复现代码、错误信息，以及首次编译和修改后编译的耗时。请移除源码中的敏感信息。[提交 Issue](https://github.com/ovoVHV/arduino-cloud-build-engine/issues)
 

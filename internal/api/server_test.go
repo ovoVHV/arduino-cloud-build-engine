@@ -518,6 +518,31 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 	}
 }
 
+func TestESPLayoutAdmission(t *testing.T) {
+	broker := queue.NewMemoryBroker(8)
+	defer broker.Close()
+	store, err := storage.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(Config{Repo: jobs.NewMemoryRepository(), Broker: broker, Storage: store, SpoolDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, tc := range []struct {
+		size   string
+		status int
+	}{{"4M", 400}, {"16M", 202}} {
+		w := httptest.NewRecorder()
+		body := `{"fqbn":"esp32:esp32:esp32s3","code":"void setup(){} void loop(){}","board_options":{"FlashSize":"` + tc.size + `","PartitionScheme":"app3M_fat9M_16MB"}}`
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
+		if w.Code != tc.status {
+			t.Fatalf("%s: %d %s", tc.size, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestAVR32U4Admission(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		broker := queue.NewMemoryBroker(8)
