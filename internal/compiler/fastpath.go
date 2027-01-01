@@ -1177,9 +1177,23 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchDiagReason)
+	sketchCmd := units.sketchCommand(prof.CompilerBin, compArgs, pchHdr)
+	if allowPCH && pchHdr == "" && prep.HasLocalHeaderBeforeInclude && units != nil &&
+		!isDynProfile && !hasAnyOverriddenLib && !resolved.HasConditionalUnknown &&
+		r.cfg.RequireTmpfs && r.cfg.Sandbox.EnableCgroupV2 && !r.cfg.Sandbox.Background && r.cfg.Idle != nil {
+		if plan, rest := planHead(units.scope, prof.CompilerBin, compArgs, prep.SketchCPPContent, validated.Files, resolved.Libs); plan != nil {
+			if bind := privateHeads.lease(plan.key, r.cfg.TmpBase); bind != "" {
+				defer os.RemoveAll(bind)
+				addROBind(bind)
+				sketchCmd = plan.command(jobDir, bind, rest, sketchCmd)
+			} else {
+				addPostWarmup(func() { r.warmHead(plan) })
+			}
+		}
+	}
 	userUnits = append(userUnits, compileUnitCmd{
 		SourcePath: cppHostPath,
-		Command:    units.sketchCommand(prof.CompilerBin, compArgs, pchHdr),
+		Command:    sketchCmd,
 	})
 
 	// Compile extra user .cpp files
@@ -1674,6 +1688,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), units.seq)
 	}
 	if traceSketch {
+		if _, err := os.Stat(filepath.Join(jobDir, ".head-used")); err == nil {
+			pchDiag = "private"
+		}
 		if st, err := os.Stat(filepath.Join(jobDir, ".fp_user_done")); err == nil {
 			if elapsed := st.ModTime().Sub(userStart); elapsed >= 0 && elapsed <= time.Since(userStart) {
 				libsDiag += fmt.Sprintf(" sketch_ms=%d lib_wait_ms=%d", elapsed.Milliseconds(), libWait.Milliseconds())

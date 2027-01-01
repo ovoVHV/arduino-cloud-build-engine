@@ -11,6 +11,12 @@ import (
 
 const linuxTmpfsMagic = 0x01021994
 
+func headRoom(dir string) bool {
+	var st syscall.Statfs_t
+	return syscall.Statfs(dir, &st) == nil && uint64(st.Type) == linuxTmpfsMagic &&
+		st.Bavail*uint64(st.Bsize) >= 768<<20
+}
+
 // verifyTmpfs verifies that dir itself resides on a Linux tmpfs mount.
 func verifyTmpfs(dir string) error {
 	var st syscall.Statfs_t
