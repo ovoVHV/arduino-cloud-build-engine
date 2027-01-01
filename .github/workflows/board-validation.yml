@@ -82,9 +82,13 @@ jobs:
           arduino-cli core install "$core"
       - name: Verify AVR profiles and HEX
         if: matrix.target == 'avr'
+        shell: bash
         run: |
           bash deploy/scripts/prepare-fastpath.sh avr,avr_pro
-          ACBE_TEST_AVR_MATRIX_BASE="$BASE" go test -count=1 -v -run '^TestAVRMatrixCLI$' ./internal/compiler
+          if ! ACBE_TEST_AVR_MATRIX_BASE="$BASE" go test -count=1 -v -run '^TestAVRMatrixCLI$' ./internal/compiler 2>&1 | tee "$RUNNER_TEMP/avr-tests"; then
+            grep -E '_test.go:[0-9]+:|--- FAIL' "$RUNNER_TEMP/avr-tests" | tail -10 | cut -c1-340 | sed 's/^/::error::/'
+            exit 1
+          fi
       - name: Verify Blue Pill cache reuse and BIN
         if: matrix.target == 'stm32'
         shell: bash

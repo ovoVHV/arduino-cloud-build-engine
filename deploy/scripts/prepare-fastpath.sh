@@ -137,10 +137,12 @@ elif pool in BOARD_TARGETS:
 else:
     for item in pool.split(","):
         item = item.strip()
-        if item in ALL_BY_CHIP:
-            targets.append(ALL_BY_CHIP[item])
-        elif item in BOARD_TARGETS:
+        # "avr" is both the Uno profile and the family name. Treat it as
+        # the family in a list, just as when passed alone.
+        if item in BOARD_TARGETS:
             targets.extend(BOARD_TARGETS[item])
+        elif item in ALL_BY_CHIP:
+            targets.append(ALL_BY_CHIP[item])
         else:
             sys.exit(f"unsupported pool or chip: {item}")
 
