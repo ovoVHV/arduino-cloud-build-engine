@@ -22,6 +22,15 @@
 
 ## 缓存策略
 
+升级前备份统计表，先执行 [005_build_stages.sql](../internal/jobs/migrations/005_build_stages.sql) 或让新版 API 自动迁移，再切换写入统计的 Worker。新增列可空，回滚二进制无需删列。运营端资源随主 Worker 打包，不是公共编辑器的静态资源。
+
+1. 在隔离 SDK 准备 U8g2、FastLED，执行 `bash deploy/scripts/stage-lvgl.sh "$STAGING/user/libraries/lvgl"`。脚本验证 Arduino 索引中 8.4.0 的 SHA-256，保留许可证，并把默认配置的相对引用收进受审计的库目录；目标必须不存在。不要直接修改运行中的库文件。
+2. 在包含 AVR 与默认 ESP32 内核的主 Worker 上沿用正式的沙箱和 SDK 映射，追加 `-prepare-libraries -runtime-gc=report`。离线模式不连接队列，缺库或不兼容会报告错误。ESP32 3.3.13 对应 11 个组合。再次执行检查 `archive_hit=true`；它只代表归档命中，不等于整包命中。FastLED 3.7.8 的 ESP32 预热仅对 3.3.13 开启。
+3. 隔离环境设置 `ACBE_TEST_HEAVY_ESP`、`ACBE_TEST_HEAVY_AVR` 指向对应 SDK，运行 `go test -count=1 -timeout=12m -v -run '^TestPreparedLibraries$' ./internal/compiler`。使用新的自定义配置缓存目录，检查默认库命中、32 位色深配置单独构建、修改草图后命中自定义配置及切回默认配置。
+4. 启用 `ACBE_WARM_PRESETS=true` 后，主进程在至少两个槽位、没有前台任务且磁盘允许时，每分钟最多检查一个组合，每项约六小时刷新一次。后台失败只延后重试，不影响接单。预热用独立低优先级沙箱，不读取客户工程。
+
+在磁盘使用率 75% 至不足 85% 且未超过预算时，普通库最近 24 小时的保留上限为 256 MiB 与总预算 1/16 的较小值。重建至少 4 秒、至少 32 个单元、大归档及已知重库最后回收，最近七天保留上限为 384 MiB 与预算 1/10 的较小值，两档针对同一批库计算，不叠加。四款目标板的 U8g2 核心 PCH 另保留八小时，最多 1 GiB 或预算 1/5，取较小值。总预算、PCH 限额和高磁盘压力优先。
+
 在主 Worker 的默认 ESP32 SDK 中安装 U8g2 后，可用 `-prepare-presets -preset-dir "$PRESETS" -runtime-gc report` 离线预建。需沿用正式服务的 SDK 映射、板卡挂载、沙箱配置以及允许 S3 和 C3 的 Split-Link 策略。命令不领取线上任务。确认日志出现 `prebuilt preset s3_n16r8/u8g2`，私有目录出现 `*.seed.libs.u8g2`。未安装该库的 SDK 仍只处理原有固定预设。
 
 设置 `ACBE_WARM_PRESETS=true` 和 `ACBE_PRESET_DIR` 后，主进程空闲时会刷新预设。OLED 只持久化库归档和元数据，不将大型 PCH 复制到快照。进程重启会清空兼容性分析结果，空闲试编可以提前填充。使用只读目录或遇到磁盘压力时，应先检查可用空间和服务账户权限，不要删除运行中的 SDK。
