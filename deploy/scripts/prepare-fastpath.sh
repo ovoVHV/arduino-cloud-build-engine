@@ -506,6 +506,13 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
         if a.startswith("-L") and (tmp in a):
             norm_link.append("-L{{OUT_DIR}}")
             continue
+        # The XIAO C6 antenna initializer is a standalone, strong initVariant
+        # object. Preserve its exact link position outside the core archive.
+        if model and a.startswith(cache_dir + "/") and a.endswith("/core/variant.cpp.o"):
+            variant_obj = os.path.join(chip_dir, "variant.cpp.o")
+            shutil.copy2(a, variant_obj)
+            norm_link.append(variant_obj)
+            continue
         if a.endswith("/core.a") and (tmp in a):
             if not perm_core_a or not os.path.isfile(perm_core_a):
                 sys.exit(f"FAIL-CLOSED: could not locate permanent precompiled core.a for {fqbn} (saw {a})")
@@ -526,6 +533,13 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
         norm_link.append(a)
     if not inserted_prelibs:
         norm_link.append("{{PRECOMPILED_LIB_FLAGS}}")
+    if key == "XIAO_ESP32C6":
+        if os.path.join(chip_dir, "variant.cpp.o") not in norm_link:
+            sys.exit("missing XIAO ESP32C6 antenna initializer")
+        nm_bin = os.path.join(comp_dir, ar_prefix + "nm")
+        syms = subprocess.check_output([nm_bin, os.path.join(out_dir, "sketch.ino.elf")], text=True)
+        if not re.search(r"(?m)\bT initVariant$", syms):
+            sys.exit("XIAO ESP32C6 seed did not link the board initVariant")
 
     sys_inc_dirs, defs = collect_system_includes_and_defines(cpp_cmd[0], norm_cpp)
     print(f"  captured {len(sys_inc_dirs)} system include dirs, {len(defs)} defines, ar={os.path.basename(ar_bin)}")
