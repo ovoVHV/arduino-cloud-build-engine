@@ -21,6 +21,11 @@ jobs:
             grep -E '^(--- FAIL|FAIL|# |[^ ]+\.go:[0-9]+:| +[^ ]+_test\.go:[0-9]+:)' "$RUNNER_TEMP/go-tests" | head -20 | cut -c1-340 | sed 's/^/::error::/' || true
             exit 1
           fi
+      - name: Check browser entry point and extended worker scripts
+        run: |
+          node --input-type=module --check <internal/web/static/app.js
+          bash -n deploy/scripts/prepare-extended.sh
+          bash -n deploy/scripts/activate-extended.sh
       - run: node --test internal/web/*_test.mjs
         if: always()
       - run: go build ./cmd/api-server ./cmd/worker-agent

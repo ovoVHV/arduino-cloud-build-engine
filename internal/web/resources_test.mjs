@@ -32,6 +32,10 @@ test('local and library includes, diagnostics and board families', () => {
   assert.equal(missingHeader('error: ld: No such file or directory'), '');
   assert(!boardLibraries('arduino:avr:uno').some(l => l.header === 'WiFi.h'));
   assert(boardLibraries('esp32:esp32:esp32s3').some(l => l.header === 'WiFi.h'));
+  assert(boardLibraries('esp8266:esp8266:d1_mini').some(l => l.header === 'ESP8266WiFi.h'));
+  assert(boardLibraries('arduino:renesas_uno:unor4wifi').some(l => l.header === 'WiFiS3.h'));
+  assert(!boardLibraries('arduino:renesas_uno:minima').some(l => l.header === 'WiFiS3.h'));
+  assert.deepEqual(boardLibraries('arduino:mbed_rp2040:pico').map(l => l.header), ['Wire.h', 'SPI.h', 'Scheduler.h']);
 });
 
 test('import validates the whole batch and respects concurrent project changes', async () => {

@@ -1,6 +1,6 @@
 [Unit]
 Description=CK Arduino Studio isolated ESP8266, UNO R4 and Pico compiler
-After=network-online.target postgresql.service nats-server.service
+After=network-online.target postgresql.service acbe-nats.service
 
 [Service]
 EnvironmentFile=/etc/acbe/env

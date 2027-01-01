@@ -18,10 +18,10 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=8';
+import { createProjectUI } from '/static/project-ui.mjs?v=9';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
-  prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=5';
+  prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
 
 const THEME_KEY = 'acbe_cloud_ide_theme';
 const SIDEBAR_KEY = 'ck.studio.sidebar.collapsed';
@@ -3175,6 +3175,7 @@ async function runCompile(withFlash = false) {
   const compileSec = compileMs != null ? (compileMs / 1000).toFixed(2) : totalSec;
   if ((isBoardModel(target.baseFqbn) || isExtended(target.baseFqbn)) &&
       ((job.job_id ?? (via === 'SSE' ? jobId : '')) !== jobId || job.firmware_name !== 'firmware' + target.ext ||
+       (job.arch_pool && job.arch_pool !== target.archPool) || (job.core_version && job.core_version !== coreVer) ||
        (job.base_fqbn && job.base_fqbn !== target.baseFqbn) || (job.full_fqbn && job.full_fqbn !== submitData.full_fqbn))) {
     throw new Error('返回固件与编译任务或目标板型不匹配。');
   }

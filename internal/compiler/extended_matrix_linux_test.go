@@ -32,6 +32,9 @@ func TestExtendedMatrix(t *testing.T) {
 				"sketch.ino": "#include \"Pulse.h\"\nvoid setup(){Serial.begin(115200);}\nvoid loop(){Serial.println(readPulse());delay(250);}\n",
 				"Pulse.cpp":  "#include <Arduino.h>\n#include <Wire.h>\n#include \"Pulse.h\"\n#ifndef ARDUINO_" + macro + "\n#error wrong board\n#endif\nint readPulse(){Wire.begin();return PULSE_BASE;}\n",
 			}
+			if os.Getenv("ACBE_TEST_EXTENDED_LIBS") == "1" {
+				files["Pulse.cpp"] = "#include <ArduinoJson.h>\n" + files["Pulse.cpp"]
+			}
 			var prev []byte
 			for _, n := range []int{13, 24} {
 				files["Pulse.h"] = fmt.Sprintf("#pragma once\nint readPulse();\n#define PULSE_BASE %d\n", n)

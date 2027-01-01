@@ -3,7 +3,7 @@ import {
 } from './projects.mjs?v=2';
 import { trackEvent } from './telemetry.mjs?v=5';
 import { exportArduinoZip, extractProjectFromZip, extractProjectEntries } from './zip.mjs?v=1';
-import { prepareStandaloneProject } from './resources.mjs?v=5';
+import { prepareStandaloneProject } from './resources.mjs?v=6';
 
 const $ = id => document.getElementById(id);
 const RECOVERY_PREFIX = 'ck-project-pending:';

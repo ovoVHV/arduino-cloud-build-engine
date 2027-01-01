@@ -31,6 +31,15 @@ export function decodeSourceBytes(rawBytes, filename = '文件') {
 export function boardLibraries(fqbn) {
   const common = ['Wire', 'SPI', 'EEPROM'];
   const names = fqbn.startsWith('arduino:avr:') ? [...common, 'SoftwareSerial', 'HID']
+    : fqbn.startsWith('esp8266:esp8266:') ? [
+      'ESP8266WiFi', 'ESP8266WebServer', 'ESP8266HTTPClient', 'ESP8266mDNS',
+      ...common, 'LittleFS', 'SoftwareSerial', 'Servo', 'Ticker',
+    ]
+    : fqbn.startsWith('arduino:renesas_uno:') ? [
+      ...(fqbn.endsWith(':unor4wifi') ? ['WiFiS3', 'Arduino_LED_Matrix'] : []),
+      ...common, 'RTC', 'Arduino_CAN', 'SoftwareSerial',
+    ]
+    : fqbn === 'arduino:mbed_rp2040:pico' ? ['Wire', 'SPI', 'Scheduler']
     : fqbn.startsWith('STMicroelectronics:stm32:') ? [...common, 'SoftwareSerial', 'Servo', 'IWatchdog']
     : fqbn.startsWith('esp32:esp32:') ? [
       'WiFi', 'WebServer', 'HTTPClient', 'Preferences', ...common, 'LittleFS',
