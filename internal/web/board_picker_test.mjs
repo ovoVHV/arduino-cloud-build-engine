@@ -7,6 +7,7 @@ import {
   recordRecentBoard,
   togglePinnedBoard,
   buildBoardSections,
+  boardChipLabel,
 } from './static/board-picker.mjs';
 
 const SAMPLE_BOARDS = [
@@ -45,6 +46,27 @@ test('matchesBoardQuery supports multi-token fuzzy search and Chinese/chip alias
   assert.equal(matchesBoardQuery(SAMPLE_BOARDS[8], '树莓派 uf2'), true);
   assert.equal(matchesBoardQuery(SAMPLE_BOARDS[5], '328p mini'), true);
   assert.equal(matchesBoardQuery(SAMPLE_BOARDS[0], 'stm32'), false);
+});
+
+test('short board queries do not match siblings, vendor names or unsupported radios', () => {
+  const list = [
+    ...SAMPLE_BOARDS,
+    { value: 'esp8266:esp8266:generic', label: 'Generic ESP8266' },
+    { value: 'esp8266:esp8266:nodemcuv2', label: 'NodeMCU 1.0 ESP8266' },
+    { value: 'arduino:avr:micro', label: 'Arduino Micro' },
+    { value: 'esp32:esp32:esp32s2', label: 'ESP32-S2' },
+    { value: 'arduino:avr:uno', label: 'Arduino Uno' },
+  ];
+  const find = q => list.filter(b => matchesBoardQuery(b, q)).map(b => b.value);
+  assert.deepEqual(find('Ｄ１'), ['esp8266:esp8266:d1_mini']);
+  assert.deepEqual(find('nodemcu 8266'), ['esp8266:esp8266:nodemcuv2']);
+  assert.deepEqual(find('Micro'), ['arduino:avr:micro']);
+  assert.deepEqual(find('s2 蓝牙'), []);
+  assert.deepEqual(find('uno R3'), ['arduino:avr:uno']);
+  assert.deepEqual(find('atmega168'), ['arduino:avr:nano', 'arduino:avr:pro']);
+  assert.deepEqual(find('STMicroelectronics:stm32:GenF1'), ['STMicroelectronics:stm32:GenF1']);
+  assert.equal(boardChipLabel({base_fqbn:'arduino:renesas_uno:unor4wifi'}), 'RA4M1');
+  assert.equal(boardChipLabel({base_fqbn:'esp32:esp32:XIAO_ESP32C6',chip:'esp32c6'}), 'ESP32-C6');
 });
 
 test('buildBoardSections surfaces pinned/recent boards and falls back across families when searching', () => {

@@ -4880,9 +4880,10 @@ input[type="text"].bf-search:focus {
 .bp-fam-btn.active small { color: var(--text-dim); }
 
 .bp-body {
-  flex: 1;
-  min-height: 160px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
@@ -4900,6 +4901,7 @@ input[type="text"].bf-search:focus {
 
 .bp-section {
   display: flex;
+  flex-shrink: 0;
   flex-direction: column;
   gap: 6px;
 }
@@ -4911,7 +4913,7 @@ input[type="text"].bf-search:focus {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
-  letter-spacing: 0.02em;
+  letter-spacing: 0;
 }
 .bp-sec-title small {
   font-family: var(--mono);
@@ -4927,6 +4929,8 @@ input[type="text"].bf-search:focus {
 
 .bp-card {
   display: flex;
+  min-width: 0;
+  justify-content: space-between;
   flex-direction: column;
   gap: 5px;
   padding: 8px 10px;
@@ -4963,9 +4967,8 @@ input[type="text"].bf-search:focus {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   min-width: 0;
 }
 .bp-card-actions {
@@ -4980,8 +4983,8 @@ input[type="text"].bf-search:focus {
   color: var(--accent);
 }
 .bp-pin-btn {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
   border-radius: 4px;
@@ -4991,10 +4994,11 @@ input[type="text"].bf-search:focus {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  opacity: 0.35;
+  opacity: 0.8;
   transition: opacity 0.12s, color 0.12s, background 0.12s;
 }
-.bp-pin-btn svg { width: 12px; height: 12px; }
+.bp-pin-btn svg { width: 15px; height: 15px; }
+.bp-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .bp-card:hover .bp-pin-btn,
 .bp-pin-btn.is-pinned { opacity: 1; }
 .bp-pin-btn:hover { background: var(--surface-active); color: var(--text); }
@@ -5027,9 +5031,8 @@ input[type="text"].bf-search:focus {
   white-space: nowrap;
   flex-shrink: 0;
 }
-.bp-card-tag.is-beta {
-  color: var(--text-dim);
-}
+.bp-card-tag.is-beta { color: var(--amber-bright); background: var(--amber-dim); }
+.bp-card-tag.is-ready { color: var(--green-bright); background: var(--green-dim); }
 
 .bp-empty {
   padding: 36px 16px;
@@ -5064,8 +5067,19 @@ input[type="text"].bf-search:focus {
 }
 
 @media (max-width: 640px) {
-  .bp-backdrop { padding: 10px 8px; align-items: center; }
+  .bp-backdrop { padding: 10px 8px; }
   .bp-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 24px); }
-  .bp-grid { grid-template-columns: 1fr; }
-  .bp-foot-hints { display: none; }
+  .bp-search { font-size: 16px; }
+  .bp-search-wrap { height: 38px; }
+  .bp-families { flex-wrap: wrap; }
+  .bp-fam-btn { height: 30px; padding: 0 7px; }
+  .bp-grid { grid-template-columns: minmax(0, 1fr); }
+  .bp-pin-btn, .bp-dialog .bp-close { width: 34px; height: 34px; }
+  .bp-pin-btn svg { width: 17px; height: 17px; }
+}
+@media (max-height: 460px) {
+  .bp-backdrop { padding-top: 6px; }
+  .bp-dialog { max-height: calc(100dvh - 16px); }
+  .bp-families { flex-wrap: nowrap; }
+  .bp-foot { display: none; }
 }

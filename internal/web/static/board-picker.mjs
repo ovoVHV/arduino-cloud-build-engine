@@ -24,11 +24,16 @@ const EXTRA_ALIASES = [
   { test: (v) => v.includes('esp32cam'), words: 'cam camera 摄像头 拍照' },
   { test: (v) => v.includes('XIAO_ESP32'), words: 'seeed 矽递 小板 xiao' },
   { test: (v) => v.includes('lolin32'), words: 'wemos lolin' },
-  { test: (v) => v.startsWith('esp32:'), words: '乐鑫 espressif wifi 蓝牙 ble' },
-  { test: (v) => v.startsWith('esp8266:'), words: '乐鑫 wifi 8266 d1 nodemcu' },
+  { test: (v) => v.startsWith('esp32:'), words: '乐鑫 espressif wifi' },
+  { test: (v) => v.startsWith('esp32:') && !v.endsWith(':esp32s2'), words: '蓝牙 ble' },
+  { test: (v) => v.startsWith('esp8266:'), words: '乐鑫 espressif wifi 8266' },
+  { test: (v) => v.endsWith(':d1_mini'), words: 'wemos lolin d1mini d1r2' },
+  { test: (v) => v.endsWith(':nodemcuv2'), words: 'nodemcu v2 esp12e' },
+  { test: (v) => v === 'arduino:avr:uno', words: 'uno r3 unor3' },
+  { test: (v) => v === 'arduino:avr:nano' || v === 'arduino:avr:pro', words: 'atmega168' },
   { test: (v) => v === 'arduino:avr:uno' || v === 'arduino:avr:nano' || v === 'arduino:avr:pro', words: '328p atmega328p' },
   { test: (v) => v === 'arduino:avr:leonardo' || v === 'arduino:avr:micro', words: '32u4 atmega32u4 hid 键盘 鼠标' },
-  { test: (v) => v === 'arduino:avr:mega', words: '2560 atmega2560 mega2560' },
+  { test: (v) => v === 'arduino:avr:mega', words: '2560 atmega2560 mega2560 atmega1280 mega1280' },
   { test: (v) => v.includes('renesas_uno'), words: 'r4 ra4m1 瑞萨 renesas' },
   { test: (v) => v.includes('rp2040'), words: 'rp2040 树莓派 raspberry uf2' },
   { test: (v) => v.includes('stm32'), words: '蓝丸 bluepill f103 c8t6 st' },
@@ -59,7 +64,7 @@ export function getBoardFamilies(items) {
 }
 
 function normalizeToken(text) {
-  return String(text || '').toLowerCase().replace(/[\s_:-]+/g, '');
+  return String(text || '').normalize('NFKC').toLowerCase().replace(/[\s_:/-]+/g, '');
 }
 
 export function matchesBoardQuery(item, query) {
@@ -73,17 +78,18 @@ export function matchesBoardQuery(item, query) {
   for (const a of EXTRA_ALIASES) {
     if (a.test(v)) aliasText += ' ' + a.words;
   }
-  const haystack = normalizeToken([
+  // Keep fields separate: "micro" in the STM32 vendor name is not an Arduino Micro.
+  const fields = [
     item.label,
     item.shortLabel,
-    item.value,
+    raw.includes(':') ? v : v.split(':').slice(1).join(':'),
     item.group,
     item.chip,
     item.sub,
-    aliasText,
-  ].join(' '));
+    ...aliasText.split(' '),
+  ].map(normalizeToken);
 
-  return tokens.every((tok) => haystack.includes(tok));
+  return tokens.every((tok) => fields.some(field => field.includes(tok)));
 }
 
 export function recordRecentBoard(recentIds, fqbn, max = 4) {
@@ -187,9 +193,17 @@ function writeStoredIds(key, ids) {
   } catch {}
 }
 
-function shortBoardId(fqbn) {
-  const parts = String(fqbn || '').split(':');
-  return parts.length >= 3 ? parts[2] : fqbn;
+export function boardChipLabel(board) {
+  const id = board.base_fqbn;
+  if (id.startsWith('arduino:avr:')) {
+    return { uno: 'ATmega328P', nano: 'ATmega328P / 168', pro: 'ATmega328P / 168',
+      mega: 'ATmega2560 / 1280', micro: 'ATmega32U4', leonardo: 'ATmega32U4' }[id.split(':')[2]] || 'AVR';
+  }
+  if (id.startsWith('arduino:renesas_uno:')) return 'RA4M1';
+  if (id.startsWith('arduino:mbed_rp2040:')) return 'RP2040';
+  if (id.startsWith('esp8266:')) return 'ESP8266';
+  if (id === 'STMicroelectronics:stm32:GenF1') return 'STM32F103C8T6';
+  return (board.chip || id).toUpperCase().replace(/^ESP32([CS]\d)$/, 'ESP32-$1');
 }
 
 export function createBoardPicker(container, {
@@ -242,12 +256,13 @@ export function createBoardPicker(container, {
   const searchInput = document.createElement('input');
   searchInput.type = 'search';
   searchInput.className = 'bp-search';
-  searchInput.placeholder = '搜索开发板、芯片或别名（如 S3、C6、8266、Nano、Pico、蓝丸）';
+  searchInput.placeholder = '搜索板型、芯片或别名';
   searchInput.setAttribute('aria-label', '搜索开发板');
   searchInput.autocomplete = 'off';
   searchInput.spellcheck = false;
   const countSpan = document.createElement('span');
   countSpan.className = 'bp-count';
+  countSpan.setAttribute('aria-live', 'polite');
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'btn btn-icon btn-xs bp-close';
@@ -267,12 +282,9 @@ export function createBoardPicker(container, {
 
   const foot = document.createElement('div');
   foot.className = 'bp-foot';
-  const footHints = document.createElement('span');
-  footHints.className = 'bp-foot-hints';
-  footHints.textContent = '↑↓ 选择 · Enter 确认 · ☆ 收藏常用 · Ctrl+Shift+B 快速打开';
   const footFqbn = document.createElement('span');
   footFqbn.className = 'bp-foot-fqbn';
-  foot.append(footHints, footFqbn);
+  foot.append(footFqbn);
 
   panel.append(head, familyBar, body, foot);
   backdrop.appendChild(panel);
@@ -292,6 +304,7 @@ export function createBoardPicker(container, {
   };
 
   const selectBoard = (it) => {
+    if (container.closest('[inert]')) return;
     if (it.locked) {
       ctrl.close();
       it.onLockedClick?.();
@@ -299,8 +312,6 @@ export function createBoardPicker(container, {
     }
     const prev = currentValue;
     currentValue = it.value;
-    recentIds = recordRecentBoard(recentIds, it.value, 4);
-    writeStoredIds(RECENT_STORAGE_KEY, recentIds);
     if (selectEl) selectEl.value = it.value;
     renderLabel();
     ctrl.close();
@@ -326,8 +337,12 @@ export function createBoardPicker(container, {
       btn.onclick = (e) => {
         e.stopPropagation();
         activeFamily = f.id;
-        renderFamilies();
+        for (const tab of familyBar.children) {
+          tab.classList.toggle('active', tab === btn);
+          tab.setAttribute('aria-selected', String(tab === btn));
+        }
         renderGrid();
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       };
       familyBar.appendChild(btn);
     }
@@ -350,6 +365,8 @@ export function createBoardPicker(container, {
 
   const renderGrid = () => {
     body.replaceChildren();
+    body.scrollTop = 0;
+    footFqbn.textContent = currentValue;
     focusIndex = -1;
     const pinnedSet = new Set(pinnedIds);
     const { sections, total, crossFamilyFallback } = buildBoardSections(items, {
@@ -380,7 +397,11 @@ export function createBoardPicker(container, {
       secEl.className = 'bp-section' + (sec.isQuick ? ' is-quick' : '');
       const titleEl = document.createElement('div');
       titleEl.className = 'bp-sec-title';
-      titleEl.innerHTML = `<span>${sec.title}</span><small>${sec.items.length}</small>`;
+      const heading = document.createElement('span');
+      heading.textContent = sec.title;
+      const count = document.createElement('small');
+      count.textContent = sec.items.length;
+      titleEl.append(heading, count);
       const grid = document.createElement('div');
       grid.className = 'bp-grid';
 
@@ -391,6 +412,7 @@ export function createBoardPicker(container, {
         card.className = 'bp-card' + (isSel ? ' selected' : '') + (it.locked ? ' is-locked' : '');
         card.setAttribute('role', 'option');
         card.setAttribute('aria-selected', String(isSel));
+        if (it.locked) card.setAttribute('aria-disabled', 'true');
         card.tabIndex = -1;
         card.dataset.fqbn = it.value;
 
@@ -409,29 +431,32 @@ export function createBoardPicker(container, {
         pinBtn.type = 'button';
         pinBtn.className = 'bp-pin-btn' + (isPinned ? ' is-pinned' : '');
         pinBtn.title = isPinned ? '取消收藏' : '收藏到顶部常用';
-        pinBtn.setAttribute('aria-label', pinBtn.title);
+        pinBtn.setAttribute('aria-label', pinBtn.title + ' ' + it.label);
+        pinBtn.setAttribute('aria-pressed', String(isPinned));
         pinBtn.innerHTML = STAR_SVG;
         pinBtn.onclick = (e) => {
           e.stopPropagation();
           pinnedIds = togglePinnedBoard(pinnedIds, it.value);
           writeStoredIds(PINNED_STORAGE_KEY, pinnedIds);
           renderGrid();
+          const copies = Array.from(body.querySelectorAll('.bp-card')).filter(c => c.dataset.fqbn === it.value);
+          const next = sec.isQuick ? copies[0] : copies.at(-1);
+          next?.querySelector('.bp-pin-btn').focus({ preventScroll: true });
+          next?.scrollIntoView({ block: 'nearest' });
         };
         actions.appendChild(pinBtn);
         top.append(nameEl, actions);
 
         const meta = document.createElement('div');
         meta.className = 'bp-card-meta';
-        const idText = shortBoardId(it.value);
-        const chipLabel = it.chip ? `${it.chip}` : idText;
         const leftMeta = document.createElement('span');
         leftMeta.className = 'bp-card-chip';
-        leftMeta.textContent = chipLabel === idText ? chipLabel : `${chipLabel} · ${idText}`;
+        leftMeta.textContent = it.chip || it.value;
         meta.appendChild(leftMeta);
 
         if (it.sub) {
           const badge = document.createElement('span');
-          badge.className = 'bp-card-tag' + (it.sub.includes('测试') ? ' is-beta' : '');
+          badge.className = 'bp-card-tag' + (it.sub.includes('测试') ? ' is-beta' : it.sub === '可烧录' ? ' is-ready' : '');
           badge.textContent = it.sub;
           meta.appendChild(badge);
         }
@@ -460,7 +485,6 @@ export function createBoardPicker(container, {
 
   panel.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
-    const cards = getAllCards();
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -468,6 +492,17 @@ export function createBoardPicker(container, {
       trigger.focus();
       return;
     }
+    if (e.key === 'Tab') {
+      const last = Array.from(panel.querySelectorAll('button')).at(-1);
+      if (e.shiftKey && e.target === searchInput || !e.shiftKey && e.target === last) {
+        e.preventDefault();
+        (e.shiftKey ? last : searchInput).focus();
+      }
+      return;
+    }
+    // Enter on a tab, favorite or close button must activate that button only.
+    if (e.target !== searchInput || e.ctrlKey || e.metaKey || e.altKey) return;
+    const cards = getAllCards();
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setActiveCardFocus(focusIndex < 0 ? 0 : focusIndex + 1);
@@ -486,7 +521,7 @@ export function createBoardPicker(container, {
     }
     if (e.key === 'Enter' && cards.length > 0) {
       e.preventDefault();
-      const target = cards[focusIndex >= 0 ? focusIndex : 0];
+      const target = focusIndex >= 0 ? cards[focusIndex] : cards.find(c => c.classList.contains('selected'));
       target?.click();
     }
   });
@@ -507,21 +542,24 @@ export function createBoardPicker(container, {
   const ctrl = {
     trigger,
     menu: backdrop,
+    _container: container,
+    _menu: backdrop,
     open() {
+      if (isOpen || container.closest('[inert]') || trigger.disabled) return;
       onBeforeOpen?.(ctrl);
       isOpen = true;
+      activeFamily = 'all';
       searchInput.value = '';
       renderFamilies();
       renderGrid();
       container.classList.add('open');
       trigger.setAttribute('aria-expanded', 'true');
       backdrop.classList.remove('hidden');
+      familyBar.scrollLeft = 0;
       // Scroll active board into view gently when not searching
       const selEl = body.querySelector('.bp-card.selected');
       if (selEl) selEl.scrollIntoView({ block: 'nearest' });
-      if (window.innerWidth > 660) {
-        requestAnimationFrame(() => searchInput.focus({ preventScroll: true }));
-      }
+      (window.innerWidth > 660 ? searchInput : closeBtn).focus({ preventScroll: true });
     },
     close() {
       if (!isOpen) return;
@@ -529,6 +567,7 @@ export function createBoardPicker(container, {
       container.classList.remove('open');
       trigger.setAttribute('aria-expanded', 'false');
       backdrop.classList.add('hidden');
+      trigger.focus({ preventScroll: true });
       onClose?.(ctrl);
     },
     setItems(newItems, val) {

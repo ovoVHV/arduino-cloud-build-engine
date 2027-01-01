@@ -13,13 +13,13 @@ import {
 import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel, boardMatches,
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
   isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO } from '/static/firmware.mjs?v=9';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
 import { createProjectUI } from '/static/project-ui.mjs?v=9';
-import { createBoardPicker } from './board-picker.mjs?v=1';
+import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
   prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
@@ -428,7 +428,8 @@ document.addEventListener('keydown', (e) => {
   }
 });
 window.addEventListener('resize', () => {
-  closeAllDropdowns();
+  // The centered picker stays open when a mobile keyboard changes the viewport.
+  closeAllDropdowns(dropdownRegistry.get('board'));
   closeTabPopover();
   repositionOpenPopovers();
   syncResponsivePlaceholders();
@@ -535,9 +536,13 @@ function codeOnlyBoard(fqbn) {
   return fqbn === BLUE_PILL || isAVR32U4(fqbn) || isBoardModel(fqbn) || isExtended(fqbn);
 }
 
+function flashCapabilities() {
+  return { ...getSerialTransportCapabilities(),
+    usb: typeof navigator.usb?.requestDevice === 'function', directory: typeof window.showDirectoryPicker === 'function' };
+}
+
 function flashLimit() {
-  return flashRestriction(state.fqbn, state.boardOptions, { ...getSerialTransportCapabilities(),
-    usb: typeof navigator.usb?.requestDevice === 'function', directory: typeof window.showDirectoryPicker === 'function' });
+  return flashRestriction(state.fqbn, state.boardOptions, flashCapabilities());
 }
 
 function refreshFlashAction() {
@@ -2283,7 +2288,8 @@ function renderLibraries(filter = '') {
   items.sort((a, b) => Number(compatible(b, state.fqbn)) - Number(compatible(a, state.fqbn)));
   const targetHeaders = includesIn(state.files[state.activeFile]);
   $('libTarget').textContent = '引入到 ' + state.activeFile;
-  const platform = state.fqbn === BLUE_PILL ? 'STM32' : state.fqbn.startsWith('arduino:avr:') ? 'AVR' : 'ESP32';
+  const platform = state.fqbn === PICO ? 'Pico' : [MINIMA, R4_WIFI].includes(state.fqbn) ? 'UNO R4' :
+    state.fqbn.split(':')[1].toUpperCase();
   $('libSource').textContent = builtin ? platform + ' 常用自带库' : '预装第三方库';
   $('libCount').textContent = items.length === catalog.length ? catalog.length : items.length + ' / ' + catalog.length;
   if (items.length === 0) {
@@ -2652,6 +2658,33 @@ async function cancelActiveJob() {
   }
 }
 
+function syncBoardPicker(ctrl) {
+  const groupRank = b => b.arch_pool === 'avr' ? 2 : b.arch_pool === 'stm32' ? 3 :
+    b.base_fqbn.startsWith('esp8266:') ? 4 : b.base_fqbn === PICO ? 6 : b.arch_pool === 'extended' ? 5 : isBoardModel(b.base_fqbn) ? 1 : 0;
+  const groups = ['ESP32 通用', 'ESP32 开发板', 'Arduino AVR', 'STM32 系列', 'ESP8266', 'Arduino UNO R4', 'Raspberry Pi'];
+  const caps = flashCapabilities();
+  const sorted = [...state.boards].sort((a, b) => groupRank(a) - groupRank(b) ||
+    (a.display_name || a.base_fqbn).localeCompare(b.display_name || b.base_fqbn));
+  ctrl.setItems(sorted.map(b => {
+    const id = b.base_fqbn;
+    const locked = state.editorMode === 'blocks' && codeOnlyBoard(id);
+    const options = id === state.fqbn ? state.boardOptions : {};
+    const reason = flashRestriction(id, options, caps);
+    const ext = id === PICO ? 'UF2' : b.arch_pool === 'avr' ? 'HEX' : 'BIN';
+    const beta = codeOnlyBoard(id) || isMega2560(id, options);
+    return {
+      value: id,
+      label: (b.display_name || id).replace('（测试中）', ''),
+      shortLabel: id === BLUE_PILL ? 'STM32F103C8T6' : undefined,
+      chip: boardChipLabel(b),
+      group: groups[groupRank(b)],
+      locked,
+      onLockedClick: () => showToast('请先切换到代码模式，再选择该板卡'),
+      sub: locked ? '仅代码模式' : reason ? '下载 ' + ext : beta ? '烧录测试中' : '可烧录',
+    };
+  }), state.fqbn);
+}
+
 async function refreshBoards(initial = false) {
   try {
     const resp = await fetch('/v1/boards', { cache: 'no-store', headers: { 'X-ACBE-AVR32U4': 'download', 'X-ACBE-Board-Models': 'download', 'X-ACBE-Extended': 'flash-v1' } });
@@ -2674,6 +2707,17 @@ async function refreshBoards(initial = false) {
     applyQueueSnapshot(statsByPool, data.max_queue_depth || 500, Date.now());
 
     if (initial) {
+      const requested = new URLSearchParams(location.search).get('board');
+      const linked = state.boards.find(b => b.base_fqbn === requested);
+      if (linked && state.fqbn !== requested) {
+        if (state.editorMode === 'blocks' && codeOnlyBoard(requested)) {
+          showToast('请先切换到代码模式，再选择该板卡');
+        } else {
+          state.fqbn = requested;
+          state.boardOptions = {};
+          clearErase();
+        }
+      }
       const sel = $('boardSelect');
       sel.innerHTML = '';
       for (const b of state.boards) {
@@ -2687,31 +2731,10 @@ async function refreshBoards(initial = false) {
         state.fqbn = state.boards[0].base_fqbn;
       }
       sel.value = state.fqbn;
-      const poolSub = { avr: 'AVR', esp32_riscv: 'RISC-V', esp32_xtensa: 'Xtensa', stm32: 'UART' };
-      const groupRank = b => b.arch_pool === 'avr' ? 2 : b.arch_pool === 'stm32' ? 3 :
-        b.base_fqbn.startsWith('esp8266:') ? 4 : b.base_fqbn === PICO ? 6 : b.arch_pool === 'extended' ? 5 : isBoardModel(b.base_fqbn) ? 1 : 0;
-      const groups = ['ESP32 通用', 'ESP32 开发板', 'Arduino AVR', 'STM32 系列', 'ESP8266', 'Arduino UNO R4', 'Raspberry Pi'];
-      const sortedBoards = [...state.boards].sort((a, b) => {
-        const ga = groupRank(a);
-        const gb = groupRank(b);
-        if (ga !== gb) return ga - gb;
-        return (a.display_name || a.base_fqbn).localeCompare(b.display_name || b.base_fqbn);
-      });
-      const boardCtrl = dropdownRegistry.get('board');
-      if (boardCtrl) {
-        boardCtrl.setItems(
-          sortedBoards.map((b) => ({
-            value: b.base_fqbn,
-            label: b.display_name || b.base_fqbn,
-            shortLabel: b.base_fqbn === BLUE_PILL ? 'STM32F103C8T6' : undefined,
-            chip: b.chip,
-            group: groups[groupRank(b)],
-            sub: isAVR32U4(b.base_fqbn) || isBoardModel(b.base_fqbn) || isExtended(b.base_fqbn) ? '烧录测试中' : poolSub[b.arch_pool] || '',
-          })),
-          state.fqbn,
-        );
-      }
       sanitizeOptionsForBoard(currentBoard());
+      syncBoardPicker(dropdownRegistry.get('board'));
+      if (state.resource !== 'files') renderLibraries($('libSearch').value);
+      renderLocalHeaders();
       renderOptionsDrawer();
       updateFqbnPreview();
       syncTemplatePickerForMode();
@@ -3682,6 +3705,7 @@ function assertFlashTarget(fw, { port, eraseAll, intended }) {
 
 function setWriteLock(locked) {
   state.writing = locked;
+  if (locked) dropdownRegistry.get('board')?.close();
   for (const el of document.querySelectorAll('.top-center, .studio-bar, .editor-area, #blocksArea, #toggleSidebarBtn, #coreStatusPill')) {
     el.inert = locked;
   }
@@ -4401,6 +4425,7 @@ function wireEvents() {
     selectEl: $('boardSelect'),
     placeholder: '板型不可用',
     onBeforeOpen: (ctrl) => {
+      syncBoardPicker(ctrl);
       closeAllDropdowns(ctrl);
       closeTopPopovers();
       openDropdowns.add(ctrl);
@@ -5005,18 +5030,6 @@ async function init() {
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
   const urlParams = new URLSearchParams(window.location.search);
-  const urlBoard = urlParams.get('board');
-  if (urlBoard && state.boards.some((b) => b.base_fqbn === urlBoard)) {
-    state.fqbn = urlBoard;
-    state.boardOptions = {};
-    const matchedBoard = currentBoard();
-    if (matchedBoard?.default_core_version) state.coreVersion = matchedBoard.default_core_version;
-    renderBoardPicker();
-    renderOptionsDrawer();
-    updateFqbnPreview();
-    renderLibraryList();
-    renderLocalHeaders();
-  }
   const urlMode = urlParams.get('mode');
   if (urlMode === 'blocks' || state.editorMode === 'blocks') {
     setEditorMode('blocks', { fromProject: true, silent: true });
