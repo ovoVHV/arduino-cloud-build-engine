@@ -144,9 +144,18 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		r.Sizes[filepath.Base(e.group)] += e.bytes
 		groups[e.group] += e.bytes
 	}
+	var overBudget, reserve int64
 	if p.Budget > 0 {
-		excess = max(excess, r.Bytes-p.Budget)
+		overBudget = max(0, r.Bytes-p.Budget)
+		excess = max(excess, overBudget)
+		// The SDK alone can exceed the disk target. Don't sweep every shared
+		// archive on each hourly cooldown when clearing the cache cannot help.
+		// This allowance is global across cores and never overrides the budget.
+		if r.UsedPercent >= 75 && r.UsedPercent < 85 {
+			reserve = min(256<<20, p.Budget/16)
+		}
 	}
+	libBytes := r.Sizes["libs"]
 	age, limit := time.Hour, int64(512<<20)
 	if r.UsedPercent >= 85 {
 		age = 30 * time.Minute
@@ -177,6 +186,9 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		if e.bytes > limit-r.Planned || (!over && r.Planned >= excess) {
 			continue
 		}
+		if kind == "libs" && reserve > 0 && libBytes <= reserve && r.Planned >= overBudget && e.modified.After(now.Add(-24*time.Hour)) {
+			continue
+		}
 		if p.Apply {
 			if !safeDir(e.path) || filepath.Dir(e.path) != e.group {
 				return r, fmt.Errorf("cache tree changed")
@@ -187,6 +199,9 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 			r.Reclaimed += e.bytes
 		}
 		groups[e.group] -= e.bytes
+		if kind == "libs" {
+			libBytes -= e.bytes
+		}
 		r.Planned += e.bytes
 		r.Files++
 	}
