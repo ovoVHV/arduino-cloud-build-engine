@@ -15,6 +15,13 @@ func TestLibraryReserveUnderPersistentDiskPressure(t *testing.T) {
 		entries []entry
 		want    int64
 	}{
+		{"keep only recent display PCH", 79, 6144, []entry{
+			{group: "a/pch", bytes: 150 * mib, modified: now.Add(-3 * time.Hour), costly: true},
+			{group: "b/pch", bytes: 160 * mib, modified: now.Add(-9 * time.Hour), costly: true},
+		}, 160},
+		{"emergency PCH", 85, 6144, []entry{
+			{group: "a/pch", bytes: 150 * mib, modified: now.Add(-3 * time.Hour), costly: true},
+		}, 150},
 		{"costly archive before cheap recent lib", 79, 6144, []entry{
 			{group: "a/libs", bytes: 280 * mib, modified: now.Add(-3 * 24 * time.Hour), costly: true},
 			{group: "b/libs", bytes: 20 * mib, modified: now.Add(-2 * time.Hour)},

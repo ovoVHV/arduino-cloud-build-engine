@@ -41,7 +41,7 @@ func (target libraryTarget) build(ctx context.Context, quiet func() bool) error 
 	start := time.Now()
 	hit, err := target.runner.WarmLibrary(work, target.fqbn, target.header, quiet)
 	if err == nil {
-		log.Printf("SDK library %s %s cached=%t elapsed_ms=%d", target.fqbn, target.header, hit, time.Since(start).Milliseconds())
+		log.Printf("SDK library %s %s archive_hit=%t elapsed_ms=%d", target.fqbn, target.header, hit, time.Since(start).Milliseconds())
 	}
 	return err
 }

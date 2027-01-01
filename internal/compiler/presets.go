@@ -129,5 +129,21 @@ func (r *Runner) WarmLibrary(ctx context.Context, fqbn, header string, quiet fun
 	if err != nil {
 		return false, err
 	}
+	// The 3 MiB U8g2 header still costs several seconds per sketch when the
+	// archive hits. Use exactly the same planner as foreground builds.
+	if header == "U8g2lib.h" && configuredMaxPCHCacheBytes() > 0 {
+		if !seed.allowWarmup() {
+			return art.FromCache, ErrWarmupBusy
+		}
+		files := map[string]string{"sketch.ino": "#include <U8g2lib.h>\n"}
+		resolved, err := ResolveSketchLibraries(files, prof, spec, reg)
+		if err != nil {
+			return art.FromCache, err
+		}
+		hp, _ := seed.EnsureDynamicHeavyPCH(ctx, prof, spec, files, reg, resolved, false, false)
+		if hp == "" {
+			return art.FromCache, errors.New("U8g2 archive ready but PCH unavailable")
+		}
+	}
 	return art.FromCache, nil
 }

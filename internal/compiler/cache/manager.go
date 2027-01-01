@@ -32,7 +32,7 @@ type entry struct {
 
 // Old manifests have no timings; use the archive size as a fallback.
 func costlyArchive(path string, size int64) bool {
-	if size >= 8<<20 {
+	if size >= 8<<20 || legacyHeavy.MatchString(filepath.Base(path)) {
 		return true
 	}
 	var cost struct {
@@ -44,6 +44,8 @@ func costlyArchive(path string, size int64) bool {
 }
 
 var key = regexp.MustCompile(`^(avr(_mega|_nano)?|esp32(s[23]|c[356])?)_[a-zA-Z0-9_.-]*[0-9a-f]{16,20}$`)
+var displayPCH = regexp.MustCompile(`^(avr_nano|esp32(s3|c3)?)_core_U8g2_[0-9a-f]{16}$`)
+var legacyHeavy = regexp.MustCompile(`_(U8g2|lvgl|FastLED)_[0-9a-f]{20}$`)
 var kinds = map[string]string{"pch": "meta.json", "libs": "meta.json", "profiles": "profile.json", "override-libs": "meta.json"}
 
 func Pin(root string) (func(), error) { return lock(root, false) }
@@ -92,6 +94,8 @@ func inspect(root string) ([]entry, error) {
 			if err == nil {
 				if kind == "libs" && meta.Size() <= 64<<10 {
 					item.costly = costlyArchive(path, item.bytes)
+				} else if kind == "pch" {
+					item.costly = displayPCH.MatchString(dir.Name())
 				}
 				items = append(items, item)
 			}
@@ -157,7 +161,11 @@ func evictPriority(kind string) int {
 
 func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report, error) {
 	groups := map[string]int64{}
+	var costlyPCHBytes int64
 	for _, e := range all {
+		if e.costly && filepath.Base(e.group) == "pch" {
+			costlyPCHBytes += e.bytes
+		}
 		r.Bytes += e.bytes
 		r.Sizes[filepath.Base(e.group)] += e.bytes
 		groups[e.group] += e.bytes
@@ -207,6 +215,11 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		if e.bytes > limit-r.Planned || (!over && r.Planned >= excess) {
 			continue
 		}
+		// Covers the six-hour refresh interval, without bypassing either limit.
+		if kind == "pch" && e.costly && !over && reserve > 0 && r.Planned >= overBudget &&
+			costlyPCHBytes <= min(1024<<20, p.Budget/5) && e.modified.After(now.Add(-8*time.Hour)) {
+			continue
+		}
 		if kind == "libs" && reserve > 0 && r.Planned >= overBudget {
 			// One shared cap across all SDKs, not an additional per-board allowance.
 			keep, ttl := reserve, 24*time.Hour
@@ -229,6 +242,8 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		groups[e.group] -= e.bytes
 		if kind == "libs" {
 			libBytes -= e.bytes
+		} else if kind == "pch" && e.costly {
+			costlyPCHBytes -= e.bytes
 		}
 		r.Planned += e.bytes
 		r.Files++

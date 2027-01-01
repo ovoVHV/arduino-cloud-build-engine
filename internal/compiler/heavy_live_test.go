@@ -107,6 +107,9 @@ func TestPreparedLibraries(t *testing.T) {
 			}
 			raw, _ := json.Marshal(out.Stages)
 			t.Logf("%s %s %s %d bytes %v %s", chip, name, out.CompileTime, out.FirmwareSize, out.Libraries, raw)
+			if name == "U8g2" && !strings.HasPrefix(out.PCH, "dyn:") {
+				t.Errorf("missing U8g2 PCH: %s", out.PCH)
+			}
 			i := slices.Index(out.Libraries, name)
 			if !out.FastPath || out.FirmwareSize == 0 || out.Stages == nil || out.Stages.LinkMS == nil ||
 				i < 0 || i >= len(out.Stages.Libraries) || out.Stages.Libraries[i].Status != status {
