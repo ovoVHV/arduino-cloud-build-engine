@@ -209,7 +209,7 @@ func main() {
 	}
 
 	compileJobs := 1
-	if *prewarmSTM32 && len(pools) == 1 && pools[0] == boards.PoolSTM32 && *slots == 1 {
+	if len(pools) == 1 && *slots == 1 && (pools[0] == boards.PoolExtended || (*prewarmSTM32 && pools[0] == boards.PoolSTM32)) {
 		compileJobs = 2
 	}
 	newPoolRunner := func(runnerBaseDir, tmpSub string) *compiler.Runner {

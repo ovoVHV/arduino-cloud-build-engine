@@ -231,11 +231,11 @@ export async function flashMega2560({ port, hexBytes, beforeWrite, onLog = () =>
 }
 
 export async function flashAvrUno({ port, hexBytes, cpu = 'atmega328', baudRate = 115200, boardName = 'Arduino AVR',
-  beforeWrite, onLog = () => {}, onProgress = () => {} }) {
+  capacity, verify = false, beforeWrite, onLog = () => {}, onProgress = () => {} }) {
   const target = cpus[cpu === 'atmega328old' ? 'atmega328' : cpu];
   if (!target?.signature) throw new Error('无法确认目标 AVR 芯片，已停止烧录。');
   const hexText = new TextDecoder('utf-8').decode(hexBytes);
-  const { image, actualBytes, pageSize } = parseIntelHex(hexText, target.pageSize, target.capacity);
+  const { image, actualBytes, pageSize } = parseIntelHex(hexText, target.pageSize, Math.min(capacity ?? target.capacity, target.capacity));
   onLog(`[AVR] 解析 Intel HEX 成功：有效代码 ${actualBytes} 字节，对齐 ${image.length / pageSize} 页 (${image.length} B)`);
 
   await port.open({ baudRate });
@@ -371,6 +371,16 @@ export async function flashAvrUno({ port, hexBytes, cpu = 'atmega328', baudRate 
       const progResp = await br.readExact(2, 1500);
       if (progResp[0] !== STK_INSYNC || progResp[1] !== STK_OK) {
         throw new Error(`写入页 0x${offset.toString(16)} 失败`);
+      }
+      if (verify) {
+        await send([STK_LOAD_ADDRESS, wordAddr & 0xff, wordAddr >> 8, CRC_EOP]);
+        const ack = await br.readExact(2, 800);
+        if (ack[0] !== STK_INSYNC || ack[1] !== STK_OK) throw new Error('AVR 读回地址无效。');
+        await send([0x74, pageSize >> 8, pageSize & 255, 0x46, CRC_EOP]);
+        const read = await br.readExact(pageSize + 2, 1500);
+        if (read[0] !== STK_INSYNC || read[pageSize+1] !== STK_OK || page.some((v,i) => v !== read[i+1])) {
+          throw new Error('Pro Mini 读回校验失败：0x' + offset.toString(16));
+        }
       }
       onProgress(Math.min(offset + pageSize, total), total);
     }

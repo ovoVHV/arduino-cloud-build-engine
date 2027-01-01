@@ -27,18 +27,20 @@ test('firmware eligibility covers every file, board option, core and link mode',
   assert.equal(firmwareFilename('my:demo', {baseFqbn:state.fqbn, archPool:'avr'}), 'my_demo-uno.hex');
 });
 
-test('model search tolerates punctuation and download targets stay out of generic uploaders', () => {
+test('model search tolerates punctuation and only supported models get a serial uploader', () => {
   const caps = { supported: true, hasWebSerial: true, isSecure: true };
   for (const model of ['esp32cam', 'esp32doit-devkit-v1', 'esp32wrover', 'lolin32', 'nodemcu-32s', 'XIAO_ESP32C3', 'XIAO_ESP32C6', 'XIAO_ESP32S3']) {
     const id = 'esp32:esp32:' + model;
     assert(isBoardModel(id));
-    assert.match(flashRestriction(id, {}, caps), /合并 BIN/);
+    assert.equal(flashRestriction(id, {}, caps), '');
+    assert.match(flashRestriction(id, {}, {...caps, hasWebSerial:false}), /下载/);
     assert(boardMatches({value:id}, model.replace(/[-_]/g, ' ').toLowerCase()));
   }
   assert(boardMatches({label:'Seeed XIAO ESP32S3'}, 'xiao esp32-s3'));
   assert(!boardMatches({label:'Seeed XIAO ESP32S3'}, 'esp32-c3'));
   const baseFqbn = 'arduino:avr:pro';
-  assert.match(flashRestriction(baseFqbn, {}, caps), /HEX/);
+  assert.equal(flashRestriction(baseFqbn, {}, caps), '');
+  assert.match(flashRestriction('esp32:esp32:unlisted', {}, caps), /下载/);
   assert.equal(firmwareFilename('Demo', {baseFqbn, boardOptions:{cpu:'8MHzatmega328'}}), 'Demo-pro-8MHzatmega328.hex');
 });
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
+import { proConfig } from './static/firmware.mjs';
 
 const source = await readFile(new URL('./static/avr-flasher.js', import.meta.url));
 const { parseIntelHex, flashMega2560, flashAvrUno } = await import('data:text/javascript;base64,' + source.toString('base64'));
@@ -108,13 +109,14 @@ for (const fault of ['chip','disconnect','checksum','sequence','status','changed
   });
 }
 
-function stk500v1Device(mode = 'delayed_dup_sync') {
+function stk500v1Device(mode = 'delayed_dup_sync', pro) {
+  let saved;
   let stream;
   let syncCalls = 0;
   let inProgMode = false;
   const state = { pages: 0, locked: false, left: false, released: false };
   const port = {
-    async open() {},
+    async open({baudRate}) { if (pro) assert.equal(baudRate, pro.cpu === 'atmega168' ? 19200 : 57600); },
     async close() { state.released = !this.readable.locked && !this.writable.locked; },
     async setSignals() {},
     readable: new ReadableStream({
@@ -146,7 +148,7 @@ function stk500v1Device(mode = 'delayed_dup_sync') {
             stream.enqueue(Uint8Array.of(0x15, 0x00, 0x00, 0x00, 0x00));
           } else if (mode === 'bad_sig_frame') {
             stream.enqueue(Uint8Array.of(0x15, 0xde, 0xad, 0xbe, 0xef));
-          } else if (mode === 'wrong_chip') {
+          } else if (mode === 'wrong_chip' || pro?.cpu === 'atmega168') {
             stream.enqueue(Uint8Array.of(0x14, 0x1e, 0x94, 0x06, 0x10));
           } else {
             stream.enqueue(Uint8Array.of(0x14, 0x1e, 0x95, 0x0f, 0x10));
@@ -158,8 +160,13 @@ function stk500v1Device(mode = 'delayed_dup_sync') {
           stream.enqueue(Uint8Array.of(0x14, 0x10));
         } else if (cmd === 0x64) {
           assert(state.locked);
+          saved = pkt.slice(4,-1);
           state.pages++;
           stream.enqueue(Uint8Array.of(0x14, 0x10));
+        } else if (cmd === 0x74) {
+          assert(pro && saved.length === 128);
+          if (mode === 'corrupt') saved[0] ^= 1;
+          stream.enqueue(Uint8Array.of(0x14, ...saved, 0x10));
         } else if (cmd === 0x51) {
           state.left = true;
           inProgMode = false;
@@ -173,10 +180,25 @@ function stk500v1Device(mode = 'delayed_dup_sync') {
     hexBytes: encode(small),
     cpu: 'atmega328',
     baudRate: 115200,
+    ...pro,
     beforeWrite() { state.locked = true; },
   });
   return { run, state };
 }
+
+test('Pro Mini checks bootloader limits, speed, signature and page readback', async () => {
+  for (const cpu of ['8MHzatmega168','16MHzatmega168','8MHzatmega328','16MHzatmega328']) {
+    const config = proConfig({cpu});
+    assert.equal(config.capacity, cpu.endsWith('168') ? 14336 : 30720);
+    const device = stk500v1Device('pro', config);
+    await device.run();
+    assert.equal(device.state.pages,1);
+    assert(device.state.released);
+  }
+  assert.throws(() => proConfig({cpu:'atmega1280'}));
+  await assert.rejects(stk500v1Device('corrupt', proConfig({})).run(), /读回/);
+  await assert.rejects(flashAvrUno({ ...proConfig({}), hexBytes:encode(reset + ':01780000FF88\n' + end) }), /Flash/);
+});
 
 test('STK500v1 drains pre-reset noise and delayed duplicate sync replies before reading signature', async () => {
   const { run, state } = stk500v1Device('delayed_dup_sync');

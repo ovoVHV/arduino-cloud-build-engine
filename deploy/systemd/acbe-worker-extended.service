@@ -1,0 +1,13 @@
+[Unit]
+Description=CK Arduino Studio isolated ESP8266, UNO R4 and Pico compiler
+After=network-online.target postgresql.service nats-server.service
+
+[Service]
+EnvironmentFile=/etc/acbe/env
+ExecStart=/usr/local/bin/acbe-worker-extended -worker-id extended-boards -pools extended -base /opt/acbe-boards-20270101 -esp32-core-dirs= -tmp /dev/shm/acbe-extended -slots 1 -max-compiles 1 -require-tmpfs -bwrap -cgroup -require-precompiled=true -fastpath=false -splitlink-mode=off -splitlink-boards= -warm-presets=false -runtime-gc=off -metrics-addr 127.0.0.1:9094 -ops-addr= -lease 60s
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=200s
+
+[Install]
+WantedBy=multi-user.target
