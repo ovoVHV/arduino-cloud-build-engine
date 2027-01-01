@@ -3712,6 +3712,7 @@ async function flashFirmwareToHardware(fw, request) {
   // After the handshake, freeze edits for the physical write. Never abort a write midway on an edit.
   const beforeWrite = () => {
     assertFlashTarget(fw, request);
+    if (caterina && request.port.connected === false) throw new Error('启动串口已断开，请按 RESET 重试。');
     closeAllDropdowns();
     closeTopPopovers();
     setWriteLock(true);

@@ -19,7 +19,12 @@ try {
       getInfo: () => ({usbVendorId:0x2341,usbProductId:sim.pid | 0x8000}),
       async open(opts) { sim.opens.push(opts.baudRate); },
       async setSignals() {},
-      async close() { sim.grants = sim.auto ? [boot] : []; },
+      async close() {
+        sim.grants = sim.auto ? [boot] : [];
+        const unplug = new Event('disconnect');
+        Object.defineProperty(unplug,'target',{value:this});
+        navigator.serial.dispatchEvent(unplug);
+      },
     };
     const boot = {
       getInfo: () => ({usbVendorId:0x2341,usbProductId:sim.pid}),
@@ -69,6 +74,8 @@ try {
       base_fqbn:fqbn,full_fqbn:fqbn,arch_pool:'avr',firmware_sha256:sha,firmware_name:'firmware.hex',compile_ms:50}});
   });
   await page.goto('http://127.0.0.1:' + port);
+  // On Jan 1-3 the full-screen holiday show opens on the first visit.
+  if (await page.locator('#nyDockClose').isVisible()) await page.click('#nyDockClose');
   const idle = () => page.waitForSelector('#flashBtn:enabled');
   const board = id => page.selectOption('#boardSelect','arduino:avr:' + id,{force:true});
   await board('leonardo');
@@ -98,7 +105,7 @@ try {
   assert.deepEqual(errors,[]);
 } catch (err) {
   const context = await page.locator('#stagePill,#headerRecovery,#buildLog,#caterinaTitle').allTextContents();
-  console.error('::error::' + JSON.stringify([err.message.slice(0,240),errors,context]).slice(0,1450));
+  console.error('::error::' + JSON.stringify([err.message.slice(0,650),errors,context]).slice(0,1850));
   throw err;
 } finally {
   await browser.close();
