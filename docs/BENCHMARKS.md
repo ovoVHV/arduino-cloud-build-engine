@@ -2,6 +2,27 @@
 
 这份记录汇总了单台 **4 核 4 GiB** Ubuntu 22.04 服务器（`cgroup v2`、`tmpfs`、`bubblewrap`、PostgreSQL、NATS JetStream、本地对象存储，并行编译槽位 `max_compiles=4`）上的几次典型测试数据，方便评估单机大概能撑多大负载。
 
+## ESP32-S3 N16R8：修改 OLED 示例后重编
+
+2027-01-01 在同一线上服务对照主 Worker 版本 `094511e` 与 `191dceb`。使用自写示例和独立测试流量，串行提交。目标为 `esp32:esp32:esp32s3`、Core `3.3.13`、`CDCOnBoot=cdc`、`FlashSize=16M`、`PSRAM=opi`、`PartitionScheme=app3M_fat9M_16MB`。
+
+两组均指定 `no_cache=true`，命中 U8g2 专用动态预编译头和库归档，使用 Split-Link core。按顺序把下面的 Y 坐标设为 11、12、11。每次下载固件，检查长度和 SHA-256；同一位置的两版固件逐字节摘要一致，改变坐标后摘要也发生变化。
+
+| Worker | 第一次 | 第二次 | 第三次 | 编译中位数 |
+| --- | ---: | ---: | ---: | ---: |
+| 优化前 | 3617 ms | 3932 ms | 3243 ms | 3617 ms |
+| 优化后 | 2667 ms | 2302 ms | 2241 ms | 2302 ms |
+
+```cpp
+#include <Wire.h>
+#include <U8g2lib.h>
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0,U8X8_PIN_NONE);
+void setup(){oled.begin();oled.clearBuffer();oled.setFont(u8g2_font_6x10_tr);oled.drawStr(1,11,"CK Studio");oled.sendBuffer();}
+void loop(){delay(100);}
+```
+
+这里的中位数降低约 36%，只反映这组小样本的服务端 `compile_ms`。**不包含预热成本，不能用来推算清空库缓存后的首次编译、其他板型或真机烧录速度。** 不要为复现实验清除生产缓存。
+
 ## 先说清楚测试口径
 
 1. **`no_cache=true` 不等于“空白环境全新冷编译”**：

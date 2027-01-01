@@ -5,16 +5,17 @@
 ## 1. 模块划分
 
 - [`phase2-baseline/`](../phase2-baseline/) — 早期 Phase-2 只读归档，保留当时的基线代码和脚本。
-- [`internal/boards/`](../internal/boards/) — 9 款开发板白名单、ESP32 双内核（`3.3.13` / `4.0.0`）路径解析、配置菜单定义与文件名校验。
+- [`internal/boards/`](../internal/boards/) — 27 个基础板型、内核路径、参数菜单和工程校验。默认基础组 9 个；开启 32U4、扩展型号、STM32 和扩展架构后分别增加 2、9、1 和 6 个。积木支持由独立的[引脚配置](../internal/web/static/blocks-boards.mjs)决定，不从架构名推测。
 - [`internal/sandbox/`](../internal/sandbox/) — `bubblewrap` 隔离（断网 + 只读挂载工具链）、`systemd-run --scope` 的 cgroup v2 内存/CPU 限制、256 KiB 日志截断。
 - [`internal/compiler/`](../internal/compiler/) — 核心编译流程、多文件处理、`arduino-ctags` 原型生成、纯 Go 实现的 ESP32 `elf2image` / 分区表 / 合并镜像打包、动态 PCH 缓存、第三方库缓存，以及可选的 Split-Link。
 - [`internal/bom/`](../internal/bom/) — 记录每次构建用的工具链和库版本摘要，读取时重新核对哈希。
 - [`internal/storage/`](../internal/storage/) — 本地目录与 S3 / MinIO / OSS 存储封装，读写都做流式 SHA-256 与长度检查；发现缓存文件损坏时改用新 key 重新写入修复。
 - [`internal/jobs/`](../internal/jobs/) — PostgreSQL（`pgx/v5`）和内存版的任务状态机：用事务 outbox 保证入队不丢消息，用 `lease_token` 防止失租的旧 Worker 覆盖状态，用 `pg_advisory_xact_lock` 在建任务时原子校验并发上限。
-- [`internal/queue/`](../internal/queue/) — 按 `avr`、`esp32_riscv`、`esp32_xtensa` 拆分的 NATS JetStream 队列。
+- [`internal/queue/`](../internal/queue/) — 按 `avr`、`esp32_riscv`、`esp32_xtensa`、`stm32`、`extended` 拆分的 NATS JetStream 队列。最后一组包含 ESP8266、Pico 与 UNO R4。队列只负责投递，任务是否仍可领取由任务仓库决定。
 - [`internal/api/`](../internal/api/) — HTTP / SSE 服务、Cookie 与 API Key 鉴权、限流，以及全站队列状态广播（`/v1/queue/stream`）。
-- [`internal/worker/`](../internal/worker/) — 编译 Worker；单机多池共用时按 `avr > esp32_riscv > esp32_xtensa` 分配槽位，排队超过 15 秒的任务自动提权，避免大项目把小板子堵死或者反过来饿死。
-- [`internal/web/`](../internal/web/) — 通过 `embed.FS` 打进二进制的网页 IDE、WebSerial 烧录（`esptool-js` + AVR STK500v1）、硬件复位和串口监视器。
+- [`internal/worker/`](../internal/worker/) — 编译 Worker；进程内共享槽位，调度考虑任务所有者、预计成本和等待时间。等待过久的请求优先。详见[单机调度](SINGLE_NODE_OPERATIONS.md#调度与编译)。
+- [`internal/web/`](../internal/web/) — 嵌入 API 的网页 IDE、本机项目存储、积木生成器和串口监视器。浏览器依据板型和设备能力选择 Web Serial、WebUSB、UF2 卷或下载。见[写入限制与目标检查](../internal/web/static/firmware.mjs)。
+- [`internal/analytics/`](../internal/analytics/) 和 [`internal/ops/`](../internal/ops/) — 构建统计和运行状态。运维面板与公开编译接口分开部署和授权。
 - [`cmd/acbe-gc/`](../cmd/acbe-gc/) — 清理过期任务记录和孤儿固件文件（配合 `acbe-gc.timer` 定时跑）。
 
 ## 2. 实时状态推送（SSE）
@@ -30,14 +31,14 @@
 配置 `ACBE_ESP32_CORES=3.3.13,4.0.0` 和 `ACBE_ESP32_CORE_DIRS` 后，两套工具链放在各自独立的目录里：
 - **`3.3.13`（ESP-IDF 5.5，默认）**：保留老的 `BLEDevice.h` / `BLEServer.h` / `BLE2902.h` 和 `FastLED` 等生态库兼容性。
 - **`4.0.0`（ESP-IDF 6）**：提供新版 `BLE.h` 和 Matter 支持。
-- 两边只共享只读的 `user/libraries`（132 个第三方库），`core.a`、编译好的库 `.a`、PCH、Split-Link 底座、构建清单和固件缓存全部按内核版本隔离。
+- 各 SDK 的库目录可分别维护。库目录以部署内容为准，不能把 `/v1/libraries` 的总条目数视为每个架构都兼容的库数。`core.a`、库归档、PCH 和 Split-Link 底座必须匹配当前构建环境。
 
 ## 4. 编译加速与兼容边界
 
-### 默认开启（和官方工具链等价）
+### 快速路径与回退
 1. **预编译 `core.a` 和第三方库缓存**：库缓存命中时按文件核对 `.a` / `.o` 的名称、大小和 SHA-256。运行时缓存和自定义配置缓存损坏后重新编译；旧离线库缺少摘要时跳过该条目，可用新版 `prepare-fastpath.sh` 重新制作离线包。
-2. **纯打包参数分离**：只改 `FlashSize`、`FlashFreq`、`PartitionScheme` 时不需要重新跑编译器，直接用 Go 重新打包 `bootloader.bin`、`partitions.bin` 和 `.merged.bin`。
-3. **动态 PCH（Schema v2）**：只有当本次代码引入的头文件是某个预热 PCH 头文件的严格子集、且宏和选项一致时才命中；热点但还没预热的组合丢进后台有界队列慢慢编译，不阻塞当前请求。
+2. **纯打包参数分离**：ESP32 的 `splitBoardOptions` 区分编译参数和镜像参数。只改分区等打包参数时，不必因此重建整个核心；不表示跳过草图编译或固件校验。
+3. **动态 PCH**：优先匹配完整的头文件组合和依赖摘要；未命中时可复用符合条件的已缓存子集，补建完整组合的工作留到后台。前置宏、用户覆盖配置等可能让本次编译跳过 PCH。
 4. **明确语法错误直接返回**：用户代码写错导致编译失败时直接把报错返回，不再白白重跑一次 `arduino-cli`。
 
 ### 实验性：ESP32 Split-Link（默认关闭：`ACBE_SPLIT_LINK_MODE=off`）
@@ -52,9 +53,17 @@
   - [实板包](../tools/board-regress/HARDWARE.md)使用独立工程标签，标准链接回退不计为分体通过。
   - 对放开到 `allowlist` 的板型做实体板回归（WiFi/HTTP、BLE、I2C/SPI 屏幕、GPIO 中断、NeoPixel、深度睡眠）。
 
-### 启发式跨选项库继承（默认关闭：`ACBE_HEURISTIC_LIB_INHERIT=false`）
-- 靠扫源码猜某个库受不受编译选项影响，随着生态升级维护成本会越来越高，所以默认关闭。常用的 `CDCOnBoot=cdc`、`PSRAM=opi` 等组合直接按选项哈希独立缓存。
-- 遇到自定义前置配置头文件（比如 `TFT_eSPI` 自己的 `User_Setup.h`）或无法确认的宏时，直接跳过共享缓存，必要时自动退回官方 `arduino-cli`。
+### 参数变化、库复用与预热
+
+1. [快速路径](../internal/compiler/fastpath.go)优先查找当前参数的库产物。工程中的库配置覆盖文件（如 `User_Setup.h`）走独立路径，不参与普通库复用。
+2. 对允许增量派生的 ESP32 参数组合，[兼容性分析](../internal/compiler/compat_accel.go)检查编译选项、依赖头、库头和源文件。只有已审计 SDK 内、带内容及依赖摘要的第三方库，且结论为零受影响单元时，才记住该结论。键含环境、板型、两份编译参数签名、选项、库标识与内容摘要、依赖摘要和包含路径。每个 Runner 最多记 256 条，满后下一次插入重置，重启失效。
+3. 分析命中不等于库存在。[库缓存](../internal/compiler/libcache.go)仍需验证产物；不同条件下重新分析、派生部分对象或完整编译。单独的启发式继承开关 `ACBE_HEURISTIC_LIB_INHERIT` 默认关闭。
+4. 默认 ESP32 SDK 安装了 `user/libraries/U8g2/src/U8g2lib.h` 时，[预热任务](../cmd/worker-agent/presets.go)为 S3 N16R8 增加独立的 OLED 示例。它与前台共享兼容性结论，不使用用户源码。成功分体链接后可保存 `libU8g2.a` 和元数据，使用独立快照，不覆盖 NeoPixel 或基本板卡 PCH。
+5. [快照恢复](../internal/compiler/preset_store.go)按 SDK、环境摘要和目录键匹配，验证后原子发布；不匹配或损坏走正常构建。U8g2 大型 PCH 仍在运行缓存内，受磁盘压力和回收策略约束。空闲预热并不保证任意新库首次请求都快。
+
+### 不同平台的增量边界
+
+开启 `ACBE_INCREMENTAL` 后，工程编译单元与公共库归档分开管理。前者按任务所有者、环境和工程输入隔离，不能以同名文件代替内容判断。AVR / ESP32 见 [units.go](../internal/compiler/units.go)，Blue Pill 见 [STM32 种子](../internal/compiler/stm32_seed.go) 和 [增量路径](../internal/compiler/stm32_incremental.go)，其他平台见 [扩展板 CLI 路径](../internal/compiler/extended_incremental.go)。不要把 ESP32 的 Split-Link 命中率当作所有平台的加速指标。
 
 ## 5. 单机升级与回归
 

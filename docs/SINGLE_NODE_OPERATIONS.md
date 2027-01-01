@@ -22,6 +22,10 @@
 
 ## 缓存策略
 
+在主 Worker 的默认 ESP32 SDK 中安装 U8g2 后，可用 `-prepare-presets -preset-dir "$PRESETS" -runtime-gc report` 离线预建。需沿用正式服务的 SDK 映射、板卡挂载、沙箱配置以及允许 S3 和 C3 的 Split-Link 策略。命令不领取线上任务。确认日志出现 `prebuilt preset s3_n16r8/u8g2`，私有目录出现 `*.seed.libs.u8g2`。未安装该库的 SDK 仍只处理原有固定预设。
+
+设置 `ACBE_WARM_PRESETS=true` 和 `ACBE_PRESET_DIR` 后，主进程空闲时会刷新预设。OLED 只持久化库归档和元数据，不将大型 PCH 复制到快照。进程重启会清空兼容性分析结果，空闲试编可以提前填充。使用只读目录或遇到磁盘压力时，应先检查可用空间和服务账户权限，不要删除运行中的 SDK。
+
 同一构建有时会产生不同的二进制，例如动态底座首次预热前后。对象内容冲突时，Worker 单独存放新产物，保留校验通过的旧索引。如果另一任务抢先提交了不同产物，当前任务带原租约再次提交，只关联自己的产物，不改索引或写入自愈事件。`acbe_artifact_index_preserved_total` 统计保留索引的交付。
 
 `ACBE_RUNTIME_GC` 默认 `off`，保留原有局部回收。`report` 只预估统一回收，`apply` 执行统一回收。两个模式都接管原来 PCH 和自定义库的局部回收。建议先以 `report` 核对日志。`ACBE_RUNTIME_BUDGET_MB` 默认 6144 MiB，跨内核合计。每个根目录还遵循 `ACBE_MAX_PCH_CACHE_MB` 和自定义库的 256 MiB 限额。
