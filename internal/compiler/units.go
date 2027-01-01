@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +17,9 @@ import (
 // Keep only ccache result records, never manifests or input files. Each
 // invocation gets a private copy under /work. No shared writable sandbox mount.
 const (
-	unitLimit  = 4 << 20
-	unitBudget = 32 << 20
+	unitLimit   = 4 << 20
+	unitBudget  = 32 << 20
+	unitRecords = 64
 )
 
 var recordName = regexp.MustCompile(`^(?:[0-9a-f]/){1,7}[a-z0-9]{12,64}R$`)
@@ -28,7 +30,8 @@ type unitRecord struct {
 }
 type unitEntry struct {
 	files   map[string]unitRecord
-	sources map[string][32]byte // STM32 source fingerprints, never source contents
+	used    map[string]time.Time // ccache result mtimes, not the time of the sandbox copy
+	sources map[string][32]byte  // STM32 source fingerprints, never source contents
 	bytes   int
 	last    time.Time
 }
@@ -118,18 +121,27 @@ func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSess
 		return nil
 	}
 	u := &unitSession{store: &r.units, scope: key, dir: dir}
-	if e := r.units.load(key); e != nil {
-		for name, v := range e.files {
-			if !recordName.MatchString(name) || sha256.Sum256(v.data) != v.digest {
-				continue
-			}
-			path := filepath.Join(dir, name)
-			if os.MkdirAll(filepath.Dir(path), 0700) == nil {
-				_ = os.WriteFile(path, v.data, 0600)
-			}
+	u.restore()
+	return u
+}
+
+func (u *unitSession) restore() {
+	e := u.store.load(u.scope)
+	if e == nil {
+		return
+	}
+	for name, v := range e.files {
+		if !recordName.MatchString(name) || sha256.Sum256(v.data) != v.digest {
+			continue
+		}
+		path := filepath.Join(u.dir, name)
+		if os.MkdirAll(filepath.Dir(path), 0700) != nil || os.WriteFile(path, v.data, 0600) != nil {
+			continue
+		}
+		if used := e.used[name]; !used.IsZero() {
+			_ = os.Chtimes(path, used, used)
 		}
 	}
-	return u
 }
 
 // Keep the direct compiler path for PCH builds. Caching a precompiled header
@@ -159,27 +171,50 @@ func (u *unitSession) commit() int {
 	if u == nil {
 		return 0
 	}
-	e := &unitEntry{files: map[string]unitRecord{}}
+	// ccache touches hits. Prefer them and new results over stale revisions;
+	// applying the budget in WalkDir order pins lexically early hashes forever.
+	type candidate struct {
+		name string
+		used time.Time
+	}
+	var results []candidate
+	now := time.Now()
 	n := 0
 	_ = filepath.WalkDir(u.dir, func(path string, de os.DirEntry, err error) error {
 		n++
-		if n > 512 || len(e.files) >= 64 {
+		if n > 512 {
 			return filepath.SkipAll
 		}
 		if err != nil || !de.Type().IsRegular() {
 			return nil
 		}
-		name, _ := filepath.Rel(u.dir, path)
-		if !recordName.MatchString(name) {
+		name, err := filepath.Rel(u.dir, path)
+		name = filepath.ToSlash(name)
+		if err != nil || !recordName.MatchString(name) {
 			return nil
 		}
-		b, err := limitedRead(path, unitLimit-e.bytes)
-		if err == nil && len(b) > 0 {
-			e.files[name] = unitRecord{b, sha256.Sum256(b)}
-			e.bytes += len(b)
+		if info, err := de.Info(); err == nil && info.Size() > 0 && info.Size() <= unitLimit {
+			used := info.ModTime()
+			if used.After(now) {
+				used = now
+			}
+			results = append(results, candidate{name, used})
 		}
 		return nil
 	})
+	sort.SliceStable(results, func(i, j int) bool { return results[i].used.After(results[j].used) })
+	e := &unitEntry{files: map[string]unitRecord{}, used: map[string]time.Time{}}
+	for _, result := range results {
+		if len(e.files) >= unitRecords || e.bytes == unitLimit {
+			break
+		}
+		b, err := limitedRead(filepath.Join(u.dir, result.name), unitLimit-e.bytes)
+		if err == nil && len(b) > 0 {
+			e.files[result.name] = unitRecord{b, sha256.Sum256(b)}
+			e.used[result.name] = result.used
+			e.bytes += len(b)
+		}
+	}
 	u.store.put(u.scope, e)
 	hits := 0
 	if matches, _ := filepath.Glob(filepath.Join(u.dir, "hits.*")); len(matches) > 0 {

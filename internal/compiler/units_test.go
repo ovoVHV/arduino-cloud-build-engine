@@ -1,11 +1,79 @@
 package compiler
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
+
+func TestUnitRetentionUnderPressure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		size  int
+	}{
+		{"record limit", unitRecords, 64},
+		{"byte limit", 4, unitLimit / 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &unitSession{store: &unitStore{}, dir: t.TempDir()}
+			write := func(name string, size int, when time.Time) {
+				t.Helper()
+				path := filepath.Join(u.dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, make([]byte, size), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, when, when); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := time.Now().Add(-time.Hour).Truncate(time.Second)
+			stale := func(i int) string { return fmt.Sprintf("0/a/%032xR", i) }
+			for i := 0; i < tc.count; i++ {
+				write(stale(i), tc.size, old.Add(time.Duration(i)*time.Second))
+			}
+			u.commit()
+			u.dir = t.TempDir()
+			u.restore()
+			touched := old.Add(10 * time.Minute)
+			hit := filepath.Join(u.dir, stale(0))
+			if err := os.Chtimes(hit, touched, touched); err != nil {
+				t.Fatal(err)
+			}
+			const fresh = "f/f/0123456789abcdefR"
+			write(fresh, tc.size, touched.Add(time.Second))
+			write("f/f/0123456789abcdefM", 20, touched.Add(time.Second))
+			write("f/f/0123456789abcdef0R", unitLimit+1, touched.Add(time.Second))
+			u.commit()
+			e := u.store.load(u.scope)
+			if e == nil || len(e.files) != tc.count || e.bytes != tc.count*tc.size {
+				t.Fatal("retained results outside the expected budget")
+			}
+			for _, name := range []string{stale(0), fresh} {
+				if len(e.files[name].data) != tc.size {
+					t.Fatalf("lost current result %s", name)
+				}
+			}
+			if _, ok := e.files[stale(1)]; ok {
+				t.Fatal("oldest untouched revision survived eviction")
+			}
+			u.dir = t.TempDir()
+			u.scope[0]++
+			u.restore()
+			if files, err := os.ReadDir(u.dir); err != nil || len(files) != 0 {
+				t.Fatal("restored another scope's cache")
+			}
+		})
+	}
+}
 
 func TestUnitScopeUsesCompilerProfile(t *testing.T) {
 	key := func(owner, env, board, k, v string) [32]byte {
