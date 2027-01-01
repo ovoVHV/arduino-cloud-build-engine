@@ -64,13 +64,16 @@ func TestBluePillMultiFileCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 			for name := range seed.files {
-				if filepath.Ext(name) == ".o" || filepath.Base(name) == "objs.a" {
+				// Linux may link objects directly without intermediate objs.a files.
+				// Check the shared core archive and every intermediate archive present.
+				isArchive := filepath.Base(name) == "objs.a" || filepath.Base(name) == "core.a" && strings.HasPrefix(filepath.ToSlash(name), "cores/")
+				if filepath.Ext(name) == ".o" || isArchive {
 					path := filepath.Join(cache, name)
 					st, err := os.Stat(path)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if filepath.Base(name) == "objs.a" {
+					if isArchive {
 						archives[path] = st.ModTime()
 					} else {
 						objects[path] = st.ModTime()
@@ -157,7 +160,7 @@ func TestBluePillMultiFileCLI(t *testing.T) {
 				}
 			}
 			t.Logf("%s: reused %d/%d SDK archives", label, saved, len(archives))
-			if saved == 0 || saved != len(archives) {
+			if saved == 0 || saved != len(archives) || runtime.GOOS == "windows" && len(archives) == 1 {
 				t.Fatal("CLI rebuilt SDK archives")
 			}
 		}

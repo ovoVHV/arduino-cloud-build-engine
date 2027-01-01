@@ -12,9 +12,12 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 		}
 		for _, coreVer := range cores {
 			menus, presets := OptionsSchemaForCore(fqbn, coreVer)
-			if spec.Chip == "avr" {
+			if spec.Chip == "avr" || IsAVR32U4(fqbn) {
 				if len(menus) != 0 || len(presets) != 0 {
 					t.Fatalf("expected no options schema for %s", fqbn)
+				}
+				if _, err := ValidateAndNormalize(fqbn, map[string]string{"cpu": "atmega328"}, minimalSketch, nil); err == nil {
+					t.Fatalf("fixed board %s accepted a Nano CPU option", fqbn)
 				}
 				continue
 			}
