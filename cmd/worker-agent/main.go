@@ -116,6 +116,7 @@ func main() {
 	incremental := flag.Bool("incremental", strings.EqualFold(os.Getenv("ACBE_INCREMENTAL"), "true"), "reuse scoped multi-file objects in bwrap")
 	adaptive := flag.Bool("adaptive-slots", strings.EqualFold(os.Getenv("ACBE_ADAPTIVE_SLOTS"), "true"), "reduce compile slots under sustained host pressure")
 	prepare := flag.Bool("prepare-presets", false, "audit and seed fixed presets offline without connecting to PostgreSQL or NATS")
+	prepareLibraries := flag.Bool("prepare-libraries", false, "verify and build installed heavy SDK libraries offline")
 	presetDir := flag.String("preset-dir", os.Getenv("ACBE_PRESET_DIR"), "private path for verified preset snapshots")
 	auditOnly := flag.Bool("audit-only", false, "audit configured pools without connecting to services")
 	auditParallel := flag.Int("audit-parallel", envIntOrDefault("ACBE_AUDIT_PARALLEL", 2), "bounded pool audits (1-4)")
@@ -278,10 +279,18 @@ func main() {
 	if defaultESP32Core != "" {
 		presetRunner = esp32RunnersByVer[defaultESP32Core]
 	}
-	if *prepare || *auditOnly {
+	libraries := libraryPlan(presetRunner, baseRunner, defaultESP32Core)
+	if *prepare || *auditOnly || *prepareLibraries {
 		for res := range audits {
 			if res.err != nil {
 				log.Fatal(res.err)
+			}
+		}
+		if *prepareLibraries {
+			for _, target := range libraries {
+				if err := target.build(ctx, func() bool { return ctx.Err() == nil }); err != nil {
+					log.Fatalf("prebuild %s %s: %v", target.fqbn, target.header, err)
+				}
 			}
 		}
 		if *prepare {
@@ -482,6 +491,13 @@ func main() {
 				errCh <- err
 				cancel()
 			}
+		}()
+	}
+	if *warmPresets && capCompiles >= 2 && *enableFastPath && len(libraries) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshLibraries(ctx, libraries, gate)
 		}()
 	}
 	if *warmPresets && capCompiles >= 2 && *enableFastPath && splitEnabled {

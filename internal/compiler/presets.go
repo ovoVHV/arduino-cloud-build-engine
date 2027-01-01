@@ -78,3 +78,56 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 }
 
 var ErrWarmupBusy = errors.New("foreground work or disk pressure")
+
+// WarmLibrary only resolves an installed SDK header on an audited default
+// profile. No sketch, firmware or split-link base is needed for this path.
+func (r *Runner) WarmLibrary(ctx context.Context, fqbn, header string, quiet func() bool) (bool, error) {
+	digest, ok := r.environment.Load(fqbn)
+	spec, known := boards.Lookup(fqbn)
+	if !known || !ok || digest == "" || !r.cfg.EnableFastPath || quiet == nil {
+		return false, errors.New("library warmup requires an audited fast-path board")
+	}
+	if !quiet() {
+		return false, ErrWarmupBusy
+	}
+	unpin, ok := r.pinWarmup()
+	if !ok {
+		return false, ErrWarmupBusy
+	}
+	defer unpin()
+	prof, err := loadFastPathProfile(r.cfg.BaseDir, spec)
+	if err != nil {
+		return false, err
+	}
+	if prof.SchemaVersion < 2 {
+		return false, errors.New("library warmup requires v2 profiles")
+	}
+	reg, err := DiscoverLibraries(r.cfg.BaseDir, spec)
+	if err != nil {
+		return false, err
+	}
+	lib := reg.pickBestLibrary(header)
+	if lib == nil || lib.Scope != "user" || lib.ArchScore == 0 || len(lib.SourceFiles) == 0 || lib.PrecompiledFull {
+		return false, fmt.Errorf("no compatible SDK sources for %s", header)
+	}
+	inc, deps, err := ResolveLibraryOwnDeps(lib, prof, spec, reg)
+	if err != nil {
+		return false, err
+	}
+	cfg := r.cfg
+	cfg.Sandbox.Background = true
+	cfg.Idle = quiet
+	cfg.Stopping = ctx.Done()
+	seed, err := NewRunner(cfg)
+	if err != nil {
+		return false, err
+	}
+	if !seed.allowWarmup() {
+		return false, ErrWarmupBusy
+	}
+	art, err := seed.EnsureLibraryCompiled(ctx, prof, spec, lib, inc, deps)
+	if err != nil {
+		return false, err
+	}
+	return art.FromCache, nil
+}

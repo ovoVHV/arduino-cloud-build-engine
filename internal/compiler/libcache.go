@@ -1781,6 +1781,8 @@ func sketchLibraryOverrideFiles(files map[string]string, lib *LibraryInfo) []str
 	}
 	var candidates []string
 	switch lib.DirName {
+	case "lvgl":
+		candidates = []string{"lv_conf.h"}
 	case "TFT_eSPI":
 		candidates = []string{"User_Setup.h", "User_Setup_Select.h", "tft_setup.h"}
 	default:
