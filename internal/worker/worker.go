@@ -175,11 +175,11 @@ func NewAgent(cfg Config) (*Agent, error) {
 	if cfg.LeaseDuration <= 0 {
 		cfg.LeaseDuration = 45 * time.Second
 	}
-	if cfg.HeartbeatInterval <= 0 {
+	if cfg.LeaseDuration < time.Microsecond {
+		return nil, errors.New("worker: lease duration must be at least one microsecond")
+	}
+	if cfg.HeartbeatInterval <= 0 || cfg.HeartbeatInterval >= cfg.LeaseDuration {
 		cfg.HeartbeatInterval = cfg.LeaseDuration / 3
-		if cfg.HeartbeatInterval < 50*time.Millisecond {
-			cfg.HeartbeatInterval = 50 * time.Millisecond
-		}
 	}
 	if cfg.LogLineLimit <= 0 {
 		cfg.LogLineLimit = 200
@@ -552,33 +552,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	jobCtx, cancelJob := context.WithCancel(ctx)
 	defer cancelJob()
 
-	var leaseLost atomic.Bool
-	hbDone := make(chan struct{})
-	go func() {
-		defer close(hbDone)
-		ticker := time.NewTicker(a.cfg.HeartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-jobCtx.Done():
-				return
-			case <-ticker.C:
-				if _, rerr := a.cfg.Repo.RenewLease(jobCtx, job.JobID, a.cfg.WorkerID, claim.LeaseToken, a.cfg.LeaseDuration); rerr != nil {
-					if errors.Is(rerr, jobs.ErrLeaseMismatch) {
-						leaseLost.Store(true)
-						cancelJob()
-						return
-					}
-					continue
-				}
-				_ = del.InProgress()
-			}
-		}
-	}()
-	stopHeartbeat := func() {
-		cancelJob()
-		<-hbDone
-	}
+	leaseLost, stopHeartbeat := a.watchLease(jobCtx, cancelJob, claim, del)
 
 	var (
 		env            *bom.EnvironmentManifest
@@ -593,22 +567,20 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		rt, ok := a.runtimes[wantVer]
 		if !ok {
 			stopHeartbeat()
-			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 				ErrorMessage: fmt.Sprintf("worker %s does not have core_version %q configured for pool %s", a.cfg.WorkerID, wantVer, a.cfg.ArchPool),
 				Retryable:    false,
-			})
-			_ = del.Ack()
+			}, trace)
 			return nil
 		}
 		var hasEnv bool
 		env, hasEnv = rt.envs[job.BaseFQBN]
 		if !hasEnv {
 			stopHeartbeat()
-			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 				ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s (core %s)", a.cfg.WorkerID, job.BaseFQBN, wantVer),
 				Retryable:    false,
-			})
-			_ = del.Ack()
+			}, trace)
 			return nil
 		}
 		snap = rt.snapshots[job.BaseFQBN]
@@ -618,20 +590,18 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		env, hasEnv = a.cfg.Envs[job.BaseFQBN]
 		if !hasEnv {
 			stopHeartbeat()
-			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 				ErrorMessage: fmt.Sprintf("worker %s missing BoM environment for %s", a.cfg.WorkerID, job.BaseFQBN),
 				Retryable:    false,
-			})
-			_ = del.Ack()
+			}, trace)
 			return nil
 		}
 		if wantVer := strings.TrimSpace(job.CoreVersion); wantVer != "" && env.CoreVersion != "" && wantVer != env.CoreVersion {
 			stopHeartbeat()
-			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 				ErrorMessage: fmt.Sprintf("worker %s only has core_version %q installed, cannot build requested %q", a.cfg.WorkerID, env.CoreVersion, wantVer),
 				Retryable:    false,
-			})
-			_ = del.Ack()
+			}, trace)
 			return nil
 		}
 		snap = a.envSnapshots[job.BaseFQBN]
@@ -642,11 +612,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		if err := bom.VerifyEnvironmentDrift(snap, env); err != nil {
 			stopHeartbeat()
 			errStr := "worker toolchain environment drift detected (restart worker to re-audit BoM): " + err.Error()
-			_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+			a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 				ErrorMessage: errStr,
 				Retryable:    false,
-			})
-			a.emitBuildFact(job, trace, "failed", false, "standard", 0, 0, 0, 0, errStr, "")
+			}, trace)
 			if a.cfg.Analytics != nil {
 				go func() {
 					ec, ecCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -654,27 +623,24 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					_ = a.cfg.Analytics.RecordSystemEvent(ec, "error", "worker", "env_drift", errStr, map[string]any{"board": job.BaseFQBN, "worker": a.cfg.WorkerID})
 				}()
 			}
-			_ = del.Ack()
 			return nil
 		}
 	} else if err := bom.VerifyEnvironmentManifestDigest(env); err != nil {
 		stopHeartbeat()
-		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+		a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 			ErrorMessage: "worker environment manifest verification failed: " + err.Error(),
 			Retryable:    false,
-		})
-		_ = del.Ack()
+		}, trace)
 		return nil
 	}
 
 	normIn, err := boards.ValidateAndNormalize(job.BaseFQBN, job.BoardOptions, "", job.SourceFiles)
 	if err != nil {
 		stopHeartbeat()
-		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+		a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 			ErrorMessage: "invalid job source/options: " + err.Error(),
 			Retryable:    false,
-		})
-		_ = del.Ack()
+		}, trace)
 		return nil
 	}
 
@@ -683,11 +649,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	bm, err := bom.ComputeBuildManifestWithPolicy(env, normIn, allowSplit)
 	if err != nil {
 		stopHeartbeat()
-		_, _ = a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.FailureResult{
+		a.failAndSettleWithTrace(job, claim.LeaseToken, del, jobs.FailureResult{
 			ErrorMessage: "BoM v3 manifest computation failed: " + err.Error(),
 			Retryable:    false,
-		})
-		_ = del.Ack()
+		}, trace)
 		return nil
 	}
 
@@ -802,7 +767,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					_ = del.Ack()
 					return nil
 				}
-				_, compErr := a.cfg.Repo.CompleteJob(context.Background(), job.JobID, a.cfg.WorkerID, claim.LeaseToken, jobs.CompletionResult{
+				_, compErr := a.commitPublished(job.JobID, claim.LeaseToken, jobs.CompletionResult{
 					BuildHash:         bm.BuildHash,
 					EnvironmentDigest: env.EnvironmentDigest,
 					CacheHit:          true,
@@ -818,20 +783,22 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					CompileMS:         0,
 					UpdateCacheIndex:  false,
 				})
-				if compErr == nil {
-					trace.Reason = "artifact"
-					if waited {
-						trace.Reason = "artifact_joined"
-					}
-					trace.Status = "cache"
-					a.recordTerminalSuccessMetrics(job, 0)
-					lm := cacheEntry.LinkMode
-					if lm == "" {
-						lm = "cache"
-					}
-					trace.Publish = time.Since(publishAt).Milliseconds()
-					a.emitBuildFact(job, trace, "succeeded", true, lm, 0, int(cacheEntry.FirmwareSize), int(cacheEntry.FlashBytes), int(cacheEntry.RAMBytes), "", "")
+				if compErr != nil {
+					a.settleWriteError(job, del, compErr)
+					return nil
 				}
+				trace.Reason = "artifact"
+				if waited {
+					trace.Reason = "artifact_joined"
+				}
+				trace.Status = "cache"
+				a.recordTerminalSuccessMetrics(job, 0)
+				lm := cacheEntry.LinkMode
+				if lm == "" {
+					lm = "cache"
+				}
+				trace.Publish = time.Since(publishAt).Milliseconds()
+				a.emitBuildFact(job, trace, "succeeded", true, lm, 0, int(cacheEntry.FirmwareSize), int(cacheEntry.FlashBytes), int(cacheEntry.RAMBytes), "", "")
 				_ = del.Ack()
 				return nil
 			}
@@ -1149,12 +1116,8 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		preserveIndex = true
 	}
 	if compErr != nil {
-		if errors.Is(compErr, jobs.ErrLeaseMismatch) {
-			_ = del.Ack()
-			return nil
-		}
-		_ = del.Nak(2 * time.Second)
-		return compErr
+		a.settleWriteError(job, del, compErr)
+		return nil
 	}
 
 	if preserveIndex {
@@ -1177,7 +1140,8 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 // A concurrent cache winner rolls the first transaction back. Complete only this
 // job in a new fenced transaction, without claiming a repair or moving the index.
 func (a *Agent) commitPublished(id, token string, res jobs.CompletionResult) (bool, error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	_, err := a.cfg.Repo.CompleteJob(ctx, id, a.cfg.WorkerID, token, res)
 	if !res.UpdateCacheIndex || !errors.Is(err, jobs.ErrCacheConflict) {
 		return false, err
@@ -1193,9 +1157,11 @@ func (a *Agent) failAndSettle(job *jobs.Job, leaseToken string, del queue.Delive
 }
 
 func (a *Agent) failAndSettleWithTrace(job *jobs.Job, leaseToken string, del queue.Delivery, res jobs.FailureResult, trace ops.Trace) {
-	updated, err := a.cfg.Repo.FailJob(context.Background(), job.JobID, a.cfg.WorkerID, leaseToken, res)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	updated, err := a.cfg.Repo.FailJob(ctx, job.JobID, a.cfg.WorkerID, leaseToken, res)
 	if err != nil {
-		_ = del.Ack()
+		a.settleWriteError(job, del, err)
 		return
 	}
 	if updated.Status == jobs.StatusQueued {

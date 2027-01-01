@@ -466,7 +466,7 @@ func (p *PostgresRepository) GetJobMetadata(ctx context.Context, jobID string) (
 }
 
 func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (*LeaseClaim, error) {
-	if strings.TrimSpace(workerID) == "" || leaseDuration <= 0 {
+	if strings.TrimSpace(workerID) == "" || leaseDuration.Microseconds() <= 0 {
 		return nil, errors.New("jobs: workerID and positive leaseDuration required")
 	}
 	tx, err := p.pool.Begin(ctx)
@@ -478,6 +478,7 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 	tok := NewLeaseToken()
 
 	j, err := scanJob(tx.QueryRow(ctx, `
+		WITH locked AS (SELECT job_id FROM build_jobs WHERE job_id=$1 AND status='queued' FOR UPDATE)
 		UPDATE build_jobs
 		SET status = 'running',
 		    attempt = attempt + 1,
@@ -488,7 +489,7 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 		    updated_at = clock_timestamp(),
 		    reconcile_count = 0,
 		    next_reconcile_at = NULL
-		WHERE job_id = $1 AND status = 'queued'
+		WHERE job_id = (SELECT job_id FROM locked) AND status = 'queued'
 		RETURNING `+jobSelectCols,
 		jobID, workerID, tok, leaseDuration.Microseconds(),
 	))
@@ -619,7 +620,6 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	now := time.Now().UTC()
 	j, err := scanJob(tx.QueryRow(ctx, `
 		WITH locked AS (SELECT job_id FROM build_jobs WHERE job_id=$1 FOR UPDATE)
 		UPDATE build_jobs
@@ -641,9 +641,9 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		    log_tail = $16,
 		    log_truncated = $17,
 		    error_message = '',
-		    finished_at = $18,
-		    updated_at = $18,
-		    link_mode = $19
+		    finished_at = clock_timestamp(),
+		    updated_at = clock_timestamp(),
+		    link_mode = $18
 		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
 		  AND lease_expires_at > clock_timestamp()
 		RETURNING `+jobSelectCols,
@@ -651,7 +651,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
 		res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
 		res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
-		res.CompileMS, res.LogTail, res.LogTruncated, now, res.LinkMode,
+		res.CompileMS, res.LogTail, res.LogTruncated, res.LinkMode,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -726,55 +726,38 @@ func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, lease
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	now := time.Now().UTC()
-	var curAttempt, maxAttempts int
-	err = tx.QueryRow(ctx, `
-		WITH locked AS (SELECT attempt,max_attempts,status,worker_id,lease_token,lease_expires_at FROM build_jobs WHERE job_id=$1 FOR UPDATE)
-		SELECT attempt, max_attempts FROM locked
-		WHERE status = 'running' AND worker_id = $2 AND lease_token = $3 AND lease_expires_at > clock_timestamp()`,
-		jobID, workerID, leaseToken,
-	).Scan(&curAttempt, &maxAttempts)
+	// Lock first, then check expiry and choose retry vs. failure in one statement.
+	j, err := scanJob(tx.QueryRow(ctx, `
+		WITH locked AS (SELECT job_id FROM build_jobs WHERE job_id=$1 FOR UPDATE)
+		UPDATE build_jobs
+		SET status = CASE WHEN $4 AND attempt < max_attempts THEN 'queued' ELSE 'failed' END,
+		    worker_id = CASE WHEN $4 AND attempt < max_attempts THEN '' ELSE worker_id END,
+		    lease_token = '',
+		    lease_expires_at = NULL,
+		    compile_ms = $5,
+		    log_tail = $6,
+		    log_truncated = $7,
+		    error_message = $8,
+		    finished_at = CASE WHEN $4 AND attempt < max_attempts THEN NULL ELSE clock_timestamp() END,
+		    updated_at = clock_timestamp(),
+		    reconcile_count = 0,
+		    next_reconcile_at = NULL
+		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		  AND lease_expires_at > clock_timestamp()
+		RETURNING `+jobSelectCols,
+		jobID, workerID, leaseToken, res.Retryable, res.CompileMS, res.LogTail, res.LogTruncated, res.ErrorMessage,
+	))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, ErrNotFound) {
 			return nil, ErrLeaseMismatch
 		}
 		return nil, err
 	}
 
-	requeue := res.Retryable && curAttempt < maxAttempts
-	nextStatus := "failed"
+	requeue := j.Status == StatusQueued
 	eventType := "failed"
-	var finPtr *time.Time
-	nextWorker := workerID
 	if requeue {
-		nextStatus = "queued"
 		eventType = "requeued"
-		nextWorker = ""
-	} else {
-		t := now
-		finPtr = &t
-	}
-
-	j, err := scanJob(tx.QueryRow(ctx, `
-		UPDATE build_jobs
-		SET status = $2,
-		    worker_id = $3,
-		    lease_token = '',
-		    lease_expires_at = NULL,
-		    compile_ms = $4,
-		    log_tail = $5,
-		    log_truncated = $6,
-		    error_message = $7,
-		    finished_at = COALESCE($8, finished_at),
-		    updated_at = $9,
-		    reconcile_count = 0,
-		    next_reconcile_at = NULL
-		WHERE job_id = $1
-		RETURNING `+jobSelectCols,
-		jobID, nextStatus, nextWorker, res.CompileMS, res.LogTail, res.LogTruncated, res.ErrorMessage, finPtr, now,
-	))
-	if err != nil {
-		return nil, err
 	}
 
 	evPayload, _ := marshalEventPayload(map[string]any{
@@ -792,7 +775,7 @@ func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, lease
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO job_dispatch_outbox (job_id, arch_pool, attempt, enqueued_at, next_retry_at)
 			VALUES ($1, $2, $3, $4, $5)`,
-			j.JobID, string(j.ArchPool), j.Attempt, now, now.Add(5*time.Second)); err != nil {
+			j.JobID, string(j.ArchPool), j.Attempt, j.UpdatedAt, j.UpdatedAt.Add(5*time.Second)); err != nil {
 			return nil, err
 		}
 	}
