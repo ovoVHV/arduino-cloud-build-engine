@@ -158,13 +158,17 @@ func (u *unitSession) command(bin string, args []string) string {
 	if u == nil {
 		return raw
 	}
+	// The fast path knows its commands in advance and can keep stats separate.
 	u.seq++
+	return u.prefix(fmt.Sprintf("hits.%d", u.seq)) + raw
+}
+
+func (u *unitSession) prefix(stats string) string {
 	dir := "/work/" + filepath.Base(u.dir)
 	// Force preprocessing on each lookup, including changes to transitive
 	// headers and compiler-defined macros. Do not relax PCH or timestamp checks.
-	// Use a per-unit statslog file so parallel multi-file compilations never contend on hits.
-	return fmt.Sprintf("env -u CCACHE_DISABLE CCACHE_CONFIGPATH=/dev/null CCACHE_NODIRECT=1 CCACHE_DIR=%s CCACHE_TEMPDIR=/tmp CCACHE_STATSLOG=%s/hits.%d /usr/bin/ccache %s",
-		dir, dir, u.seq, raw)
+	return fmt.Sprintf("env -u CCACHE_DISABLE CCACHE_CONFIGPATH=/dev/null CCACHE_NODIRECT=1 CCACHE_DIR=%s CCACHE_TEMPDIR=/tmp CCACHE_STATSLOG=%s/%s /usr/bin/ccache ",
+		dir, dir, stats)
 }
 
 func (u *unitSession) commit() int {
@@ -223,8 +227,17 @@ func (u *unitSession) commit() int {
 			hits += strings.Count(string(stats), "preprocessed_cache_hit")
 		}
 	} else {
+		// The CLI schedules its own commands; count only completed cache lookups.
 		stats, _ := limitedRead(filepath.Join(u.dir, "hits"), 65536)
-		hits += strings.Count(string(stats), "preprocessed_cache_hit")
+		for _, line := range strings.Split(string(stats), "\n") {
+			switch line {
+			case "preprocessed_cache_hit":
+				hits++
+				u.seq++
+			case "cache_miss":
+				u.seq++
+			}
+		}
 	}
 	return hits
 }

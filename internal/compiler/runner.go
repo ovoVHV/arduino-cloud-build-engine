@@ -406,6 +406,10 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		// The Mbed recipe exports only BIN/HEX. Package the linked ELF using the pinned RP2040 tool inside the same sandbox.
 		cliArgs = append(cliArgs, "--build-property", `recipe.hooks.objcopy.postobjcopy.1.pattern="{runtime.tools.rp2040tools.path}/elf2uf2" "{build.path}/{build.project_name}.elf" "{build.path}/{build.project_name}.uf2"`)
 	}
+	var cliUnits *unitSession
+	if validated.Spec.ArchPool == boards.PoolExtended && capture == nil {
+		cliUnits, cliArgs = r.extendedUnits(in, jobDir, cliArgs)
+	}
 	cliArgs = append(cliArgs, filepath.Join(workRoot, "sketch"))
 
 	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
@@ -467,6 +471,14 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	}
 	if incremental != nil {
 		incremental.commit(ctx)
+		out.CompileTime = time.Since(compileStart)
+	}
+	if cliUnits != nil {
+		hits := cliUnits.commit()
+		if cliUnits.seq != 0 {
+			r.recordCompletion(in, &execRes, "Arduino CLI", fmt.Sprintf("[cli units=%d/%d]", hits, cliUnits.seq))
+			out.Logs, out.LogTotalBytes, out.LogTruncated = execRes.Logs, execRes.LogTotalBytes, execRes.LogTruncated
+		}
 		out.CompileTime = time.Since(compileStart)
 	}
 
