@@ -5,7 +5,7 @@
 # without modifying ANY existing core, SDK, or library files.
 #
 # Usage:
-#   prepare-fastpath.sh [all|avr|esp32_xtensa|esp32_riscv]
+#   prepare-fastpath.sh [all|avr|esp32_xtensa|esp32_riscv|avr_pro|esp32_models]
 set -euo pipefail
 
 POOL="${1:-all}"
@@ -57,6 +57,7 @@ SEED_S_BY_ARCH = {
     "avr_mega": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
     "avr_leonardo": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
     "avr_micro": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
+    "avr_pro": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  ret\n',
     "esp32": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32s2": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
     "esp32s3": '.text\n.global acbe_seed_s\nacbe_seed_s:\n  entry a1, 32\n  retw.n\n',
@@ -99,9 +100,32 @@ BOARD_TARGETS = {
     ],
 }
 
-ALL_BY_CHIP = {t[0]: t for grp in BOARD_TARGETS.values() for t in grp}
+# Optional targets are provisioned separately, never as part of a baseline refresh.
+BOARD_TARGETS["avr_pro"] = [
+    ("avr_pro", "arduino:avr:pro", "avr",
+     "data/packages/arduino/hardware/avr", 0, 30720, 2048),
+]
+BOARD_TARGETS["esp32_models"] = [
+    (chip, "esp32:esp32:" + model, "esp32", "data/packages/esp32/hardware/esp32",
+     0x1000 if chip == "esp32" else 0, app_size, 327680)
+    for model, chip, app_size in [
+        ("esp32cam", "esp32", 3145728),
+        ("esp32doit-devkit-v1", "esp32", 1310720),
+        ("nodemcu-32s", "esp32", 1310720),
+        ("lolin32", "esp32", 1310720),
+        ("esp32wrover", "esp32", 1310720),
+        ("XIAO_ESP32C3", "esp32c3", 1310720),
+        ("XIAO_ESP32S3", "esp32s3", 3342336),
+        ("XIAO_ESP32C6", "esp32c6", 1310720),
+    ]
+]
 
-if os.getenv("ACBE_RELINK_ONLY") == "1" and (pool not in ALL_BY_CHIP or is_avr_chip(pool)):
+def profile_key(chip, fqbn):
+    return chip if is_avr_chip(chip) else fqbn.split(":")[2]
+
+ALL_BY_CHIP = {profile_key(*t[:2]): t for grp in BOARD_TARGETS.values() for t in grp}
+
+if os.getenv("ACBE_RELINK_ONLY") == "1" and (pool not in ALL_BY_CHIP or is_avr_chip(pool) or ALL_BY_CHIP[pool][0] != pool):
     sys.exit("relink one ESP32 target at a time")
 
 targets = []
@@ -323,7 +347,9 @@ print(f"Detected ctags_bin: {ctags_bin}")
 def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_max):
     t_board = time.monotonic()
     print(f"\n=== Preparing Schema v2 Universal Fast-Path for {chip} ({fqbn}) ===")
-    d = os.path.join(tmp, chip)
+    key = profile_key(chip, fqbn)
+    model = key != chip
+    d = os.path.join(tmp, key)
     sketch_dir = os.path.join(d, "sketch")
     out_dir = os.path.join(d, "out")
     cache_dir = os.path.join(d, "cache")
@@ -433,7 +459,7 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
         f"failed to capture recipes for {chip}: cpp={bool(cpp_cmd)} c={bool(c_cmd)} s={bool(s_cmd)} link={bool(link_cmd)}"
     )
 
-    chip_dir = os.path.join(fp_root, chip)
+    chip_dir = os.path.join(fp_root, key)
     os.makedirs(chip_dir, exist_ok=True)
 
     norm_cpp = normalize_compile_cmd(cpp_cmd, "sketch.ino.cpp", chip_dir)
@@ -600,7 +626,7 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
         bl_cache_dir = os.path.join(base, "precompiled-cores", "bootloaders")
         os.makedirs(bl_cache_dir, exist_ok=True)
         bl_cache_file = os.path.join(bl_cache_dir, f"{chip}_{flash_mode}_{flash_freq}_{flash_size}_{boot_mode}_{boot_freq}.bin")
-        if not os.path.isfile(bl_cache_file):
+        if not model and not os.path.isfile(bl_cache_file):
             shutil.copy2(bl_dst, bl_cache_file)
 
         # Ensure Phase-2 vendor precompiled=full libraries (WiFi, Network, HTTPClient, NetworkClientSecure)
@@ -678,7 +704,7 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
             for lib in ("WiFi", "Network", "HTTPClient", "NetworkClientSecure")
             if os.path.isdir(os.path.join(plat_libs_root, lib, "src"))
         ]
-        wifi_pch = build_pch(
+        wifi_pch = "" if model else build_pch(
             "wifi_http.h",
             "#pragma once\n#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n",
             wifi_incs,
@@ -688,7 +714,7 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
             for lib in ("WiFi", "Network", "HTTPClient", "NetworkClientSecure", "WebServer", "FS", "Wire", "SPI", "Preferences")
             if os.path.isdir(os.path.join(plat_libs_root, lib, "src"))
         ]
-        iot_full_pch = build_pch(
+        iot_full_pch = "" if model else build_pch(
             "iot_full.h",
             "#pragma once\n#include <Arduino.h>\n#include <WiFi.h>\n#include <HTTPClient.h>\n"
             "#include <WebServer.h>\n#include <Wire.h>\n#include <SPI.h>\n#include <Preferences.h>\n",
@@ -735,6 +761,10 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
         is_v15 = os.path.isdir(src_sub)
         inc_dir = src_sub if is_v15 else lib_dir
         all_bundled_inc_dirs.append((dir_name, inc_dir))
+        # Keep the optional board packs compact. Other libraries are compiled
+        # on demand by the normal per-profile library cache.
+        if model and dir_name not in ("Wire", "SPI", "Preferences", "FS"):
+            continue
 
         pre_val = props.get("precompiled", "").strip().lower()
         if pre_val == "full" and os.path.isdir(os.path.join(inc_dir, chip)):
@@ -839,7 +869,7 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
             return (dir_name, idx, obj_path, False)
         return (dir_name, idx, obj_path, True)
 
-    workers = max(1, min(os.cpu_count() or 2, 4))
+    workers = 1 if model else max(1, min(os.cpu_count() or 2, 4))
     if file_tasks:
         print(f"  compiling {len(file_tasks)} source files across {len(to_compile_libs)} libs on {workers} workers (reused {reused_libs} libs)...")
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -886,7 +916,8 @@ def prepare_target(chip, fqbn, target_arch, plat_subdir, bl_off, flash_max, ram_
     profile["precompiled_libs"] = dict(sorted(precompiled_libs.items()))
     print(f"  precompiled {ok_libs}/{len(discovered)} bundled libraries in {time.monotonic()-t_board:.1f}s (chip-incompatible skipped: {incompat_libs})")
 
-    rebuild_split(chip, chip_dir, cpp_cmd, d, link_cmd, norm_cpp, norm_link, plat_libs_root, precompiled_libs, sdk_dir, sys_inc_dirs)
+    if not model:
+        rebuild_split(chip, chip_dir, cpp_cmd, d, link_cmd, norm_cpp, norm_link, plat_libs_root, precompiled_libs, sdk_dir, sys_inc_dirs)
 
     # Fail-closed self-check: ZERO temporary directory paths may leak into profile.json!
     for field in ("compile_args", "c_compile_args", "s_compile_args", "link_args", "objcopy_args"):
