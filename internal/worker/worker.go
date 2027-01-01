@@ -404,14 +404,6 @@ func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 	if err := a.PublishEnvironments(ctx); err != nil {
 		return err
 	}
-	consumerName := "worker_" + string(a.cfg.ArchPool)
-	if broker, ok := a.cfg.Broker.(interface {
-		EnsurePool(context.Context, boards.ArchPool, string) error
-	}); ok {
-		if err := broker.EnsurePool(ctx, a.cfg.ArchPool, consumerName); err != nil {
-			return err
-		}
-	}
 	// Cancel intake first. In-flight jobs keep renewing leases during a bounded drain.
 	intake, stop := context.WithCancel(ctx)
 	defer stop()
@@ -433,30 +425,37 @@ func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 			}
 		}()
 	}
+	readers, release, err := a.bindReaders(intake)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if ready != nil {
 		ready()
 	}
 	var wg sync.WaitGroup
-	errCh := make(chan error, a.cfg.Slots)
+	slots := make(chan int, a.cfg.Slots)
 	for i := 0; i < a.cfg.Slots; i++ {
-		wg.Add(1)
-		slotID := i
-		go func() {
-			defer wg.Done()
-			err := a.cfg.Broker.SubscribePool(intake, a.cfg.ArchPool, consumerName, func(c context.Context, del queue.Delivery) error {
-				if intake.Err() != nil {
-					return del.Nak(time.Second)
+		slots <- i
+	}
+	errCh := make(chan error, len(readers)*a.cfg.Slots)
+	for _, reader := range readers {
+		for i := 0; i < a.cfg.Slots; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := reader(intake, func(c context.Context, del queue.Delivery) error {
+					if a.cfg.DrainTimeout > 0 {
+						c = work
+					}
+					return a.dispatch(intake, c, slots, del)
+				})
+				if err != nil && !errors.Is(err, context.Canceled) {
+					errCh <- err
+					stop()
 				}
-				if a.cfg.DrainTimeout > 0 {
-					c = work
-				}
-				return a.ProcessDelivery(c, slotID, del)
-			})
-			if err != nil && !errors.Is(err, context.Canceled) {
-				errCh <- err
-				stop()
-			}
-		}()
+			}()
+		}
 	}
 	wg.Wait()
 	close(errCh)
@@ -507,7 +506,10 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	if pending.Status != jobs.StatusQueued {
 		return del.Ack()
 	}
-	if !a.supportsJob(pending) {
+	if pending.ArchPool != msg.ArchPool || !a.supportsJob(pending) {
+		if a.cfg.Metrics != nil {
+			a.cfg.Metrics.IncCounter("acbe_route_mismatches_total", map[string]string{"arch_pool": string(msg.ArchPool)}, 1)
+		}
 		return del.Nak(time.Second)
 	}
 	claim, err := a.cfg.Repo.ClaimJob(ctx, msg.JobID, a.cfg.WorkerID, a.cfg.LeaseDuration)

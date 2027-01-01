@@ -685,6 +685,17 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A positive "no responders" is different from a broker outage: leave
+	// transient transport failures to the transactional outbox as before.
+	if probe, ok := s.cfg.Broker.(interface {
+		CoreOffline(context.Context, boards.ArchPool, string) bool
+	}); ok && norm.Spec.ArchPool.IsESP32() && resolvedCore != "" && probe.CoreOffline(r.Context(), norm.Spec.ArchPool, resolvedCore) {
+		w.Header().Set("Retry-After", "5")
+		s.cfg.Metrics.IncCounter("acbe_http_requests_total", map[string]string{"route": "submit_job", "class": "5xx"}, 1)
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("ESP32 Core %s 暂无在线编译节点，请稍后重试或切换内核版本", resolvedCore))
+		return
+	}
+
 	jobIn := &jobs.Job{
 		JobID:          jobs.NewJobID(),
 		IdempotencyKey: req.IdempotencyKey,
@@ -766,10 +777,11 @@ func (s *Server) handleJobsCollection(w http.ResponseWriter, r *http.Request) {
 			pubCtx, pubCancel = context.WithTimeout(r.Context(), 2*time.Second)
 		}
 		pubErr := s.cfg.Broker.PublishJob(pubCtx, queue.JobMessage{
-			JobID:      created.JobID,
-			ArchPool:   created.ArchPool,
-			Attempt:    0,
-			EnqueuedAt: created.CreatedAt,
+			JobID:       created.JobID,
+			ArchPool:    created.ArchPool,
+			CoreVersion: created.CoreVersion,
+			Attempt:     0,
+			EnqueuedAt:  created.CreatedAt,
 		})
 		if pubCancel != nil {
 			pubCancel()

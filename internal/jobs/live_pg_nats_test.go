@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -26,6 +27,10 @@ func livePGDSN(t *testing.T) string {
 	dsn := strings.TrimSpace(os.Getenv("ACBE_LIVE_PG_DSN"))
 	if dsn == "" {
 		t.Skip("ACBE_LIVE_PG_DSN not set; skipping live PostgreSQL integration test")
+	}
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil || !strings.HasPrefix(cfg.Database, "acbe_test_") {
+		t.Fatal("job integration requires a dedicated acbe_test_* database")
 	}
 	return dsn
 }

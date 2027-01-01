@@ -129,10 +129,11 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 		}
 		pubCtx, pubCancel := context.WithTimeout(roundCtx, pubTimeout)
 		pubErr := s.broker.PublishJob(pubCtx, queue.JobMessage{
-			JobID:      entry.JobID,
-			ArchPool:   entry.ArchPool,
-			Attempt:    entry.Attempt,
-			EnqueuedAt: entry.EnqueuedAt,
+			JobID:       entry.JobID,
+			ArchPool:    entry.ArchPool,
+			CoreVersion: entry.CoreVersion,
+			Attempt:     entry.Attempt,
+			EnqueuedAt:  entry.EnqueuedAt,
 		})
 		pubCancel()
 		if pubErr != nil {

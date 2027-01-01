@@ -794,7 +794,9 @@ func (m *MemoryRepository) ListPendingOutbox(ctx context.Context, now time.Time,
 	}
 	out := make([]OutboxEntry, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, r.entry)
+		entry := r.entry
+		entry.CoreVersion = m.jobs[entry.JobID].CoreVersion
+		out = append(out, entry)
 	}
 	return out, nil
 }

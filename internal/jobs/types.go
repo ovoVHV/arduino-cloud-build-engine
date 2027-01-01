@@ -202,6 +202,7 @@ type AdmissionStore interface {
 // OutboxEntry is a durable pending queue dispatch written atomically in the same
 // transaction that sets a job's status to queued.
 type OutboxEntry struct {
+	CoreVersion  string
 	OutboxID     int64
 	JobID        string
 	ArchPool     boards.ArchPool
