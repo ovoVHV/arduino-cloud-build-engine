@@ -19,6 +19,7 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
 import { createProjectUI } from '/static/project-ui.mjs?v=9';
+import { createBoardPicker } from './board-picker.mjs?v=1';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
   prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
@@ -147,7 +148,7 @@ function positionAnchoredPopover(popEl, anchorEl = null, { preferCenter = false 
   const rect = anchorEl ? anchorEl.getBoundingClientRect() : null;
   const topPx = Math.max(barBottom + 6, rect ? Math.round(rect.bottom + 6) : barBottom + 6);
   popEl.style.top = `${topPx}px`;
-  popEl.style.maxHeight = `${Math.max(200, vh - topPx - 12)}px`;
+  popEl.style.maxHeight = `${Math.max(180, vh - topPx - 36)}px`;
   const popW = popEl.offsetWidth || (popEl.id === 'optionsDrawer' ? 488 : popEl.id === 'queuePopover' ? 416 : 320);
   let leftPx = 10;
   if (rect) {
@@ -4396,11 +4397,17 @@ function wireEvents() {
     } catch (_) {}
   };
 
-  dropdownRegistry.set('board', mountDropdown($('boardPicker'), {
+  dropdownRegistry.set('board', createBoardPicker($('boardPicker'), {
     selectEl: $('boardSelect'),
     placeholder: '板型不可用',
-    filter: boardMatches,
-    menuMinWidth: 320,
+    onBeforeOpen: (ctrl) => {
+      closeAllDropdowns(ctrl);
+      closeTopPopovers();
+      openDropdowns.add(ctrl);
+    },
+    onClose: (ctrl) => {
+      openDropdowns.delete(ctrl);
+    },
   }));
   dropdownRegistry.set('core', mountDropdown($('corePicker'), {
     selectEl: $('coreSelect'),
@@ -4985,11 +4992,11 @@ async function init() {
       const hintRow = document.createElement('div');
       hintRow.className = 'log-line log-guide-row';
       const hintTxt = document.createElement('span');
-      hintTxt.textContent = '提示：支持免登录云端编译、WebSerial / 手机 OTG 直刷与图形化积木编程。';
+      hintTxt.textContent = '就绪 · Ctrl+Enter 编译，Ctrl+Shift+B 快速切换开发板。';
       const guideBtn = document.createElement('button');
       guideBtn.type = 'button';
       guideBtn.className = 'log-guide-btn';
-      guideBtn.textContent = '30 秒上手指南 & 驱动 FAQ';
+      guideBtn.textContent = '上手指南与驱动说明';
       guideBtn.onclick = () => $('openGuideBtn')?.click();
       hintRow.append(hintTxt, guideBtn);
       logEl.appendChild(hintRow);

@@ -36,7 +36,7 @@ func TestEmbeddedWebIDEHandler(t *testing.T) {
 		{"/static/projects.mjs", http.StatusOK, "openProjects"},
 		{"/static/project-ui.mjs", http.StatusOK, "createProjectUI"},
 		{"/static/zip.mjs", http.StatusOK, "exportArduinoZip"},
-		{"/static/newyear.mjs", http.StatusOK, "getNewYearPhase"},
+		{"/static/board-picker.mjs", http.StatusOK, "createBoardPicker"},
 		{"/", http.StatusOK, "projectsDialog"},
 		{"/static/highlighter.js", http.StatusOK, "highlightCpp"},
 		{"/static/editor-assist.mjs", http.StatusOK, "computeEditorKeyEdit"},
