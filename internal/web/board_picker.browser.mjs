@@ -64,7 +64,8 @@ try {
   const options = () => page.locator('#boardSelect option').evaluateAll(nodes => nodes.map(n => n.value).sort());
   await page.selectOption('#boardSelect', nano, { force: true });
   await page.click('#modeBlocksBtn');
-  await page.waitForFunction(() => document.querySelector('#blocksBoardHint').textContent.includes('Nano'));
+  await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
+  assert.doesNotMatch(await page.textContent('#blocklyDiv'), /ESP32 物联网/);
   assert.deepEqual(await options(), supported);
   await picker.click();
   assert.equal(await page.innerText('.bp-count'), '9 款');
@@ -81,7 +82,8 @@ try {
   await search.press('Enter');
   const c3 = 'esp32:esp32:esp32c3';
   assert.equal(await current(), c3);
-  assert.match(await page.textContent('#blocksBoardHint'), /ESP32-C3/);
+  assert.match(await picker.innerText(), /ESP32-C3/);
+  assert.match(await page.textContent('#blocklyDiv'), /ESP32 物联网/);
   await page.evaluate(id => {
     const select = document.querySelector('#boardSelect');
     select.add(new Option('Pico', id));
