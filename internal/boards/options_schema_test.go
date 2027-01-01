@@ -1,6 +1,9 @@
 package boards
 
-import "testing"
+import (
+	"strconv"
+	"testing"
+)
 
 func TestOptionsSchemaMatchesValidator(t *testing.T) {
 	const minimalSketch = "void setup() {}\nvoid loop() {}\n"
@@ -38,10 +41,17 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 					if ch.Value == m.Default {
 						hasDefault = true
 					}
-					if _, err := ValidateAndNormalize(fqbn, map[string]string{m.Key: ch.Value}, minimalSketch, nil); err != nil {
+					opts := map[string]string{m.Key: ch.Value}
+					if m.Key == "FlashSize" && ch.Value == "2M" {
+						opts["PartitionScheme"] = "minimal"
+					}
+					if minMB := m.MinFlashMB[ch.Value]; minMB > 4 {
+						opts["FlashSize"] = strconv.Itoa(minMB) + "M"
+					}
+					if _, err := ValidateAndNormalize(fqbn, opts, minimalSketch, nil); err != nil {
 						t.Errorf("schema choice %s %s=%s rejected by validator: %v", fqbn, m.Key, ch.Value, err)
 					}
-					if err := ValidateOptionsForCore(fqbn, coreVer, map[string]string{m.Key: ch.Value}); err != nil {
+					if err := ValidateOptionsForCore(fqbn, coreVer, opts); err != nil {
 						t.Errorf("schema choice %s (core=%q) %s=%s rejected by core validator: %v", fqbn, coreVer, m.Key, ch.Value, err)
 					}
 				}

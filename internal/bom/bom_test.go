@@ -270,6 +270,7 @@ func TestLinkPolicySeparatesESP32CachesAndVerifiesLegacyManifests(t *testing.T) 
 		t.Fatal(err)
 	}
 	legacy := *standard
+	legacy.BuildSemanticVersion = 0
 	legacy.LinkPolicy = ""
 	old := sha256.Sum256([]byte("BOM_V3\nFQBN:" + legacy.FQBN + "\nENV:" + legacy.EnvironmentDigest + "\nSRC:" + legacy.SourceDigest + "\n"))
 	legacy.BuildHash = hex.EncodeToString(old[:])

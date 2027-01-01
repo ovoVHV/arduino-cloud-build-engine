@@ -304,7 +304,7 @@ type Repository interface {
 	GetJob(ctx context.Context, jobID string) (*Job, error)
 	ClaimJob(ctx context.Context, jobID, workerID string, leaseDuration time.Duration) (*LeaseClaim, error)
 	RenewLease(ctx context.Context, jobID, workerID, leaseToken string, leaseDuration time.Duration) (time.Time, error)
-	AppendEvent(ctx context.Context, jobID, eventType string, payload any) (*JobEvent, error)
+	AppendEvent(ctx context.Context, claim *LeaseClaim, eventType string, payload map[string]any) (*JobEvent, error)
 	ListEvents(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error)
 	CompleteJob(ctx context.Context, jobID, workerID, leaseToken string, res CompletionResult) (*Job, error)
 	FailJob(ctx context.Context, jobID, workerID, leaseToken string, res FailureResult) (*Job, error)

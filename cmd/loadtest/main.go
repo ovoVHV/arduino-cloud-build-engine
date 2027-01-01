@@ -54,10 +54,13 @@ type userResult struct {
 	FirmwareSize int64
 	SHA256       string
 	CacheHit     bool
-	Err          error
+	Err          error `json:"-"`
 }
 
-func makeSketch(mode string, userID int, runNonce string) (fqbn string, code string) {
+func makeSketch(mode string, userID, users int, runNonce string) (fqbn string, code string) {
+	if users <= 0 || userID < 0 || userID >= users {
+		return "", ""
+	}
 	switch mode {
 	case "avr":
 		return "arduino:avr:uno", fmt.Sprintf(
@@ -86,15 +89,18 @@ func makeSketch(mode string, userID int, runNonce string) (fqbn string, code str
 			"#include <WiFi.h>\n#include <HTTPClient.h>\n#include <Wire.h>\nvoid setup(){Serial.begin(115200);Wire.begin();WiFi.mode(WIFI_STA);Serial.println(\"e32-%d-%s\");}\nvoid loop(){if(WiFi.status()==WL_CONNECTED){HTTPClient h;h.begin(\"http://example.com/%d\");h.end();}delay(%d);}\n",
 			userID, runNonce, userID, 100+userID,
 		)
-	case "mixed100":
-		// Realistic 100-student classroom across all 4 frozen boards:
-		// 50 AVR Multi-Lib + 30 ESP32-C3 (half sensor, half WebServer) + 10 ESP32 Classic + 10 ESP32-S3
+	case "mixed100", "esp32s3":
+		// Use the midpoint of each user's percentile bin, not fixed user IDs.
+		percentile := (2*userID + 1) * 50 / users
+		if mode == "esp32s3" {
+			percentile = 99
+		}
 		switch {
-		case userID < 50:
-			return makeSketch("avr", userID, runNonce)
-		case userID < 80:
-			return makeSketch("esp32c3", userID, runNonce)
-		case userID < 90:
+		case percentile < 50:
+			return makeSketch("avr", userID, users, runNonce)
+		case percentile < 80:
+			return makeSketch("esp32c3", userID, users, runNonce)
+		case percentile < 90:
 			return "esp32:esp32:esp32", fmt.Sprintf(
 				"#include <Arduino.h>\n#include <Wire.h>\n#include <SPI.h>\n#include <Preferences.h>\nPreferences prefs;\nvoid setup(){Serial.begin(115200);Wire.begin();SPI.begin();prefs.begin(\"e32_%d\");Serial.println(\"e32-%d-%s\");}\nvoid loop(){delay(%d);}\n",
 				userID, userID, runNonce, 100+userID,
@@ -106,7 +112,7 @@ func makeSketch(mode string, userID int, runNonce string) (fqbn string, code str
 			)
 		}
 	default:
-		return makeSketch("avr", userID, runNonce)
+		return "", ""
 	}
 }
 
@@ -114,6 +120,9 @@ func runOneUser(ctx context.Context, transport *http.Transport, apiBase, apiKey 
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Transport: transport, Jar: jar}
 	applyAuth := func(req *http.Request) {
+		if token := os.Getenv("ACBE_TRAFFIC_TOKEN"); token != "" {
+			req.Header.Set("X-ACBE-Traffic-Token", token)
+		}
 		if apiKey != "" {
 			req.Header.Set("X-API-Key", apiKey)
 		}
@@ -258,10 +267,25 @@ func main() {
 	apiBase := flag.String("api", "http://127.0.0.1:8088", "API server base URL")
 	apiKey := flag.String("api-key", os.Getenv("ACBE_API_KEY"), "optional API key (X-API-Key)")
 	users := flag.Int("users", 100, "number of simultaneous users")
-	mode := flag.String("mode", "mixed100", "workload mode: avr | esp32c3 | esp32c3_sensor | esp32 | mixed100")
-	noCache := flag.Bool("no-cache", true, "force zero-cache unique compilation")
+	mode := flag.String("mode", "mixed100", "workload mode: avr | esp32c3 | esp32c3_sensor | esp32 | esp32s3 | mixed100")
+	noCache := flag.Bool("no-cache", true, "bypass finished firmware cache; does not clear compiler caches")
+	seed := flag.Int64("seed", time.Now().UnixNano(), "repeatable workload identifier")
+	path := flag.String("results", "", "new JSONL result file (default: generated name)")
 	timeout := flag.Duration("timeout", 10*time.Minute, "overall load test timeout")
 	flag.Parse()
+	if fqbn, _ := makeSketch(*mode, 0, *users, "probe"); fqbn == "" || *timeout <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid -mode, -users or -timeout")
+		os.Exit(2)
+	}
+	if *path == "" {
+		*path = fmt.Sprintf("acbe-load-%d.jsonl", time.Now().UnixNano())
+	}
+	file, err := os.OpenFile(*path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	enc := json.NewEncoder(file)
 
 	base := strings.TrimRight(*apiBase, "/")
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -274,8 +298,9 @@ func main() {
 		IdleConnTimeout:     90 * time.Second,
 	}
 
-	runNonce := fmt.Sprintf("r%d", time.Now().Unix()%100000)
-	fmt.Printf("=== ACBE 100-User Live Compile+SSE+Download Load Test ===\n")
+	runNonce := fmt.Sprintf("r%d", *seed)
+	fmt.Printf("=== ACBE Live Compile+SSE+Download Load Test ===\n")
+	distribution := make(map[string]int)
 	fmt.Printf("api=%s users=%d mode=%s no_cache=%v nonce=%s\n", base, *users, *mode, *noCache, runNonce)
 
 	startBarrier := make(chan struct{})
@@ -287,7 +312,8 @@ func main() {
 	doneWG.Add(*users)
 	for i := 0; i < *users; i++ {
 		uid := i
-		fqbn, code := makeSketch(*mode, uid, runNonce)
+		fqbn, code := makeSketch(*mode, uid, *users, runNonce)
+		distribution[fqbn]++
 		go func() {
 			defer doneWG.Done()
 			readyWG.Done()
@@ -296,6 +322,7 @@ func main() {
 		}()
 	}
 
+	fmt.Printf("submitted distribution=%v results=%s\n", distribution, *path)
 	readyWG.Wait()
 	wallStart := time.Now()
 	close(startBarrier) // Release all N users at the EXACT same instant!
@@ -310,6 +337,14 @@ func main() {
 	byBoard := make(map[string][]userResult)
 
 	for _, r := range results {
+		msg := ""
+		if r.Err != nil {
+			msg = r.Err.Error()
+		}
+		if err := enc.Encode(map[string]any{"seed": *seed, "mode": *mode, "users": *users, "no_cache": *noCache, "result": r, "error": msg}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		if r.Err != nil {
 			failed++
 			if failed <= 10 {
@@ -327,6 +362,10 @@ func main() {
 		byBoard[r.FQBN] = append(byBoard[r.FQBN], r)
 	}
 
+	if err := file.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	sort.Slice(allE2E, func(i, j int) bool { return allE2E[i] < allE2E[j] })
 	sort.Slice(allCompile, func(i, j int) bool { return allCompile[i] < allCompile[j] })
 	sort.Slice(allSubmit, func(i, j int) bool { return allSubmit[i] < allSubmit[j] })

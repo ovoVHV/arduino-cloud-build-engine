@@ -1193,6 +1193,37 @@ func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing
 	}
 }
 
+type incompatibleDelivery struct {
+	queue.Delivery
+	message  queue.JobMessage
+	declined bool
+}
+
+func (d *incompatibleDelivery) Message() queue.JobMessage { return d.message }
+func (d *incompatibleDelivery) Nak(time.Duration) error   { d.declined = true; return nil }
+
+func TestUnsupportedCoreDoesNotConsumeAttempt(t *testing.T) {
+	ctx := context.Background()
+	repo := jobs.NewMemoryRepository()
+	const board = "esp32:esp32:esp32s3"
+	j, _, err := repo.CreateJob(ctx, &jobs.Job{JobID: jobs.NewJobID(), ArchPool: boards.PoolESP32Xtensa, BaseFQBN: board, FullFQBN: board, CoreVersion: "4.0.0", SourceFiles: map[string]string{"sketch.ino": "void loop(){}"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &incompatibleDelivery{message: queue.JobMessage{JobID: j.JobID, ArchPool: j.ArchPool}}
+	a := Agent{cfg: Config{Repo: repo, ArchPool: j.ArchPool, Envs: map[string]*bom.EnvironmentManifest{board: {CoreVersion: "3.3.13"}}}}
+	if err := a.ProcessDelivery(ctx, 0, d); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := repo.GetJob(ctx, j.JobID)
+	if err != nil || !d.declined || pending.Status != jobs.StatusQueued || pending.Attempt != 0 {
+		t.Fatal("incompatible worker took job", err)
+	}
+	if _, err := repo.ClaimJob(ctx, j.JobID, "worker-4", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type conflictOnce struct {
 	jobs.Repository
 	calls []jobs.CompletionResult

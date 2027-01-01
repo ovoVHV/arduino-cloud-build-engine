@@ -6,11 +6,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
@@ -220,6 +222,33 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	}
 	ctx := context.Background()
 
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil || !strings.HasPrefix(cfg.Database, "acbe_test_") {
+		t.Fatal("analytics integration requires a dedicated acbe_test_* database")
+	}
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	schema := "test_" + jobs.NewJobID()
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(ctx, "DROP SCHEMA "+quoted+" CASCADE")
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatal("invalid test DSN")
+		}
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+	} else {
+		dsn += " search_path=" + schema
+	}
 	// 1. Apply migrations twice (verifying idempotency)
 	repo, err := jobs.NewPostgresRepository(ctx, dsn, true)
 	if err != nil {
@@ -296,6 +325,11 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 		Libraries:    []string{"U8g2"},
 		Stages:       &buildtrace.Stages{WaitMS: 890, Libraries: []buildtrace.Library{{Status: "cold", WorkMS: 890}}},
 	}
+	event := analytics.TelemetryEvent{EventID: "dl_early", JobID: fact.JobID, VisitorID: fact.VisitorID,
+		TrafficClass: fact.TrafficClass, Source: "api", EventName: "firmware_download", OccurredAt: dayToday}
+	if err := store.WriteEventSync(ctx, event); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.UpsertBuildFactSync(ctx, fact); err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +372,19 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 		})
 	}
 
-	// 5. Simulate pre-GC build_jobs backfill + FULL deletion of build_jobs (GC survival!)
+	if err := store.WriteEventSync(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	event.EventID = "dl_after"
+	if err := store.WriteEventSync(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := repo.Pool().QueryRow(ctx, "SELECT download_count FROM analytics_build_facts WHERE job_id=$1 AND downloaded", fact.JobID).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("download race: %d %v", count, err)
+	}
+
+	// 5. Simulate pre-GC build_jobs backfill + deletion of the fixture.
 	oldJob, _, err := repo.CreateJob(ctx, &jobs.Job{
 		JobID:       "job_gc_survive_01",
 		OwnerID:     "sess:gc_test_owner_01",
@@ -381,8 +427,7 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 		t.Fatalf("WriteWorkerSampleSync: %v", err)
 	}
 
-	// DELETE ALL build_jobs rows (simulating aggressive GC) AND restart Store/Repo!
-	if _, err := repo.Pool().Exec(ctx, `DELETE FROM build_jobs`); err != nil {
+	if _, err := repo.Pool().Exec(ctx, `DELETE FROM build_jobs WHERE job_id=$1`, oldJob.JobID); err != nil {
 		t.Fatalf("delete build_jobs: %v", err)
 	}
 	store.Close()

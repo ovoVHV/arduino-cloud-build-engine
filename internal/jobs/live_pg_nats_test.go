@@ -69,15 +69,20 @@ func TestLivePostgresJobMetadata(t *testing.T) {
 	if err != nil || fresh || !reflect.DeepEqual(retry, full) {
 		t.Fatalf("retry must return the original source: %v", err)
 	}
-	if _, err := repo.AppendEvent(ctx, id, "log", map[string]string{"line": strings.Repeat("x", 16384)}); err != nil {
+	claim, err := repo.ClaimJob(ctx, id, "metadata", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full = claim.Job
+	if _, err := repo.AppendEvent(ctx, claim, "log", map[string]any{"line": strings.Repeat("x", 16384)}); err != nil {
 		t.Fatal(err)
 	}
 	events, err := repo.ListEvents(ctx, id, 0)
-	if err != nil || len(events) != 2 || len(events[1].Payload) < 16384 {
+	if err != nil || len(events) != 3 || len(events[2].Payload) < 16384 {
 		t.Fatalf("expected full queued and log events: %v", err)
 	}
-	headers, err := repo.ListEventHeaders(ctx, id, events[0].Seq)
-	want := JobEvent{Seq: events[1].Seq, JobID: id, EventType: "log"}
+	headers, err := repo.ListEventHeaders(ctx, id, events[1].Seq)
+	want := JobEvent{Seq: events[2].Seq, JobID: id, EventType: "log"}
 	if err != nil || !reflect.DeepEqual(headers, []JobEvent{want}) {
 		t.Fatalf("expected only the log event header after cursor: %v", err)
 	}
@@ -85,6 +90,21 @@ func TestLivePostgresJobMetadata(t *testing.T) {
 	meta, err := repo.GetJobMetadata(ctx, id)
 	if err != nil || !reflect.DeepEqual(meta, full) {
 		t.Fatalf("metadata must omit only source files: %v", err)
+	}
+	if _, err := repo.pool.Exec(ctx, "UPDATE build_jobs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE job_id=$1", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.RenewLease(ctx, id, "metadata", claim.LeaseToken, time.Minute); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired renewal", err)
+	}
+	if _, err := repo.CompleteJob(ctx, id, "metadata", claim.LeaseToken, CompletionResult{}); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired completion", err)
+	}
+	if _, err := repo.FailJob(ctx, id, "metadata", claim.LeaseToken, FailureResult{}); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired failure", err)
+	}
+	if _, err := repo.AppendEvent(ctx, claim, "log", nil); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired event", err)
 	}
 }
 
@@ -787,6 +807,9 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 	newClaim, err := repo.ClaimJob(ctx, j3, "w1", 30*time.Second)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := repo.AppendEvent(ctx, oldClaim, "log", nil); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("previous attempt wrote event", err)
 	}
 	res := CompletionResult{
 		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",

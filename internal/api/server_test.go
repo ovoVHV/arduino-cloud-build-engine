@@ -207,7 +207,7 @@ func TestControlPlaneEndToEndSSEFirmwareVerificationAndBoM(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, _ = repo.AppendEvent(c, claim.Job.JobID, "log", map[string]string{"line": "Linking ESP32-S3 ELF..."})
+			_, _ = repo.AppendEvent(c, claim, "log", map[string]any{"line": "Linking ESP32-S3 ELF..."})
 			_, err = repo.CompleteJob(c, claim.Job.JobID, "worker-s3-1", claim.LeaseToken, jobs.CompletionResult{
 				BuildHash:         buildManifest.BuildHash,
 				EnvironmentDigest: envDigest,
@@ -394,8 +394,8 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 			}
 			short := strings.Contains(claim.Job.SourceFiles["sketch.ino"], "SHORT")
 			if short {
-				_, _ = repo.AppendEvent(c, claim.Job.JobID, "compiling", nil)
-				_, _ = repo.AppendEvent(c, claim.Job.JobID, "log", map[string]any{"line": "started"})
+				_, _ = repo.AppendEvent(c, claim, "compiling", nil)
+				_, _ = repo.AppendEvent(c, claim, "log", map[string]any{"line": "started"})
 				time.Sleep(35 * time.Millisecond)
 			}
 			if short || strings.Contains(claim.Job.SourceFiles["sketch.ino"], "CACHE_HIT") {
@@ -416,7 +416,7 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 					CompileMS:         0,
 				})
 			} else {
-				_, _ = repo.AppendEvent(c, claim.Job.JobID, "compiling", map[string]any{"worker_id": "w-wait-test"})
+				_, _ = repo.AppendEvent(c, claim, "compiling", map[string]any{"worker_id": "w-wait-test"})
 			}
 			return nil
 		})

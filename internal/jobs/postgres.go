@@ -475,8 +475,6 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	now := time.Now().UTC()
-	exp := now.Add(leaseDuration)
 	tok := NewLeaseToken()
 
 	j, err := scanJob(tx.QueryRow(ctx, `
@@ -485,14 +483,14 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 		    attempt = attempt + 1,
 		    worker_id = $2,
 		    lease_token = $3,
-		    lease_expires_at = $4,
-		    started_at = COALESCE(started_at, $5),
-		    updated_at = $5,
+		    lease_expires_at = clock_timestamp() + $4::bigint * interval '1 microsecond',
+		    started_at = COALESCE(started_at, clock_timestamp()),
+		    updated_at = clock_timestamp(),
 		    reconcile_count = 0,
 		    next_reconcile_at = NULL
 		WHERE job_id = $1 AND status = 'queued'
 		RETURNING `+jobSelectCols,
-		jobID, workerID, tok, exp, now,
+		jobID, workerID, tok, leaseDuration.Microseconds(),
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -508,6 +506,7 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 		return nil, err
 	}
 
+	exp := *j.LeaseExpiresAt
 	evPayload, _ := marshalEventPayload(map[string]any{
 		"status":           j.Status,
 		"worker_id":        workerID,
@@ -528,36 +527,46 @@ func (p *PostgresRepository) ClaimJob(ctx context.Context, jobID, workerID strin
 }
 
 func (p *PostgresRepository) RenewLease(ctx context.Context, jobID, workerID, leaseToken string, leaseDuration time.Duration) (time.Time, error) {
-	now := time.Now().UTC()
-	exp := now.Add(leaseDuration)
-	tag, err := p.pool.Exec(ctx, `
-		UPDATE build_jobs
-		SET lease_expires_at = $4, updated_at = $5
-		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3`,
-		jobID, workerID, leaseToken, exp, now,
-	)
-	if err != nil {
-		return time.Time{}, err
-	}
-	if tag.RowsAffected() == 0 {
+	if leaseDuration.Microseconds() <= 0 {
 		return time.Time{}, ErrLeaseMismatch
 	}
-	return exp, nil
+	var exp time.Time
+	err := p.pool.QueryRow(ctx, `
+		WITH locked AS (SELECT job_id FROM build_jobs WHERE job_id=$1 FOR UPDATE)
+		UPDATE build_jobs
+		SET lease_expires_at = clock_timestamp() + $4::bigint * interval '1 microsecond', updated_at = clock_timestamp()
+		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		  AND lease_expires_at > clock_timestamp() RETURNING lease_expires_at`,
+		jobID, workerID, leaseToken, leaseDuration.Microseconds(),
+	).Scan(&exp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrLeaseMismatch
+	}
+	return exp, err
 }
 
-func (p *PostgresRepository) AppendEvent(ctx context.Context, jobID, eventType string, payload any) (*JobEvent, error) {
-	raw, err := marshalEventPayload(payload)
+func (p *PostgresRepository) AppendEvent(ctx context.Context, claim *LeaseClaim, eventType string, payload map[string]any) (*JobEvent, error) {
+	if claim == nil || claim.Job == nil {
+		return nil, ErrLeaseMismatch
+	}
+	raw, err := marshalEventPayload(claim.eventPayload(payload))
 	if err != nil {
 		return nil, err
 	}
 	var ev JobEvent
 	var payloadBytes []byte
 	err = p.pool.QueryRow(ctx, `
+		WITH locked AS (SELECT job_id,status,worker_id,lease_token,attempt,lease_expires_at FROM build_jobs WHERE job_id=$1 FOR UPDATE)
 		INSERT INTO build_job_events (job_id, event_type, payload)
-		VALUES ($1, $2, $3)
+		SELECT job_id,$2,$3 FROM locked
+		WHERE status='running' AND worker_id=$4 AND lease_token=$5 AND attempt=$6
+		  AND lease_expires_at > clock_timestamp()
 		RETURNING seq, job_id, event_type, payload, created_at`,
-		jobID, eventType, []byte(raw),
+		claim.Job.JobID, eventType, []byte(raw), claim.Job.WorkerID, claim.LeaseToken, claim.Job.Attempt,
 	).Scan(&ev.Seq, &ev.JobID, &ev.EventType, &payloadBytes, &ev.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrLeaseMismatch
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +621,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 
 	now := time.Now().UTC()
 	j, err := scanJob(tx.QueryRow(ctx, `
+		WITH locked AS (SELECT job_id FROM build_jobs WHERE job_id=$1 FOR UPDATE)
 		UPDATE build_jobs
 		SET status = 'succeeded',
 		    lease_token = '',
@@ -634,7 +644,8 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		    finished_at = $18,
 		    updated_at = $18,
 		    link_mode = $19
-		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		  AND lease_expires_at > clock_timestamp()
 		RETURNING `+jobSelectCols,
 		jobID, workerID, leaseToken,
 		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
@@ -718,9 +729,9 @@ func (p *PostgresRepository) FailJob(ctx context.Context, jobID, workerID, lease
 	now := time.Now().UTC()
 	var curAttempt, maxAttempts int
 	err = tx.QueryRow(ctx, `
-		SELECT attempt, max_attempts FROM build_jobs
-		WHERE job_id = $1 AND status = 'running' AND worker_id = $2 AND lease_token = $3
-		FOR UPDATE`,
+		WITH locked AS (SELECT attempt,max_attempts,status,worker_id,lease_token,lease_expires_at FROM build_jobs WHERE job_id=$1 FOR UPDATE)
+		SELECT attempt, max_attempts FROM locked
+		WHERE status = 'running' AND worker_id = $2 AND lease_token = $3 AND lease_expires_at > clock_timestamp()`,
 		jobID, workerID, leaseToken,
 	).Scan(&curAttempt, &maxAttempts)
 	if err != nil {
@@ -849,6 +860,9 @@ func (p *PostgresRepository) RecoverExpiredLeases(ctx context.Context, now time.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT job_id, arch_pool, attempt, max_attempts
 		FROM build_jobs

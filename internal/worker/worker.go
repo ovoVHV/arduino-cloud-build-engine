@@ -468,6 +468,19 @@ func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 	return nil
 }
 
+func (a *Agent) supportsJob(j *jobs.Job) bool {
+	want := strings.TrimSpace(j.CoreVersion)
+	if len(a.runtimes) > 0 {
+		if want == "" {
+			want = a.defaultCoreVersion
+		}
+		rt, ok := a.runtimes[want]
+		return ok && rt.envs[j.BaseFQBN] != nil
+	}
+	env := a.cfg.Envs[j.BaseFQBN]
+	return env != nil && (want == "" || env.CoreVersion == "" || env.CoreVersion == want)
+}
+
 // ProcessDelivery executes a single leased build delivery end-to-end with lease fencing,
 // heartbeat renewal, verified cache lookup/invalidation, isolated compile, and immutable upload.
 func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Delivery) error {
@@ -478,6 +491,25 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		return nil
 	}
 
+	// A shared architecture pool can contain multiple SDK versions. Decline
+	// incompatible work before taking a lease or consuming a build attempt.
+	read := a.cfg.Repo.GetJob
+	if metadata, ok := a.cfg.Repo.(jobs.JobMetadataReader); ok {
+		read = metadata.GetJobMetadata
+	}
+	pending, err := read(ctx, msg.JobID)
+	if errors.Is(err, jobs.ErrNotFound) {
+		return del.Ack()
+	}
+	if err != nil {
+		return err
+	}
+	if pending.Status != jobs.StatusQueued {
+		return del.Ack()
+	}
+	if !a.supportsJob(pending) {
+		return del.Nak(time.Second)
+	}
 	claim, err := a.cfg.Repo.ClaimJob(ctx, msg.JobID, a.cfg.WorkerID, a.cfg.LeaseDuration)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) || errors.Is(err, jobs.ErrInvalidTransition) {
@@ -810,7 +842,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					"result":    "invalidated_" + res.Reason,
 				}, 1)
 				_ = jobs.InvalidateCacheIfKey(jobCtx, a.cfg.Repo, bm.BuildHash, cacheEntry.ArtifactKey)
-				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "cache_invalidated", map[string]any{
+				_, _ = a.cfg.Repo.AppendEvent(jobCtx, claim, "cache_invalidated", map[string]any{
 					"build_hash": bm.BuildHash,
 					"reason":     res.Reason,
 				})
@@ -896,7 +928,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	gateWait := time.Since(gateStart)
 	trace.Gate = gateWait.Milliseconds()
 	a.cfg.Metrics.ObserveHistogram("acbe_compile_gate_wait_seconds", map[string]string{"class": cost.Class}, gateWait.Seconds())
-	_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "compiling", map[string]any{
+	_, _ = a.cfg.Repo.AppendEvent(jobCtx, claim, "compiling", map[string]any{
 		"worker_id": a.cfg.WorkerID,
 		"slot":      slotID,
 	})
@@ -910,7 +942,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		StandardLink: job.StandardLink,
 		OnLogLine: func(line string) {
 			if int(logEventsSent.Add(1)) <= a.cfg.LogLineLimit {
-				_, _ = a.cfg.Repo.AppendEvent(jobCtx, job.JobID, "log", map[string]string{"line": line})
+				_, _ = a.cfg.Repo.AppendEvent(jobCtx, claim, "log", map[string]any{"line": line})
 			}
 		},
 	})

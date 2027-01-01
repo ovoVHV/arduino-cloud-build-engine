@@ -111,14 +111,14 @@ type GCRunRecord struct {
 
 // BackfillSummary reports idempotent historical migration results.
 type BackfillSummary struct {
-	ScannedJobs       int64  `json:"scanned_jobs"`
-	InsertedFacts     int64  `json:"inserted_facts"`
-	SkippedExisting   int64  `json:"skipped_existing"`
-	UpdatedSurveys    int64  `json:"updated_surveys"`
-	UpdatedLibReqs    int64  `json:"updated_lib_requests"`
-	RollupDaysRefreshed int  `json:"rollup_days_refreshed"`
-	EarliestDay       string `json:"earliest_day"`
-	LatestDay         string `json:"latest_day"`
+	ScannedJobs         int64  `json:"scanned_jobs"`
+	InsertedFacts       int64  `json:"inserted_facts"`
+	SkippedExisting     int64  `json:"skipped_existing"`
+	UpdatedSurveys      int64  `json:"updated_surveys"`
+	UpdatedLibReqs      int64  `json:"updated_lib_requests"`
+	RollupDaysRefreshed int    `json:"rollup_days_refreshed"`
+	EarliestDay         string `json:"earliest_day"`
+	LatestDay           string `json:"latest_day"`
 }
 
 // Store manages durable PostgreSQL analytics persistence, async buffered ingestion,
@@ -395,6 +395,12 @@ func (s *Store) WriteEventSync(ctx context.Context, ev TelemetryEvent) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// 1. Strict idempotency gate via PRIMARY KEY (event_id)
+	if ev.JobID != "" {
+		// Serialize the API event and worker fact even when neither row exists yet.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 8831))", ev.JobID); err != nil {
+			return err
+		}
+	}
 	var insertedID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO analytics_events (
@@ -605,8 +611,8 @@ func (s *Store) WriteEventSync(ctx context.Context, ev TelemetryEvent) error {
 				flash_succeeded = flash_succeeded OR $5,
 				flash_failed = flash_failed OR $6,
 				updated_at = NOW()
-			WHERE job_id = $1
-		`, ev.JobID, isDL > 0, isDL, isFlashStart > 0, isFlashOK > 0, isFlashFail > 0)
+			WHERE job_id = $1 AND owner_hash = $7
+		`, ev.JobID, isDL > 0, isDL, isFlashStart > 0, isFlashOK > 0, isFlashFail > 0, ev.OwnerHash)
 		if err != nil {
 			return err
 		}
@@ -682,6 +688,9 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Enrich from build_jobs server-side tags if not backfilled (captures exact traffic_class & visitor_id!)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 8831))", f.JobID); err != nil {
+		return err
+	}
 	if !f.Backfilled && (f.TrafficClass == "" || f.VisitorID == "" || f.Channel == "unknown" || f.Device.DeviceType == "unknown") {
 		var jTC, jVID, jCh, jDev, jOS, jBr string
 		if qerr := tx.QueryRow(ctx, `
@@ -796,6 +805,21 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 	}
 
 	if wasNew {
+		// An immediate firmware fetch can commit before the worker publishes
+		// the build fact. Replay only linked fields, never visitor counters.
+		_, err = tx.Exec(ctx, `
+			UPDATE analytics_build_facts b SET downloaded=e.downloads>0, download_count=e.downloads,
+				flash_started=e.started, flash_succeeded=e.succeeded, flash_failed=e.failed
+			FROM (
+				SELECT count(*) FILTER (WHERE event_name='firmware_download' AND source='api') AS downloads,
+					bool_or(event_name='flash_start') AS started, bool_or(event_name='flash_succeeded') AS succeeded,
+					bool_or(event_name='flash_failed') AS failed
+				FROM analytics_events WHERE job_id<>'' AND job_id=$1 AND owner_hash=$2
+				HAVING count(*)>0
+			) e WHERE b.job_id=$1`, f.JobID, f.OwnerHash)
+		if err != nil {
+			return err
+		}
 		okInc, failInc, cancelInc, hitInc, splitInc := 0, 0, 0, 0, 0
 		switch f.Status {
 		case "succeeded":

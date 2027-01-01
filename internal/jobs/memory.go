@@ -372,7 +372,7 @@ func (m *MemoryRepository) RenewLease(ctx context.Context, jobID, workerID, leas
 	if !ok {
 		return time.Time{}, ErrNotFound
 	}
-	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+	if !j.liveLease(workerID, leaseToken, m.now()) {
 		return time.Time{}, ErrLeaseMismatch
 	}
 	ts := m.now()
@@ -382,16 +382,35 @@ func (m *MemoryRepository) RenewLease(ctx context.Context, jobID, workerID, leas
 	return exp, nil
 }
 
-func (m *MemoryRepository) AppendEvent(ctx context.Context, jobID, eventType string, payload any) (*JobEvent, error) {
+func (j *Job) liveLease(workerID, token string, now time.Time) bool {
+	return j.Status == StatusRunning && j.WorkerID == workerID && j.LeaseToken == token &&
+		j.LeaseExpiresAt != nil && j.LeaseExpiresAt.After(now)
+}
+
+func (c *LeaseClaim) eventPayload(payload map[string]any) map[string]any {
+	out := make(map[string]any, len(payload)+1)
+	for k, v := range payload {
+		out[k] = v
+	}
+	out["attempt"] = c.Job.Attempt
+	return out
+}
+
+func (m *MemoryRepository) AppendEvent(ctx context.Context, claim *LeaseClaim, eventType string, payload map[string]any) (*JobEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.jobs[jobID]; !ok {
-		return nil, ErrNotFound
+	if claim == nil || claim.Job == nil {
+		return nil, ErrLeaseMismatch
 	}
-	return m.appendEventLocked(jobID, eventType, payload, m.now())
+	j := m.jobs[claim.Job.JobID]
+	now := m.now()
+	if j == nil || !j.liveLease(claim.Job.WorkerID, claim.LeaseToken, now) || claim.Job.Attempt != j.Attempt {
+		return nil, ErrLeaseMismatch
+	}
+	return m.appendEventLocked(j.JobID, eventType, claim.eventPayload(payload), now)
 }
 
 func (m *MemoryRepository) ListEvents(ctx context.Context, jobID string, afterSeq int64) ([]JobEvent, error) {
@@ -424,7 +443,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+	if !j.liveLease(workerID, leaseToken, m.now()) {
 		return nil, ErrLeaseMismatch
 	}
 
@@ -506,7 +525,7 @@ func (m *MemoryRepository) FailJob(ctx context.Context, jobID, workerID, leaseTo
 	if !ok {
 		return nil, ErrNotFound
 	}
-	if j.Status != StatusRunning || j.WorkerID != workerID || j.LeaseToken != leaseToken {
+	if !j.liveLease(workerID, leaseToken, m.now()) {
 		return nil, ErrLeaseMismatch
 	}
 

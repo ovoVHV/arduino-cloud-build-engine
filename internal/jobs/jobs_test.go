@@ -85,6 +85,15 @@ func TestJobStateMachineLeaseFencingAndCrashRecovery(t *testing.T) {
 
 	// 4. Simulate Worker A crash: advance clock past lease expiry and run sweeper!
 	now = now.Add(35 * time.Second)
+	if _, err := repo.RenewLease(ctx, created.JobID, "worker-A", claimA.LeaseToken, time.Minute); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("renewed expired lease", err)
+	}
+	if _, err := repo.AppendEvent(ctx, claimA, "log", nil); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired log", err)
+	}
+	if _, err := repo.CompleteJob(ctx, created.JobID, "worker-A", claimA.LeaseToken, CompletionResult{}); !errors.Is(err, ErrLeaseMismatch) {
+		t.Fatal("expired completion", err)
+	}
 	actions, err := sweeper.SweepOnce(ctx)
 	if err != nil || len(actions) != 1 || actions[0].Outcome != "requeued" || actions[0].JobID != created.JobID {
 		t.Fatalf("SweepOnce #1: actions=%+v err=%v", actions, err)
