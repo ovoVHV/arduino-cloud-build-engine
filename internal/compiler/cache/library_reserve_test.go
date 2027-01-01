@@ -15,6 +15,19 @@ func TestLibraryReserveUnderPersistentDiskPressure(t *testing.T) {
 		entries []entry
 		want    int64
 	}{
+		{"costly archive before cheap recent lib", 79, 6144, []entry{
+			{group: "a/libs", bytes: 280 * mib, modified: now.Add(-3 * 24 * time.Hour), costly: true},
+			{group: "b/libs", bytes: 20 * mib, modified: now.Add(-2 * time.Hour)},
+		}, 20},
+		{"costly expires", 79, 6144, []entry{
+			{group: "a/libs", bytes: 24 * mib, modified: now.Add(-8 * 24 * time.Hour), costly: true},
+		}, 24},
+		{"costly emergency", 85, 6144, []entry{
+			{group: "a/libs", bytes: 24 * mib, modified: now.Add(-2 * time.Hour), costly: true},
+		}, 24},
+		{"costly budget wins", 79, 16, []entry{
+			{group: "a/libs", bytes: 17 * mib, modified: now.Add(-2 * time.Hour), costly: true},
+		}, 17},
 		{"keep working set", 79, 6144, []entry{
 			{group: "a/libs", bytes: 14 * mib, modified: now.Add(-2 * time.Hour)},
 			{group: "b/libs", bytes: 80 * mib, modified: now.Add(-3 * time.Hour)},

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
@@ -59,6 +60,7 @@ type MemoryUsage struct {
 
 // CompileOutput is the immutable result returned by Runner.Compile.
 type CompileOutput struct {
+	Stages           *buildtrace.Stages `json:"-"`
 	seedPCH, seedLib string
 	LinkReason       string        `json:"-"`
 	Libraries        []string      `json:"-"`
@@ -423,6 +425,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 				fmt.Errorf("%w; compile timeout before arduino-cli fallback", linkFailure)
 		}
 	}
+	cliStart := time.Now()
 	execRes := r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 		JobID:     in.JobID,
 		JobDir:    jobDir,
@@ -433,6 +436,11 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	})
 
 	out := &CompileOutput{
+		Stages: &buildtrace.Stages{
+			CLI:     true,
+			SetupMS: cliStart.Sub(compileStart).Milliseconds(),
+			CLIMS:   time.Since(cliStart).Milliseconds(),
+		},
 		JobID:         in.JobID,
 		FQBN:          validated.FullFQBN,
 		CompileTime:   time.Since(compileStart),
@@ -449,6 +457,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		return out, execRes.Err
 	}
 
+	packStart := time.Now()
 	fwPath, ext, err := locateFirmwareArtifact(outDir, validated.Spec.Ext)
 	if err != nil {
 		return out, err
@@ -467,6 +476,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	out.FirmwareBytes = fwBytes
 	out.FirmwareSize = int64(len(fwBytes))
 	out.SHA256 = hex.EncodeToString(sum[:])
+	out.Stages.PackMS = time.Since(packStart).Milliseconds()
 	if capture != nil {
 		return out, capture.collect(cacheDir)
 	}
@@ -476,6 +486,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	}
 	if cliUnits != nil {
 		hits := cliUnits.commit()
+		out.Stages.UnitHits, out.Stages.Units = hits, cliUnits.seq
 		if cliUnits.seq != 0 {
 			r.recordCompletion(in, &execRes, "Arduino CLI", fmt.Sprintf("[cli units=%d/%d]", hits, cliUnits.seq))
 			out.Logs, out.LogTotalBytes, out.LogTruncated = execRes.Logs, execRes.LogTotalBytes, execRes.LogTruncated

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 )
 
@@ -281,7 +282,7 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	})
 
 	// 3. Automated test & admin internal traffic MUST NOT pollute FilterRealOnly overview
-	_ = store.UpsertBuildFactSync(ctx, analytics.BuildFact{
+	fact := analytics.BuildFact{
 		JobID:        "job_autotest_001",
 		CreatedAt:    dayToday,
 		VisitorID:    "vid_ci_runner_0001",
@@ -292,7 +293,16 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 		CoreVersion:  "3.3.13",
 		Status:       "succeeded",
 		CompileMS:    4200,
-	})
+		Libraries:    []string{"U8g2"},
+		Stages:       &buildtrace.Stages{WaitMS: 890, Libraries: []buildtrace.Library{{Status: "cold", WorkMS: 890}}},
+	}
+	if err := store.UpsertBuildFactSync(ctx, fact); err != nil {
+		t.Fatal(err)
+	}
+	fact.Stages = nil
+	if err := store.UpsertBuildFactSync(ctx, fact); err != nil {
+		t.Fatal(err)
+	}
 
 	// 4. Anti-skew missing header test: 1 user fails 8x on SingleSpam.h vs 3 users fail 1x each on RealNeed.h
 	for i := 0; i < 8; i++ {
@@ -503,6 +513,15 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	auditBefore, err := store2.QueryBuildAudit(ctx, dr30, analytics.FilterAll, analytics.BuildAuditFilter{})
 	if err != nil {
 		t.Fatalf("QueryBuildAudit before: %v", err)
+	}
+	var found bool
+	for _, row := range auditBefore.Builds {
+		if row.JobID == fact.JobID {
+			found = row.Stages != nil && row.Stages.WaitMS == 890 && len(row.Stages.Libraries) == 1 && row.Stages.Libraries[0].Status == "cold"
+		}
+	}
+	if !found {
+		t.Fatal("audit lost compile stages after a legacy upsert")
 	}
 	if auditBefore.RealBuilds != 12 || auditBefore.AutoTestBuilds != 1 || auditBefore.AITestBuilds != 0 {
 		t.Fatalf("unexpected audit counts before reclassify: real=%d auto=%d ai=%d",

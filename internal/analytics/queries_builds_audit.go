@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 )
 
 // ========== Build Audit & AI / Traffic Attribution Center ==========
@@ -26,6 +28,7 @@ type TrafficClassAuditRow struct {
 }
 
 type BuildAuditRow struct {
+	Stages *buildtrace.Stages `json:"compile_stages,omitempty"`
 	JobID          string   `json:"job_id"`
 	JobShort       string   `json:"job_short"`
 	CreatedAt      string   `json:"created_at"`
@@ -381,7 +384,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 		       COALESCE(LEFT(NULLIF(j.error_message, ''), 240), LEFT(COALESCE(j.log_tail, ''), 240), ''),
 		       f.downloaded, f.download_count, f.flash_started, f.flash_succeeded, f.flash_failed,
 		       f.device_type, f.os_family, f.browser_family, f.channel, f.backfilled,
-		       COALESCE(vp.pvs, 0)
+		       COALESCE(vp.pvs, 0), f.compile_stages
 		FROM analytics_build_facts f
 		LEFT JOIN build_jobs j ON j.job_id = f.job_id
 		LEFT JOIN vis_pv vp ON vp.visitor_id = f.visitor_id
@@ -405,7 +408,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 				&r.FirmwareSize, &r.FlashBytes, &r.RAMBytes, &r.Libraries,
 				&r.FailureCat, &r.MissingHeader, &r.LogExcerpt,
 				&r.Downloaded, &r.DownloadCount, &r.FlashStarted, &r.FlashSucceeded, &r.FlashFailed,
-				&r.DeviceType, &r.OSFamily, &r.BrowserFamily, &r.Channel, &r.Backfilled, &visPVs,
+				&r.DeviceType, &r.OSFamily, &r.BrowserFamily, &r.Channel, &r.Backfilled, &visPVs, &r.Stages,
 			) == nil {
 				r.JobShort = shortID(r.JobID, 14)
 				r.TrafficLabel = FriendlyTrafficClassName(r.TrafficClass)

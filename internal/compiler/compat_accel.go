@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -795,35 +796,47 @@ func canIncrementalDeriveLibraries(spec boards.Spec, compileOpts map[string]stri
 	return true
 }
 
-// Cache only a successful "no affected units" analysis for audited SDK libraries.
-// The archive itself still goes through the normal digest checks on every lookup.
+// Cache successful plans, never scan failures or the archive itself. The order
+// of source paths matters because a partial rebuild uses indices, not names.
 type libraryReuseMemo struct {
 	mu   sync.Mutex
-	keys map[[32]byte]bool
+	keys map[[32]byte][]int
+}
+
+func (r *Runner) reusePlan(base, dyn *FastPathProfile, spec boards.Spec, opts map[string]string,
+	lib *LibraryInfo, inc []string, deps string, reg *LibraryRegistry) ([32]byte, []int, bool) {
+	m := r.libReuse
+	env, audited := r.environment.Load(spec.BaseFQBN)
+	if m == nil || !audited || env == "" || reg == nil || lib == nil || lib.ContentHash == "" || deps == "" {
+		return [32]byte{}, nil, false
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %q %q %q %q %q %q", env, spec.BaseFQBN,
+		profileCompileSignature(base), profileCompileSignature(dyn), opts, lib.Key, lib.ContentHash, deps, inc, lib.SourceFiles)))
+	m.mu.Lock()
+	idx, hit := m.keys[key]
+	m.mu.Unlock()
+	return key, slices.Clone(idx), hit
 }
 
 func (r *Runner) affectedLibrarySources(base, dyn *FastPathProfile, spec boards.Spec, opts map[string]string,
 	lib *LibraryInfo, inc []string, deps string, reg *LibraryRegistry) ([]int, bool) {
-	m := r.libReuse
-	env, audited := r.environment.Load(spec.BaseFQBN)
-	if m == nil || !audited || env == "" || reg == nil || lib.Scope != "user" || lib.ContentHash == "" || deps == "" {
-		return findAffectedLibrarySources(base, dyn, spec, opts, lib, inc, reg)
-	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("%q %q %q %q %q %q %q %q %q", env, spec.BaseFQBN,
-		profileCompileSignature(base), profileCompileSignature(dyn), opts, lib.Key, lib.ContentHash, deps, inc)))
-	m.mu.Lock()
-	hit := m.keys[key]
-	m.mu.Unlock()
+	key, plan, hit := r.reusePlan(base, dyn, spec, opts, lib, inc, deps, reg)
 	if hit {
-		return nil, true
+		return plan, true
 	}
 	idx, ok := findAffectedLibrarySources(base, dyn, spec, opts, lib, inc, reg)
-	if ok && len(idx) == 0 {
+	if ok && key != [32]byte{} && len(idx) <= 1024 {
+		m := r.libReuse
 		m.mu.Lock()
-		if m.keys == nil || len(m.keys) >= 256 {
-			m.keys = make(map[[32]byte]bool)
+		if m.keys == nil {
+			m.keys = make(map[[32]byte][]int)
+		} else if len(m.keys) >= 256 {
+			for k := range m.keys {
+				delete(m.keys, k)
+				break
+			}
 		}
-		m.keys[key] = true
+		m.keys[key] = slices.Clone(idx)
 		m.mu.Unlock()
 	}
 	return idx, ok

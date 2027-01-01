@@ -3,6 +3,7 @@
 package cache
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,20 @@ type entry struct {
 	path, group string
 	bytes       int64
 	modified    time.Time
+	costly      bool
+}
+
+// Old manifests have no timings; use the archive size as a fallback.
+func costlyArchive(path string, size int64) bool {
+	if size >= 8<<20 {
+		return true
+	}
+	var cost struct {
+		BuildMS int64 `json:"build_ms"`
+		Units   int   `json:"units"`
+	}
+	data, err := os.ReadFile(filepath.Join(path, "meta.json"))
+	return err == nil && json.Unmarshal(data, &cost) == nil && (cost.BuildMS >= 4000 || cost.Units >= 32)
 }
 
 var key = regexp.MustCompile(`^(avr(_mega|_nano)?|esp32(s[23]|c[356])?)_[a-zA-Z0-9_.-]*[0-9a-f]{16,20}$`)
@@ -75,6 +90,9 @@ func inspect(root string) ([]entry, error) {
 				return nil
 			})
 			if err == nil {
+				if kind == "libs" && meta.Size() <= 64<<10 {
+					item.costly = costlyArchive(path, item.bytes)
+				}
 				items = append(items, item)
 			}
 		}
@@ -171,6 +189,9 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		if pi != pj {
 			return pi < pj
 		}
+		if all[i].costly != all[j].costly {
+			return !all[i].costly
+		}
 		return all[i].modified.Before(all[j].modified)
 	})
 	for _, e := range all {
@@ -186,8 +207,15 @@ func trim(all []entry, p Policy, r Report, excess int64, now time.Time) (Report,
 		if e.bytes > limit-r.Planned || (!over && r.Planned >= excess) {
 			continue
 		}
-		if kind == "libs" && reserve > 0 && libBytes <= reserve && r.Planned >= overBudget && e.modified.After(now.Add(-24*time.Hour)) {
-			continue
+		if kind == "libs" && reserve > 0 && r.Planned >= overBudget {
+			// One shared cap across all SDKs, not an additional per-board allowance.
+			keep, ttl := reserve, 24*time.Hour
+			if e.costly {
+				keep, ttl = min(384<<20, p.Budget/10), 7*24*time.Hour
+			}
+			if libBytes <= keep && e.modified.After(now.Add(-ttl)) {
+				continue
+			}
 		}
 		if p.Apply {
 			if !safeDir(e.path) || filepath.Dir(e.path) != e.group {

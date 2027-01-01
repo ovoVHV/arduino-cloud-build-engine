@@ -59,9 +59,19 @@ func TestAuditedLibraryReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := r.affectedLibrarySources(base, dyn, spec, opts, lib, nil, deps, &LibraryRegistry{})
-	if !ok || len(got) != 1 || got[0] != 0 || len(r.libReuse.keys) != 1 {
-		t.Fatalf("affected units must not be memoized: %v, %v", got, ok)
+	if !ok || len(got) != 1 || got[0] != 0 || len(r.libReuse.keys) != 2 {
+		t.Fatalf("affected unit not memoized: %v, %v", got, ok)
 	}
+	got[0] = 99
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	got, ok = r.affectedLibrarySources(base, dyn, spec, opts, lib, nil, deps, &LibraryRegistry{})
+	if !ok || len(got) != 1 || got[0] != 0 {
+		t.Fatalf("memoized indices mutated: %v", got)
+	}
+	lib.SourceFiles = []string{src + ".new", src}
+	check(false)
 }
 
 func TestCheckPreIncludePCHConflict_StudentCodePatterns(t *testing.T) {

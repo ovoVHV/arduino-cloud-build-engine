@@ -1083,6 +1083,47 @@ function renderStageMiniBar(r) {
   </div>`;
 }
 
+function compilerStages(row) {
+  if (row.cache_hit) return '<div class="soft">整包固件命中，未进入编译器</div>';
+  const s = row.compile_stages;
+  if (!s) return '<div class="soft">未采集编译器分段数据</div>';
+  const parts = s.cli
+    ? [['准备与回退', s.setup_ms], ['Arduino CLI', s.cli_ms], ['读取固件', s.pack_ms]]
+    : [
+      ...(s.prior_ms ? [['前次尝试', s.prior_ms]] : []),
+      ['板卡配置', s.profile_ms], ['依赖解析与库查找', s.resolve_ms], ['预处理与 PCH', s.setup_ms],
+      ['草图', s.sketch_ms], ['额外等库', s.wait_ms],
+      ...(s.override_ms != null ? [['自定义库', s.override_ms]] : []),
+      ['链接', s.link_ms], ['打包与缓存写入', s.pack_ms]
+    ];
+  const max = Math.max(1, ...parts.map(([, ms]) => Number(ms || 0)));
+  const lines = parts.map(([name, ms]) => {
+    const width = (Number(ms || 0) / max * 100).toFixed(1);
+    const time = ms == null ? '未采集' : ms === 0 ? '&lt;1ms' : fmtMS(ms);
+    return `<div style="display:grid;grid-template-columns:8.5em 1fr 5.5em;align-items:center;gap:8px;font-size:12px;margin-top:6px">
+      <span>${name}</span><div class="stage-bar" style="width:100%"><span style="width:${width}%;background:var(--accent)"></span></div>
+      <strong style="text-align:right;font-variant-numeric:tabular-nums">${time}</strong></div>`;
+  }).join('');
+  const hits = s.units ? `对象命中 ${Number(s.unit_hits)}/${Number(s.units)}` : '未启用对象缓存';
+  return `<div style="margin-top:12px">${lines}<div class="soft" style="font-size:12px;margin-top:8px">${hits}</div></div>`;
+}
+
+function libraryBadges(row) {
+  if (!row.libraries?.length) return '<span class="soft">未记录库明细</span>';
+  const labels = { hit: '归档命中', inherited: '继承基础配置', cold: '新编译', header: '仅头文件',
+    vendor: '厂商预编译', override: '自定义重编', override_hit: '自定义命中' };
+  const stages = row.compile_stages?.libs;
+  const badges = row.libraries.map((name, i) => {
+    const lib = stages?.[i];
+    if (!lib) return `<span class="tag">${esc(name)}</span>`;
+    const tone = ['cold', 'override'].includes(lib.status) ? 'tag-amber' : 'tag-green';
+    const detail = [name, labels[lib.status], lib.plan_hit ? '兼容性命中' : '', lib.work_ms ? fmtMS(lib.work_ms) : ''];
+    return `<span class="tag ${tone}" style="white-space:normal;overflow-wrap:anywhere">${esc(detail.filter(Boolean).join(' · '))}</span>`;
+  }).join('');
+  return `<div style="display:flex;gap:6px;flex-wrap:wrap">${badges}</div>${stages?.some(l => l.work_ms)
+    ? '<div class="soft" style="margin-top:6px;font-size:12px">库任务可与草图并行，单库耗时不累加到总耗时。</div>' : ''}`;
+}
+
 function openBuildInspector(row, onMutated) {
   const optHTML = RECLASSIFY_OPTIONS.map((o) =>
     `<option value="${o.val}" ${o.val === row.traffic_class ? 'selected' : ''}>${esc(o.label)}</option>`
@@ -1105,9 +1146,7 @@ function openBuildInspector(row, onMutated) {
     !row.downloaded && !row.flash_started ? '<span class="soft">仅编译未交付</span>' : '',
   ].filter(Boolean).join(' ');
 
-  const libsHTML = (row.libraries && row.libraries.length)
-    ? `<div style="display:flex;gap:6px;flex-wrap:wrap">${row.libraries.map((l) => `<span class="tag">${esc(l)}</span>`).join('')}</div>`
-    : '<span class="soft">仅使用核心自带库（未引入第三方库）</span>';
+  const libsHTML = libraryBadges(row);
 
   const html = `
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px">
@@ -1144,6 +1183,7 @@ function openBuildInspector(row, onMutated) {
         <div class="detail-kv"><div class="detail-kv-k">排队 / 准备 / 槽位等待</div><div class="detail-kv-v">${fmtMS(row.queue_ms)} / ${fmtMS(row.prepare_ms)} / ${fmtMS(row.gate_ms)}</div></div>
         <div class="detail-kv"><div class="detail-kv-k">纯编译耗时 / 交付上传 / 端到端</div><div class="detail-kv-v">${fmtMS(row.compile_ms)} / ${fmtMS(row.publish_ms)} / <b>${fmtMS(row.e2e_ms)}</b></div></div>
       </div>
+      ${compilerStages(row)}
     </div>
 
     <!-- Full Technical Specs -->
@@ -1159,7 +1199,7 @@ function openBuildInspector(row, onMutated) {
     </div>
 
     <div class="drawer-section">
-      <div class="drawer-section-title">引入的第三方库 (${(row.libraries || []).length})</div>
+      <div class="drawer-section-title">依赖库与缓存 (${(row.libraries || []).length})</div>
       ${libsHTML}
     </div>
 

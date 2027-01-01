@@ -15,11 +15,13 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/compiler/cache"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 )
 
 type Trace struct {
+	Stages *buildtrace.Stages
 	ID, Board, Core, Class, Reason, PCH, Status, Options, At string
 	Queue, Prepare, Gate, Compile, Publish                   int64
 	Libraries                                                []string

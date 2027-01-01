@@ -797,6 +797,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					if lm == "" {
 						lm = "cache"
 					}
+					trace.Publish = time.Since(publishAt).Milliseconds()
 					a.emitBuildFact(job, trace, "succeeded", true, lm, 0, int(cacheEntry.FirmwareSize), int(cacheEntry.FlashBytes), int(cacheEntry.RAMBytes), "", "")
 				}
 				_ = del.Ack()
@@ -915,6 +916,9 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	})
 	publishAt = time.Now()
 	trace.Compile = publishAt.Sub(compileStart).Milliseconds()
+	if out != nil {
+		trace.Stages = out.Stages
+	}
 	if compileErr == nil && out != nil {
 		if gate != nil {
 			gate.observe(cost, publishAt.Sub(compileStart))
@@ -1131,6 +1135,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 	trace.Status = "ok"
 	a.recordTerminalSuccessMetrics(job, out.CompileTime.Seconds())
+	trace.Publish = time.Since(publishAt).Milliseconds()
 	a.emitBuildFact(job, trace, "succeeded", false, linkMode, int(out.CompileTime.Milliseconds()), int(out.FirmwareSize), int(out.Usage.FlashBytes), int(out.Usage.RAMBytes), "", out.Logs)
 	_ = del.Ack()
 	return nil
@@ -1224,6 +1229,7 @@ func (a *Agent) emitBuildFact(job *jobs.Job, trace ops.Trace, status string, cac
 		PrepareMS:        int(trace.Prepare),
 		GateMS:           int(trace.Gate),
 		PublishMS:        int(trace.Publish),
+		Stages:           trace.Stages,
 		FirmwareSize:     fwSize,
 		FlashBytes:       flashB,
 		RAMBytes:         ramB,

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
@@ -892,6 +893,8 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 }
 
 func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, t0 time.Time, allowSplitLink, allowPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
+	attemptStart := time.Now()
+	stages := &buildtrace.Stages{PriorMS: attemptStart.Sub(t0).Milliseconds()}
 	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
@@ -941,7 +944,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// Note: t0 starts at tryCompileFastPath entry so compile_ms accurately includes cold dynamic
 	// profile materialization and any internal Split-Link / PCH fallback retries.
 
-	// 1. Discover & resolve all bundled and user/libraries transitive dependencies (< 1ms)
+	resolveStart := time.Now()
+	stages.ProfileMS = resolveStart.Sub(attemptStart).Milliseconds()
+	// 1. Discover and resolve platform and installed library dependencies.
 	reg, err := DiscoverLibraries(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
@@ -998,6 +1003,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		err         error
 		overridden  bool
 		overrideHit bool
+		planHit     bool
+		workMS      int64
 	}
 	slots := make([]libBuildSlot, len(resolved.Libs))
 	var lightCold []int
@@ -1039,6 +1046,16 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 					slots[i].art = art
 					continue
 				}
+				// An audited, unchanged plan can skip the second sandbox on
+				// repeat builds. Still verify the base archive on every use.
+				_, plan, hit := r.reusePlan(baseProf, prof, validated.Spec, compileOpts, lib, ownInc, ownDepHash, reg)
+				slots[i].planHit = hit
+				if hit && len(plan) == 0 && !boards.IsAVRChip(validated.Spec.Chip) {
+					if art, ok := r.lookupCachedLibraryArtifact(baseProf, lib, ownDepHash); ok {
+						slots[i].art, slots[i].inherited = art, true
+						continue
+					}
+				}
 			} else {
 				targetProf := prof
 				inherited := false
@@ -1060,6 +1077,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 
+	setupStart := time.Now()
+	stages.ResolveMS = setupStart.Sub(resolveStart).Milliseconds()
 	// Collect asynchronous background warmups (Dynamic Split-Link first, then Dynamic PCH) and
 	// trigger them ONLY AFTER the foreground compile+pack succeeds so background compilers never
 	// compete with the user's own Request #1 for CPU/RAM/IO (and syntax errors never waste CPU).
@@ -1257,12 +1276,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
 		return nil, false, fpRetryNone, nil
 	}
-	// Large warm builds compile and link in one sandbox. Timestamp the
-	// boundary with a shell builtin, without forking a timer or extra sandbox.
-	traceSketch := len(prep.SketchCPPContent) >= minSoloBytes
-	if traceSketch {
-		fmt.Fprintf(&script, ": > %s\n", shellSingleQuote(filepath.Join(workRoot, ".fp_user_done")))
+	// Shell builtins preserve the single-sandbox warm path.
+	mark := func(name string) {
+		fmt.Fprintf(&script, ": > %s\n", shellSingleQuote(filepath.Join(workRoot, name)))
 	}
+	mark(".fp_user_done")
 	var userStart time.Time
 	var libWait time.Duration
 
@@ -1270,8 +1288,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		if err := os.WriteFile(filepath.Join(jobDir, "fastpath.sh"), []byte(script.String()), 0o755); err != nil {
 			return sandbox.ExecResult{}, err
 		}
-		if traceSketch && userStart.IsZero() {
+		if userStart.IsZero() {
 			userStart = time.Now()
+			stages.SetupMS = userStart.Sub(setupStart).Milliseconds()
 		}
 		return r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 			JobID:        id,
@@ -1324,6 +1343,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 		compileSlot := func(idx int) {
 			sl := &slots[idx]
+			start := time.Now()
+			defer func() { sl.workMS = time.Since(start).Milliseconds() }()
 			if libCtx.Err() != nil {
 				sl.err = libCtx.Err()
 				return
@@ -1433,6 +1454,24 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 				in.OnLogLine(fmt.Sprintf("Fast-path note: fallback to arduino-cli (lib=%s)", lib.DirName))
 			}
 			return nil, false, fpRetryNone, nil
+		}
+		if len(stages.Libraries) < 32 {
+			status := "cold"
+			switch {
+			case sl.overridden:
+				status = "override"
+			case sl.overrideHit:
+				status = "override_hit"
+			case lib.PrecompiledFull:
+				status = "vendor"
+			case len(lib.SourceFiles) == 0:
+				status = "header"
+			case sl.inherited && sl.art.FromCache:
+				status = "inherited"
+			case sl.art.FromCache:
+				status = "hit"
+			}
+			stages.Libraries = append(stages.Libraries, buildtrace.Library{Status: status, WorkMS: sl.workMS, PlanHit: sl.planHit})
 		}
 		if sl.overridden {
 			overriddenLibs = append(overriddenLibs, lib)
@@ -1568,6 +1607,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		})
 	}
 	if len(overrideUnits) > 0 {
+		mark(".fp_override_start")
 		ovWorkers, ovCPU := r.parallelCompileBudget(len(overrideUnits))
 		limits.CPUQuotaPct = max(limits.CPUQuotaPct, ovCPU)
 		if len(overrideUnits) > 2 {
@@ -1581,6 +1621,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	// Link: when A10 Split-Link is active, attempt ultra-fast (~20ms) overlay link first
 	// inside the link sandbox; if any symbol is missing (e.g. BLE/Matter) or section is
 	// disallowed (e.g. IRAM_ATTR), seamlessly run A9 full-link on the ALREADY-compiled .o files!
+	mark(".fp_link_start")
 	fmt.Fprintf(&script, "echo link > %s\n", shellSingleQuote(phaseFileWork))
 	modeFileWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_mode"))
 	libObjLinkSlice := libObjs
@@ -1655,6 +1696,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		script.WriteByte('\n')
 	}
 
+	mark(".fp_link_done")
 	// AVR objcopy -> .hex
 	if boards.IsAVRChip(validated.Spec.Chip) && prof.ObjcopyBin != "" {
 		fmt.Fprintf(&script, "echo objcopy > %s\n", shellSingleQuote(phaseFileWork))
@@ -1677,6 +1719,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		return failure(execRes)
 	}
 
+	packStart := time.Now()
 	// Promote any freshly compiled sketch-overridden library objects into the bounded LRU cache
 	// so subsequent sketch.ino edits with the same User_Setup.h / tft_setup.h hit in 0ms!
 	for _, pending := range pendingOverrideSaves {
@@ -1685,23 +1728,28 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 
 	if units != nil {
-		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), units.seq)
+		stages.UnitHits, stages.Units = units.commit(), units.seq
+		libsDiag += fmt.Sprintf(" units=%d/%d", stages.UnitHits, stages.Units)
 	}
-	if traceSketch {
-		if _, err := os.Stat(filepath.Join(jobDir, ".head-used")); err == nil {
-			pchDiag = "private"
-		}
-		if st, err := os.Stat(filepath.Join(jobDir, ".fp_user_done")); err == nil {
-			if elapsed := st.ModTime().Sub(userStart); elapsed >= 0 && elapsed <= time.Since(userStart) {
-				libsDiag += fmt.Sprintf(" sketch_ms=%d lib_wait_ms=%d", elapsed.Milliseconds(), libWait.Milliseconds())
-			}
-		}
+	if _, err := os.Stat(filepath.Join(jobDir, ".head-used")); err == nil {
+		pchDiag = "private"
+	}
+	stages.WaitMS = libWait.Milliseconds()
+	stages.SketchMS = markerMS(jobDir, userStart, packStart, "", ".fp_user_done")
+	stages.LinkMS = markerMS(jobDir, userStart, packStart, ".fp_link_start", ".fp_link_done")
+	if len(overrideUnits) > 0 {
+		stages.OverrideMS = markerMS(jobDir, userStart, packStart, ".fp_override_start", ".fp_link_start")
+	}
+	if stages.SketchMS != nil && len(prep.SketchCPPContent) >= minSoloBytes {
+		libsDiag += fmt.Sprintf(" sketch_ms=%d lib_wait_ms=%d", *stages.SketchMS, stages.WaitMS)
 	}
 	recordPlan := func(o *CompileOutput, reason string) {
 		if o == nil {
 			return
 		}
 		o.LinkReason = reason
+		stages.PackMS = time.Since(packStart).Milliseconds()
+		o.Stages = stages
 		if usedDynPCH && pchHdr != "" {
 			o.seedPCH = filepath.Dir(pchHdr)
 		}
@@ -1760,6 +1808,24 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		firePostSuccessWarmups()
 	}
 	return o, h, fpRetryNone, e
+}
+
+// Out-of-window filesystem timestamps are unavailable, not zero-duration stages.
+func markerMS(dir string, start, end time.Time, from, to string) *int64 {
+	begin := start
+	if from != "" {
+		fi, err := os.Stat(filepath.Join(dir, from))
+		if err != nil || fi.ModTime().Before(start) {
+			return nil
+		}
+		begin = fi.ModTime()
+	}
+	fi, err := os.Stat(filepath.Join(dir, to))
+	if err != nil || fi.ModTime().Before(begin) || fi.ModTime().After(end) {
+		return nil
+	}
+	ms := fi.ModTime().Sub(begin).Milliseconds()
+	return &ms
 }
 
 // S3 and C6 bases intentionally omit ADC calibration (boot hang). Only pay

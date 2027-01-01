@@ -1982,6 +1982,8 @@ func profileCompileSignature(prof *FastPathProfile) string {
 }
 
 type runtimeLibMeta struct {
+	BuildMS     int64               `json:"build_ms,omitempty"`
+	Units       int                 `json:"units,omitempty"`
 	Artifacts   []libraryFileDigest `json:"artifacts"`
 	ContentHash string              `json:"content_hash"`
 	DotALinkage bool                `json:"dot_a_linkage,omitempty"`
@@ -2465,6 +2467,8 @@ func (r *Runner) deriveIncrementalLibraryToCache(
 	defer os.RemoveAll(stageDir)
 
 	meta := runtimeLibMeta{
+		BuildMS:     execRes.Duration.Milliseconds(),
+		Units:       len(lib.SourceFiles),
 		ContentHash: lib.ContentHash,
 		DotALinkage: useArchive && archiveName != "",
 	}
@@ -2683,6 +2687,8 @@ func (r *Runner) compileLibraryToCache(
 	defer os.RemoveAll(stageDir)
 
 	meta := runtimeLibMeta{
+		BuildMS:     execRes.Duration.Milliseconds(),
+		Units:       len(lib.SourceFiles),
 		ContentHash: lib.ContentHash,
 		DotALinkage: useArchive && archiveName != "",
 	}

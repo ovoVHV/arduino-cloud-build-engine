@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/buildtrace"
 )
 
 // TelemetryEvent represents a single validated, privacy-safe product event.
@@ -60,6 +61,7 @@ type BuildFact struct {
 	PrepareMS        int
 	GateMS           int
 	PublishMS        int
+	Stages           *buildtrace.Stages
 	FirmwareSize     int
 	FlashBytes       int
 	RAMBytes         int
@@ -749,7 +751,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 			compile_ms, queue_ms, e2e_ms, prepare_ms, gate_ms, publish_ms,
 			firmware_size, flash_bytes, ram_bytes, libraries,
 			failure_category, missing_header, error_fingerprint,
-			device_type, os_family, browser_family, channel, backfilled, updated_at
+			device_type, os_family, browser_family, channel, backfilled, compile_stages, updated_at
 		) VALUES (
 			$1,$2,$3,$4::date,$5,$6,$7,$8,
 			$9,$10,$11,$12,$13,$14,
@@ -757,7 +759,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 			$21,$22,$23,$24,$25,$26,
 			$27,$28,$29,$30,
 			$31,$32,$33,
-			$34,$35,$36,$37,$38,NOW()
+			$34,$35,$36,$37,$38,$39,NOW()
 		)
 		ON CONFLICT (job_id) DO UPDATE SET
 			finished_at = COALESCE(EXCLUDED.finished_at, analytics_build_facts.finished_at),
@@ -772,6 +774,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 			prepare_ms = CASE WHEN EXCLUDED.prepare_ms > 0 THEN EXCLUDED.prepare_ms ELSE analytics_build_facts.prepare_ms END,
 			gate_ms = CASE WHEN EXCLUDED.gate_ms > 0 THEN EXCLUDED.gate_ms ELSE analytics_build_facts.gate_ms END,
 			publish_ms = CASE WHEN EXCLUDED.publish_ms > 0 THEN EXCLUDED.publish_ms ELSE analytics_build_facts.publish_ms END,
+			compile_stages = COALESCE(EXCLUDED.compile_stages, analytics_build_facts.compile_stages),
 			firmware_size = GREATEST(analytics_build_facts.firmware_size, EXCLUDED.firmware_size),
 			flash_bytes = GREATEST(analytics_build_facts.flash_bytes, EXCLUDED.flash_bytes),
 			ram_bytes = GREATEST(analytics_build_facts.ram_bytes, EXCLUDED.ram_bytes),
@@ -787,7 +790,7 @@ func (s *Store) UpsertBuildFactSync(ctx context.Context, f BuildFact) error {
 		f.CompileMS, f.QueueMS, f.E2EMS, f.PrepareMS, f.GateMS, f.PublishMS,
 		f.FirmwareSize, f.FlashBytes, f.RAMBytes, f.Libraries,
 		f.FailureCategory, f.MissingHeader, f.ErrorFingerprint,
-		f.Device.DeviceType, f.Device.OSFamily, f.Device.BrowserFamily, f.Channel, f.Backfilled).Scan(&wasNew)
+		f.Device.DeviceType, f.Device.OSFamily, f.Device.BrowserFamily, f.Channel, f.Backfilled, f.Stages).Scan(&wasNew)
 	if err != nil {
 		return err
 	}
