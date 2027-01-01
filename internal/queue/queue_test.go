@@ -59,3 +59,33 @@ func TestSubjectForPoolAndMemoryBrokerIsolationAndNakRedelivery(t *testing.T) {
 		t.Fatalf("expected 2 deliveries (initial + Nak redelivery), got %d", avrAttempts)
 	}
 }
+
+func TestCloseUnblocksPublisherAndDelayedDelivery(t *testing.T) {
+	b := NewMemoryBroker(1)
+	ctx := context.Background()
+	m := JobMessage{ArchPool: boards.PoolAVR}
+	if err := b.PublishJob(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	d := &memoryDelivery{broker: b, msg: m}
+	if err := d.Nak(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- b.PublishJob(ctx, m) }()
+	closed := make(chan struct{})
+	go func() { _ = b.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("delayed retry blocked shutdown")
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("published after close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("full channel blocked publisher")
+	}
+}

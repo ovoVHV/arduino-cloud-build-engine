@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: go vet ./...
-      - run: go test -race ./internal/jobs ./internal/worker ./internal/compiler/... ./internal/analytics
+      - run: go test -race ./internal/jobs ./internal/worker ./internal/queue ./internal/compiler/... ./internal/analytics ./cmd/loadtest
       - name: Isolated PostgreSQL and JetStream
         env:
           ACBE_LIVE_PG_DSN: postgres://postgres@127.0.0.1:5432/acbe_test_ci?sslmode=disable

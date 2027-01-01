@@ -14,6 +14,7 @@ import (
 type MemoryBroker struct {
 	mu       sync.Mutex
 	closed   bool
+	done     chan struct{}
 	channels map[boards.ArchPool]chan JobMessage
 	wg       sync.WaitGroup
 }
@@ -23,6 +24,7 @@ func NewMemoryBroker(bufferSize int) *MemoryBroker {
 		bufferSize = 1024
 	}
 	return &MemoryBroker{
+		done: make(chan struct{}),
 		channels: map[boards.ArchPool]chan JobMessage{
 			boards.PoolAVR:         make(chan JobMessage, bufferSize),
 			boards.PoolExtended:    make(chan JobMessage, bufferSize),
@@ -72,6 +74,8 @@ func (b *MemoryBroker) PublishJob(ctx context.Context, msg JobMessage) error {
 	select {
 	case ch <- msg:
 		return nil
+	case <-b.done:
+		return errors.New("queue: broker closed")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -111,11 +115,23 @@ func (d *memoryDelivery) Nak(delay time.Duration) error {
 	d.done = true
 	d.mu.Unlock()
 
+	d.broker.mu.Lock()
+	if d.broker.closed {
+		d.broker.mu.Unlock()
+		return errors.New("queue: broker closed")
+	}
 	d.broker.wg.Add(1)
+	d.broker.mu.Unlock()
 	go func() {
 		defer d.broker.wg.Done()
 		if delay > 0 {
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-d.broker.done:
+				return
+			}
 		}
 		_ = d.broker.PublishJob(context.Background(), d.msg)
 	}()
@@ -132,9 +148,13 @@ func (b *MemoryBroker) SubscribePool(ctx context.Context, pool boards.ArchPool, 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg, ok := <-ch:
-			if !ok {
+		case <-b.done:
+			return nil
+		case msg := <-ch:
+			select {
+			case <-b.done:
 				return nil
+			default:
 			}
 			del := &memoryDelivery{broker: b, msg: msg}
 			if err := handler(ctx, del); err != nil {
@@ -157,9 +177,9 @@ func (b *MemoryBroker) Close() error {
 		return nil
 	}
 	b.closed = true
-	for _, ch := range b.channels {
-		close(ch)
-	}
+	// Publishers may already be blocked on a full channel. Signal them
+	// separately instead of closing a channel they may still send to.
+	close(b.done)
 	b.mu.Unlock()
 	b.wg.Wait()
 	return nil

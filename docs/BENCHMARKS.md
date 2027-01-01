@@ -58,6 +58,21 @@ void loop(){delay(100);}
 
 ---
 
+### 复现多文件编辑流程
+
+仅在独立测试服务执行并发实验。下例发起 4 轮、每轮 30 个任务，每轮单独计算最近秩 P50/P95，失败样本保留阶段和实际等待时间，不计入成功耗时。旧报告不据此回算。
+
+```sh
+go run ./cmd/loadtest -api "$TEST_API" -users 30 -mode mixed100 -seed 17 -cycle -results cycle-17.jsonl
+```
+
+1. `first`：用新的 seed 提交包含 .ino、.h、.cpp 的工程，允许写成品索引，若命中既有成品则中止。
+2. `artifact`：重复相同请求，必须命中成品且 SHA-256 一致。
+3. `recompile`：原工程绕过成品缓存重编。
+4. `cpp-edit`：只改 .cpp 中实际使用的返回值，仍绕过成品，固件摘要必须改变。它模拟增量操作，是否复用编译单元应按 JobID 对照后台阶段记录。
+
+`-initial-state` 是操作者声明，默认 `unknown`。只有另行准备空的隔离运行缓存后才标为 `isolated-cold`，预热后标为 `prewarmed`。工具不会清理缓存，也不能从耗时推断命中。首轮并发任务之间仍可能共享库。使用 `ACBE_TRAFFIC_TOKEN` 标记测试请求。JSONL 分别记录请求摘要、实际 Core、链接模式、提交至首次领取、纯编译、下载和端到端耗时；领取前等待不含 Worker 内部编译槽等待。
+
 ## 一、单机 100 并发测试汇总（`max_compiles=4`，`no_cache=true`）
 
 每次测试都是 100 个独立会话同时发 `POST /v1/jobs`，连 SSE 等完成，再下载固件并在客户端重算 SHA-256。

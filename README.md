@@ -44,7 +44,7 @@ flowchart TB
     Board["开发板"]
     API["api-server · 嵌入网页 / HTTP / SSE"]
     DB[("PostgreSQL · 任务 / 事件 / Outbox / 缓存索引")]
-    MQ["NATS JetStream · 按架构分池"]
+    MQ["NATS JetStream · 按架构分池，ESP32 按 Core 分发"]
     Worker["worker-agent · 租约 / 槽位 / 调度"]
     Box["Linux 沙箱 · SDK / 编译 / 链接 / 打包"]
     Store[("本地目录或对象存储 · 固件")]
@@ -139,7 +139,7 @@ go build -trimpath -o bin/acbe-gc ./cmd/acbe-gc
 | `ACBE_STORAGE_BACKEND`、`ACBE_STORAGE_DIR` | 本地目录或 S3 兼容后端；对象存储另配端点、桶和访问凭据 |
 | `ACBE_SESSION_SECRET`、`ACBE_API_KEYS`、`ACBE_REQUIRE_AUTH` | 持久化浏览器会话签名；可选强制 API Key 模式会停用匿名构建 |
 | `ACBE_BASE_DIR`、`ACBE_TMP_BASE` | Worker 的工具链根目录与独立 tmpfs 工作区 |
-| `ACBE_ESP32_CORES`、`ACBE_ESP32_CORE_DIRS` | API 示例 `3.3.13,4.0.0`，首项默认；Worker 按 `版本=绝对路径` 逐项映射 |
+| `ACBE_ESP32_CORES`、`ACBE_ESP32_CORE_DIRS` | API 示例 `3.3.13,4.0.0`，首项默认；Worker 按 `版本=绝对路径` 逐项映射。滚动升级先 Worker 后 API，回滚顺序相反，详见[版本路由](docs/ARCHITECTURE.md#3-esp32-双内核共存) |
 | `ACBE_ENABLE_AVR32U4`、`ACBE_ENABLE_BOARD_MODELS`、`ACBE_ENABLE_STM32`、`ACBE_ENABLE_EXTENDED_BOARDS` | 分组开放附加目标，不会自动安装工具链 |
 | `ACBE_INCREMENTAL`、`ACBE_ADAPTIVE_SLOTS` | 启用适用平台的增量编译、随负载调整准入槽位 |
 | `ACBE_SPLIT_LINK_MODE`、`ACBE_SPLIT_LINK_BOARDS` | ESP32 分体链接默认关闭；建议从已验证的 `allowlist` 开始 |
@@ -212,7 +212,7 @@ node --test internal/web/*_test.mjs
 
 浏览器测试使用 Node.js、Chromium 和 Playwright，完整启动命令见[验证工作流](.github/workflows/board-validation.yml)。真实 SDK 测试需独立工具链；[模拟器回归](tools/board-regress/README.md)和[实板验收](tools/board-regress/HARDWARE.md)回答不同问题。不要在生产环境做破坏性缓存测试。
 
-工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；分析测试要求数据库名以 `acbe_test_` 开头。指定 `ACBE_TEST_LAYOUT_SDK` 后可在带隔离工具链的 Linux 环境运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`，检查宏和分区表；实际链接模式以日志为准。
+工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；任务与分析测试均要求数据库名以 `acbe_test_` 开头。指定 `ACBE_TEST_LAYOUT_SDK` 后可在带隔离工具链的 Linux 环境运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`，检查宏和分区表；实际链接模式以日志为准。
 
 反馈问题时请提供板型、内核、选项、最小复现代码、错误信息，以及首次编译和修改后编译的耗时。请移除源码中的敏感信息。[提交 Issue](https://github.com/ovoVHV/arduino-cloud-build-engine/issues)
 
