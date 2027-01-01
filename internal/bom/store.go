@@ -116,7 +116,7 @@ func VerifyRawManifest(expectedDigest string, raw []byte) error {
 		if recompSrc != bm.SourceDigest {
 			return fmt.Errorf("%w: recomputed source_digest=%s != stored=%s", ErrManifestTampered, recompSrc, bm.SourceDigest)
 		}
-		recompBH, err := ComputeBuildHash(bm.FQBN, recompEnv, recompSrc, bm.LinkPolicy)
+		recompBH, err := computeBuildHash(bm.FQBN, recompEnv, recompSrc, bm.LinkPolicy, bm.BuildSemanticVersion)
 		if err != nil {
 			return fmt.Errorf("%w: recompute build_hash: %v", ErrManifestTampered, err)
 		}

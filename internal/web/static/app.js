@@ -14,7 +14,7 @@ import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
-  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO } from '/static/firmware.mjs?v=9';
+  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=10';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -2203,6 +2203,7 @@ function renderOptionsDrawer() {
         }
         updateFqbnPreview();
         savePersisted();
+        try { validateBoardLayout(menus, state.boardOptions); } catch (e) { showToast(e.message); }
       },
     });
     ctrl.setItems(
@@ -2902,9 +2903,13 @@ async function runCompile(withFlash = false) {
   const board = currentBoard();
   if (!board) throw new Error('尚未加载开发板列表');
   const target = snapshotTarget(board, state.boardOptions);
+  validateBoardLayout(activeMenusForBoard(board), target.boardOptions);
   const inputs = currentInputs();
 
   const fileNames = Object.keys(inputs.files);
+  if (fileNames.some(f => f.toLowerCase() === 'sketch.ino.cpp')) {
+    throw new Error('sketch.ino.cpp 是 Arduino 自动生成的文件名，请将自己的文件改名为其他 .cpp 文件。');
+  }
   if (fileNames.length > state.maxSourceFiles) {
     throw new Error(`工程文件数量超限（当前 ${fileNames.length} 个，上限 ${state.maxSourceFiles} 个），请先清理多余文件`);
   }

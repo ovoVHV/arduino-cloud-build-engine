@@ -850,6 +850,8 @@ func queryCompilerIncludeDirs(compilerBin string) []string {
 // never SDK directories, linker scripts, or codegen flags) to their exact compiler macro.
 func pureMacroOverrideFlag(key, val string) (macroName, macroVal string, ok bool) {
 	switch key {
+	case "PartitionScheme":
+		return "ARDUINO_PARTITION_" + partitionName(val), "1", true
 	case "CPUFreq":
 		mhz, err := strconv.Atoi(val)
 		if err != nil || mhz <= 0 {
@@ -918,6 +920,9 @@ func splitSDKAndMacroOpts(opts map[string]string) (sdkOpts, macroOpts map[string
 	sdkOpts = make(map[string]string)
 	macroOpts = make(map[string]string)
 	for k, v := range opts {
+		if k == "FlashSize" && opts["PartitionScheme"] != "" {
+			continue // only needed for the full CLI seed; applied at packaging
+		}
 		if _, _, ok := pureMacroOverrideFlag(k, v); ok {
 			macroOpts[k] = v
 		} else {
@@ -1271,6 +1276,19 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 
 	overrides := make(map[string]string, len(macroOpts))
 	changedMacros := make([]string, 0, len(macroOpts))
+	if macroOpts["PartitionScheme"] != "" {
+		if !partitionProfileMatches(parentProf, "default") {
+			return nil, false
+		}
+		// Work on a copy: the default profile is shared by concurrent jobs.
+		copyProf := *parentProf
+		copyProf.CompileArgs = withoutPartition(parentProf.CompileArgs)
+		copyProf.CCompileArgs = withoutPartition(parentProf.CCompileArgs)
+		copyProf.SCompileArgs = withoutPartition(parentProf.SCompileArgs)
+		copyProf.Defines = withoutPartition(parentProf.Defines)
+		parentProf = &copyProf
+		changedMacros = append(changedMacros, "ARDUINO_PARTITION_default", "ARDUINO_FQBN")
+	}
 	for k, v := range macroOpts {
 		mName, mVal, ok := pureMacroOverrideFlag(k, v)
 		if !ok {
@@ -1288,7 +1306,7 @@ func (r *Runner) tryDeriveIncrementalCoreProfile(
 		// in parallel (~4-6s) is still ~10x faster than full arduino-cli seed compilation (~60s).
 		maxAffected = len(archiveMembers)
 	}
-	if !ok || len(affected) == 0 || len(affected) > maxAffected {
+	if !ok || (len(affected) == 0 && macroOpts["PartitionScheme"] == "") || len(affected) > maxAffected {
 		return nil, false
 	}
 

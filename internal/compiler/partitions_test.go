@@ -41,30 +41,30 @@ coredump, data, coredump,0x3F0000,0x10000,
 		t.Fatalf("app0 offset=0x%x want 0x10000", off)
 	}
 
-	// Verify splitBoardOptions: non-S3 FlashMode/FlashSize/FlashFreq/PartitionScheme are packaging-only!
+	// Partition profiles retain their matching flash size, unlike the other packaging options.
 	comp, pack := splitBoardOptions("esp32c6", map[string]string{
 		"FlashSize":       "8M",
 		"FlashMode":       "dio",
 		"FlashFreq":       "40",
 		"PartitionScheme": "huge_app",
 	})
-	if len(comp) != 0 || len(pack) != 4 {
-		t.Fatalf("esp32c6 expected 0 compileOpts / 4 packOpts, got comp=%v pack=%v", comp, pack)
+	if len(comp) != 2 || comp["PartitionScheme"] != "huge_app" || len(pack) != 4 {
+		t.Fatalf("esp32c6 split wrong: comp=%v pack=%v", comp, pack)
 	}
 
-	// On ESP32-S3, FlashMode & PSRAM are compile-affecting while FlashSize & PartitionScheme remain packaging-only!
+	// On ESP32-S3 FlashMode and PSRAM also change compilation.
 	compS3, packS3 := splitBoardOptions("esp32s3", map[string]string{
 		"FlashSize":       "16M",
 		"FlashMode":       "opi",
 		"PSRAM":           "opi",
 		"PartitionScheme": "huge_app",
 	})
-	if len(compS3) != 2 || compS3["FlashMode"] != "opi" || compS3["PSRAM"] != "opi" || len(packS3) != 2 {
+	if len(compS3) != 4 || compS3["FlashMode"] != "opi" || compS3["PSRAM"] != "opi" || len(packS3) != 2 {
 		t.Fatalf("esp32s3 split wrong: comp=%v pack=%v", compS3, packS3)
 	}
 
 	// Full 17-option Arduino IDE default menu + upload-only options + custom FlashSize/PartitionScheme
-	// MUST produce empty compileOpts (ZERO cold start -> hits A10 Split-Link directly!)
+	// must select a distinct profile even when everything else is default.
 	compIDE, packIDE := splitBoardOptions("esp32s3", map[string]string{
 		"UploadSpeed":     "115200",
 		"UploadMode":      "cdc",
@@ -84,8 +84,8 @@ coredump, data, coredump,0x3F0000,0x10000,
 		"FlashSize":       "16M",
 		"PartitionScheme": "app3M_fat9M_16MB",
 	})
-	if len(compIDE) != 0 || len(packIDE) != 2 || packIDE["FlashSize"] != "16M" || packIDE["PartitionScheme"] != "app3M_fat9M_16MB" {
-		t.Fatalf("expected zero compileOpts for full IDE default menu + packaging opts, got comp=%v pack=%v", compIDE, packIDE)
+	if len(compIDE) != 2 || compIDE["PartitionScheme"] != packIDE["PartitionScheme"] || len(packIDE) != 2 || packIDE["FlashSize"] != "16M" || packIDE["PartitionScheme"] != "app3M_fat9M_16MB" {
+		t.Fatalf("expected custom partition profile, got comp=%v pack=%v", compIDE, packIDE)
 	}
 
 	// Verify ESP32-C6 flash_freq encoding (80m=0x00, 20m=0x02) vs ESP32-C5 (80m=0x0f)

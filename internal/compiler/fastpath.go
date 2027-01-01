@@ -735,11 +735,8 @@ func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *Res
 	return ""
 }
 
-// splitBoardOptions separates packaging-only options (FlashSize, FlashFreq, PartitionScheme,
-// and FlashMode on non-S3 chips) from compile-affecting options (CPUFreq, PSRAM, CDCOnBoot,
-// DebugLevel, LoopCore, EventsCore, USBMode, S3 FlashMode, etc.), while stripping upload-only
-// options (UploadSpeed, UploadMode, EraseFlash, JTAGAdapter) and default-value no-ops so
-// full Arduino IDE option strings hit A10 Split-Link with ZERO cold start!
+// PartitionScheme affects both ARDUINO_PARTITION_* and the final table. Keep
+// the matching FlashSize on profile seed builds as well as in the packer.
 func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOpts map[string]string) {
 	if len(opts) == 0 {
 		return nil, nil
@@ -759,7 +756,12 @@ func splitBoardOptions(chip string, opts map[string]string) (compileOpts, packOp
 			continue
 		}
 		switch k {
-		case "FlashSize", "FlashFreq", "PartitionScheme":
+		case "PartitionScheme":
+			compileOpts[k], packOpts[k] = v, v
+			if size := opts["FlashSize"]; size != "" && size != boards.DefaultBoardOptionValue(chip, "FlashSize") {
+				compileOpts["FlashSize"] = size
+			}
+		case "FlashSize", "FlashFreq":
 			packOpts[k] = v
 		case "FlashMode":
 			if chip == "esp32s3" && strings.ToLower(v) != "qio120" {
@@ -958,14 +960,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if resolved.HasUnconditionalMiss {
 		return nil, false, fpRetryNone, nil
 	}
-	// Safety check: ESP_SR is the only bundled library reading ARDUINO_PARTITION_esp_sr_* macros;
-	// if both PartitionScheme and ESP_SR are used, fall back to arduino-cli for exact macro parity.
-	if packOpts["PartitionScheme"] != "" {
-		for _, lib := range resolved.Libs {
-			if lib.DirName == "ESP_SR" {
-				return nil, false, fpRetryNone, nil
-			}
-		}
+	if scheme := compileOpts["PartitionScheme"]; scheme != "" && !partitionProfileMatches(prof, scheme) {
+		return nil, false, fpRetryNone, nil
 	}
 
 	// 2. Ensure every resolved library has verified precompiled artifacts (0ms on hit; compiles once on miss).

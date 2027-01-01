@@ -453,12 +453,22 @@ func ComputeSourceDigest(sources []FileEntry) (string, error) {
 // ComputeBuildHash deterministically combines schema version, canonical FQBN,
 // environment digest, and source digest into the cacheable build identity.
 func ComputeBuildHash(fullFQBN, envDigest, sourceDigest, linkPolicy string) (string, error) {
+	return computeBuildHash(fullFQBN, envDigest, sourceDigest, linkPolicy, BuildSemanticVersion)
+}
+
+func computeBuildHash(fullFQBN, envDigest, sourceDigest, linkPolicy string, version int) (string, error) {
+	if version < 0 || version > BuildSemanticVersion {
+		return "", fmt.Errorf("bom: unsupported build semantics %d", version)
+	}
 	if strings.TrimSpace(fullFQBN) == "" || len(envDigest) != 64 || len(sourceDigest) != 64 {
 		return "", errors.New("bom: incomplete inputs for BuildHash (fail-closed)")
 	}
 	bh := sha256.New()
 	fmt.Fprintf(bh, "BOM_V%d\nFQBN:%s\nENV:%s\nSRC:%s\n",
 		SchemaVersion, fullFQBN, envDigest, sourceDigest)
+	if version != 0 {
+		fmt.Fprintf(bh, "ENGINE:%d\n", version)
+	}
 	switch linkPolicy {
 	case "": // Legacy v3 manifests and AVR retain their original digest.
 	case "standard", "split-allowed":
@@ -941,37 +951,38 @@ func ComputeBuildManifestWithPolicy(env *EnvironmentManifest, in *boards.Normali
 	}
 
 	return &BuildManifest{
-		LinkPolicy:          policy,
-		SchemaVersion:       SchemaVersion,
-		FQBN:                in.FullFQBN,
-		BaseFQBN:            env.BaseFQBN,
-		BoardOptions:        in.BoardOptions,
-		ArchPool:            env.ArchPool,
-		CoreVersion:         env.CoreVersion,
-		ArduinoCLIVersion:   env.ArduinoCLIVersion,
-		LibraryAuditPolicy:  env.LibraryAuditPolicy,
-		LibraryExcludedDirs: env.LibraryExcludedDirs,
-		EnvironmentDigest:   env.EnvironmentDigest,
-		SourceDigest:        sourceDigest,
-		Sources:             sources,
-		PlatformConfigs:     env.PlatformConfigs,
-		CoreSources:         env.CoreSources,
-		Variants:            env.Variants,
-		SDKFlags:            env.SDKFlags,
-		LinkerScripts:       env.LinkerScripts,
-		SDKArchives:         env.SDKArchives,
-		ToolScripts:         env.ToolScripts,
-		Libraries:           env.Libraries,
-		PrecompiledCores:    env.PrecompiledCores,
-		PrecompiledHeaders:  env.PrecompiledHeaders,
-		Bootloaders:         env.Bootloaders,
-		FastPathAssets:      env.FastPathAssets,
-		ArduinoCLI:          env.ArduinoCLI,
-		Compiler:            env.Compiler,
-		Linker:              env.Linker,
-		Esptool:             env.Esptool,
-		Objcopy:             env.Objcopy,
-		BuildHash:           buildHash,
+		LinkPolicy:           policy,
+		SchemaVersion:        SchemaVersion,
+		FQBN:                 in.FullFQBN,
+		BaseFQBN:             env.BaseFQBN,
+		BoardOptions:         in.BoardOptions,
+		ArchPool:             env.ArchPool,
+		CoreVersion:          env.CoreVersion,
+		ArduinoCLIVersion:    env.ArduinoCLIVersion,
+		LibraryAuditPolicy:   env.LibraryAuditPolicy,
+		LibraryExcludedDirs:  env.LibraryExcludedDirs,
+		EnvironmentDigest:    env.EnvironmentDigest,
+		SourceDigest:         sourceDigest,
+		Sources:              sources,
+		PlatformConfigs:      env.PlatformConfigs,
+		CoreSources:          env.CoreSources,
+		Variants:             env.Variants,
+		SDKFlags:             env.SDKFlags,
+		LinkerScripts:        env.LinkerScripts,
+		SDKArchives:          env.SDKArchives,
+		ToolScripts:          env.ToolScripts,
+		Libraries:            env.Libraries,
+		PrecompiledCores:     env.PrecompiledCores,
+		PrecompiledHeaders:   env.PrecompiledHeaders,
+		Bootloaders:          env.Bootloaders,
+		FastPathAssets:       env.FastPathAssets,
+		ArduinoCLI:           env.ArduinoCLI,
+		Compiler:             env.Compiler,
+		Linker:               env.Linker,
+		Esptool:              env.Esptool,
+		Objcopy:              env.Objcopy,
+		BuildHash:            buildHash,
+		BuildSemanticVersion: BuildSemanticVersion,
 	}, nil
 }
 

@@ -538,6 +538,9 @@ func sensitiveTokensForCompileOpts(
 		switch k {
 		case "ZigbeeMode", "MatterNetwork":
 			return nil, nil, false
+		case "PartitionScheme", "FlashSize":
+			addPfx("ARDUINO_PARTITION_")
+			addExact("ARDUINO_FQBN")
 		case "PSRAM":
 			if spec.Chip == "esp32" && v == "enabled" {
 				// Classic ESP32 PSRAM toggles -mfix-esp32-psram-cache-issue codegen.

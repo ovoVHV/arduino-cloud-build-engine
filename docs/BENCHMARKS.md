@@ -102,7 +102,7 @@ void loop(){delay(100);}
 
 - **ESP32-S3 N16R8**（`PSRAM=opi + CDCOnBoot=cdc + 16M + app3M`，`3.3.13` & `4.0.0`）：常规冷编 ~`35–36 s` → 动态 Split-Link 温热后 **`0.25 s`**（QEMU 启动验真通过）。
 - **ESP32-S3 `4.0.0` `qio120 + 16M + app3M`**：冷编 `36.28 s` → 纯 Go `qio120` 打包 + S3 Split-Link 后 **`0.41 s`**。
-- **ESP32-C3 `4.0.0` `CPUFreq=20` + `U8g2` (134 文件) + `BME280`**：整库重编 `49.6 s` → 单文件增量库派生（仅重编 `1/134` `U8x8lib.cpp`）**`4.05 s`**，温热动态 Split-Link **`3.08 s`**（QEMU 启动输出 `F_CPU=40000000`）。
+- **撤回：ESP32-C3 4.0.0 + U8g2 + BME280**。原记录标为 `CPUFreq=20`，但 QEMU 日志为 `F_CPU=40000000`，与期望的 `20000000` 矛盾。缺少同一任务的原始请求与固件对应证据，原耗时及输出不作为性能或正确性验收依据。
 - **ESP32 `3.3.13` 桌面表情机器人（EMO 级）**（`BLEDevice` + `BLEServer` + `Adafruit_SSD1306` + `Adafruit_GFX` + `SPI` + `ArduinoJson`）：标准全量链接 `30.18 s` → 开 Split-Link (`ble`) + 动态组合 PCH 后 **`4.16 s`**。
 - **ESP32 `3.3.13` `ESPAsyncWebServer` + `AsyncTCP`**：`14.69 s` → 开 Split-Link (`wifi`) 后 **`6.60 s`**。
 

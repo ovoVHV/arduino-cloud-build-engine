@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
 const (
@@ -71,9 +73,7 @@ var partitionSchemeCSVOverrides = map[string]string{
 	"app13M_data7M_32MB":   "default_32MB",
 }
 
-// ResolvePartitionCSVPath resolves a PartitionScheme menu option (e.g. "huge_app", "defaultffat")
-// to its CSV file inside partitionsDir.
-func ResolvePartitionCSVPath(partitionsDir, scheme string) (string, error) {
+func partitionName(scheme string) string {
 	scheme = strings.TrimSpace(scheme)
 	if scheme == "" {
 		scheme = "default"
@@ -81,6 +81,70 @@ func ResolvePartitionCSVPath(partitionsDir, scheme string) (string, error) {
 	if mapped, ok := partitionSchemeCSVOverrides[scheme]; ok {
 		scheme = mapped
 	}
+	return scheme
+}
+
+func withoutPartition(args []string) []string {
+	var out []string
+	for _, arg := range args {
+		if !strings.HasPrefix(strings.TrimPrefix(arg, "-D"), "ARDUINO_PARTITION_") {
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
+func partitionProfileMatches(prof *FastPathProfile, scheme string) bool {
+	want := "-DARDUINO_PARTITION_" + partitionName(scheme)
+	for _, args := range [][]string{prof.CompileArgs, prof.CCompileArgs} {
+		seen := false
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-DARDUINO_PARTITION_") {
+				if seen || (arg != want && arg != want+"=1") {
+					return false
+				}
+				seen = true
+			}
+		}
+		if !seen {
+			return false
+		}
+	}
+	return true
+}
+
+// Check the actual merged image on both CLI and fast paths. A short app
+// does not imply that OTA, data or coredump partitions fit the flash.
+func checkMergedLayout(input *boards.NormalizedInput, data []byte) error {
+	if !input.Spec.ArchPool.IsESP32() {
+		return nil
+	}
+	mb := boards.FlashMB(input.Spec.Chip, input.BoardOptions)
+	if input.Spec.BaseFQBN == "esp32:esp32:XIAO_ESP32S3" {
+		mb = 8
+	}
+	limit := uint64(mb) << 20
+	if len(data) < 0x8000+espPartitionTableSize || uint64(len(data)) > limit {
+		return fmt.Errorf("invalid ESP32 merged image length for %dMB flash", mb)
+	}
+	for pos := 0x8000; pos < 0x8000+espPartitionTableSize; pos += espPartitionEntrySize {
+		rec := data[pos : pos+espPartitionEntrySize]
+		magic := binary.LittleEndian.Uint16(rec)
+		if pos > 0x8000 && (magic == 0xebeb || magic == 0xffff) {
+			return nil
+		}
+		start := uint64(binary.LittleEndian.Uint32(rec[4:]))
+		size := uint64(binary.LittleEndian.Uint32(rec[8:]))
+		if magic != 0x50aa || size == 0 || start+size > limit {
+			return fmt.Errorf("invalid or out-of-range ESP32 partition at %#x for %dMB flash", pos, mb)
+		}
+	}
+	return fmt.Errorf("unterminated ESP32 partition table")
+}
+
+// ResolvePartitionCSVPath resolves the same build.partitions value as the macro.
+func ResolvePartitionCSVPath(partitionsDir, scheme string) (string, error) {
+	scheme = partitionName(scheme)
 	if strings.Contains(scheme, "..") || strings.ContainsAny(scheme, `/\`) {
 		return "", fmt.Errorf("partitions: unsafe partition scheme %q", scheme)
 	}

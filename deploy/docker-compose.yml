@@ -154,6 +154,7 @@ services:
       ACBE_S3_ACCESS_KEY: ${ACBE_MINIO_ROOT_USER:-acbe_minio_ak}
       ACBE_S3_SECRET_KEY: ${ACBE_MINIO_ROOT_PASSWORD:-acbe_minio_secret_key}
       ACBE_SPLIT_LINK_MODE: ${ACBE_SPLIT_LINK_MODE:-off}
+      ACBE_SPLIT_LINK_BOARDS: ${ACBE_SPLIT_LINK_BOARDS:-}
     tmpfs:
       - /dev/shm/arduino-jobs:rw,size=1g
     security_opt:
@@ -181,6 +182,7 @@ services:
       ACBE_S3_ACCESS_KEY: ${ACBE_MINIO_ROOT_USER:-acbe_minio_ak}
       ACBE_S3_SECRET_KEY: ${ACBE_MINIO_ROOT_PASSWORD:-acbe_minio_secret_key}
       ACBE_SPLIT_LINK_MODE: ${ACBE_SPLIT_LINK_MODE:-off}
+      ACBE_SPLIT_LINK_BOARDS: ${ACBE_SPLIT_LINK_BOARDS:-}
     tmpfs:
       - /dev/shm/arduino-jobs:rw,size=1g
     security_opt:

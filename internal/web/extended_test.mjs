@@ -130,7 +130,11 @@ test('all 11 ESP variants reject wrong chip, capacity, offset and damaged image 
     bytes[app] = bytes[boot] = 0xe9;
     bytes[app+12] = bytes[boot+12] = num;
     bytes[3] = name==='generic' ? 0x20 : 0x40;
-    bytes.set([0xaa,0x50],0x8000);
+    if (!legacy) {
+      bytes[boot+3] = chip === 'ESP32-S3' ? 0x30 : 0x20;
+      bytes.set([0xaa,0x50,0,0,0,0,1,0,0,0,16,0],0x8000);
+      bytes.set([0xeb,0xeb],0x8020);
+    }
     const fw = {bytes,baseFqbn:(legacy ? 'esp8266:esp8266:' : 'esp32:esp32:')+name,flashOffset:'0x0',ext:legacy ? '.bin' : '.merged.bin'};
     const run = (chipName=chip,size='8MB') => verifyEspModel(fw,{chip:{CHIP_NAME:chipName},detectFlashSize:async()=>size});
     await run();

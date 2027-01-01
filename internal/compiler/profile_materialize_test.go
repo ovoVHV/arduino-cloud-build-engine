@@ -17,8 +17,8 @@ func TestSplitBoardOptionsAndResolvePackaging_S3QIO120(t *testing.T) {
 		"PartitionScheme": "app3M_fat9M_16MB",
 		"UploadSpeed":     "921600",
 	})
-	if len(compileOpts) != 0 {
-		t.Fatalf("expected S3 qio120 + 16M + PartitionScheme to have zero compileOpts, got %v", compileOpts)
+	if len(compileOpts) != 2 || compileOpts["PartitionScheme"] != "app3M_fat9M_16MB" || compileOpts["FlashSize"] != "16M" {
+		t.Fatalf("expected partition-specific profile, got %v", compileOpts)
 	}
 	if packOpts["FlashMode"] != "qio120" || packOpts["FlashSize"] != "16M" || packOpts["PartitionScheme"] != "app3M_fat9M_16MB" {
 		t.Fatalf("unexpected packOpts: %v", packOpts)

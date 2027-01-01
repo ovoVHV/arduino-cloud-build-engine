@@ -108,23 +108,51 @@ export function checkEspChip(fqbn, detected) {
   }
 }
 
+export function validateBoardLayout(menus, options) {
+  const partitions = menus.find(m => m.key === 'PartitionScheme');
+  if (!partitions) return;
+  const scheme = options.PartitionScheme ?? partitions.default;
+  const required = partitions.min_flash_mb?.[scheme];
+  const size = options.FlashSize ?? menus.find(m => m.key === 'FlashSize')?.default;
+  if (!required || !/^(2|4|8|16|32)M$/.test(size)) throw new Error('分区或 Flash 配置无效，请刷新后重新选择。');
+  if (parseInt(size, 10) < required) {
+    throw new Error('分区 ' + scheme + ' 至少需要 ' + required + ' MB Flash，当前为 ' + size + '。请按实物容量选择更小的分区。');
+  }
+}
+
+function validPartitions(bytes, limit) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let app = false;
+  for (let i = 0x8000; i < 0x8c00; i += 32) {
+    const magic = view.getUint16(i, true);
+    if (magic === 0xebeb || magic === 0xffff) return app;
+    const start = view.getUint32(i + 4, true), len = view.getUint32(i + 8, true);
+    if (magic !== 0x50aa || !len || start < 0x9000 || start + len > limit) return false;
+    if (bytes[i+2] === 0 && start === 0x10000) app = true;
+  }
+  return false;
+}
+
 export async function verifyEspModel(fw, loader) {
-  const chip = espModels.get(fw.baseFqbn);
   checkEspChip(fw.baseFqbn, loader.chip?.CHIP_NAME);
-  if (!chip) return;
+  const chip = loader.chip.CHIP_NAME;
   const b = fw.bytes;
-  const mb = fw.baseFqbn.endsWith(':generic') ? 1 : chip === 'ESP32-S3' ? 8 : 4;
+  const configured = fw.boardOptions?.FlashSize ?? '4M';
+  const mb = espModels.has(fw.baseFqbn) ? (fw.baseFqbn.endsWith(':generic') ? 1 : chip === 'ESP32-S3' ? 8 : 4)
+    : /^(2|4|8|16|32)M$/.test(configured) ? parseInt(configured, 10) : 0;
   const legacy = chip === 'ESP8266';
-  const boot = chip === 'ESP32' ? 4096 : 0;
+  const boot = chip === 'ESP32-C5' ? 8192 : ['ESP32','ESP32-S2'].includes(chip) ? 4096 : 0;
   const app = legacy ? 4096 : 65536;
-  const chipId = { ESP32: 0, 'ESP32-C3': 5, 'ESP32-S3': 9, 'ESP32-C6': 13 }[chip];
-  if (fw.flashOffset !== '0x0' || fw.ext !== (legacy ? '.bin' : '.merged.bin') ||
+  const chipId = { ESP32: 0, 'ESP32-S2': 2, 'ESP32-C3': 5, 'ESP32-S3': 9, 'ESP32-C6': 13, 'ESP32-C5': 23 }[chip];
+  if (!(b instanceof Uint8Array) || !mb || fw.flashOffset !== '0x0' || fw.ext !== (legacy ? '.bin' : '.merged.bin') ||
       b.length < app + 24 || b.length > mb * 1048576 || b[boot] !== 0xe9 || b[app] !== 0xe9 ||
       (legacy ? (b[3] >> 4) !== (mb === 1 ? 2 : 4) || b.length > (mb === 1 ? 0xeb000 : 0x100000)
-        : [boot, app].some(i => b[i+12] !== chipId || b[i+13] !== 0) || b[0x8000] !== 0xaa || b[0x8001] !== 0x50)) {
+        : [boot, app].some(i => b[i+12] !== chipId || b[i+13] !== 0) ||
+          2 ** (b[boot+3] >> 4) !== mb || !validPartitions(b, mb * 1048576))) {
     throw new Error('固件格式、地址或芯片标识不匹配，未写入。');
   }
-  const size = await loader.detectFlashSize();
+  let size;
+  try { size = await loader.detectFlashSize(); } catch { /* Unknown capacity is not safe to write. */ }
   if (!/^\d+MB$/.test(size) || parseInt(size, 10) < mb) {
     throw new Error('无法确认 Flash 容量达到 ' + mb + ' MB，未写入。');
   }

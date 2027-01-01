@@ -14,12 +14,13 @@ type OptionChoice struct {
 
 // OptionMenuSpec describes a supported board configuration menu exposed to Web IDE / SDK clients.
 type OptionMenuSpec struct {
-	Key      string         `json:"key"`
-	Label    string         `json:"label"`
-	Category string         `json:"category"` // "flash" | "hardware" | "usb" | "runtime" | "upload"
-	Default  string         `json:"default"`
-	FastPath string         `json:"fast_path"` // "zero_cold_start" | "dynamic_profile" | "upload_only"
-	Choices  []OptionChoice `json:"choices"`
+	Key        string         `json:"key"`
+	Label      string         `json:"label"`
+	Category   string         `json:"category"` // "flash" | "hardware" | "usb" | "runtime" | "upload"
+	Default    string         `json:"default"`
+	FastPath   string         `json:"fast_path"` // "zero_cold_start" | "dynamic_profile" | "upload_only"
+	Choices    []OptionChoice `json:"choices"`
+	MinFlashMB map[string]int `json:"min_flash_mb,omitempty"`
 }
 
 // OptionPreset is a one-click curated board option combination for common hardware modules.
@@ -155,7 +156,7 @@ var orderedMenuMetas = []menuMeta{
 		},
 	},
 	{
-		key: "PartitionScheme", label: "分区方案 (Partition Scheme)", category: "flash", fastPath: "zero_cold_start",
+		key: "PartitionScheme", label: "分区方案 (Partition Scheme)", category: "flash", fastPath: "dynamic_profile",
 		choices: func(chip, coreVersion string) []OptionChoice {
 			isV3 := isESP32CoreV3(coreVersion)
 			base := []OptionChoice{
@@ -457,16 +458,24 @@ func OptionsSchemaForCore(baseFQBN, coreVersion string) ([]OptionMenuSpec, []Opt
 			continue
 		}
 		fp := meta.fastPath
+		var minMB map[string]int
+		if meta.key == "PartitionScheme" {
+			minMB = make(map[string]int, len(choices))
+			for _, choice := range choices {
+				minMB[choice.Value] = partitionFlashMB[choice.Value]
+			}
+		}
 		if spec.Chip == "esp32s3" && meta.key == "FlashMode" {
 			fp = "dynamic_profile" // S3 FlashMode switches OPI / QIO 120MHz vs QIO 80MHz memory config
 		}
 		menus = append(menus, OptionMenuSpec{
-			Key:      meta.key,
-			Label:    meta.label,
-			Category: meta.category,
-			Default:  DefaultBoardOptionValue(spec.Chip, meta.key),
-			FastPath: fp,
-			Choices:  choices,
+			Key:        meta.key,
+			Label:      meta.label,
+			Category:   meta.category,
+			Default:    DefaultBoardOptionValue(spec.Chip, meta.key),
+			FastPath:   fp,
+			Choices:    choices,
+			MinFlashMB: minMB,
 		})
 	}
 
@@ -518,7 +527,7 @@ func ValidateOptionsForCore(baseFQBN, coreVersion string, opts map[string]string
 			return fmt.Errorf("board_option %q=%q is not supported on %s", k, val, spec.BaseFQBN)
 		}
 	}
-	return nil
+	return validateFlashLayout(spec, opts)
 }
 
 func presetsForChip(chip string) []OptionPreset {

@@ -372,6 +372,11 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 && validated.Spec.ArchPool != boards.PoolExtended {
 		fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir)
 		if handled {
+			if fpErr == nil && fpOut != nil {
+				if err := checkMergedLayout(validated, fpOut.FirmwareBytes); err != nil {
+					return nil, err
+				}
+			}
 			return fpOut, fpErr
 		}
 		linkFailure = fpErr
@@ -470,6 +475,9 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		return out, fmt.Errorf("compiled firmware %s is empty", fwPath)
 	}
 
+	if err := checkMergedLayout(validated, fwBytes); err != nil {
+		return out, err
+	}
 	sum := sha256.Sum256(fwBytes)
 	out.FirmwareName = "firmware" + ext
 	out.FirmwareExt = ext
@@ -496,7 +504,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 
 	// Warm up a cached dynamic FastPathProfile asynchronously ONLY when compile-affecting
 	// BoardOptions (CPUFreq, PSRAM, S3 FlashMode) are used; packaging-only options
-	// (FlashSize, FlashFreq, PartitionScheme, non-S3 FlashMode) run zero-cold-start on base profile.
+	// (FlashSize, FlashFreq, non-S3 FlashMode) use the base profile unless paired with a custom partition.
 	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 && len(validated.BoardOptions) > 0 {
 		compileOpts, _ := splitBoardOptions(validated.Spec.Chip, validated.BoardOptions)
 		if len(compileOpts) > 0 {
