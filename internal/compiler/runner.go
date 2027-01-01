@@ -366,7 +366,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		}
 	}
 	var linkFailure error
-	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 {
+	if r.cfg.EnableFastPath && validated.Spec.ArchPool != boards.PoolSTM32 && validated.Spec.ArchPool != boards.PoolExtended {
 		fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir)
 		if handled {
 			return fpOut, fpErr
@@ -401,6 +401,10 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 	}
 	if validated.Spec.BaseFQBN == boards.BluePillF103C8 && r.cfg.Sandbox.EnableBwrap {
 		cliArgs = bluePillCLIArgs(cliArgs, cacheDir)
+	}
+	if validated.Spec.BaseFQBN == boards.Pico {
+		// The Mbed recipe exports only BIN/HEX. Package the linked ELF using the pinned RP2040 tool inside the same sandbox.
+		cliArgs = append(cliArgs, "--build-property", `recipe.hooks.objcopy.postobjcopy.1.pattern="{runtime.tools.rp2040tools.path}/elf2uf2" "{build.path}/{build.project_name}.elf" "{build.path}/{build.project_name}.uf2"`)
 	}
 	cliArgs = append(cliArgs, filepath.Join(workRoot, "sketch"))
 
@@ -490,6 +494,9 @@ func locateFirmwareArtifact(outDir, preferredExt string) (string, string, error)
 			continue
 		}
 		name := e.Name()
+		if (preferredExt == ".bin" || preferredExt == ".uf2") && name != "sketch.ino"+preferredExt {
+			continue
+		}
 		if strings.HasSuffix(name, preferredExt) && !strings.Contains(name, "with_bootloader") {
 			return filepath.Join(outDir, name), preferredExt, nil
 		}

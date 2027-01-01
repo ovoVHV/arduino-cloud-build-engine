@@ -119,7 +119,7 @@ func FirmwareObjectKey(buildHash, ext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if ext != ".hex" && ext != ".bin" && ext != ".merged.bin" {
+	if ext != ".hex" && ext != ".bin" && ext != ".merged.bin" && ext != ".uf2" {
 		return "", fmt.Errorf("%w: unsupported firmware extension %q", ErrInvalidKey, ext)
 	}
 	return fmt.Sprintf("artifacts/v3/%s/%s/firmware%s", bh[:2], bh, ext), nil
@@ -137,7 +137,7 @@ func FirmwareRecoveryObjectKey(buildHash, firmwareSHA256, ext, suffix string) (s
 	if err != nil {
 		return "", err
 	}
-	if ext != ".hex" && ext != ".bin" && ext != ".merged.bin" {
+	if ext != ".hex" && ext != ".bin" && ext != ".merged.bin" && ext != ".uf2" {
 		return "", fmt.Errorf("%w: unsupported firmware extension %q", ErrInvalidKey, ext)
 	}
 	if suffix != "" {

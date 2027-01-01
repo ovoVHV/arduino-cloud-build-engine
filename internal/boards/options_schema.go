@@ -31,6 +31,9 @@ type OptionPreset struct {
 
 // DisplayName returns a human-readable display name for a supported BaseFQBN.
 func DisplayName(baseFQBN string) string {
+	if p, ok := ExtendedPlatform(baseFQBN); ok {
+		return p.Name
+	}
 	if m, ok := espModels[baseFQBN]; ok {
 		return m.name
 	}

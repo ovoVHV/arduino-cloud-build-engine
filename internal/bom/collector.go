@@ -547,6 +547,9 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 		return nil, fmt.Errorf("bom: platform dir (%s): %w", spec.PlatSubdir, err)
 	}
 	m.CoreVersion = platVer
+	if p, ok := boards.ExtendedPlatform(spec.BaseFQBN); ok && p.Core != platVer {
+		return nil, fmt.Errorf("bom: expected %s core %s, found %s", p.Name, p.Core, platVer)
+	}
 	if spec.ArchPool == boards.PoolSTM32 && platVer != boards.STM32Core {
 		return nil, fmt.Errorf("bom: expected STM32 core %s, found %s", boards.STM32Core, platVer)
 	}
@@ -577,12 +580,15 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	if !spec.ArchPool.IsESP32() {
 		coreSubName = "arduino"
 	}
+	if strings.HasPrefix(spec.BaseFQBN, "esp8266:") {
+		coreSubName = "esp8266"
+	}
 	coreDir := filepath.Join(platVerDir, "cores", coreSubName)
 	coreFiles, err := opts.Batch.walkAndHashStrict(baseDir, coreDir, "core_source", func(rel string, d fs.DirEntry) bool {
 		if strings.Contains(filepath.ToSlash(rel), ".gch/") || strings.HasSuffix(rel, ".gch") {
 			return false
 		}
-		return coreSourceExts[strings.ToLower(filepath.Ext(d.Name()))]
+		return spec.ArchPool == boards.PoolExtended || coreSourceExts[strings.ToLower(filepath.Ext(d.Name()))]
 	})
 	if err != nil {
 		return nil, fmt.Errorf("bom: core sources (%s): %w", coreDir, err)
@@ -642,6 +648,28 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 			return nil, fmt.Errorf("bom: %s binary: %w", spec.ObjcopyBinName, err)
 		}
 		m.Objcopy = &objTool
+		if coreSubName == "esp8266" {
+			// Includes eboot, SDK archives, linker scripts and Python build hooks.
+			files, err := opts.Batch.walkAndHashStrict(baseDir, filepath.Join(platVerDir, "tools"), "sdk_flag", func(_ string, d fs.DirEntry) bool {
+				return !strings.HasSuffix(d.Name(), ".pyc")
+			})
+			if err != nil || len(files) == 0 {
+				return nil, fmt.Errorf("bom: ESP8266 SDK missing or unreadable: %v", err)
+			}
+			m.SDKFlags = append(m.SDKFlags, files...)
+			python, err := opts.Batch.hashFileStrict(baseDir, filepath.Join(baseDir, "data/packages/esp8266/tools/python3/3.7.2-post1/python3"), "tool_script", true)
+			if err != nil {
+				return nil, err
+			}
+			m.ToolScripts = append(m.ToolScripts, python)
+		}
+		if spec.BaseFQBN == boards.Pico {
+			tool, err := opts.Batch.hashFileStrict(baseDir, filepath.Join(baseDir, "data/packages/arduino/tools/rp2040tools/1.0.6/elf2uf2"), "tool_script", true)
+			if err != nil {
+				return nil, err
+			}
+			m.ToolScripts = append(m.ToolScripts, tool)
+		}
 		if spec.ArchPool == boards.PoolSTM32 {
 			// STM32duino compiles HAL, CMSIS and startup code outside cores/arduino.
 			tools := filepath.Join(baseDir, "data/packages/STMicroelectronics/tools")

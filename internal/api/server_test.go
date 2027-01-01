@@ -596,6 +596,60 @@ func TestBoardModelAdmission(t *testing.T) {
 	}
 }
 
+func TestExtendedAdmission(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		broker := queue.NewMemoryBroker(16)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{Repo: jobs.NewMemoryRepository(), Broker: broker, Storage: store,
+			EnableExtended: enabled, SpoolDir: t.TempDir(), ESP32CoreVersions: []boards.CoreOption{{Version: "3.3.13"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		for _, client := range []string{"", "flash-v1"} {
+			list := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/boards", nil)
+			req.Header.Set("X-ACBE-Extended", client)
+			srv.ServeHTTP(list, req)
+			count := 0
+			for _, id := range boards.SupportedFQBNs() {
+				p, ok := boards.ExtendedPlatform(id)
+				if !ok {
+					continue
+				}
+				count++
+				if list.Code != 200 || strings.Contains(list.Body.String(), id) != (enabled && client != "") {
+					t.Fatalf("visibility %s enabled=%t client=%q", id, enabled, client)
+				}
+				if client == "" {
+					continue
+				}
+				for _, core := range []string{"", "3.3.13"} {
+					w := httptest.NewRecorder()
+					body := `{"fqbn":"` + id + `","code":"void setup(){} void loop(){}","core_version":"` + core + `"}`
+					srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
+					var j jobs.Job
+					if !enabled || core != "" {
+						if w.Code != http.StatusBadRequest {
+							t.Fatalf("unexpected admission: %s %s %d", id, core, w.Code)
+						}
+					} else if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &j) != nil ||
+						j.ArchPool != boards.PoolExtended || j.CoreVersion != p.Core || j.FullFQBN != id {
+						t.Fatalf("%s: %d %s", id, w.Code, w.Body.String())
+					}
+				}
+			}
+			if count != 6 {
+				t.Fatalf("got %d extended targets", count)
+			}
+		}
+	}
+}
+
 func TestSTM32Admission(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		repo := jobs.NewMemoryRepository()

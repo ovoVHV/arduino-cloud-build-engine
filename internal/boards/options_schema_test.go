@@ -12,7 +12,7 @@ func TestOptionsSchemaMatchesValidator(t *testing.T) {
 		}
 		for _, coreVer := range cores {
 			menus, presets := OptionsSchemaForCore(fqbn, coreVer)
-			if spec.Chip == "avr" || IsAVR32U4(fqbn) || spec.ProfileKey() != spec.Chip {
+			if spec.ArchPool == PoolExtended || spec.Chip == "avr" || IsAVR32U4(fqbn) || spec.ProfileKey() != spec.Chip {
 				if len(menus) != 0 || len(presets) != 0 {
 					t.Fatalf("expected no options schema for %s", fqbn)
 				}

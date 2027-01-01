@@ -418,7 +418,7 @@ func SupportedFQBNs() []string {
 func DefaultFQBNs() []string {
 	var out []string
 	for _, id := range SupportedFQBNs() {
-		if matrix[id].ArchPool != PoolSTM32 && !IsAVR32U4(id) && !IsModelBoard(id) {
+		if matrix[id].ArchPool != PoolExtended && matrix[id].ArchPool != PoolSTM32 && !IsAVR32U4(id) && !IsModelBoard(id) {
 			out = append(out, id)
 		}
 	}
@@ -493,6 +493,10 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 		hasIno := false
 		totalSize := 0
 		for name, content := range files {
+			// ESP8266's prebuild script extracts compiler options from sketch.ino.globals.h.
+			if spec.ArchPool == PoolExtended && (strings.HasSuffix(strings.ToLower(name), ".globals.h") || strings.EqualFold(name, "build_opt.h")) {
+				return nil, fmt.Errorf("reserved platform build filename %q", name)
+			}
 			// STM32duino's prebuild hook turns build_opt.h into a compiler response
 			// file and creates requiredLibraries.cpp itself. Neither is user code.
 			if spec.ArchPool == PoolSTM32 && (strings.EqualFold(name, "build_opt.h") || strings.EqualFold(name, "requiredLibraries.cpp")) {

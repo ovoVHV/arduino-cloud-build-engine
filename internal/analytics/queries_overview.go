@@ -725,7 +725,7 @@ func (s *Store) QueryDrilldown(ctx context.Context, dr DateRange, tf TrafficFilt
 
 // Friendly label mappers (Simplified Chinese, consistent across UI and exports)
 func FriendlyBoardName(fqbn string) string {
-	if boards.IsModelBoard(fqbn) {
+	if _, ok := boards.ExtendedPlatform(fqbn); ok || boards.IsModelBoard(fqbn) {
 		return boards.DisplayName(fqbn)
 	}
 	switch fqbn {

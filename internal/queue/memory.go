@@ -25,6 +25,7 @@ func NewMemoryBroker(bufferSize int) *MemoryBroker {
 	return &MemoryBroker{
 		channels: map[boards.ArchPool]chan JobMessage{
 			boards.PoolAVR:         make(chan JobMessage, bufferSize),
+			boards.PoolExtended:    make(chan JobMessage, bufferSize),
 			boards.PoolSTM32:       make(chan JobMessage, bufferSize),
 			boards.PoolESP32Xtensa: make(chan JobMessage, bufferSize),
 			boards.PoolESP32RISCV:  make(chan JobMessage, bufferSize),

@@ -39,6 +39,9 @@ func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPaylo
 		boards.PoolESP32RISCV:  {},
 		boards.PoolESP32Xtensa: {},
 	}
+	if s.cfg.EnableExtended {
+		pools[boards.PoolExtended] = jobs.PoolQueueStats{}
+	}
 	if s.cfg.EnableSTM32 {
 		pools[boards.PoolSTM32] = jobs.PoolQueueStats{}
 	}
@@ -60,7 +63,8 @@ func (s *Server) buildQueueStatusSnapshot(ctx context.Context) (queueStatusPaylo
 		Pools:         pools,
 	}
 	// Deterministic key over counts only so unchanged ticks don't spam clients.
-	sig := fmt.Sprintf("%d:%d|%d:%d|%d:%d|%d:%d",
+	sig := fmt.Sprintf("%d:%d|%d:%d|%d:%d|%d:%d|%d:%d",
+		pools[boards.PoolExtended].Queued, pools[boards.PoolExtended].Running,
 		pools[boards.PoolSTM32].Queued, pools[boards.PoolSTM32].Running,
 		pools[boards.PoolAVR].Queued, pools[boards.PoolAVR].Running,
 		pools[boards.PoolESP32RISCV].Queued, pools[boards.PoolESP32RISCV].Running,
