@@ -1123,7 +1123,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	compArgs = prependPipeFlag(compArgs)
 	skipPCH, pchSkipReason, pchExcludedLibs := analyzePreIncludePCHConflicts(prep, reg, resolved)
-	units := r.beginUnits(in, jobDir, len(prep.ExtraCPPFiles)+len(prep.ExtraCFiles))
+	extraUnits := len(prep.ExtraCPPFiles) + len(prep.ExtraCFiles)
+	units := r.beginUnits(in, jobDir, extraUnits)
 	if !allowPCH {
 		skipPCH = true
 		if pchSkipReason == "" {
@@ -1161,6 +1162,9 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	if pchHdr != "" {
 		compArgs = append([]string{"-include", pchHdr}, compArgs...)
+	}
+	if extraUnits == 0 && cacheSoloSketch(validated.Files, pchHdr) {
+		units = r.beginUnits(in, jobDir, 1)
 	}
 	pchDiagReason := ""
 	if skipPCH {

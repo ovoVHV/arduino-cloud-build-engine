@@ -12,6 +12,53 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
 
+func TestLiveSoloSketch(t *testing.T) {
+	base := os.Getenv("ACBE_TEST_SOLO_BASE")
+	if base == "" {
+		t.Skip("requires an audited AVR and ESP32 SDK with sandbox support")
+	}
+	tmp, err := os.MkdirTemp("/dev/shm", "acbe-solo-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	r, err := NewRunner(RunnerConfig{
+		Incremental: true, BaseDir: base, TmpBase: tmp, RequireTmpfs: true, ManagedCache: true, EnableFastPath: true,
+		Sandbox: sandbox.Config{BaseDir: base, EnableBwrap: true, EnableCgroupV2: true, Background: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, board := range []string{"arduino:avr:nano", "esp32:esp32:esp32c3"} {
+		t.Run(board, func(t *testing.T) {
+			r.BindEnvironment(board, "solo-test")
+			files := map[string]string{
+				"sketch.ino": "#include \"local.h\"\n#include <Arduino.h>\nvoid setup(){}\nvoid loop(){delay(PAUSE_MS);}\n",
+				"local.h":    "#include \"interval.h\"\n" + strings.Repeat("static_assert(true, \"ok\");\n", 350),
+			}
+			build := func(owner, value, want string) string {
+				t.Helper()
+				files["interval.h"] = "#define PAUSE_MS " + value + "\n"
+				in, err := boards.ValidateAndNormalize(board, nil, "", files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := r.Compile(context.Background(), CompileInput{OwnerID: owner, JobID: "solo-" + randomHex(6), Input: in})
+				r.WaitPendingMaterializations()
+				if err != nil || out == nil || !out.FastPath || out.SHA256 == "" || !strings.Contains(out.Logs, "units="+want) {
+					t.Fatalf("unexpected build for %s %s, expected %s: %v", owner, value, want, err)
+				}
+				t.Logf("%s %s units=%s time=%s sha256=%s", owner, value, want, out.CompileTime, out.SHA256)
+				return out.SHA256
+			}
+			base := build("first", "200", "0/1")
+			if build("first", "301", "0/1") == base || build("first", "200", "1/1") != base || build("second", "200", "0/1") != base {
+				t.Fatal("stale or inconsistent single-unit firmware")
+			}
+		})
+	}
+}
+
 // Opt-in only. Run against a disposable S3 SDK runtime cache with ccache 4,
 // bubblewrap and systemd cgroups, without starting an API or storing firmware.
 func TestLiveIncrementalS3(t *testing.T) {

@@ -407,8 +407,8 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		cliArgs = append(cliArgs, "--build-property", `recipe.hooks.objcopy.postobjcopy.1.pattern="{runtime.tools.rp2040tools.path}/elf2uf2" "{build.path}/{build.project_name}.elf" "{build.path}/{build.project_name}.uf2"`)
 	}
 	var cliUnits *unitSession
-	if validated.Spec.ArchPool == boards.PoolExtended && capture == nil {
-		cliUnits, cliArgs = r.extendedUnits(in, jobDir, cliArgs)
+	if capture == nil && validated.Spec.ArchPool != boards.PoolSTM32 {
+		cliUnits, cliArgs = r.prepareCLIIncremental(in, jobDir, cacheDir, cliArgs)
 	}
 	cliArgs = append(cliArgs, filepath.Join(workRoot, "sketch"))
 

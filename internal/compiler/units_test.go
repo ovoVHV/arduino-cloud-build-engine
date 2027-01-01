@@ -75,6 +75,26 @@ func TestUnitRetentionUnderPressure(t *testing.T) {
 	}
 }
 
+func TestCLIWorkingSetKeepsEarlySketchObjects(t *testing.T) {
+	u := &unitSession{store: &unitStore{}, dir: t.TempDir()}
+	// A sketch, Wire and 62 ESP32 core objects, followed by a second edit.
+	const count = 68
+	for i := 0; i < count; i++ {
+		dir := filepath.Join(u.dir, fmt.Sprintf("%x", i%16), fmt.Sprintf("%x", i/16))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%032xR", i)), []byte("object"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u.commit()
+	e := u.store.load(u.scope)
+	if e == nil || len(e.files) != count {
+		t.Fatal("core objects evicted the user's own translation units")
+	}
+}
+
 func TestUnitScopeUsesCompilerProfile(t *testing.T) {
 	key := func(owner, env, board, k, v string) [32]byte {
 		opts := map[string]string{}
@@ -131,11 +151,29 @@ func TestSketchUnitCommand(t *testing.T) {
 	}
 }
 
-func TestSketchOnlySkipsUnitCache(t *testing.T) {
+func TestSoloSketchCacheEligibility(t *testing.T) {
+	files := map[string]string{"sketch.ino": "void setup(){} void loop(){}"}
+	if cacheSoloSketch(files, "") {
+		t.Fatal("tiny sketch entered ccache")
+	}
+	for _, name := range []string{"config.h", "sprites.hpp", "other.ino"} {
+		files[name] = strings.Repeat("a", minSoloBytes-len(files["sketch.ino"]))
+		if !cacheSoloSketch(files, "") || cacheSoloSketch(files, "/sdk/core.h") {
+			t.Fatalf("wrong eligibility for %s", name)
+		}
+		delete(files, name)
+	}
+	files["sketch.ino"] = strings.Repeat("a", minSoloBytes)
+	if !cacheSoloSketch(files, "") {
+		t.Fatal("large single file excluded")
+	}
+}
+
+func TestZeroUnitsSkipsUnitCache(t *testing.T) {
 	r := new(Runner)
 	r.cfg.Incremental = true
 	r.cfg.Sandbox.EnableBwrap = true
 	if u := r.beginUnits(CompileInput{OwnerID: "owner"}, t.TempDir(), 0); u != nil {
-		t.Fatal("single compilation unit entered ccache")
+		t.Fatal("zero compilation units entered ccache")
 	}
 }

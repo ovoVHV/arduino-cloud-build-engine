@@ -17,9 +17,12 @@ import (
 // Keep only ccache result records, never manifests or input files. Each
 // invocation gets a private copy under /work. No shared writable sandbox mount.
 const (
-	unitLimit   = 4 << 20
-	unitBudget  = 32 << 20
-	unitRecords = 64
+	unitLimit  = 4 << 20
+	unitBudget = 32 << 20
+	// A default ESP32 CLI rebuild alone can produce 62 core objects. Leave
+	// room for the sketch, libraries and edits without raising byte budgets.
+	unitRecords  = 128
+	minSoloBytes = 8 << 10
 )
 
 var recordName = regexp.MustCompile(`^(?:[0-9a-f]/){1,7}[a-z0-9]{12,64}R$`)
@@ -101,6 +104,22 @@ func (s *unitStore) putBounded(key [32]byte, e *unitEntry, limit int) {
 func unitScope(owner, env string, input *boards.NormalizedInput) [32]byte {
 	opts, _ := splitBoardOptions(input.Spec.Chip, input.BoardOptions)
 	return sha256.Sum256([]byte(fmt.Sprintf("units-v2|%q|%q|%q|%q", owner, env, input.Spec.BaseFQBN, opts)))
+}
+
+// Arduino merges all .ino tabs and includes local headers in one translation
+// unit. A large project can therefore have no extra .c or .cpp files at all.
+func cacheSoloSketch(files map[string]string, pch string) bool {
+	if pch != "" {
+		return false
+	}
+	size := 0
+	for _, src := range files {
+		size += len(src)
+		if size >= minSoloBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSession {
@@ -186,7 +205,7 @@ func (u *unitSession) commit() int {
 	n := 0
 	_ = filepath.WalkDir(u.dir, func(path string, de os.DirEntry, err error) error {
 		n++
-		if n > 512 {
+		if n > 8*unitRecords {
 			return filepath.SkipAll
 		}
 		if err != nil || !de.Type().IsRegular() {
