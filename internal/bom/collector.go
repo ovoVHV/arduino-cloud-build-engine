@@ -22,6 +22,7 @@ import (
 // CollectorOptions controls fail-closed BoM collection behavior.
 type CollectorOptions struct {
 	EnableAVR32U4          bool // include optional Leonardo and Micro in AVR pool audits
+	EnableModels           bool // include independently provisioned board-specific profiles
 	Batch                  *AuditBatch
 	BaseDir                string
 	RequirePrecompiledCore bool // if true, missing precompiled core.a is a hard error
@@ -324,7 +325,7 @@ func CaptureEnvironmentSnapshot(baseDir string, m *EnvironmentManifest) (*Enviro
 		"precompiled-cores/bootloaders",
 	}
 	if spec, ok := boards.Lookup(m.BaseFQBN); ok && spec.Chip != "" {
-		watchRoots = append(watchRoots, "precompiled-cores/fastpath/"+spec.Chip)
+		watchRoots = append(watchRoots, "precompiled-cores/fastpath/"+spec.ProfileKey())
 	}
 	for _, wr := range watchRoots {
 		dirSet[wr] = struct{}{}
@@ -837,7 +838,7 @@ func CollectEnvironment(opts CollectorOptions, spec boards.Spec) (*EnvironmentMa
 	}
 
 	// 7. Direct Fast-Path assets (profile.json, link_libs.txt, partitions.bin, composite .gch) if installed
-	fpChipDir := filepath.Join(baseDir, "precompiled-cores", "fastpath", spec.Chip)
+	fpChipDir := filepath.Join(baseDir, "precompiled-cores", "fastpath", spec.ProfileKey())
 	if exists, statErr := dirExistsStrict(fpChipDir); statErr != nil {
 		return nil, fmt.Errorf("bom: stat fastpath dir: %w", statErr)
 	} else if exists {

@@ -12,7 +12,7 @@ import {
 import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isMega2560, isAVR32U4 } from '/static/firmware.mjs?v=6';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isMega2560, isAVR32U4, isBoardModel, boardMatches } from '/static/firmware.mjs?v=7';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -190,7 +190,7 @@ function closeTopPopovers(except = null) {
   if (except !== 'tabs') closeTabPopover();
 }
 
-function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null } = {}) {
+function mountDropdown(container, { selectEl = null, placeholder = '', openUp = false, keepDrawerOpen = false, menuMinWidth = 0, onChange = null, filter = null } = {}) {
   let items = [];
   let currentValue = selectEl ? selectEl.value : '';
   let activeAnchorEl = null;
@@ -209,7 +209,36 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
 
   const menu = document.createElement('div');
   menu.className = 'csel-menu';
-  menu.setAttribute('role', 'listbox');
+  const list = filter ? document.createElement('div') : menu;
+  list.setAttribute('role', 'listbox');
+  let search;
+  if (filter) {
+    search = document.createElement('input');
+    search.type = 'search';
+    search.className = 'board-search';
+    search.placeholder = '搜索开发板或芯片';
+    search.setAttribute('aria-label', search.placeholder);
+    search.autocomplete = 'off';
+    menu.append(search, list);
+    search.oninput = () => renderMenu();
+    search.onkeydown = e => {
+      if (e.isComposing) return;
+      const first = list.querySelector('button');
+      if (e.key === 'Enter' && first) {
+        e.preventDefault();
+        first.click();
+        trigger.focus();
+      } else if (e.key === 'ArrowDown' && first) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        ctrl.close();
+        trigger.focus();
+      }
+    };
+  }
   document.body.appendChild(menu);
 
   const positionMenu = (anchorEl = null, { forceUp = false } = {}) => {
@@ -245,18 +274,22 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
   };
 
   const renderMenu = () => {
-    menu.innerHTML = '';
+    list.replaceChildren();
+    menu.scrollTop = 0;
     let lastGroup = null;
     for (const it of items) {
+      if (filter && !filter(it, search.value)) continue;
       if (it.group && it.group !== lastGroup) {
         lastGroup = it.group;
         const grp = document.createElement('div');
         grp.className = 'csel-group';
         grp.textContent = it.group;
-        menu.appendChild(grp);
+        list.appendChild(grp);
       }
       const btn = document.createElement('button');
       btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(it.value === currentValue));
       btn.className = 'csel-opt'
         + (it.value === currentValue && (!placeholder || currentValue !== '') ? ' selected' : '')
         + (it.locked ? ' is-locked' : '');
@@ -297,7 +330,13 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
           selectEl.dispatchEvent(new Event('change'));
         }
       };
-      menu.appendChild(btn);
+      list.appendChild(btn);
+    }
+    if (search && !list.childElementCount) {
+      const empty = document.createElement('div');
+      empty.className = 'csel-group';
+      empty.textContent = '没有匹配的开发板';
+      list.appendChild(empty);
     }
   };
 
@@ -306,11 +345,13 @@ function mountDropdown(container, { selectEl = null, placeholder = '', openUp = 
       closeAllDropdowns(ctrl);
       if (!keepDrawerOpen) closeTopPopovers();
       activeAnchorEl = anchorOverride || null;
+      if (search) search.value = '';
       renderMenu();
       container.classList.add('open');
       menu.classList.add('open');
       positionMenu(activeAnchorEl, opts);
       openDropdowns.add(ctrl);
+      if (search && !isPhoneViewport()) search.focus({ preventScroll: true });
     },
     close() {
       activeAnchorEl = null;
@@ -456,7 +497,7 @@ function currentInputs() {
   const effectiveState = (state.editorMode === 'blocks' && state.blocksProtectedCode && blocksStudio)
     ? { ...state, files: { 'sketch.ino': blocksStudio.getCode() || '' } }
     : state;
-  return buildInputs(effectiveState, activeCoreVersionForBoard(board), isEspBoard(board) && $('standardLinkChk').checked);
+  return buildInputs(effectiveState, activeCoreVersionForBoard(board), isEspBoard(board) && !isBoardModel(board.base_fqbn) && $('standardLinkChk').checked);
 }
 
 function savePersisted() {
@@ -488,7 +529,7 @@ function chooseDevice(port) {
 }
 
 function codeOnlyBoard(fqbn) {
-  return fqbn === BLUE_PILL || isAVR32U4(fqbn);
+  return fqbn === BLUE_PILL || isAVR32U4(fqbn) || isBoardModel(fqbn);
 }
 
 function flashLimit() {
@@ -1994,7 +2035,7 @@ function activeMenusForBoard(b) {
 
 function updateUploadOptionHighlights() {
   const b = currentBoard();
-  const esp = isEspBoard(b);
+  const esp = isEspBoard(b) && !isBoardModel(b.base_fqbn);
   const baudMod = esp && Boolean($('flashBaudSelect')?.value && $('flashBaudSelect').value !== '460800');
   const eraseMod = esp && Boolean($('eraseAllChk')?.checked);
   const stdMod = esp && Boolean($('standardLinkChk')?.checked);
@@ -2010,7 +2051,7 @@ function updateFqbnPreview() {
   if (!state.busy) $('compileBtn').disabled = $('flashBtn').disabled = unavailable;
   if (!b) {
     if (unavailable) {
-      $('flashNotice').textContent = (state.fqbn === BLUE_PILL ? 'STM32' : 'ATmega32U4') + ' 编译暂未启用。工程已保留，可继续编辑或导出。';
+      $('flashNotice').textContent = '当前板型暂未启用。工程已保留，可继续编辑或导出。';
       $('flashNotice').classList.remove('hidden');
       $('fqbnPreview').textContent = state.fqbn === BLUE_PILL ? BLUE_PILL_TARGET : state.fqbn;
       $('toggleOptsBtn').disabled = true;
@@ -2026,9 +2067,9 @@ function updateFqbnPreview() {
     : b.base_fqbn;
   $('fqbnPreview').textContent = b.base_fqbn === BLUE_PILL ? bluePillTarget(state.boardOptions) : fqbnStr;
 
-  const esp = isEspBoard(b);
+  const esp = isEspBoard(b) && !isBoardModel(b.base_fqbn);
   const menus = activeMenusForBoard(b);
-  const hasOpts = menus.length > 0 || esp;
+  const hasOpts = menus.length > 0 || isEspBoard(b);
   $('toggleOptsBtn').disabled = !hasOpts;
   $('toggleOptsBtn').title = b.base_fqbn === BLUE_PILL ? '配置串口、USB、编译优化、调试与运行库' : '板卡与烧录配置';
   if (!hasOpts) $('optionsDrawer').classList.remove('open');
@@ -2607,7 +2648,7 @@ async function cancelActiveJob() {
 
 async function refreshBoards(initial = false) {
   try {
-    const resp = await fetch('/v1/boards', { cache: 'no-store', headers: { 'X-ACBE-AVR32U4': 'download' } });
+    const resp = await fetch('/v1/boards', { cache: 'no-store', headers: { 'X-ACBE-AVR32U4': 'download', 'X-ACBE-Board-Models': 'download' } });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.boards = data.boards || [];
@@ -2641,10 +2682,11 @@ async function refreshBoards(initial = false) {
       }
       sel.value = state.fqbn;
       const poolSub = { avr: 'AVR', esp32_riscv: 'RISC-V', esp32_xtensa: 'Xtensa', stm32: 'UART' };
-      const groupRank = { avr: 1, stm32: 2 };
+      const groupRank = b => b.arch_pool === 'avr' ? 2 : b.arch_pool === 'stm32' ? 3 : isBoardModel(b.base_fqbn) ? 1 : 0;
+      const groups = ['ESP32 通用', 'ESP32 开发板', 'Arduino AVR', 'STM32 系列'];
       const sortedBoards = [...state.boards].sort((a, b) => {
-        const ga = groupRank[a.arch_pool] || 0;
-        const gb = groupRank[b.arch_pool] || 0;
+        const ga = groupRank(a);
+        const gb = groupRank(b);
         if (ga !== gb) return ga - gb;
         return (a.display_name || a.base_fqbn).localeCompare(b.display_name || b.base_fqbn);
       });
@@ -2655,8 +2697,9 @@ async function refreshBoards(initial = false) {
             value: b.base_fqbn,
             label: b.display_name || b.base_fqbn,
             shortLabel: b.base_fqbn === BLUE_PILL ? 'STM32F103C8T6' : undefined,
-            group: b.arch_pool === 'avr' ? 'Arduino AVR' : b.arch_pool === 'stm32' ? 'STM32 系列' : 'ESP32 系列',
-            sub: poolSub[b.arch_pool] || '',
+            chip: b.chip,
+            group: groups[groupRank(b)],
+            sub: isBoardModel(b.base_fqbn) || isAVR32U4(b.base_fqbn) ? '仅下载' : poolSub[b.arch_pool] || '',
           })),
           state.fqbn,
         );
@@ -2883,12 +2926,13 @@ async function runCompile(withFlash = false) {
     setPipeline('submit', 'error');
     throw new Error('编译任务与所选 STM32 蓝板不匹配。');
   }
-  if (target.baseFqbn === 'arduino:avr:mega') {
+  if (target.baseFqbn === 'arduino:avr:mega' || isBoardModel(target.baseFqbn)) {
     const cpu = target.boardOptions.cpu;
     const full = target.baseFqbn + (cpu ? ':cpu=' + cpu : '');
-    if (submitData.base_fqbn !== target.baseFqbn || submitData.arch_pool !== 'avr' || submitData.full_fqbn !== full) {
+    if (submitData.base_fqbn !== target.baseFqbn || submitData.arch_pool !== target.archPool || submitData.full_fqbn !== full ||
+        (isEspBoard(target) && submitData.core_version !== coreVer)) {
       setPipeline('submit', 'error');
-      throw new Error('编译任务与所选 Mega 处理器不匹配。');
+      throw new Error('编译任务与所选板型或内核不匹配。');
     }
   }
   const jobId = submitData.job_id;
@@ -4233,6 +4277,7 @@ function wireEvents() {
   dropdownRegistry.set('board', mountDropdown($('boardPicker'), {
     selectEl: $('boardSelect'),
     placeholder: '板型不可用',
+    filter: boardMatches,
     menuMinWidth: 320,
   }));
   dropdownRegistry.set('core', mountDropdown($('corePicker'), {

@@ -75,7 +75,7 @@ func (r *Runner) SavePreset(input *boards.NormalizedInput) error {
 	if err != nil {
 		return err
 	}
-	base, err := loadFastPathProfile(r.cfg.BaseDir, input.Spec.Chip)
+	base, err := loadFastPathProfile(r.cfg.BaseDir, input.Spec)
 	if err != nil {
 		return err
 	}

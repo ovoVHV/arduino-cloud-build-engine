@@ -5,6 +5,34 @@ import (
 	"testing"
 )
 
+func TestModelProfiles(t *testing.T) {
+	seen := make(map[string]string)
+	for _, id := range SupportedFQBNs() {
+		spec, _ := Lookup(id)
+		key := spec.ProfileKey()
+		if key == "" || seen[key] != "" || DisplayName(id) == id {
+			t.Fatalf("missing name or duplicate profile %q: %s and %s", key, seen[key], id)
+		}
+		seen[key] = id
+		if !IsModelBoard(id) || id == ProMini {
+			continue
+		}
+		generic, ok := Lookup("esp32:esp32:" + spec.Chip)
+		if !ok || !spec.ArchPool.IsESP32() || spec.SDKSubdir != generic.SDKSubdir || spec.VariantName == "" {
+			t.Fatalf("invalid SDK or variant: %+v", spec)
+		}
+		opts := map[string]string{"FlashSize": "16M"}
+		if _, err := ValidateAndNormalize(id, opts, "void setup(){}", nil); err == nil || ValidateOptionsForCore(id, "3.3.13", opts) == nil {
+			t.Fatalf("generic menu leaked into %s", id)
+		}
+	}
+	for _, id := range DefaultFQBNs() {
+		if IsModelBoard(id) {
+			t.Fatalf("optional board in baseline: %s", id)
+		}
+	}
+}
+
 func TestValidateAndNormalize(t *testing.T) {
 	t.Run("valid single file with sorted board options", func(t *testing.T) {
 		in, err := ValidateAndNormalize("esp32:esp32:esp32s3", map[string]string{

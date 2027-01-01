@@ -57,6 +57,7 @@ type Config struct {
 	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
 	EnableSTM32            bool                // expose only after provisioning a dedicated STM32 worker
 	EnableAVR32U4          bool                // requires both 32U4 profiles on every AVR worker
+	EnableModels           bool                // requires model profiles on AVR and both ESP32 pools
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
@@ -76,8 +77,8 @@ type Server struct {
 	telemetryIPLimiter  *rateLimiter
 	telemetryVisLimiter *rateLimiter
 	esp32Cores          []boards.CoreOption
-	esp32CoreAllow     map[string]bool
-	defaultESP32Core   string
+	esp32CoreAllow      map[string]bool
+	defaultESP32Core    string
 
 	firmwareSmallBuffers firmwareBufferPool
 	firmwareLargeBuffers firmwareBufferPool
@@ -236,23 +237,23 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:                cfg,
-		mux:                http.NewServeMux(),
-		libs:               newLibraryCatalog(cfg.LibrariesDir),
-		sessionKey:         sessionKey,
-		sessionTTL:         sessionTTL,
-		nowFunc:            time.Now,
-		apiKeys:            append([]APIKeyEntry(nil), cfg.APIKeys...),
-		ownerLimiter:       newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
-		ipLimiter:          newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
-		libReqOwnerLimiter: newRateLimiter(2, 5),
+		cfg:                 cfg,
+		mux:                 http.NewServeMux(),
+		libs:                newLibraryCatalog(cfg.LibrariesDir),
+		sessionKey:          sessionKey,
+		sessionTTL:          sessionTTL,
+		nowFunc:             time.Now,
+		apiKeys:             append([]APIKeyEntry(nil), cfg.APIKeys...),
+		ownerLimiter:        newRateLimiter(cfg.RateLimitPerOwnerRPM, cfg.RateLimitPerOwnerBurst),
+		ipLimiter:           newRateLimiter(cfg.RateLimitPerIPRPM, cfg.RateLimitPerIPBurst),
+		libReqOwnerLimiter:  newRateLimiter(2, 5),
 		libReqIPLimiter:     newRateLimiter(6, 15),
 		surveyIPLimiter:     newRateLimiter(30, 60),
 		telemetryIPLimiter:  newRateLimiter(120, 60),
 		telemetryVisLimiter: newRateLimiter(60, 30),
 		esp32Cores:          esp32Cores,
-		esp32CoreAllow:     esp32CoreAllow,
-		defaultESP32Core:   defaultESP32Core,
+		esp32CoreAllow:      esp32CoreAllow,
+		defaultESP32Core:    defaultESP32Core,
 	}
 	s.queueHub = newQueueStreamHub(s, defaultQueueHubPoll)
 	s.mux.HandleFunc("/healthz", s.handleHealth)
@@ -347,6 +348,14 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "X-ACBE-AVR32U4")
 	if s.cfg.EnableAVR32U4 && r.Header.Get("X-ACBE-AVR32U4") == "download" {
 		fqbns = append(fqbns, boards.Leonardo, boards.Micro)
+	}
+	w.Header().Add("Vary", "X-ACBE-Board-Models")
+	if s.cfg.EnableModels && r.Header.Get("X-ACBE-Board-Models") == "download" {
+		for _, id := range boards.SupportedFQBNs() {
+			if boards.IsModelBoard(id) {
+				fqbns = append(fqbns, id)
+			}
+		}
 	}
 	if s.cfg.EnableSTM32 {
 		fqbns = append(fqbns, boards.BluePillF103C8)
@@ -464,6 +473,9 @@ type submitJobRequest struct {
 }
 
 func (s *Server) resolveRequestedCoreVersion(spec boards.Spec, raw string) (string, error) {
+	if boards.IsModelBoard(spec.BaseFQBN) && !s.cfg.EnableModels {
+		return "", errors.New("board model compilation is not enabled")
+	}
 	v := strings.TrimSpace(raw)
 	if spec.ArchPool == boards.PoolSTM32 {
 		if !s.cfg.EnableSTM32 {

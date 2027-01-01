@@ -21,6 +21,7 @@ const (
 	STM32Core                = "2.12.0"
 	Leonardo                 = "arduino:avr:leonardo"
 	Micro                    = "arduino:avr:micro"
+	ProMini                  = "arduino:avr:pro"
 )
 
 func (p ArchPool) IsESP32() bool { return p == PoolESP32Xtensa || p == PoolESP32RISCV }
@@ -48,19 +49,52 @@ type Spec struct {
 
 func IsAVR32U4(fqbn string) bool { return fqbn == Leonardo || fqbn == Micro }
 
-func avr32U4(fqbn, variant string) Spec {
+func avrBoard(fqbn, variant string) Spec {
 	return Spec{
-		BaseFQBN: fqbn, ArchPool: PoolAVR, Chip: "avr_" + variant, VariantName: variant, Ext: ".hex",
+		BaseFQBN: fqbn, ArchPool: PoolAVR, Chip: "avr_" + strings.TrimPrefix(fqbn, "arduino:avr:"), VariantName: variant, Ext: ".hex",
 		PlatSubdir: "data/packages/arduino/hardware/avr", CompilerSubdir: "data/packages/arduino/tools/avr-gcc",
 		CompilerBinName: "avr-g++", LinkerBinName: "avr-ld", ObjcopyBinName: "avr-objcopy",
 		DefaultMemMaxMB: 512, DefaultCPUQuota: 200, DefaultTasksMax: 64, DefaultTimeoutSec: 45,
 	}
 }
 
-// STM32 and AVR 32U4 require explicit provisioning before admission.
+// Only the SDK and compiler are shared with the generic ESP32 targets.
+var espModels = map[string]struct{ chip, variant, name string }{
+	"esp32:esp32:esp32cam":            {"esp32", "esp32", "AI Thinker ESP32-CAM"},
+	"esp32:esp32:esp32doit-devkit-v1": {"esp32", "doitESP32devkitV1", "DOIT ESP32 DEVKIT V1"},
+	"esp32:esp32:nodemcu-32s":         {"esp32", "nodemcu-32s", "NodeMCU-32S"},
+	"esp32:esp32:lolin32":             {"esp32", "lolin32", "WEMOS LOLIN32"},
+	"esp32:esp32:esp32wrover":         {"esp32", "esp32", "ESP32 Wrover Module"},
+	"esp32:esp32:XIAO_ESP32C3":        {"esp32c3", "XIAO_ESP32C3", "Seeed XIAO ESP32C3"},
+	"esp32:esp32:XIAO_ESP32S3":        {"esp32s3", "XIAO_ESP32S3", "Seeed XIAO ESP32S3"},
+	"esp32:esp32:XIAO_ESP32C6":        {"esp32c6", "XIAO_ESP32C6", "Seeed XIAO ESP32C6"},
+}
+
+func init() {
+	for id, m := range espModels {
+		spec := matrix["esp32:esp32:"+m.chip]
+		spec.BaseFQBN, spec.VariantName = id, m.variant
+		matrix[id] = spec
+	}
+}
+
+func IsModelBoard(id string) bool {
+	_, ok := espModels[id]
+	return ok || id == ProMini
+}
+
+// ProfileKey keeps pin maps, compile flags and partitions separate from chip-level SDKs.
+func (s Spec) ProfileKey() string {
+	if _, ok := espModels[s.BaseFQBN]; ok {
+		return strings.TrimPrefix(s.BaseFQBN, "esp32:esp32:")
+	}
+	return s.Chip
+}
+
 var matrix = map[string]Spec{
-	Leonardo: avr32U4(Leonardo, "leonardo"),
-	Micro:    avr32U4(Micro, "micro"),
+	Leonardo: avrBoard(Leonardo, "leonardo"),
+	Micro:    avrBoard(Micro, "micro"),
+	ProMini:  avrBoard(ProMini, "eightanaloginputs"),
 	BluePillF103C8: {
 		BaseFQBN: BluePillF103C8, ArchPool: PoolSTM32, Chip: "stm32f103c8",
 		VariantName: "STM32F1xx/F103C8T_F103CB(T-U)", Ext: ".bin",
@@ -253,7 +287,7 @@ var allowedOptionKeys = map[string]*regexp.Regexp{
 	"UploadMode":      regexp.MustCompile(`^(default|cdc)$`),
 	"EraseFlash":      regexp.MustCompile(`^(none|all)$`),
 	"JTAGAdapter":     regexp.MustCompile(`^(default|builtin|external|bridge)$`),
-	"cpu":             regexp.MustCompile(`^(atmega328|atmega328old|atmega168|atmega2560|atmega1280)$`),
+	"cpu":             regexp.MustCompile(`^(atmega328|atmega328old|atmega168|atmega2560|atmega1280|(8|16)MHzatmega(168|328))$`),
 }
 
 // Per-chip allowed values for menus whose valid choices differ strictly by board (e.g. AVR cpu).
@@ -274,6 +308,7 @@ func IsAVRChip(chip string) bool {
 // Per-chip default menu values directly matching arduino:avr 1.8.8 & ESP32 Core 4.0.0 boards.txt.
 // Any option matching its chip's default value is a no-op for compilation.
 var chipDefaultMenuValues = map[string]map[string]string{
+	"avr_pro":     {"cpu": "16MHzatmega328"},
 	"stm32f103c8": {"xserial": "generic", "usb": "none", "opt": "osstd", "dbg": "none", "rtlib": "nano"},
 	"avr_nano": {
 		"cpu": "atmega328",
@@ -383,7 +418,7 @@ func SupportedFQBNs() []string {
 func DefaultFQBNs() []string {
 	var out []string
 	for _, id := range SupportedFQBNs() {
-		if matrix[id].ArchPool != PoolSTM32 && !IsAVR32U4(id) {
+		if matrix[id].ArchPool != PoolSTM32 && !IsAVR32U4(id) && !IsModelBoard(id) {
 			out = append(out, id)
 		}
 	}
@@ -411,7 +446,7 @@ func ValidateAndNormalize(baseFQBN string, opts map[string]string, code string, 
 		fullFQBN += ":pnum=BLUEPILL_F103C8,upload_method=serialMethod"
 	}
 	if len(opts) > 0 {
-		if _, hasMenus := chipDefaultMenuValues[spec.Chip]; !hasMenus {
+		if _, hasMenus := chipDefaultMenuValues[spec.ProfileKey()]; !hasMenus {
 			return nil, fmt.Errorf("board_options are not supported for %s", spec.BaseFQBN)
 		}
 		keys := make([]string, 0, len(opts))

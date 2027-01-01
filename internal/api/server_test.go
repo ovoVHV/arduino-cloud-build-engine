@@ -553,6 +553,49 @@ func TestAVR32U4Admission(t *testing.T) {
 	}
 }
 
+func TestBoardModelAdmission(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		broker := queue.NewMemoryBroker(32)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{Repo: jobs.NewMemoryRepository(), Broker: broker, Storage: store,
+			EnableModels: enabled, SpoolDir: t.TempDir(), ESP32CoreVersions: []boards.CoreOption{{Version: "3.3.13"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		for _, client := range []string{"", "download"} {
+			list := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/boards", nil)
+			req.Header.Set("X-ACBE-Board-Models", client)
+			srv.ServeHTTP(list, req)
+			for _, id := range boards.SupportedFQBNs() {
+				if !boards.IsModelBoard(id) {
+					continue
+				}
+				if list.Code != 200 || strings.Contains(list.Body.String(), id) != (enabled && client == "download") {
+					t.Fatalf("visibility %s enabled=%t client=%q", id, enabled, client)
+				}
+				if client == "" {
+					continue
+				}
+				w := httptest.NewRecorder()
+				body := `{"fqbn":"` + id + `","code":"void setup(){} void loop(){}"}`
+				srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
+				spec, _ := boards.Lookup(id)
+				var j jobs.Job
+				if !enabled && w.Code != http.StatusBadRequest || enabled && (w.Code != http.StatusAccepted ||
+					json.Unmarshal(w.Body.Bytes(), &j) != nil || j.FullFQBN != id || j.ArchPool != spec.ArchPool) {
+					t.Fatalf("%s: %d %s", id, w.Code, w.Body.String())
+				}
+			}
+		}
+	}
+}
+
 func TestSTM32Admission(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		repo := jobs.NewMemoryRepository()

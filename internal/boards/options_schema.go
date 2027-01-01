@@ -31,7 +31,12 @@ type OptionPreset struct {
 
 // DisplayName returns a human-readable display name for a supported BaseFQBN.
 func DisplayName(baseFQBN string) string {
+	if m, ok := espModels[baseFQBN]; ok {
+		return m.name
+	}
 	switch baseFQBN {
+	case ProMini:
+		return "Arduino Pro / Pro Mini"
 	case BluePillF103C8:
 		return "STM32F103C8T6 Blue Pill（测试中）"
 	case "arduino:avr:uno":
@@ -107,6 +112,13 @@ var orderedMenuMetas = []menuMeta{
 					{Value: "atmega328", Label: "ATmega328P (新 Bootloader 115200)"},
 					{Value: "atmega328old", Label: "ATmega328P (Old Bootloader 57600)"},
 					{Value: "atmega168", Label: "ATmega168 (14KB Flash)"},
+				}
+			case "avr_pro":
+				return []OptionChoice{
+					{"16MHzatmega328", "ATmega328P (5V, 16 MHz)"},
+					{"8MHzatmega328", "ATmega328P (3.3V, 8 MHz)"},
+					{"16MHzatmega168", "ATmega168 (5V, 16 MHz)"},
+					{"8MHzatmega168", "ATmega168 (3.3V, 8 MHz)"},
 				}
 			case "avr_mega":
 				return []OptionChoice{
@@ -428,7 +440,7 @@ func OptionsSchema(baseFQBN string) ([]OptionMenuSpec, []OptionPreset) {
 // aligned with official arduino-avr 1.8.8 and esp32 3.3.13 / 4.0.0 boards.txt definitions.
 func OptionsSchemaForCore(baseFQBN, coreVersion string) ([]OptionMenuSpec, []OptionPreset) {
 	spec, ok := Lookup(baseFQBN)
-	if !ok || spec.Chip == "avr" {
+	if !ok || spec.Chip == "avr" || spec.ProfileKey() != spec.Chip {
 		return nil, nil
 	}
 
@@ -496,7 +508,7 @@ func ValidateOptionsForCore(baseFQBN, coreVersion string, opts map[string]string
 	sort.Strings(keys)
 	for _, k := range keys {
 		val := opts[k]
-		if !IsOptionValueValidForChip(spec.Chip, coreVersion, k, val) {
+		if !IsOptionValueValidForChip(spec.ProfileKey(), coreVersion, k, val) {
 			if coreVersion != "" {
 				return fmt.Errorf("board_option %q=%q is not supported on %s (core %s)", k, val, spec.BaseFQBN, coreVersion)
 			}

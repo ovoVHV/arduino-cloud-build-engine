@@ -68,9 +68,13 @@ type FastPathProfile struct {
 	PrecompiledLibs          map[string]PrecompiledLibEntry `json:"precompiled_libs,omitempty"`
 }
 
-func loadFastPathProfile(baseDir, chip string) (*FastPathProfile, error) {
-	profPath := filepath.Join(baseDir, "precompiled-cores", "fastpath", chip, "profile.json")
-	return loadFastPathProfileFromPath(profPath, chip)
+func loadFastPathProfile(baseDir string, spec boards.Spec) (*FastPathProfile, error) {
+	profPath := filepath.Join(baseDir, "precompiled-cores", "fastpath", spec.ProfileKey(), "profile.json")
+	p, err := loadFastPathProfileFromPath(profPath, spec.Chip)
+	if err == nil && p.BaseFQBN != spec.BaseFQBN {
+		return nil, fmt.Errorf("fastpath profile %s belongs to %q, expected %q", profPath, p.BaseFQBN, spec.BaseFQBN)
+	}
+	return p, err
 }
 
 func loadFastPathProfileFromPath(profPath, chip string) (*FastPathProfile, error) {
@@ -847,7 +851,7 @@ const (
 
 // AllowsSplitLink is also used before compilation to select the cache namespace.
 func (r *Runner) AllowsSplitLink(fqbn string) bool {
-	return r.cfg.EnableFastPath && r.cfg.EnableSplitLink &&
+	return r.cfg.EnableFastPath && r.cfg.EnableSplitLink && !boards.IsModelBoard(fqbn) &&
 		(len(r.cfg.SplitLinkBoards) == 0 || r.cfg.SplitLinkBoards[fqbn])
 }
 
@@ -888,7 +892,7 @@ func (r *Runner) tryCompileFastPath(ctx context.Context, in CompileInput, valida
 }
 
 func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, validated *boards.NormalizedInput, jobDir, sketchDir, outDir string, t0 time.Time, allowSplitLink, allowPCH bool) (*CompileOutput, bool, fpRetryReason, error) {
-	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
+	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
 		return nil, false, fpRetryNone, nil
 	}

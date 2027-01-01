@@ -205,7 +205,7 @@ func (r *Runner) TriggerDynamicProfileWarmup(validated *boards.NormalizedInput) 
 		if !r.waitForIdle() {
 			return
 		}
-		baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
+		baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec)
 		if err != nil {
 			return
 		}
@@ -227,7 +227,7 @@ func (r *Runner) MaterializeDynamicProfile(ctx context.Context, validated *board
 	if validated == nil || len(validated.BoardOptions) == 0 {
 		return nil
 	}
-	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec.Chip)
+	baseProf, err := loadFastPathProfile(r.cfg.BaseDir, validated.Spec)
 	if err != nil {
 		return fmt.Errorf("load base profile for dynamic materialization: %w", err)
 	}

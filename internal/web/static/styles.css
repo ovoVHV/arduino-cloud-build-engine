@@ -834,6 +834,29 @@ input[type="text"]:focus {
   gap: 1px;
 }
 
+.board-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex: none;
+  width: 100%;
+  padding: 8px;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--menu-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  outline-color: var(--accent);
+}
+
+.board-search + [role="listbox"] {
+  flex: none;
+}
+
+.board-search + [role="listbox"] .csel-opt {
+  scroll-margin-top: 42px;
+}
+
 .csel-menu.open {
   display: flex;
   animation: menuPop 0.12s var(--ease);

@@ -23,7 +23,20 @@ export function isAVR32U4(fqbn) {
   return fqbn === 'arduino:avr:leonardo' || fqbn === 'arduino:avr:micro';
 }
 
+// Only generic targets have a tested browser transport and matching block pin maps.
+export function isBoardModel(fqbn) {
+  return fqbn === 'arduino:avr:pro' || (fqbn?.startsWith('esp32:esp32:') &&
+    !/^esp32:esp32:esp32(?:s[23]|c[356])?$/.test(fqbn));
+}
+
+export function boardMatches(item, query) {
+  const normalize = text => text.toLowerCase().replace(/[\s_:-]+/g, '');
+  return normalize([item.label, item.value, item.group, item.chip].join(' ')).includes(normalize(query));
+}
+
 export function flashRestriction(fqbn, options, caps) {
+  if (fqbn === 'arduino:avr:pro') return 'Pro Mini · 请核对电压和频率，当前支持编译和下载 HEX，暂不支持网页烧录。';
+  if (isBoardModel(fqbn)) return '使用该型号的默认配置 · 可下载合并 BIN（0x0），暂不支持网页烧录。';
   if (isAVR32U4(fqbn)) return 'ATmega32U4 · 支持编译和下载 HEX，暂不支持网页烧录。';
   if (fqbn.startsWith('STMicroelectronics:stm32:') && (!caps.hasWebSerial || caps.android || caps.ios || caps.isSecure === false)) {
     return 'STM32 测试中 · 串口烧录需要电脑 Chrome / Edge 的 Web Serial。可下载 BIN，写入地址 0x08000000。';
@@ -53,6 +66,7 @@ export function checkEspChip(fqbn, detected) {
 export function firmwareFilename(name, fw) {
   const project = name.replace(/[\\/:*?"<>|]/g, '_');
   if (fw.archPool === 'stm32') return project + '-STM32F103C8T6.bin';
+  if (fw.baseFqbn === 'arduino:avr:pro') return project + '-pro-' + (fw.boardOptions?.cpu || '16MHzatmega328') + '.hex';
   const ext = fw.archPool === 'avr' ? '.hex' : (fw.name.endsWith('.merged.bin') ? '.merged.bin' : '.bin');
   return project + '-' + fw.baseFqbn.split(':').pop() + ext;
 }

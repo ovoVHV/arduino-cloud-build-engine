@@ -92,7 +92,8 @@ func CollectPoolEnvironments(opts bom.CollectorOptions, archPool boards.ArchPool
 	envs := make(map[string]*bom.EnvironmentManifest)
 	for _, fqbn := range boards.SupportedFQBNs() {
 		spec, ok := boards.Lookup(fqbn)
-		if !ok || spec.ArchPool != archPool || (boards.IsAVR32U4(fqbn) && !opts.EnableAVR32U4) {
+		if !ok || spec.ArchPool != archPool || (boards.IsAVR32U4(fqbn) && !opts.EnableAVR32U4) ||
+			(boards.IsModelBoard(fqbn) && !opts.EnableModels) {
 			continue
 		}
 		env, err := bom.CollectEnvironment(opts, spec)

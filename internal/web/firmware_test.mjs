@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename } from './static/firmware.mjs';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isBoardModel, boardMatches } from './static/firmware.mjs';
 
 const digest = body => createHash('sha256').update(body).digest('hex');
 const firmware = body => ({ jobId: 'demo', sha256: digest(body), size: body.length });
@@ -27,6 +27,21 @@ test('firmware eligibility covers every file, board option, core and link mode',
   assert.equal(firmwareFilename('my:demo', {baseFqbn:state.fqbn, archPool:'avr'}), 'my_demo-uno.hex');
 });
 
+test('model search tolerates punctuation and download targets stay out of generic uploaders', () => {
+  const caps = { supported: true, hasWebSerial: true, isSecure: true };
+  for (const model of ['esp32cam', 'esp32doit-devkit-v1', 'esp32wrover', 'lolin32', 'nodemcu-32s', 'XIAO_ESP32C3', 'XIAO_ESP32C6', 'XIAO_ESP32S3']) {
+    const id = 'esp32:esp32:' + model;
+    assert(isBoardModel(id));
+    assert.match(flashRestriction(id, {}, caps), /合并 BIN/);
+    assert(boardMatches({value:id}, model.replace(/[-_]/g, ' ').toLowerCase()));
+  }
+  assert(boardMatches({label:'Seeed XIAO ESP32S3'}, 'xiao esp32-s3'));
+  assert(!boardMatches({label:'Seeed XIAO ESP32S3'}, 'esp32-c3'));
+  const baseFqbn = 'arduino:avr:pro';
+  assert.match(flashRestriction(baseFqbn, {}, caps), /HEX/);
+  assert.equal(firmwareFilename('Demo', {baseFqbn, boardOptions:{cpu:'8MHzatmega328'}}), 'Demo-pro-8MHzatmega328.hex');
+});
+
 test('32U4 boards offer HEX instead of the Uno transport', () => {
   for (const board of ['leonardo', 'micro']) {
     const baseFqbn = 'arduino:avr:' + board;
@@ -38,6 +53,7 @@ test('32U4 boards offer HEX instead of the Uno transport', () => {
 test('explicit chip identity and ability to upload are required', () => {
   for (const chip of ['ESP32','ESP32-C3','ESP32-C5','ESP32-C6','ESP32-S2','ESP32-S3']) {
     const fqbn = 'esp32:esp32:' + chip.toLowerCase().replace('-', '');
+    assert(!isBoardModel(fqbn));
     checkEspChip(fqbn, chip);
     assert.throws(() => checkEspChip(fqbn, undefined));
     assert.throws(() => checkEspChip(fqbn, 'ESP32-S31'));

@@ -5,6 +5,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
 // MetricDelta reports a metric value alongside its comparison baseline and percentage change.
@@ -723,6 +725,9 @@ func (s *Store) QueryDrilldown(ctx context.Context, dr DateRange, tf TrafficFilt
 
 // Friendly label mappers (Simplified Chinese, consistent across UI and exports)
 func FriendlyBoardName(fqbn string) string {
+	if boards.IsModelBoard(fqbn) {
+		return boards.DisplayName(fqbn)
+	}
 	switch fqbn {
 	case "arduino:avr:uno":
 		return "Arduino Uno (AVR)"

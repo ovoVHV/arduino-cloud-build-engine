@@ -16,10 +16,13 @@ func TestAVRMatrixCLI(t *testing.T) {
 	if base == "" {
 		t.Skip("set ACBE_TEST_AVR_MATRIX_BASE after prepare-fastpath.sh avr")
 	}
-	for _, board := range []string{"uno", "nano", "mega", "leonardo", "micro"} {
+	for _, board := range []string{"uno", "nano", "mega", "leonardo", "micro", "pro"} {
 		t.Run(board, func(t *testing.T) {
 			fqbn := "arduino:avr:" + board
 			var guard string
+			if fqbn == boards.ProMini {
+				guard = "#if !defined(ARDUINO_AVR_PRO) || !defined(__AVR_ATmega328P__) || F_CPU != 16000000L\n#error incorrect Pro Mini target\n#endif\n"
+			}
 			if boards.IsAVR32U4(fqbn) {
 				macro := map[string]string{"leonardo": "ARDUINO_AVR_LEONARDO", "micro": "ARDUINO_AVR_MICRO"}[board]
 				guard = fmt.Sprintf("#if !defined(__AVR_ATmega32U4__) || !defined(%s)\n#error incorrect target\n#endif\n", macro)
