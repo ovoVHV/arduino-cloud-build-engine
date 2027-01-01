@@ -21,6 +21,7 @@ import (
 
 // CollectorOptions controls fail-closed BoM collection behavior.
 type CollectorOptions struct {
+	EnableAVR32U4          bool // include optional Leonardo and Micro in AVR pool audits
 	Batch                  *AuditBatch
 	BaseDir                string
 	RequirePrecompiledCore bool // if true, missing precompiled core.a is a hard error

@@ -202,6 +202,8 @@ DEFAULT_BOARDS = [
     ("avr", "arduino:avr:uno"),
     ("avr_nano", "arduino:avr:nano"),
     ("avr_mega", "arduino:avr:mega"),
+    ("avr_leonardo", "arduino:avr:leonardo"),
+    ("avr_micro", "arduino:avr:micro"),
 ]
 
 # Dynamic superset PCH warmup matrix (42 high-leverage PCHs ≈ 2.0-2.2 GiB/core,

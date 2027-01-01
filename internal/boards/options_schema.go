@@ -40,6 +40,10 @@ func DisplayName(baseFQBN string) string {
 		return "Arduino Nano (AVR)"
 	case "arduino:avr:mega":
 		return "Arduino Mega 2560 (AVR)"
+	case Leonardo:
+		return "Arduino Leonardo (ATmega32U4)"
+	case Micro:
+		return "Arduino Micro (ATmega32U4)"
 	case "esp32:esp32:esp32":
 		return "ESP32 Dev Module"
 	case "esp32:esp32:esp32s2":

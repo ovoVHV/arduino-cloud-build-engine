@@ -9,6 +9,23 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
+func TestSTM32HeaderBoundaries(t *testing.T) {
+	changed := [][]byte{[]byte("/Pulse.h")}
+	for _, tc := range []struct {
+		deps string
+		want bool
+	}{
+		{"/work/sketch/Pulse.hpp /work/sketch/Pulse.h.backup.h", false},
+		{"/work/sketch/Pulse.hpp /work/sketch/Pulse.h", true},
+		{"/work/sketch/Pulse.h:\r\n", true},
+		{"/work/sketch/Pulse.h \\\n /work/sketch/other.h", true},
+	} {
+		if mentionsChanged([]byte(tc.deps), changed) != tc.want {
+			t.Errorf("incorrect dependency match: %q", tc.deps)
+		}
+	}
+}
+
 func TestSTM32IncrementalScopeAndDependencies(t *testing.T) {
 	r := new(Runner)
 	r.cfg.Sandbox.EnableBwrap = true

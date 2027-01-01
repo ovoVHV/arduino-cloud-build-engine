@@ -398,8 +398,11 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		"--jobs", strconv.Itoa(r.cfg.CompileJobs),
 		"--output-dir", filepath.Join(workRoot, "out"),
 		"--no-color",
-		filepath.Join(workRoot, "sketch"),
 	}
+	if validated.Spec.BaseFQBN == boards.BluePillF103C8 && r.cfg.Sandbox.EnableBwrap {
+		cliArgs = bluePillCLIArgs(cliArgs, cacheDir)
+	}
+	cliArgs = append(cliArgs, filepath.Join(workRoot, "sketch"))
 
 	limits := resolveLimits(validated.Spec, in.Limits, r.cfg.MaxLogBytes)
 	// A failed link has already compiled the sketch and its libraries. Keep

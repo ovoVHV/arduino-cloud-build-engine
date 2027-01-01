@@ -518,6 +518,41 @@ func TestSubmitJobWaitMSFastReturnAndEarlyBailout(t *testing.T) {
 	}
 }
 
+func TestAVR32U4Admission(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		broker := queue.NewMemoryBroker(8)
+		defer broker.Close()
+		store, err := storage.NewLocalStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(Config{Repo: jobs.NewMemoryRepository(), Broker: broker, Storage: store, EnableAVR32U4: enabled, SpoolDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		for _, id := range []string{boards.Leonardo, boards.Micro} {
+			for _, client := range []string{"", "download"} {
+				list := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/v1/boards", nil)
+				req.Header.Set("X-ACBE-AVR32U4", client)
+				srv.ServeHTTP(list, req)
+				if list.Code != 200 || strings.Contains(list.Body.String(), id) != (enabled && client == "download") {
+					t.Fatalf("unexpected visibility: %s enabled=%t client=%q", id, enabled, client)
+				}
+			}
+			w := httptest.NewRecorder()
+			body := `{"fqbn":"` + id + `","code":"void setup(){} void loop(){}"}`
+			srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
+			var j jobs.Job
+			if !enabled && w.Code != http.StatusBadRequest || enabled && (w.Code != http.StatusAccepted ||
+				json.Unmarshal(w.Body.Bytes(), &j) != nil || j.FullFQBN != id || j.ArchPool != boards.PoolAVR) {
+				t.Fatalf("%s: %d %s", id, w.Code, w.Body.String())
+			}
+		}
+	}
+}
+
 func TestSTM32Admission(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		repo := jobs.NewMemoryRepository()

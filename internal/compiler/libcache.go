@@ -781,6 +781,8 @@ func buildProfileDefinesWithSysKey(prof *FastPathProfile, spec boards.Spec, sysK
 			}
 		}
 		switch mcu {
+		case "atmega32u4":
+			defs["__AVR_ATmega32U4__"] = true
 		case "atmega2560":
 			defs["__AVR_ATmega2560__"] = true
 		case "atmega1280":
@@ -788,7 +790,9 @@ func buildProfileDefinesWithSysKey(prof *FastPathProfile, spec boards.Spec, sysK
 		case "atmega168":
 			defs["__AVR_ATmega168__"] = true
 		default:
-			if spec.Chip == "avr_mega" {
+			if boards.IsAVR32U4(spec.BaseFQBN) {
+				defs["__AVR_ATmega32U4__"] = true
+			} else if spec.Chip == "avr_mega" {
 				defs["__AVR_ATmega2560__"] = true
 			} else {
 				defs["__AVR_ATmega328P__"] = true

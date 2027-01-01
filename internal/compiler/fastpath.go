@@ -633,15 +633,43 @@ func parseELFMemoryUsage(chip, elfPath string, flashMax, ramMax int64) MemoryUsa
 	return u
 }
 
+// A local header may configure every later library. Only reuse the Arduino-only
+// prefix if the generated translation unit already starts with that include.
+func localHeaderCorePCH(prof *FastPathProfile, src string, files map[string]string) string {
+	if prof.CorePCHHeader == "" || !fileNonEmpty(prof.CorePCHHeader+".gch") {
+		return ""
+	}
+	src = strings.TrimPrefix(src, "#line 1 \"sketch.ino\"\n")
+	first, _, _ := strings.Cut(strings.TrimSpace(src), "\n")
+	if strings.TrimSpace(first) != "#include <Arduino.h>" {
+		return ""
+	}
+	for name := range files {
+		if strings.EqualFold(name, "Arduino.h") || isSystemHeader(name, prof.SystemIncludeDirs) {
+			return ""
+		}
+	}
+	return prof.CorePCHHeader
+}
+
 func selectBestPCH(prof *FastPathProfile, files map[string]string, resolved *ResolvedLibraries, skipPCH bool) string {
 	if skipPCH || prof == nil {
 		return ""
 	}
 	includedHeaders := make(map[string]bool)
-	for _, content := range files {
-		cleaned := stripCComments(content)
-		for _, m := range includeDirectiveRe.FindAllStringSubmatch(cleaned, -1) {
-			includedHeaders[strings.TrimSpace(m[2])] = true
+	// Only the merged .ino gets a forced PCH. Libraries used by a separate
+	// .cpp must still be linked, but must not inject headers into the sketch.
+	if len(files) > 1 {
+		resolved = nil
+	}
+	for name, content := range files {
+		if !strings.EqualFold(filepath.Ext(name), ".ino") {
+			continue
+		}
+		for _, ref := range extractActiveIncludes(content, nil) {
+			if !ref.Conditional {
+				includedHeaders[ref.Header] = true
+			}
 		}
 	}
 	// Tier 3: Super IoT PCH (Arduino + WiFi + HTTP + WebServer + Wire + SPI + Preferences)
@@ -1091,6 +1119,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	}
 	compArgs = prependPipeFlag(compArgs)
 	skipPCH, pchSkipReason, pchExcludedLibs := analyzePreIncludePCHConflicts(prep, reg, resolved)
+	units := r.beginUnits(in, jobDir, len(prep.ExtraCPPFiles)+len(prep.ExtraCFiles))
 	if !allowPCH {
 		skipPCH = true
 		if pchSkipReason == "" {
@@ -1098,6 +1127,11 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 	pchHdr := ""
+	// Keep ccache for multi-unit builds; forcing a PCH would bypass its
+	// preprocessor checks and lose hits when only a .cpp file changes.
+	if allowPCH && prep.HasLocalHeaderBeforeInclude && units == nil && !hasAnyOverriddenLib {
+		pchHdr = localHeaderCorePCH(prof, prep.SketchCPPContent, validated.Files)
+	}
 	usedDynPCH := false
 	heavyPCHWarmupScheduled := false
 	// Never force-include a shared dynamic heavy PCH when a library is overridden by sketch-local
@@ -1135,7 +1169,6 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 	pchDiag := shortPCHLabel(pchHdr, usedDynPCH, pchDiagReason)
-	units := r.beginUnits(in, jobDir, len(prep.ExtraCPPFiles)+len(prep.ExtraCFiles))
 	userUnits = append(userUnits, compileUnitCmd{
 		SourcePath: cppHostPath,
 		Command:    units.sketchCommand(prof.CompilerBin, compArgs, pchHdr),
@@ -1570,8 +1603,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		ovArgs = append(ovArgs, "--end-group", "-o", overlayELFWork)
 		splitCmd := formatShellCmd(splitMeta.LDBin, ovArgs)
 		splitErrWork := filepath.ToSlash(filepath.Join(workRoot, ".fp_split_err"))
-		fmt.Fprintf(&script, "if %s >/dev/null 2>%s; then\n  echo split > %s\nelse\n  echo full > %s\n  %s\nfi\n",
-			splitCmd, shellSingleQuote(splitErrWork), shellSingleQuote(modeFileWork), shellSingleQuote(modeFileWork), fullLinkCmd)
+		branch := "if"
+		if guard := adcLinkGuard(validated.Spec.Chip, splitMeta.LDBin, validated.Files, sketchObjs); guard != "" {
+			fmt.Fprintf(&script, "if %s; then\n  mode=adc\n", guard)
+			branch = "elif"
+		}
+		fmt.Fprintf(&script, "%s %s >/dev/null 2>%s; then\n  mode=split\nelse\n  mode=full\nfi\n", branch, splitCmd, shellSingleQuote(splitErrWork))
+		fmt.Fprintf(&script, "echo \"$mode\" > %s\nif [ \"$mode\" != split ]; then\n  %s\nfi\n", shellSingleQuote(modeFileWork), fullLinkCmd)
 	} else {
 		fmt.Fprintf(&script, "echo full > %s\n", shellSingleQuote(modeFileWork))
 		script.WriteString(fullLinkCmd)
@@ -1633,7 +1671,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 	}
 	modeRaw, _ := os.ReadFile(filepath.Join(jobDir, ".fp_mode"))
-	if strings.TrimSpace(string(modeRaw)) == "split" && splitMeta != nil {
+	mode := strings.TrimSpace(string(modeRaw))
+	if mode == "split" && splitMeta != nil {
 		diagTag := fmt.Sprintf("[pch=%s libs=%s]", pchDiag, libsDiag)
 		out, handled, serr := r.packSplitLinkFirmware(in, validated, prof, splitMeta, splitBlob, packOpts, outDir, t0, execRes, diagTag)
 		if handled {
@@ -1651,6 +1690,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		switch {
 		case !allowSplitLink:
 			splitDiag = "fallback:post_link_check"
+		case mode == "adc":
+			splitDiag = "skip:adc"
 		case splitMeta == nil:
 			if splitSkipReason != "" {
 				splitDiag = splitSkipReason
@@ -1670,6 +1711,23 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		firePostSuccessWarmups()
 	}
 	return o, h, fpRetryNone, e
+}
+
+// S3 and C6 bases intentionally omit ADC calibration (boot hang). Only pay
+// for nm on candidate projects. Inspect actual references, not source text;
+// a missing tool or unmatched symbol leaves the normal overlay fallback intact.
+func adcLinkGuard(chip, ld string, files map[string]string, objs []string) string {
+	if (chip != "esp32s3" && chip != "esp32c6") || !strings.HasSuffix(ld, "-ld") || len(objs) == 0 {
+		return ""
+	}
+	for _, src := range files {
+		if strings.Contains(src, "analogRead") || strings.Contains(src, "adc_oneshot_") {
+			nm := strings.TrimSuffix(ld, "-ld") + "-nm"
+			return formatShellCmd(nm, append([]string{"-u", "-j"}, objs...)) +
+				" 2>/dev/null | LC_ALL=C grep -Eqx 'analogRead(MilliVolts)?|adc_oneshot_io_to_channel'"
+		}
+	}
+	return ""
 }
 
 func linkFallbackReason(logs string) error {

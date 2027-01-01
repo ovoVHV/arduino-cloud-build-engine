@@ -96,6 +96,7 @@ func main() {
 	enableSplitLinkLegacy := flag.Bool("splitlink", false, "legacy alias for -splitlink-mode=on when explicitly set")
 	enableHeuristicLibInherit := flag.Bool("heuristic-lib-inherit", strings.EqualFold(envOrDefault("ACBE_HEURISTIC_LIB_INHERIT", "false"), "true"), "opt-in heuristic cross-compile-option library inheritance (default false)")
 	requirePrecompiled := flag.Bool("require-precompiled", true, "fail closed at startup if precompiled core.a is missing")
+	enableAVR32U4 := flag.Bool("avr-32u4", strings.EqualFold(os.Getenv("ACBE_ENABLE_AVR32U4"), "true"), "audit and serve Leonardo and Micro on AVR workers")
 	pgDSN := flag.String("postgres", envOrDefault("ACBE_POSTGRES_DSN", ""), "PostgreSQL DSN (required in distributed mode)")
 	natsURL := flag.String("nats", envOrDefault("ACBE_NATS_URL", ""), "NATS JetStream URL (required in distributed mode)")
 	storageBackend := flag.String("storage", envOrDefault("ACBE_STORAGE_BACKEND", "local"), "storage backend: local | s3 | minio | oss")
@@ -267,7 +268,7 @@ func main() {
 	if len(esp32CoreSpecs) > 0 {
 		defaultESP32Core = esp32CoreSpecs[0].Version
 	}
-	audits := auditPools(ctx, pools, *baseDir, esp32CoreSpecs, baseRunner, esp32RunnersByVer, *requirePrecompiled, *auditParallel)
+	audits := auditPools(ctx, pools, *baseDir, esp32CoreSpecs, baseRunner, esp32RunnersByVer, *requirePrecompiled, *enableAVR32U4, *auditParallel)
 	presetRunner := baseRunner
 	if defaultESP32Core != "" {
 		presetRunner = esp32RunnersByVer[defaultESP32Core]

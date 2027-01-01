@@ -3,7 +3,39 @@ package compiler
 import (
 	"strings"
 	"testing"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
+
+func TestUnitScopeUsesCompilerProfile(t *testing.T) {
+	key := func(owner, env, board, k, v string) [32]byte {
+		opts := map[string]string{}
+		if k != "" {
+			opts[k] = v
+		}
+		input, err := boards.ValidateAndNormalize(board, opts, "void setup(){} void loop(){}", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return unitScope(owner, env, input)
+	}
+	const s3 = "esp32:esp32:esp32s3"
+	const nano = "arduino:avr:nano"
+	base := key("a", "sdk", s3, "", "")
+	for k, v := range map[string]string{"UploadSpeed": "115200", "FlashSize": "8M", "EraseFlash": "all", "CPUFreq": "240"} {
+		if key("a", "sdk", s3, k, v) != base {
+			t.Errorf("%s invalidated unchanged units", k)
+		}
+	}
+	if key("a", "sdk", nano, "cpu", "atmega328old") != key("a", "sdk", nano, "", "") {
+		t.Fatal("Nano upload baud rate invalidated identical objects")
+	}
+	if key("b", "sdk", s3, "", "") == base || key("a", "sdk2", s3, "", "") == base ||
+		key("a", "sdk", "esp32:esp32:esp32", "", "") == base || key("a", "sdk", s3, "CPUFreq", "80") == base ||
+		key("a", "sdk", s3, "FlashMode", "dio") == base || key("a", "sdk", s3, "PSRAM", "opi") == base {
+		t.Fatal("cross-profile unit reuse")
+	}
+}
 
 func TestSketchUnitCommand(t *testing.T) {
 	const bin = "/toolchain/g++"

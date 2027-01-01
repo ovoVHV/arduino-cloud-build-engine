@@ -27,6 +27,14 @@ test('firmware eligibility covers every file, board option, core and link mode',
   assert.equal(firmwareFilename('my:demo', {baseFqbn:state.fqbn, archPool:'avr'}), 'my_demo-uno.hex');
 });
 
+test('32U4 boards offer HEX instead of the Uno transport', () => {
+  for (const board of ['leonardo', 'micro']) {
+    const baseFqbn = 'arduino:avr:' + board;
+    assert.match(flashRestriction(baseFqbn, {}, {supported:true,hasWebSerial:true,isSecure:true}), /ATmega32U4.*HEX/);
+    assert.equal(firmwareFilename('Pulse', {baseFqbn,archPool:'avr'}), 'Pulse-' + board + '.hex');
+  }
+});
+
 test('explicit chip identity and ability to upload are required', () => {
   for (const chip of ['ESP32','ESP32-C3','ESP32-C5','ESP32-C6','ESP32-S2','ESP32-S3']) {
     const fqbn = 'esp32:esp32:' + chip.toLowerCase().replace('-', '');

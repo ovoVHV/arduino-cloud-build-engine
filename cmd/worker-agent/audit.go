@@ -25,7 +25,7 @@ type auditResult struct {
 
 // A pool is eligible to consume jobs only after every configured core has passed.
 // A digest cache is shared by these goroutines, then discarded at the end of startup.
-func auditPools(ctx context.Context, pools []boards.ArchPool, base string, cores []coreSpec, runner *compiler.Runner, versions map[string]*compiler.Runner, require bool, parallel int) <-chan auditResult {
+func auditPools(ctx context.Context, pools []boards.ArchPool, base string, cores []coreSpec, runner *compiler.Runner, versions map[string]*compiler.Runner, require, enableAVR32U4 bool, parallel int) <-chan auditResult {
 	out := make(chan auditResult, len(pools))
 	batch := bom.NewAuditBatch(os.Getenv("ACBE_AUDIT_CACHE_DIR"))
 	if parallel < 1 {
@@ -63,7 +63,7 @@ func auditPools(ctx context.Context, pools []boards.ArchPool, base string, cores
 					result.err = ctx.Err()
 					return
 				}
-				envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{BaseDir: c.BaseDir, RequirePrecompiledCore: require, Batch: batch}, pool)
+				envs, err := worker.CollectPoolEnvironments(bom.CollectorOptions{BaseDir: c.BaseDir, RequirePrecompiledCore: require, EnableAVR32U4: enableAVR32U4, Batch: batch}, pool)
 				<-limit
 				if err != nil {
 					result.err = fmt.Errorf("audit %s/%s: %w", pool, c.Version, err)

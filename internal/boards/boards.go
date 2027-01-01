@@ -19,6 +19,8 @@ const (
 	PoolSTM32       ArchPool = "stm32"
 	BluePillF103C8           = "STMicroelectronics:stm32:GenF1"
 	STM32Core                = "2.12.0"
+	Leonardo                 = "arduino:avr:leonardo"
+	Micro                    = "arduino:avr:micro"
 )
 
 func (p ArchPool) IsESP32() bool { return p == PoolESP32Xtensa || p == PoolESP32RISCV }
@@ -44,8 +46,21 @@ type Spec struct {
 	DefaultTimeoutSec int      `json:"default_timeout_sec"`
 }
 
-// The STM32 pool is opt-in and only supports the pinned 64 KiB Blue Pill target.
+func IsAVR32U4(fqbn string) bool { return fqbn == Leonardo || fqbn == Micro }
+
+func avr32U4(fqbn, variant string) Spec {
+	return Spec{
+		BaseFQBN: fqbn, ArchPool: PoolAVR, Chip: "avr_" + variant, VariantName: variant, Ext: ".hex",
+		PlatSubdir: "data/packages/arduino/hardware/avr", CompilerSubdir: "data/packages/arduino/tools/avr-gcc",
+		CompilerBinName: "avr-g++", LinkerBinName: "avr-ld", ObjcopyBinName: "avr-objcopy",
+		DefaultMemMaxMB: 512, DefaultCPUQuota: 200, DefaultTasksMax: 64, DefaultTimeoutSec: 45,
+	}
+}
+
+// STM32 and AVR 32U4 require explicit provisioning before admission.
 var matrix = map[string]Spec{
+	Leonardo: avr32U4(Leonardo, "leonardo"),
+	Micro:    avr32U4(Micro, "micro"),
 	BluePillF103C8: {
 		BaseFQBN: BluePillF103C8, ArchPool: PoolSTM32, Chip: "stm32f103c8",
 		VariantName: "STM32F1xx/F103C8T_F103CB(T-U)", Ext: ".bin",
@@ -368,7 +383,7 @@ func SupportedFQBNs() []string {
 func DefaultFQBNs() []string {
 	var out []string
 	for _, id := range SupportedFQBNs() {
-		if matrix[id].ArchPool != PoolSTM32 {
+		if matrix[id].ArchPool != PoolSTM32 && !IsAVR32U4(id) {
 			out = append(out, id)
 		}
 	}

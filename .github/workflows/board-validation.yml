@@ -1,0 +1,55 @@
+name: Verify board matrix
+on:
+  workflow_dispatch:
+  push:
+    branches: [verify/board-matrix]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: go test ./...
+      - run: node --test internal/web/*_test.mjs
+      - run: go build ./cmd/api-server ./cmd/worker-agent
+  toolchains:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [avr, stm32]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: arduino/setup-arduino-cli@7ef629dcdf0f458ab7ae83149d629443deac6eac
+        with:
+          version: 1.4.1
+      - name: Install disposable SDK
+        run: |
+          BASE="$RUNNER_TEMP/sdk"
+          mkdir -p "$BASE"/{bin,data,user/libraries,precompiled-cores/cores}
+          install -m755 "$(command -v arduino-cli)" "$BASE/bin/"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          export ARDUINO_DIRECTORIES_DATA="$BASE/data" ARDUINO_DIRECTORIES_USER="$BASE/user"
+          if [[ "${{ matrix.target }}" == avr ]]; then
+            core=arduino:avr@1.8.8
+          else
+            export ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS=https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json
+            core=STMicroelectronics:stm32@2.12.0
+          fi
+          arduino-cli core update-index
+          arduino-cli core install "$core"
+      - name: Verify AVR profiles and HEX
+        if: matrix.target == 'avr'
+        run: |
+          bash deploy/scripts/prepare-fastpath.sh avr
+          ACBE_TEST_AVR_MATRIX_BASE="$BASE" go test -count=1 -v -run '^TestAVRMatrixCLI$' ./internal/compiler
+      - name: Verify Blue Pill cache reuse and BIN
+        if: matrix.target == 'stm32'
+        run: ACBE_TEST_BLUEPILL_CLI_BASE="$BASE" go test -count=1 -timeout=15m -v -run '^TestBluePillMultiFileCLI$' ./internal/compiler

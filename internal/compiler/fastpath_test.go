@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,6 +16,97 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
 )
+
+func TestPCHFollowsMergedSketch(t *testing.T) {
+	dir := t.TempDir()
+	p := &FastPathProfile{CorePCHHeader: filepath.Join(dir, "core.h"), IOTFullPCHHeader: filepath.Join(dir, "iot.h"), IOTFullPCHTriggerHeaders: []string{"Wire.h"}}
+	for _, path := range []string{p.CorePCHHeader, p.IOTFullPCHHeader} {
+		if err := os.WriteFile(path+".gch", []byte("pch"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{"sketch.ino": "#include \"Pulse.h\"", "Pulse.h": "int pulse();", "Pulse.cpp": "#include <Wire.h>", "unused.h": "#include <Wire.h>"}
+	if got := selectBestPCH(p, files, nil, false); got != p.CorePCHHeader {
+		t.Fatalf("unrelated unit triggered a heavy PCH: %q", got)
+	}
+	files["extra.ino"] = "#include <Wire.h>"
+	if got := selectBestPCH(p, files, nil, false); got != p.IOTFullPCHHeader {
+		t.Fatalf("missed additional .ino: %q", got)
+	}
+}
+
+func TestLocalHeaderCorePCH(t *testing.T) {
+	dir := t.TempDir()
+	prof := &FastPathProfile{CorePCHHeader: filepath.Join(dir, "core.h"), SystemIncludeDirs: []string{dir}}
+	for _, file := range []string{prof.CorePCHHeader + ".gch", filepath.Join(dir, "sdk.h")} {
+		if err := os.WriteFile(file, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		ino  string
+		want bool
+	}{
+		{"#include \"Pulse.h\"\n#include <Wire.h>", true}, // Arduino.h auto-injected
+		{"#include <Arduino.h>\n#include \"Pulse.h\"\n#include <Wire.h>", true},
+		{"#include \"Pulse.h\"\n#include <Arduino.h>", false},
+		{"#define CONFIG_MODE 1\n#include <Arduino.h>\n#include \"Pulse.h\"\n#include <Wire.h>", false},
+	} {
+		files := map[string]string{"sketch.ino": tc.ino, "Pulse.h": "#define WIRE_CFG 1"}
+		prep, err := PreprocessSketchFiles(context.Background(), files, "", dir)
+		if err != nil || !prep.HasLocalHeaderBeforeInclude {
+			t.Fatalf("preprocessing %q: %v", tc.ino, err)
+		}
+		if got := localHeaderCorePCH(prof, prep.SketchCPPContent, files); (got == prof.CorePCHHeader) != tc.want {
+			t.Errorf("%q: got %q, want core=%t", tc.ino, got, tc.want)
+		}
+		files["sdk.h"] = "// local override"
+		if localHeaderCorePCH(prof, prep.SketchCPPContent, files) != "" {
+			t.Fatal("shadowed SDK header allowed")
+		}
+	}
+}
+
+func TestADCLinkGuard(t *testing.T) {
+	files := map[string]string{"sketch.ino": "void setup(){}", "Pulse.cpp": "int pulse(){return analogRead(1);}"}
+	objs := []string{"/work/out/sketch.o", "/work/out/Pulse.cpp.o"}
+	for _, chip := range []string{"esp32s3", "esp32c6", "esp32", "esp32c3", "esp32s2"} {
+		guard := adcLinkGuard(chip, "/sdk/tool-ld", files, objs)
+		if chip == "esp32s3" || chip == "esp32c6" {
+			if !strings.Contains(guard, "/sdk/tool-nm") || !strings.Contains(guard, objs[1]) {
+				t.Errorf("%s: %s", chip, guard)
+			}
+		} else if guard != "" {
+			t.Errorf("%s: unexpected ADC probe", chip)
+		}
+	}
+	delete(files, "Pulse.cpp")
+	if adcLinkGuard("esp32s3", "/sdk/tool-ld", files, objs) != "" {
+		t.Fatal("extra tool process for non-ADC sketch")
+	}
+}
+
+// Exercise the actual shell predicate with cross-compiled C++ objects.
+func TestADCLinkGuardToolchain(t *testing.T) {
+	prefix := os.Getenv("ACBE_TEST_ADC_TOOL_PREFIX")
+	if prefix == "" {
+		t.Skip("set ACBE_TEST_ADC_TOOL_PREFIX to a GCC tool prefix")
+	}
+	obj := filepath.ToSlash(filepath.Join(t.TempDir(), "Pulse.cpp.o"))
+	for _, expr := range []string{"analogRead(1)", "analogReadMilliVolts(1)", "42 /* analogRead(1) */"} {
+		src := "extern \"C\" int analogRead(int), analogReadMilliVolts(int); int readPulse(){return " + expr + ";}"
+		cmd := exec.Command(prefix+"g++", "-x", "c++", "-c", "-", "-o", obj)
+		cmd.Stdin = strings.NewReader(src)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v", out, err)
+		}
+		guard := adcLinkGuard("esp32s3", prefix+"ld", map[string]string{"Pulse.cpp": src}, []string{obj})
+		out, err := exec.Command("sh", "-c", "if "+guard+"; then echo adc; else echo split; fi").CombinedOutput()
+		if err != nil || (strings.TrimSpace(string(out)) == "adc") != strings.HasPrefix(expr, "analogRead") {
+			t.Fatalf("%s: %s, %v", expr, out, err)
+		}
+	}
+}
 
 func TestLinkFallbackReason(t *testing.T) {
 	for log, want := range map[string]string{

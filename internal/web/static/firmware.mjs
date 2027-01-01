@@ -19,7 +19,12 @@ export function isMega2560(fqbn, options) {
   return fqbn === 'arduino:avr:mega' && (options.cpu === undefined || options.cpu === 'atmega2560');
 }
 
+export function isAVR32U4(fqbn) {
+  return fqbn === 'arduino:avr:leonardo' || fqbn === 'arduino:avr:micro';
+}
+
 export function flashRestriction(fqbn, options, caps) {
+  if (isAVR32U4(fqbn)) return 'ATmega32U4 · 支持编译和下载 HEX，暂不支持网页烧录。';
   if (fqbn.startsWith('STMicroelectronics:stm32:') && (!caps.hasWebSerial || caps.android || caps.ios || caps.isSecure === false)) {
     return 'STM32 测试中 · 串口烧录需要电脑 Chrome / Edge 的 Web Serial。可下载 BIN，写入地址 0x08000000。';
   }

@@ -75,6 +75,10 @@ func (s *stm32Session) allowed(name string) bool {
 	case "includes.cache", "libraries.cache", "build.options.json":
 		return len(parts) == 3
 	case "core", "libraries":
+		if filepath.Base(name) == "objs.a" {
+			// Only SDK archives, never the sketch or arbitrary third-party libraries.
+			return (&bluePillSeed{wire: true}).sdkFile(name)
+		}
 		ext := filepath.Ext(name)
 		return len(parts) >= 4 && (ext == ".o" || ext == ".d" || filepath.Base(name) == "core.a")
 	case "sketch":
@@ -176,12 +180,21 @@ func (s *stm32Session) restore() (bool, error) {
 	return true, nil
 }
 
-// Source filenames are validated flat ASCII names. A substring match may
-// conservatively rebuild an extra unit, never skip a recorded dependency.
+// Changed names start with '/'. A following filename character means a
+// different dependency (e.g. Pulse.hpp vs Pulse.h). Keep other delimiters
+// conservative, including continuations, CRLF and GCC phony targets.
 func mentionsChanged(deps []byte, changed [][]byte) bool {
 	for _, name := range changed {
-		if bytes.Contains(deps, name) {
-			return true
+		rest := deps
+		for len(name) > 0 {
+			i := bytes.Index(rest, name)
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len(name):]
+			if len(rest) == 0 || !(isIdentByte(rest[0]) || rest[0] == '.' || rest[0] == '-') {
+				return true
+			}
 		}
 	}
 	return false
@@ -205,7 +218,8 @@ func (s *stm32Session) materialize(entry *unitEntry, sketch string, changed [][]
 			return err
 		}
 	}
-	for name, record := range entry.files {
+	for _, name := range stm32RestoreOrder(entry.files) {
+		record := entry.files[name]
 		if filepath.Dir(name) == sketch {
 			src := stm32UnitName(filepath.Base(name))
 			deps := entry.files[filepath.Join(sketch, src+".d")].data

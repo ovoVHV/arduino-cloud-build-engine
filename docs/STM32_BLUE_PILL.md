@@ -33,7 +33,13 @@ acbe-worker-agent -prepare-presets -preset-dir "$PRESETS" -base "$BASE" -pools s
 ACBE_TEST_STM32_BASE="$BASE" ACBE_TEST_STM32_PRESETS="$PRESETS" go test -count=1 -v -run '^TestBluePillPresetsSandbox$' ./internal/compiler
 ```
 
-运行时在上述预热开关之外，将 `ACBE_PRESET_DIR`（或 `-preset-dir`）设为同一目录。只常驻默认两套，其余按需读取。按 SDK 审计摘要、安装路径、完整 FQBN 和是否直接包含 `Wire.h` 校验，只复制 SDK 对象和依赖索引到独立沙箱。勾选「重编」仍重新编译草图和链接固件。`-O3` 优先优化固件运行速度，不保证编译更快。损坏或未覆盖的组合不套用其他档位。新库组合、多文件工程、同时修改其他板参时首次可能需要完整编译。
+运行时在上述预热开关之外，将 `ACBE_PRESET_DIR`（或 `-preset-dir`）设为同一目录。只常驻默认两套，其余按需读取。按 SDK 审计摘要、安装路径、完整 FQBN 和 Wire 使用情况校验，只复制 SDK 对象和依赖索引到独立沙箱。勾选「重编」仍重新编译草图和链接固件。`-O3` 优先优化固件运行速度，不保证编译更快。损坏或未覆盖的组合不套用其他档位。
+
+多文件预热从各个 `.ino`、`.cpp`、`.c` 及其引用的本地头文件判断是否使用 Wire。若存在 HAL 配置、SDK 同名文件或 SDK 文件名索引不可用，额外源文件和头文件不套用公共预热。CLI 仍检查库依赖、编译选项和平台变更。升级 CLI 后可在独立开发机设置 `ACBE_TEST_BLUEPILL_CLI_BASE` 指向上述 SDK 根目录，运行 `go test -v -count=1 -timeout 15m -run '^TestBluePillMultiFileCLI$' ./internal/compiler`，核对 SDK 对象复用数量及改头文件前后的冷编译 BIN 一致性。此测试直接调用本机 CLI，仅使用固定样例。
+
+CLI 1.4.1 按顺序比对依赖扫描记录。公共预热只在任务私有目录里按源文件顺序调整 `includes.cache` 的草图部分；草图仍实际执行预处理，命令、缺失头文件或搜索路径不符时由 CLI 重新发现依赖。测试同时记录分段耗时、预处理和归档命令次数。Windows 的预构建脚本和 Linux 不同，不要直接据此推算线上耗时。
+
+旧预热包仍可用于多文件工程，保留原编译参数。新包还保存 SDK 的 `objs.a`，并给启动汇编加 `compiler.S.extra_flags=-MMD`，由 GCC 生成真实依赖清单。要省掉重复归档，请使用新版本在新的私有目录执行上述 `-prepare-presets` 和验证，成功后切换 `ACBE_PRESET_DIR`，保留原目录供回退。只复用 core、SrcWrapper 和匹配 Wire 配置的 SDK 归档，不复用草图的 `objs.a`。
 
 增量编译独立开关：STM32 worker 设置 `ACBE_INCREMENTAL=true`（或 `-incremental`），要求 bwrap、已审计的 SDK 和非空任务所有者。按所有者、环境、完整 FQBN、文件名和包含指令隔离。成功后只复用编译对象、归档和依赖索引，记录源码指纹，不保存源码文本或最终固件。改主程序、头文件或 C/C++ 文件时，CLI 在独立目录重建并重新链接；涉及底层依赖变化时可回退完整编译。每项上限 12 MiB，进程内共用 32 MiB LRU，20 分钟不使用后在下次查询时淘汰，重启清空。关闭上述开关并重启即可分别停用。
 

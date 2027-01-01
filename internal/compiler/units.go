@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 )
 
 // Keep only ccache result records, never manifests or input files. Each
@@ -91,18 +93,26 @@ func (s *unitStore) putBounded(key [32]byte, e *unitEntry, limit int) {
 	s.bytes += e.bytes
 }
 
+// Follow the actual compiler profile. Upload and packaging options change
+// neither the compiler input nor the objects, but must still affect packaging.
+func unitScope(owner, env string, input *boards.NormalizedInput) [32]byte {
+	opts, _ := splitBoardOptions(input.Spec.Chip, input.BoardOptions)
+	return sha256.Sum256([]byte(fmt.Sprintf("units-v2|%q|%q|%q|%q", owner, env, input.Spec.BaseFQBN, opts)))
+}
+
 func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSession {
 	if !r.cfg.Incremental || !r.cfg.Sandbox.EnableBwrap || in.OwnerID == "" || count == 0 || in.StandardLink {
 		return nil
 	}
-	env, ok := r.environment.Load(in.Input.Spec.BaseFQBN)
+	value, _ := r.environment.Load(in.Input.Spec.BaseFQBN)
+	env, ok := value.(string)
 	if !ok || env == "" {
 		return nil
 	}
 	if st, err := os.Stat("/usr/bin/ccache"); err != nil || !st.Mode().IsRegular() || st.Mode()&0111 == 0 {
 		return nil
 	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("units-v1|%q|%s|%s", in.OwnerID, env, in.Input.FullFQBN)))
+	key := unitScope(in.OwnerID, env, in.Input)
 	dir := filepath.Join(jobDir, ".units-"+randomHex(5))
 	if os.Mkdir(dir, 0700) != nil {
 		return nil

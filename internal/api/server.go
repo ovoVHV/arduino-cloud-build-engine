@@ -56,20 +56,21 @@ type Config struct {
 	MaxActivePerTenant     int                 // max concurrent queued+running jobs per API-key tenant (<=0 disables)
 	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
 	EnableSTM32            bool                // expose only after provisioning a dedicated STM32 worker
+	EnableAVR32U4          bool                // requires both 32U4 profiles on every AVR worker
 }
 
 // Server serves the official Phase-3A Control Plane REST, SSE, Firmware, BoM, and Prometheus API.
 type Server struct {
-	cfg                Config
-	mux                *http.ServeMux
-	libs               *libraryCatalog
-	sessionKey         []byte
-	sessionTTL         time.Duration
-	nowFunc            func() time.Time
-	apiKeys            []APIKeyEntry
-	ownerLimiter       *rateLimiter
-	ipLimiter          *rateLimiter
-	libReqOwnerLimiter *rateLimiter
+	cfg                 Config
+	mux                 *http.ServeMux
+	libs                *libraryCatalog
+	sessionKey          []byte
+	sessionTTL          time.Duration
+	nowFunc             func() time.Time
+	apiKeys             []APIKeyEntry
+	ownerLimiter        *rateLimiter
+	ipLimiter           *rateLimiter
+	libReqOwnerLimiter  *rateLimiter
 	libReqIPLimiter     *rateLimiter
 	surveyIPLimiter     *rateLimiter
 	telemetryIPLimiter  *rateLimiter
@@ -342,6 +343,11 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		Presets            []boards.OptionPreset              `json:"presets,omitempty"`
 	}
 	fqbns := boards.DefaultFQBNs()
+	// Older IDE tabs route every unknown AVR to the Uno bootloader.
+	w.Header().Add("Vary", "X-ACBE-AVR32U4")
+	if s.cfg.EnableAVR32U4 && r.Header.Get("X-ACBE-AVR32U4") == "download" {
+		fqbns = append(fqbns, boards.Leonardo, boards.Micro)
+	}
 	if s.cfg.EnableSTM32 {
 		fqbns = append(fqbns, boards.BluePillF103C8)
 	}
@@ -469,6 +475,9 @@ func (s *Server) resolveRequestedCoreVersion(spec boards.Spec, raw string) (stri
 		return boards.STM32Core, nil
 	}
 	if spec.ArchPool == boards.PoolAVR {
+		if boards.IsAVR32U4(spec.BaseFQBN) && !s.cfg.EnableAVR32U4 {
+			return "", errors.New("ATmega32U4 compilation is not enabled")
+		}
 		if v == "" || v == "1.8.8" {
 			return "", nil
 		}

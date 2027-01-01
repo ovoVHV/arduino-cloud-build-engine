@@ -12,7 +12,7 @@ import {
 import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isMega2560 } from '/static/firmware.mjs?v=5';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isMega2560, isAVR32U4 } from '/static/firmware.mjs?v=6';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -487,6 +487,10 @@ function chooseDevice(port) {
   state.serial.port = port;
 }
 
+function codeOnlyBoard(fqbn) {
+  return fqbn === BLUE_PILL || isAVR32U4(fqbn);
+}
+
 function flashLimit() {
   return flashRestriction(state.fqbn, state.boardOptions, getSerialTransportCapabilities());
 }
@@ -513,7 +517,7 @@ function applyProject(data, initial = false) {
   state.boardOptions = { ...data.boardOptions };
   state.files = { ...data.files };
   state.activeFile = data.activeFile;
-  state.editorMode = data.editorMode === 'blocks' && state.fqbn !== BLUE_PILL ? 'blocks' : 'code';
+  state.editorMode = data.editorMode === 'blocks' && !codeOnlyBoard(state.fqbn) ? 'blocks' : 'code';
   state.blocksWorkspace = data.blocksWorkspace || null;
   state.blocksProtectedCode = false;
   state.blocksEditedSinceEnter = false;
@@ -724,8 +728,8 @@ async function ensureBlocksStudio() {
 }
 
 async function setEditorMode(mode, { fromProject = false, silent = false, forceKeepCode = false } = {}) {
-  if (mode === 'blocks' && state.fqbn === BLUE_PILL) {
-    if (!silent) showToast('STM32 蓝板目前仅支持代码模式');
+  if (mode === 'blocks' && codeOnlyBoard(state.fqbn)) {
+    if (!silent) showToast('当前板卡仅支持代码模式');
     return;
   }
   const next = mode === 'blocks' ? 'blocks' : 'code';
@@ -2002,13 +2006,13 @@ function updateUploadOptionHighlights() {
 
 function updateFqbnPreview() {
   const b = currentBoard();
-  const unavailable = !b && state.fqbn === BLUE_PILL && state.boards.length > 0;
+  const unavailable = !b && codeOnlyBoard(state.fqbn) && state.boards.length > 0;
   if (!state.busy) $('compileBtn').disabled = $('flashBtn').disabled = unavailable;
   if (!b) {
     if (unavailable) {
-      $('flashNotice').textContent = 'STM32 编译暂未启用。工程已保留，可继续编辑或导出。';
+      $('flashNotice').textContent = (state.fqbn === BLUE_PILL ? 'STM32' : 'ATmega32U4') + ' 编译暂未启用。工程已保留，可继续编辑或导出。';
       $('flashNotice').classList.remove('hidden');
-      $('fqbnPreview').textContent = BLUE_PILL_TARGET;
+      $('fqbnPreview').textContent = state.fqbn === BLUE_PILL ? BLUE_PILL_TARGET : state.fqbn;
       $('toggleOptsBtn').disabled = true;
       $('optionsDrawer').classList.remove('open');
       syncCoreControls();
@@ -2179,7 +2183,7 @@ function renderOptionsDrawer() {
 function sanitizeOptionsForBoard(b) {
   const menus = activeMenusForBoard(b);
   if (!b || menus.length === 0) {
-    if (!b && state.fqbn === BLUE_PILL) return;
+    if (!b && codeOnlyBoard(state.fqbn)) return;
     state.boardOptions = {};
     return;
   }
@@ -2603,7 +2607,7 @@ async function cancelActiveJob() {
 
 async function refreshBoards(initial = false) {
   try {
-    const resp = await fetch('/v1/boards', { cache: 'no-store' });
+    const resp = await fetch('/v1/boards', { cache: 'no-store', headers: { 'X-ACBE-AVR32U4': 'download' } });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.boards = data.boards || [];
@@ -2632,7 +2636,7 @@ async function refreshBoards(initial = false) {
         if (b.base_fqbn === state.fqbn) opt.selected = true;
         sel.appendChild(opt);
       }
-      if (state.fqbn !== BLUE_PILL && !currentBoard() && state.boards.length > 0) {
+      if (!codeOnlyBoard(state.fqbn) && !currentBoard() && state.boards.length > 0) {
         state.fqbn = state.boards[0].base_fqbn;
       }
       sel.value = state.fqbn;
@@ -4255,10 +4259,10 @@ function wireEvents() {
 
   $('boardSelect').onchange = () => {
     const prevBoard = state.fqbn;
-    if ($('boardSelect').value === BLUE_PILL && state.editorMode === 'blocks') {
+    if (codeOnlyBoard($('boardSelect').value) && state.editorMode === 'blocks') {
       $('boardSelect').value = prevBoard;
       dropdownRegistry.get('board')?.setValue(prevBoard);
-      return showToast('请先切换到代码模式，再选择 STM32 蓝板');
+      return showToast('请先切换到代码模式，再选择该板卡');
     }
     state.fqbn = $('boardSelect').value;
     if (prevBoard !== state.fqbn) {

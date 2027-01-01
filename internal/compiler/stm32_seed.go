@@ -2,11 +2,13 @@ package compiler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
@@ -16,6 +18,96 @@ import (
 // SrcWrapper objects. Keep each profile's objects and discovery indexes together.
 type bluePillSeeds struct {
 	base, wire *bluePillSeed
+	sdkNames   map[string]bool
+}
+
+// STM32duino searches the sketch directory before its own include paths.
+// Index the audited SDK once, including toolchain headers omitted by -MMD.
+// Optional hooks don't necessarily exist in the SDK tree.
+func bluePillSDKNames(base string) map[string]bool {
+	root, err := filepath.EvalSymlinks(filepath.Join(base, "data", "packages", "STMicroelectronics"))
+	if err != nil {
+		return nil
+	}
+	names := map[string]bool{
+		"hal_conf_extra.h": true, "hal_conf_custom.h": true, "pinnamesvar.h": true,
+		"requiredlibraries.cpp": true, "build_opt.h": true, "sketch.ino.cpp": true,
+	}
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			// WalkDir won't visit headers below a directory symlink.
+			if target, err := os.Stat(path); err != nil || !target.Mode().IsRegular() {
+				return errors.New("incomplete STM32 SDK index")
+			}
+		}
+		switch strings.ToLower(filepath.Ext(d.Name())) {
+		case ".h", ".hpp", ".c", ".cpp":
+			names[strings.ToLower(d.Name())] = true
+		}
+		return nil
+	})
+	if err != nil || !names["arduino.h"] || !names["wire.h"] || !names["stm32f1xx_hal_conf.h"] {
+		return nil
+	}
+	return names
+}
+
+func (seeds *bluePillSeeds) compatible(files map[string]string) bool {
+	for name := range files {
+		if strings.EqualFold(filepath.Ext(name), ".ino") {
+			continue
+		}
+		if seeds.sdkNames == nil || seeds.sdkNames[strings.ToLower(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+// CLI visits the combined .ino first, then individual units in name order.
+// An unused header must not select the Wire profile.
+func bluePillUnits(files map[string]string) (units []string, wireUnit string) {
+	seen := make(map[string]bool)
+	var visit func(string) bool
+	visit = func(name string) bool {
+		if seen[name] {
+			return false
+		}
+		seen[name] = true
+		for _, ref := range extractActiveIncludes(files[name], nil) {
+			if ref.Conditional {
+				continue
+			}
+			if ref.Header == "Wire.h" {
+				return true
+			}
+			if _, local := files[ref.Header]; local && visit(ref.Header) {
+				return true
+			}
+		}
+		return false
+	}
+	units = []string{"sketch.ino.cpp", "requiredLibraries.cpp"}
+	for name := range files {
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".ino":
+			if wireUnit == "" && visit(name) {
+				wireUnit = units[0]
+			}
+		case ".c", ".cpp":
+			units = append(units, name)
+		}
+	}
+	sort.Strings(units[1:])
+	for _, name := range units[1:] {
+		if wireUnit == "" && visit(name) {
+			wireUnit = name
+		}
+	}
+	return units, wireUnit
 }
 
 // An immutable snapshot, populated only by a fixed, trusted sketch. No job
@@ -29,7 +121,26 @@ type bluePillSeed struct {
 const (
 	bluePillSeedBytes = 32 << 20
 	bluePillSeedFiles = 4096
+	bluePillAsmDeps   = "compiler.S.extra_flags=-MMD"
 )
+
+// STM32duino collects C/C++ dependencies but omits them for startup .S,
+// forcing a variant rebuild and re-archive. Keep the original CLI flags on
+// old presets: a change in customBuildProperties would erase the entire seed.
+func bluePillCLIArgs(args []string, cache string) []string {
+	options, err := fs.Glob(os.DirFS(cache), "sketches/*/build.options.json")
+	if err != nil || len(options) > 1 {
+		return args
+	}
+	if len(options) == 1 {
+		raw, err := os.ReadFile(filepath.Join(cache, options[0]))
+		var stored map[string]string
+		if err != nil || json.Unmarshal(raw, &stored) != nil || stored["customBuildProperties"] != bluePillAsmDeps {
+			return args
+		}
+	}
+	return append(args, "--build-property", bluePillAsmDeps)
+}
 
 func (r *Runner) bluePillDigest() (string, error) {
 	value, _ := r.environment.Load(boards.BluePillF103C8)
@@ -49,12 +160,14 @@ func (r *Runner) PrepareBluePill(ctx context.Context) error {
 	if err := r.prepareBluePillSeed(ctx, base, nil, false); err != nil {
 		return fmt.Errorf("base: %w", err)
 	}
+	seeds := &bluePillSeeds{base: base, sdkNames: bluePillSDKNames(r.cfg.BaseDir)}
 	wire := &bluePillSeed{digest: digest, wire: true}
 	if err := r.prepareBluePillSeed(ctx, wire, nil, false); err != nil {
-		r.bluePill.Store(&bluePillSeeds{base: base})
+		r.bluePill.Store(seeds)
 		return fmt.Errorf("Wire (base still available): %w", err)
 	}
-	r.bluePill.Store(&bluePillSeeds{base: base, wire: wire})
+	seeds.wire = wire
+	r.bluePill.Store(seeds)
 	return nil
 }
 
@@ -104,7 +217,7 @@ func (s *bluePillSeed) sdkFile(name string) bool {
 			}
 		}
 		ext := filepath.Ext(name)
-		return ext == ".o" || ext == ".d" || filepath.Base(name) == "core.a"
+		return ext == ".o" || ext == ".d" || filepath.Base(name) == "core.a" || filepath.Base(name) == "objs.a"
 	}
 	return false
 }
@@ -137,22 +250,64 @@ func (s *bluePillSeed) collect(cache string) error {
 	return err
 }
 
+// Arduino CLI 1.4.1 records a relative path from each additional file to
+// the sketch's parent (not the other way around). All accepted files are
+// flat. Adapt only this field on a private copy; CLI must still compare the
+// FQBN, compiler settings and platform timestamps before reusing objects.
+func bluePillBuildOptions(raw []byte, in *boards.NormalizedInput) []byte {
+	var extra []string
+	for name := range in.Files {
+		if !strings.EqualFold(filepath.Ext(name), ".ino") {
+			extra = append(extra, filepath.Join("..", ".."))
+		}
+	}
+	if len(extra) == 0 {
+		return raw
+	}
+	var options map[string]string
+	if json.Unmarshal(raw, &options) != nil || options["fqbn"] != in.FullFQBN {
+		return raw
+	}
+	if old, ok := options["additionalFiles"]; !ok || old != "" {
+		return raw
+	}
+	options["additionalFiles"] = strings.Join(extra, ",")
+	out, err := json.Marshal(options)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// CLI re-archives every member if even one object is newer than its archive.
+// Restore in dependency order, without changing timestamps on the SDK itself.
+func stm32RestoreOrder[T any](files map[string]T) []string {
+	ordered := make([]string, 0, len(files))
+	var archives, cores []string
+	for name := range files {
+		switch filepath.Base(name) {
+		case "core.a":
+			cores = append(cores, name)
+		case "objs.a":
+			archives = append(archives, name)
+		default:
+			ordered = append(ordered, name)
+		}
+	}
+	ordered = append(ordered, archives...)
+	return append(ordered, cores...)
+}
+
 func (r *Runner) restoreBluePill(in *boards.NormalizedInput, cache string) error {
-	// Extra project headers may override HAL configuration. Let CLI rebuild
-	// those projects from scratch instead of assuming the SDK is unchanged.
 	seeds := r.bluePill.Load()
-	if seeds == nil || !r.cfg.Sandbox.EnableBwrap || len(in.Files) != 1 {
+	if seeds == nil || !r.cfg.Sandbox.EnableBwrap || !seeds.compatible(in.Files) {
 		return nil
 	}
 	s := seeds.base
 	// A hint only: CLI still resolves all includes and builds the sketch afresh.
-	if seeds.wire != nil {
-		for _, ref := range extractActiveIncludes(in.Files["sketch.ino"], nil) {
-			if !ref.Conditional && ref.Header == "Wire.h" {
-				s = seeds.wire
-				break
-			}
-		}
+	units, wireUnit := bluePillUnits(in.Files)
+	if seeds.wire != nil && wireUnit != "" {
+		s = seeds.wire
 	}
 	if s == nil {
 		return nil
@@ -168,7 +323,16 @@ func (r *Runner) restoreBluePill(in *boards.NormalizedInput, cache string) error
 			return nil
 		}
 	}
-	for name, data := range s.files {
+	for _, name := range stm32RestoreOrder(s.files) {
+		data := s.files[name]
+		switch filepath.Base(name) {
+		case "build.options.json":
+			data = bluePillBuildOptions(data, in)
+		case "includes.cache":
+			if len(units) > 2 && s.wire == (wireUnit != "") {
+				data = bluePillDiscovery(data, units, wireUnit)
+			}
+		}
 		dst := filepath.Join(cache, name)
 		if os.MkdirAll(filepath.Dir(dst), 0755) != nil || os.WriteFile(dst, data, 0644) != nil {
 			// A partial seed must never be consumed.
