@@ -16,7 +16,7 @@ type stm32DiscoveryStep struct {
 	Missing *string `json:"missing_include_h,omitempty"`
 	Compile *struct {
 		Source string `json:"source_path"`
-		Object string `json:"object_path"`
+		Object string `json:"object_path,omitempty"`
 		Dep    string `json:"depfile_path"`
 	} `json:"compile,omitempty"`
 	Task *struct {
@@ -30,24 +30,49 @@ func (step stm32DiscoveryStep) forUnit(name string) (stm32DiscoveryStep, bool) {
 	}
 	file, task := *step.Compile, *step.Task
 	src := file.Source
-	i := len(task.Args) - 3
-	if i <= 0 || task.Args[i] != src || task.Args[i+1] != "-o" || file.Object != src+".o" || file.Dep != src+".d" {
+	args := task.Args
+	if src == "" {
+		return step, false
+	}
+	task.Args = slices.Clone(args)
+	// Linux CLI dependency probes write only a .libsdetect.d file. The
+	// merged .ino uses a different filename from the eventual sketch object.
+	detect := file.Object == "" && file.Dep == src+".libsdetect.d"
+	i := len(args) - 3
+	if detect {
+		i -= 3
+		if i <= 0 || args[i+2] != "/dev/null" || args[i+3] != "-MMD" || args[i+4] != "-MF" || args[i+5] != file.Dep {
+			return step, false
+		}
+		if name == "sketch.ino.cpp" && filepath.Base(src) == "sketch.ino.cpp.merged" {
+			name += ".merged"
+		}
+	} else if file.Object != src+".o" || file.Dep != src+".d" {
+		return step, false
+	}
+	if i <= 0 || args[i] != src || args[i+1] != "-o" {
 		return step, false
 	}
 	path := filepath.Join(filepath.Dir(src), name)
-	file.Source, file.Object, file.Dep = path, path+".o", path+".d"
-	task.Args = slices.Clone(task.Args)
+	if detect {
+		file.Dep = path + ".libsdetect.d"
+		task.Args[i+5] = file.Dep
+	} else {
+		file.Object, file.Dep = path+".o", path+".d"
+	}
+	file.Source = path
 	task.Args[i] = path
 	step.Compile, step.Task = &file, &task
 	return step, true
 }
 
+func lateWireUnit(name string) bool {
+	return name != "sketch.ino.cpp" && name > "requiredLibraries.cpp"
+}
+
 func bluePillDiscovery(raw []byte, units []string, wireUnit string) []byte {
 	const required = "requiredLibraries.cpp"
-	// A different library order also changes -I flags, so retain normal discovery.
-	if wireUnit != "" && wireUnit != "sketch.ino.cpp" && wireUnit > required {
-		return raw
-	}
+	late := lateWireUnit(wireUnit)
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := dec.Token(); err != nil || start != json.Delim('[') {
 		return raw
@@ -57,6 +82,9 @@ func bluePillDiscovery(raw []byte, units []string, wireUnit string) []byte {
 	count := 2 + 2 + 3 + 2
 	if wireUnit != "" {
 		count += 3
+	}
+	if late {
+		count += 2 // extra successful probe for the trusted late Wire .cpp
 	}
 	seed := make([]stm32DiscoveryStep, count)
 	for i := range seed {
@@ -69,14 +97,19 @@ func bluePillDiscovery(raw []byte, units []string, wireUnit string) []byte {
 	}
 	out := slices.Clone(seed[:2])
 	main := 2
-	if wireUnit != "" {
+	if wireUnit != "" && !late {
 		main += 3
 	}
 	wrapper := main + 2
 	matches := func(i int, want string) bool {
 		return seed[i+1].Missing != nil && *seed[i+1].Missing == want && (want == "" || seed[i+2].Include != "")
 	}
-	if (wireUnit != "" && !matches(2, "Wire.h")) || !matches(main, "") || !matches(wrapper, "SrcWrapper.h") || !matches(wrapper+3, "") {
+	wire := 2
+	if late {
+		wire = wrapper + 5
+	}
+	if (wireUnit != "" && !matches(wire, "Wire.h")) || (late && !matches(wire+3, "")) ||
+		!matches(main, "") || !matches(wrapper, "SrcWrapper.h") || !matches(wrapper+3, "") {
 		return raw
 	}
 	// A library adds one include directory and retries the same source.
@@ -86,6 +119,8 @@ func bluePillDiscovery(raw []byte, units []string, wireUnit string) []byte {
 		if name == wireUnit || name == required {
 			if name == required {
 				current = wrapper
+			} else {
+				current = wire
 			}
 			probe, ok := seed[current].forUnit(name)
 			if !ok {

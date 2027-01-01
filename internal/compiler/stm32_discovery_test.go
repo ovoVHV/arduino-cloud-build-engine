@@ -3,10 +3,96 @@ package compiler
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestBluePillLinuxDiscovery(t *testing.T) {
+	const main = "sketch.ino.cpp.merged"
+	const required = "requiredLibraries.cpp"
+	units := []string{"sketch.ino.cpp", "Pulse.cpp", required, "user.cpp"}
+	for _, late := range []bool{false, true} {
+		steps := []any{map[string]string{"added_include_path": "core"}, map[string]string{"added_include_path": "variant"}}
+		probe := func(name, phase, missing string) {
+			src := filepath.Join("sketch", name)
+			dep := src + ".libsdetect.d"
+			steps = append(steps, map[string]any{
+				"compile":      map[string]string{"source_path": src, "depfile_path": dep},
+				"compile_task": map[string]any{"args": []string{"g++", phase, src, "-o", "/dev/null", "-MMD", "-MF", dep}},
+			}, map[string]string{"missing_include_h": missing})
+			if missing != "" {
+				steps = append(steps, map[string]string{"added_include_path": missing + "/src"})
+			}
+		}
+		wire := "Pulse.cpp"
+		if late {
+			wire = "user.cpp"
+			probe(main, "base", "")
+			probe(required, "base", "SrcWrapper.h")
+			probe(required, "wrapper", "")
+			probe("zz.cpp", "wrapper", "Wire.h")
+			probe("zz.cpp", "both", "")
+		} else {
+			probe(main, "base", "Wire.h")
+			probe(main, "wire", "")
+			probe(required, "wire", "SrcWrapper.h")
+			probe(required, "both", "")
+		}
+		raw, err := json.Marshal(append(steps, map[string]int{"sdk_tail": 1}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := bluePillDiscovery(raw, units, wire)
+		var parsed []stm32DiscoveryStep
+		if err := json.Unmarshal(got, &parsed); err != nil || !bytes.HasSuffix(got, []byte(`{"sdk_tail":1}]`)) {
+			t.Fatalf("invalid index %v", err)
+		}
+		var order []string
+		for _, p := range parsed {
+			if p.Compile == nil {
+				continue
+			}
+			c, a := p.Compile, p.Task.Args
+			if c.Object != "" || c.Dep != c.Source+".libsdetect.d" || a[2] != c.Source || a[7] != c.Dep {
+				t.Fatalf("wrong dependency probe: %v %v", c, a)
+			}
+			order = append(order, fmt.Sprintf("%s:%s", filepath.Base(c.Source), a[1]))
+		}
+		want := []string{main + ":base", "Pulse.cpp:base", "Pulse.cpp:wire", required + ":wire", required + ":both", "user.cpp:both"}
+		if late {
+			want = []string{main + ":base", "Pulse.cpp:base", required + ":base", required + ":wrapper", "user.cpp:wrapper", "user.cpp:both"}
+		}
+		if !slices.Equal(order, want) {
+			t.Fatalf("got %v want %v", order, want)
+		}
+		for _, bad := range []string{"-MF", "-MMD", "/dev/null", ".libsdetect.d"} {
+			changed := bytes.ReplaceAll(raw, []byte(bad), []byte("unexpected"))
+			if !bytes.Equal(bluePillDiscovery(changed, units, wire), changed) {
+				t.Fatalf("changed incompatible probe %s", bad)
+			}
+		}
+	}
+}
+
+func TestBluePillGuardedWire(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   string
+	}{
+		{"// Bus\r\n#ifndef BUS_H\r\n#define BUS_H\r\n#include <Wire.h>\r\n#endif // BUS_H", "sketch.ino.cpp"},
+		{"#ifndef BUS_H\n#define BUS_H\n#if ENABLE_BUS\n#include <Wire.h>\n#endif\n#endif", ""},
+		{"#ifndef BUS_H\n#define OTHER_H\n#include <Wire.h>\n#endif", ""},
+		{"#ifndef BUS_H\n#define BUS_H\n#else\n#include <Wire.h>\n#endif", ""},
+		{"#ifndef BUS_H\n#define BUS_H\n#include <Wire.h>", ""},
+	} {
+		_, got := bluePillUnits(map[string]string{"sketch.ino": "#include \"bus.h\"", "bus.h": tc.header})
+		if got != tc.want {
+			t.Fatalf("header %q: got %q, want %q", tc.header, got, tc.want)
+		}
+	}
+}
 
 func TestBluePillDiscovery(t *testing.T) {
 	const main = "sketch.ino.cpp"

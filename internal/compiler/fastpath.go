@@ -1243,10 +1243,21 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	if err := emitParallelCompileCommands(&script, jobDir, workRoot, "user", userUnits, userWorkers); err != nil {
 		return nil, false, fpRetryNone, nil
 	}
+	// Large warm builds compile and link in one sandbox. Timestamp the
+	// boundary with a shell builtin, without forking a timer or extra sandbox.
+	traceSketch := len(prep.SketchCPPContent) >= minSoloBytes
+	if traceSketch {
+		fmt.Fprintf(&script, ": > %s\n", shellSingleQuote(filepath.Join(workRoot, ".fp_user_done")))
+	}
+	var userStart time.Time
+	var libWait time.Duration
 
 	runScript := func(id string) (sandbox.ExecResult, error) {
 		if err := os.WriteFile(filepath.Join(jobDir, "fastpath.sh"), []byte(script.String()), 0o755); err != nil {
 			return sandbox.ExecResult{}, err
+		}
+		if traceSketch && userStart.IsZero() {
+			userStart = time.Now()
 		}
 		return r.cfg.Sandbox.Run(ctx, sandbox.ExecRequest{
 			JobID:        id,
@@ -1363,6 +1374,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 		}
 
 		userResult, err = runScript("user-" + in.JobID)
+		waitStart := time.Now()
 		if waitEarly != nil {
 			r.activeSubBuilds.Add(-int32(userWorkers))
 			if err != nil || userResult.Err != nil {
@@ -1391,6 +1403,7 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 			}
 			compileSlot(idx)
 		}
+		libWait = time.Since(waitStart)
 		if ctx.Err() != nil {
 			return nil, true, fpRetryNone, ctx.Err()
 		}
@@ -1659,6 +1672,13 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 
 	if units != nil {
 		libsDiag += fmt.Sprintf(" units=%d/%d", units.commit(), units.seq)
+	}
+	if traceSketch {
+		if st, err := os.Stat(filepath.Join(jobDir, ".fp_user_done")); err == nil {
+			if elapsed := st.ModTime().Sub(userStart); elapsed >= 0 && elapsed <= time.Since(userStart) {
+				libsDiag += fmt.Sprintf(" sketch_ms=%d lib_wait_ms=%d", elapsed.Milliseconds(), libWait.Milliseconds())
+			}
+		}
 	}
 	recordPlan := func(o *CompileOutput, reason string) {
 		if o == nil {

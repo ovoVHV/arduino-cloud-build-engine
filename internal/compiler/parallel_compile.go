@@ -131,8 +131,29 @@ func (r *Runner) startLightLibraries(ctx context.Context, indices []int, workers
 	return wg.Wait
 }
 
+// Small C++ wrappers can dominate a mixed library's critical path. Give
+// their front end a head start and count the companion header, without
+// parsing includes or changing the actual compiler inputs.
+func libraryUnitWeight(path string, size int64) int64 {
+	ext := filepath.Ext(path)
+	switch strings.ToLower(ext) {
+	case ".cpp", ".cxx", ".cc":
+	default:
+		return size
+	}
+	size += 128 << 10
+	base := strings.TrimSuffix(path, ext)
+	for _, suffix := range []string{".h", ".hpp"} {
+		if st, err := os.Lstat(base + suffix); err == nil && st.Mode().IsRegular() {
+			size += st.Size()
+			break
+		}
+	}
+	return size
+}
+
 // emitParallelCompileCommands appends POSIX shell commands to script that execute units
-// using LPT (Longest Processing Time first, approximated by descending source file size)
+// using LPT (Longest Processing Time first, approximated by descending unit weight)
 // inside a zero-bubble sliding worker pool (`xargs -0 -P <workers>`).
 //
 // Compared to lockstep N-way wave barriers, LPT + sliding pool prevents 2-3 CPU cores from
@@ -164,16 +185,20 @@ func emitParallelCompileCommands(
 		size int64
 	}
 	ordered := make([]sizedUnit, len(units))
+	weightLibrary := len(units) > workers && (tag == "lib" || tag == "inc" || tag == "ov")
 	for i, u := range units {
 		sz := u.SizeHint
 		if sz <= 0 && u.SourcePath != "" {
 			if st, err := os.Stat(u.SourcePath); err == nil {
 				sz = st.Size()
+				if weightLibrary {
+					sz = libraryUnitWeight(u.SourcePath, sz)
+				}
 			}
 		}
 		ordered[i] = sizedUnit{unit: u, size: sz}
 	}
-	// Stable descending sort by source size (LPT scheduling; deterministic tie-breaking).
+	// Sort the queue only. Object names and archive/link order stay unchanged.
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return ordered[i].size > ordered[j].size
 	})

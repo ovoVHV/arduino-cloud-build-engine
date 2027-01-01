@@ -174,6 +174,38 @@ func TestEmitParallelCompileCommands_LPTOrdering(t *testing.T) {
 	}
 }
 
+func TestParallelLibraryOrder(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name string, size int) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	units := []compileUnitCmd{
+		{SourcePath: file("driver.c", 32000), Command: "driver"},
+		{SourcePath: file("small.cpp", 3000), Command: "small"},
+		{SourcePath: file("wrapper.cpp", 100), Command: "wrapper"},
+		{SourcePath: file("fonts.c", 600000), Command: "fonts"},
+	}
+	file("wrapper.hpp", 300000)
+	for _, tag := range []string{"lib", "inc", "ov", "user"} {
+		var script strings.Builder
+		if err := emitParallelCompileCommands(&script, dir, dir, tag, units, 2); err != nil {
+			t.Fatal(err)
+		}
+		queue, err := os.ReadFile(filepath.Join(dir, ".cmds_"+tag+".nul"))
+		want := "fonts\x00wrapper\x00small\x00driver\x00"
+		if tag == "user" {
+			want = "fonts\x00driver\x00small\x00wrapper\x00"
+		}
+		if err != nil || string(queue) != want || units[0].Command != "driver" {
+			t.Fatalf("%s queue %q: %v", tag, queue, err)
+		}
+	}
+}
+
 func TestEmitParallelCompileCommands_SingleUnitInline(t *testing.T) {
 	dir := t.TempDir()
 	var script strings.Builder

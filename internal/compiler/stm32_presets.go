@@ -49,11 +49,20 @@ func (r *Runner) PrepareBluePillPresets(ctx context.Context) error {
 			log.Printf("STM32 preset %s Wire=%t files=%d duration=%s", seed.fqbn, wire, len(seed.files), time.Since(start))
 		}
 	}
+	// Build a separate default for Wire first encountered in a later .cpp.
+	// The SrcWrapper and Wire search paths must never be interchanged.
+	late := &bluePillSeed{digest: digest, wire: true, lateWire: true}
+	if err := r.prepareBluePillSeed(ctx, late, nil, true); err != nil {
+		return fmt.Errorf("STM32 late Wire: %w", err)
+	}
 	return nil
 }
 
 func (r *Runner) bluePillPreset(s *bluePillSeed) (string, string) {
 	key := fmt.Sprintf("stm32-v1|%q|%q|%q|%t", r.cfg.BaseDir, s.digest, s.fqbn, s.wire)
+	if s.lateWire {
+		key += "|srcwrapper-first"
+	}
 	return filepath.Join(r.cfg.PresetDir, fmt.Sprintf("stm32-%x.seed", sha256.Sum256([]byte(key)))), key
 }
 

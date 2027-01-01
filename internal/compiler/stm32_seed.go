@@ -67,6 +67,55 @@ func (seeds *bluePillSeeds) compatible(files map[string]string) bool {
 	return true
 }
 
+// Ignore only a conventional outer header guard for seed selection. Leave
+// nested feature tests conditional and never modify the source given to CLI.
+func bluePillHeaderBody(src string) string {
+	clean := strings.TrimSpace(stripCComments(src))
+	first, rest, ok := strings.Cut(clean, "\n")
+	if !ok {
+		return src
+	}
+	guard := ppDirectiveRe.FindStringSubmatch(first)
+	if len(guard) != 3 || guard[1] != "ifndef" {
+		return src
+	}
+	macro := strings.TrimSpace(guard[2])
+	if !identRe.MatchString(macro) || !looksLikeIncludeGuardMacro(macro) {
+		return src
+	}
+	second, body, _ := strings.Cut(strings.TrimSpace(rest), "\n")
+	define := ppDirectiveRe.FindStringSubmatch(second)
+	if len(define) != 3 || define[1] != "define" || firstToken(define[2]) != macro {
+		return src
+	}
+	depth := 1
+	for remaining := body; remaining != ""; {
+		var line string
+		line, remaining, _ = strings.Cut(remaining, "\n")
+		d := ppDirectiveRe.FindStringSubmatch(line)
+		if len(d) != 3 {
+			continue
+		}
+		switch d[1] {
+		case "ifdef", "ifndef", "if":
+			depth++
+		case "elif", "else":
+			if depth == 1 {
+				return src
+			}
+		case "endif":
+			depth--
+			if depth == 0 {
+				if strings.TrimSpace(remaining) != "" {
+					return src
+				}
+				return body
+			}
+		}
+	}
+	return src
+}
+
 // CLI visits the combined .ino first, then individual units in name order.
 // An unused header must not select the Wire profile.
 func bluePillUnits(files map[string]string) (units []string, wireUnit string) {
@@ -77,7 +126,12 @@ func bluePillUnits(files map[string]string) (units []string, wireUnit string) {
 			return false
 		}
 		seen[name] = true
-		for _, ref := range extractActiveIncludes(files[name], nil) {
+		src := files[name]
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".h", ".hpp":
+			src = bluePillHeaderBody(src)
+		}
+		for _, ref := range extractActiveIncludes(src, nil) {
 			if ref.Conditional {
 				continue
 			}
@@ -115,6 +169,7 @@ func bluePillUnits(files map[string]string) (units []string, wireUnit string) {
 type bluePillSeed struct {
 	digest, fqbn string
 	wire         bool
+	lateWire     bool // SrcWrapper precedes Wire in the CLI include path
 	files        map[string][]byte
 }
 
@@ -173,10 +228,15 @@ func (r *Runner) PrepareBluePill(ctx context.Context) error {
 
 func (r *Runner) prepareBluePillSeed(ctx context.Context, seed *bluePillSeed, opts map[string]string, persist bool) error {
 	id, code := "bluepill-prewarm", "void setup() {}\nvoid loop() {}\n"
-	if seed.wire {
+	var files map[string]string
+	if seed.lateWire {
+		id = "bluepill-late-wire-prewarm"
+		files = map[string]string{"sketch.ino": code, "zz.cpp": "#include <Wire.h>\nvoid startWire(){Wire.begin();}\n"}
+		code = ""
+	} else if seed.wire {
 		id, code = "bluepill-wire-prewarm", "#include <Wire.h>\nvoid setup(){Wire.begin();}\nvoid loop(){}\n"
 	}
-	input, err := boards.ValidateAndNormalize(boards.BluePillF103C8, opts, code, nil)
+	input, err := boards.ValidateAndNormalize(boards.BluePillF103C8, opts, code, files)
 	if err != nil {
 		return err
 	}
@@ -268,7 +328,7 @@ func bluePillBuildOptions(raw []byte, in *boards.NormalizedInput) []byte {
 	if json.Unmarshal(raw, &options) != nil || options["fqbn"] != in.FullFQBN {
 		return raw
 	}
-	if old, ok := options["additionalFiles"]; !ok || old != "" {
+	if old, ok := options["additionalFiles"]; !ok || (old != "" && old != filepath.Join("..", "..")) {
 		return raw
 	}
 	options["additionalFiles"] = strings.Join(extra, ",")
@@ -317,8 +377,12 @@ func (r *Runner) restoreBluePill(in *boards.NormalizedInput, cache string) error
 	}
 	// Only the two defaults stay resident. Other exact menu combinations are
 	// loaded on demand, never generated on the request path.
-	if in.FullFQBN != s.fqbn {
-		s = &bluePillSeed{digest: s.digest, fqbn: in.FullFQBN, wire: s.wire}
+	late := lateWireUnit(wireUnit)
+	if late && !s.wire {
+		return nil
+	}
+	if in.FullFQBN != s.fqbn || late {
+		s = &bluePillSeed{digest: s.digest, fqbn: in.FullFQBN, wire: s.wire, lateWire: late}
 		if !r.loadBluePillSeed(s) {
 			return nil
 		}
