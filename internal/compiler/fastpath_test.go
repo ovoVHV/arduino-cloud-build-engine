@@ -100,10 +100,15 @@ func TestADCLinkGuardToolchain(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v", out, err)
 		}
-		guard := adcLinkGuard("esp32s3", prefix+"ld", map[string]string{"Pulse.cpp": src}, []string{obj})
-		out, err := exec.Command("sh", "-c", "if "+guard+"; then echo adc; else echo split; fi").CombinedOutput()
-		if err != nil || (strings.TrimSpace(string(out)) == "adc") != strings.HasPrefix(expr, "analogRead") {
-			t.Fatalf("%s: %s, %v", expr, out, err)
+		for _, chip := range []string{"esp32s3", "esp32c6"} {
+			guard := adcLinkGuard(chip, prefix+"ld", map[string]string{"Pulse.cpp": src}, []string{obj})
+			if guard == "" {
+				t.Fatalf("%s: expected guard for tool prefix %q", chip, prefix)
+			}
+			out, err := exec.Command("sh", "-c", "if "+guard+"; then echo adc; else echo split; fi").CombinedOutput()
+			if err != nil || (strings.TrimSpace(string(out)) == "adc") != strings.HasPrefix(expr, "analogRead") {
+				t.Fatalf("%s %s: %s, %v", chip, expr, out, err)
+			}
 		}
 	}
 }

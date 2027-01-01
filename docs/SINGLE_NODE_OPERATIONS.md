@@ -45,6 +45,16 @@
 - 该脚本显式启用自动回收和本机面板。保留旧二进制和配置，预审计后用 19093 端口的临时单槽 Worker 接力。切换时会短暂增加一个编译槽位，须留出内存余量。新进程通过就绪和面板检查后，接力进程停止接单，在途编译最多继续 60 秒。后续任务仍由租约恢复机制兜底。API 无需重启。
 - 激活检查失败时脚本尝试恢复旧版。需要事后回滚时，在空闲时停 Worker，将脚本记录的备份目录中 `previous` 恢复到原二进制路径，将 `previous.conf` 恢复到 `/etc/systemd/system/acbe-worker.service.d/60-local-operations.conf`。如果备份没有配置文件，移除此脚本创建的同名配置。执行 `systemctl daemon-reload` 和 `systemctl start acbe-worker`。检查日志、存活、各架构实际编译及固件 SHA-256。旧版可能只有存活探针。已回收的临时缓存按需重新生成。
 
+## 启用 Leonardo 和 Micro
+
+两款板共用 AVR 池，默认关闭。使用 AVR 1.8.8，各自生成独立的核心、引脚定义和编译配置。只开放代码模式、编译和 HEX 下载；不要走 Uno 的网页烧录流程。
+
+1. 在未接入生产流量的完整 SDK 中，使用该 SDK 最终的绝对路径执行 `BASE=/path/to/staged-sdk bash deploy/scripts/prepare-fastpath.sh avr_leonardo,avr_micro`。生成的配置含绝对路径，不可搬移。新建空白环境用 `avr` 准备全部五款 AVR。不要在运行中的 Worker 上改动受审计的 SDK。
+2. 在独立环境执行 `ACBE_TEST_AVR_MATRIX_BASE=/path/to/staged-sdk go test -count=1 -v -run '^TestAVRMatrixCLI$' ./internal/compiler`，确认五款 HEX 均与 CLI 对齐。在新 Worker 的服务配置中设置 `ACBE_ENABLE_AVR32U4=true`，使用新 SDK 执行 `-audit-only`。检查 AVR、ESP32 两套内核的审计结果。独立 STM32 Worker 和预热目录按 [Blue Pill 运维说明](STM32_BLUE_PILL.md) 更新，不使用三池滚动脚本。
+3. 只在低峰、排队和在途任务均为零时切换。先备份可执行文件、服务配置和原 SDK 路径，保持 API 新板开关关闭。新 Worker 全部就绪且旧 Worker 停止接单后，再对 API 设置 `ACBE_ENABLE_AVR32U4=true` 并更新携带新版 IDE 的 API。若共用环境文件，分阶段使用独立服务配置，避免 API 提前接单。
+4. 用带测试流量标记的会话检查 `GET /v1/boards`：默认不出现这两块板，新页面附带 `X-ACBE-AVR32U4: download` 时应出现两块。分别提交包含自建头文件、两个 C++ 文件和 Wire 的工程，修改头文件再编译并检查 HEX 发生变化，烧录入口应提示仅可下载。检查原有板卡和两个服务的就绪状态。
+5. 回退时先在 API 关闭新板开关，再等待排队和在途任务全部结束，最后恢复 Worker、原 SDK 和配置。已经保存的新板工程应可编辑、导出，不应被自动转换为其他板型。
+
 ## 验证
 
 `go vet ./...`、`go test -count=1 ./...` 和 `go test -race ./internal/compiler/... ./internal/bom ./internal/worker ./internal/ops ./internal/queue ./internal/metrics`。真实数据库和 JetStream 测试只使用独立的临时服务。固件测试参考 [QEMU 与实板回归](../tools/board-regress/README.md)。损坏注入只能在隔离缓存树执行。QEMU 无法代替实板外设和 USB 验证。

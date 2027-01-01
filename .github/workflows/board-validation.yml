@@ -15,9 +15,8 @@ jobs:
           persist-credentials: false
       - name: Linux tests
         shell: bash
-        env:
-          ACBE_TEST_ADC_TOOL_PREFIX: /usr/bin/
         run: |
+          export ACBE_TEST_ADC_TOOL_PREFIX="/usr/bin/$(gcc -dumpmachine)-"
           if ! go test ./... 2>&1 | tee "$RUNNER_TEMP/go-tests"; then
             grep -E '^(--- FAIL|FAIL|# |[^ ]+\.go:[0-9]+:| +[^ ]+_test\.go:[0-9]+:)' "$RUNNER_TEMP/go-tests" | head -20 | cut -c1-340 | sed 's/^/::error::/' || true
             exit 1
@@ -26,6 +25,32 @@ jobs:
         if: always()
       - run: go build ./cmd/api-server ./cmd/worker-agent
         if: always()
+  esp-symbols:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: xtensa
+            sha256: d7b9ee77762856423645c17a72d83d6cb143ae3c33ccc921138e9cd4cb69dd8c
+          - target: riscv32
+            sha256: 704a4b1e3c3c5c027105ed4846694d417ab32ea67e0d5a82350bb461662f1569
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify ADC link choice with Espressif GCC (Arduino core 3.3.13)
+        shell: bash
+        run: |
+          target=${{ matrix.target }}-esp-elf
+          version=14.4.0_20261030
+          archive="$RUNNER_TEMP/$target.tar.gz"
+          curl --fail --location --retry 3 -o "$archive" "https://github.com/espressif/crosstool-NG/releases/download/esp-$version/$target-$version-x86_64-linux-gnu.tar.gz"
+          echo "${{ matrix.sha256 }}  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          export ACBE_TEST_ADC_TOOL_PREFIX="$RUNNER_TEMP/$target/bin/$target-"
+          go test -count=1 -v -run '^TestADCLinkGuardToolchain$' ./internal/compiler
   toolchains:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -69,4 +94,4 @@ jobs:
             grep -E '_test.go:[0-9]+:|--- FAIL' "$RUNNER_TEMP/stm32-tests" | tail -9 | cut -c1-340 | sed 's/^/::error::/'
             exit 1
           fi
-          grep -E 'calls|reused| bytes' "$RUNNER_TEMP/stm32-tests" | sed 's/^/::notice::/'
+          grep -E '(seeded|edited|cold|edited-cold): .* (reused|bytes)|: reused|seeded: .*calls|cold: .*calls' "$RUNNER_TEMP/stm32-tests" | sed 's/^/::notice::/'
