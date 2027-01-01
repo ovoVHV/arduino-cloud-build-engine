@@ -122,9 +122,15 @@ func TestSweepEvictsPCHBeforeOlderLibs(t *testing.T) {
 	newerPCH := add("pch/esp32_core_U8g2_fedcba9876543210", 65536, 2*time.Hour)
 
 	pol := Policy{Budget: 8192, Apply: true}
-	rep, err := Sweep([]string{root}, pol)
+	// This case exercises budget ordering alone. The test host may already
+	// exceed the disk target, in which case Sweep must reclaim more than 8 KiB.
+	items, err := inspect(root)
 	if err != nil {
-		t.Fatalf("Sweep failed: %v", err)
+		t.Fatal(err)
+	}
+	rep, err := trim(items, pol, Report{UsedPercent: 70, Sizes: map[string]int64{}}, 0, time.Now())
+	if err != nil {
+		t.Fatalf("trim failed: %v", err)
 	}
 	if rep.Files != 1 || rep.Reclaimed < 65536 {
 		t.Fatalf("expected only PCH reclaimed, got %+v", rep)
