@@ -130,8 +130,9 @@ func TestPersistBuildBoMRejectsCorruptObjectOnHotPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			a := &Agent{cfg: Config{Storage: store}}
+			mirror := t.TempDir()
 			if localMirror {
-				a.cfg.BoMStore, err = bom.NewStore(t.TempDir())
+				a.cfg.BoMStore, err = bom.NewStore(mirror)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -156,6 +157,18 @@ func TestPersistBuildBoMRejectsCorruptObjectOnHotPath(t *testing.T) {
 			}
 			if err := a.persistBuildBoM(ctx, bm); !errors.Is(err, storage.ErrConflict) {
 				t.Fatalf("BoM object with corrupted body and intact metadata: %v", err)
+			}
+			if localMirror {
+				raw[len(raw)/2] ^= 1
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(mirror, bm.BuildHash+".json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.persistBuildBoM(ctx, bm); !errors.Is(err, bom.ErrManifestTampered) {
+					t.Fatalf("intact object but corrupted local mirror: %v", err)
+				}
 			}
 		})
 	}

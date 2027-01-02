@@ -62,6 +62,23 @@
 - 该脚本显式启用自动回收和本机面板。保留旧二进制和配置，预审计后用 19093 端口的临时单槽 Worker 接力。切换时会短暂增加一个编译槽位，须留出内存余量。新进程通过就绪和面板检查后，接力进程停止接单，在途编译最多继续 60 秒。后续任务仍由租约恢复机制兜底。API 无需重启。
 - 激活检查失败时脚本尝试恢复旧版。需要事后回滚时，在空闲时停 Worker，将脚本记录的备份目录中 `previous` 恢复到原二进制路径，将 `previous.conf` 恢复到 `/etc/systemd/system/acbe-worker.service.d/60-local-operations.conf`。如果备份没有配置文件，移除此脚本创建的同名配置。执行 `systemctl daemon-reload` 和 `systemctl start acbe-worker`。检查日志、存活、各架构实际编译及固件 SHA-256。旧版可能只有存活探针。已回收的临时缓存按需重新生成。
 
+## 旧发布文件冷归档
+
+只对逐项确认不用的历史 API / Worker 二进制操作。先排除当前版本、近期回退包、服务和脚本引用的文件。不要输入 SDK、缓存、工程、配置或目录。以 root 运行，确保 PATH 包含 Go、zstd、fuser 和 PostgreSQL 客户端。示例中 `old` 为待归档文件的绝对路径：
+
+```bash
+script=deploy/scripts/archive-cold-releases.sh
+bash "$script" "$old"
+nice -n 15 ionice -c3 bash "$script" --apply "$old"
+bash "$script" --restore "$old".*.zst
+```
+
+默认只列候选项。写入时要求本机 acbe 库无排队、在途和近 5 分钟任务，1 分钟负载低于 2.5。仅接受指定路径格式、修改超过 8 小时、root 所有、无链接、权限 700 或 755 的发布程序。逐份单线程压缩，解压比较和 SHA-256 校验通过后才移除原文件。中断时若两份并存，保留原件，先人工核对。归档名记录权限和原文件摘要，勿改名。还原校验后在原路径创建文件，保留压缩包，不覆盖已有文件，不会自动切换服务。此操作不能代替异机备份。
+
+## 清单性能回归
+
+在独立工作树设置 `ACBE_BENCH_SDK` 为已准备的 SDK 根目录，`ACBE_BENCH_FQBN` 为基础板型（默认 ESP32-S3），运行 `go test -run '^$' -bench '^BenchmarkWorkerManifest$' -benchmem -benchtime=6x -count=3 ./internal/worker`。Drift 逐项检查环境，New 按不同源码发布两份清单，Hit 核验已有的两份清单。使用临时存储，不接入生产队列。结果不是完整编译耗时，B/op 是累计分配字节数，不是常驻内存。
+
 ## 启用 Leonardo 和 Micro
 
 两款板共用 AVR 池，默认关闭。使用 AVR 1.8.8，各自生成独立的核心、引脚定义和编译配置。仅支持代码模式。桌面 Chrome / Edge 可通过 Web Serial 测试官方 Caterina（AVR109）烧录，其他环境保留 HEX 下载。不要走 Uno 的网页烧录流程。

@@ -3,9 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -315,12 +312,12 @@ func (a *Agent) beginPublication(ctx context.Context) (func(), error) {
 }
 
 func (a *Agent) persistEnvironmentBoM(ctx context.Context, env *bom.EnvironmentManifest) error {
-	raw, err := json.MarshalIndent(env, "", "  ")
+	manifest, err := bom.PrepareEnvironment(env)
 	if err != nil {
 		return err
 	}
 	if a.cfg.BoMStore != nil {
-		if err := a.cfg.BoMStore.SaveEnvironment(env); err != nil {
+		if err := a.cfg.BoMStore.SavePrepared(manifest); err != nil {
 			return fmt.Errorf("save local env BoM %s: %w", env.EnvironmentDigest, err)
 		}
 	}
@@ -328,9 +325,11 @@ func (a *Agent) persistEnvironmentBoM(ctx context.Context, env *bom.EnvironmentM
 	if err != nil {
 		return err
 	}
-	if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
-		ContentType: "application/json",
-		UserMeta:    map[string]string{"bom_type": "environment", "fqbn": env.BaseFQBN},
+	if _, err := a.cfg.Storage.Put(ctx, objKey, manifest.Reader(), storage.PutOptions{
+		ContentType:    "application/json",
+		ExpectedSHA256: manifest.SHA256(),
+		ExpectedSize:   manifest.Size(),
+		UserMeta:       map[string]string{"bom_type": "environment", "fqbn": env.BaseFQBN},
 	}); err != nil {
 		return fmt.Errorf("upload env BoM %s to object store: %w", env.EnvironmentDigest, err)
 	}
@@ -345,22 +344,27 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 
 	// A remembered digest avoids JSON work, not verification of either persisted copy.
 	if ref, ok := a.lookupVerifiedBuildBoM(bm.BuildHash); ok {
-		if _, err := storage.DownloadAndVerify(ctx, a.cfg.Storage, objKey, io.Discard, storage.GetOptions{
+		// Stream the two independent copies concurrently; neither digest alone is sufficient.
+		var mirrorOK chan bool
+		if a.cfg.BoMStore != nil {
+			mirrorOK = make(chan bool, 1)
+			go func() {
+				mirrorOK <- a.cfg.BoMStore.VerifyFileSHA(bm.BuildHash, ref.rawSHA, ref.rawSize)
+			}()
+		}
+		_, err := storage.DownloadAndVerify(ctx, a.cfg.Storage, objKey, io.Discard, storage.GetOptions{
 			ExpectedSHA256: ref.rawSHA,
 			ExpectedSize:   ref.rawSize,
-		}); err == nil {
-			if a.cfg.BoMStore == nil || a.cfg.BoMStore.VerifyFileSHA(bm.BuildHash, ref.rawSHA, ref.rawSize) {
-				return nil
-			}
+		})
+		if (mirrorOK == nil || <-mirrorOK) && err == nil {
+			return nil
 		}
 	}
 
-	raw, err := json.MarshalIndent(bm, "", "  ")
+	manifest, err := bom.PrepareBuild(bm)
 	if err != nil {
 		return err
 	}
-	rawSum := sha256.Sum256(raw)
-	rawSHA := hex.EncodeToString(rawSum[:])
 
 	// Persist to local BoM store and object storage concurrently so both fsyncs overlap cleanly,
 	// sharing the single marshaled raw slice without marshaling twice.
@@ -370,7 +374,7 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := a.cfg.BoMStore.SaveBuildRaw(bm.BuildHash, raw); err != nil {
+			if err := a.cfg.BoMStore.SavePrepared(manifest); err != nil {
 				localErr = fmt.Errorf("save local build BoM %s: %w", bm.BuildHash, err)
 			}
 		}()
@@ -378,10 +382,10 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if _, err := a.cfg.Storage.Put(ctx, objKey, bytes.NewReader(raw), storage.PutOptions{
+		if _, err := a.cfg.Storage.Put(ctx, objKey, manifest.Reader(), storage.PutOptions{
 			ContentType:    "application/json",
-			ExpectedSHA256: rawSHA,
-			ExpectedSize:   int64(len(raw)),
+			ExpectedSHA256: manifest.SHA256(),
+			ExpectedSize:   manifest.Size(),
 			UserMeta:       map[string]string{"bom_type": "build", "fqbn": bm.BaseFQBN},
 		}); err != nil {
 			objErr = fmt.Errorf("upload build BoM %s to object store: %w", bm.BuildHash, err)
@@ -394,7 +398,7 @@ func (a *Agent) persistBuildBoM(ctx context.Context, bm *bom.BuildManifest) erro
 	if objErr != nil {
 		return objErr
 	}
-	a.rememberVerifiedBuildBoM(bm.BuildHash, rawSHA, int64(len(raw)))
+	a.rememberVerifiedBuildBoM(bm.BuildHash, manifest.SHA256(), manifest.Size())
 	return nil
 }
 
@@ -679,9 +683,8 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	}
 	defer unlock()
 
-	// Overlap immutable BoM v3 persistence with cache verification / compilation so its ~150ms
-	// disk/storage fsyncs add 0ms to the compile critical path, while still strictly awaiting
-	// persistence before committing CompleteJob!
+	// Overlap immutable BoM persistence with cache verification / compilation.
+	// Both copies must be verified before committing CompleteJob.
 	bomErrCh := make(chan error, 1)
 	go func() {
 		bomErrCh <- a.persistBuildBoM(jobCtx, bm)

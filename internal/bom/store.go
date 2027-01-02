@@ -92,39 +92,7 @@ func VerifyRawManifest(expectedDigest string, raw []byte) error {
 		if err := decodeStrictJSON(raw, &bm); err != nil {
 			return fmt.Errorf("%w: invalid build manifest: %v", ErrManifestTampered, err)
 		}
-		if bm.BuildHash != expectedDigest {
-			return fmt.Errorf("%w: build_hash=%s != expected=%s", ErrManifestTampered, bm.BuildHash, expectedDigest)
-		}
-		normCheck, err := boards.ValidateAndNormalize(bm.BaseFQBN, bm.BoardOptions, "void setup(){} void loop(){}", nil)
-		if err != nil {
-			return fmt.Errorf("%w: invalid base_fqbn/board_options: %v", ErrManifestTampered, err)
-		}
-		if normCheck.FullFQBN != bm.FQBN {
-			return fmt.Errorf("%w: fqbn=%q != canonical(%q, opts)=%q", ErrManifestTampered, bm.FQBN, bm.BaseFQBN, normCheck.FullFQBN)
-		}
-		env := bm.ExtractEnvironment()
-		recompEnv, err := ComputeEnvironmentDigest(&env)
-		if err != nil {
-			return fmt.Errorf("%w: recompute env digest: %v", ErrManifestTampered, err)
-		}
-		if recompEnv != bm.EnvironmentDigest {
-			return fmt.Errorf("%w: recomputed environment_digest=%s != stored=%s", ErrManifestTampered, recompEnv, bm.EnvironmentDigest)
-		}
-		recompSrc, err := ComputeSourceDigest(bm.Sources)
-		if err != nil {
-			return fmt.Errorf("%w: recompute source digest: %v", ErrManifestTampered, err)
-		}
-		if recompSrc != bm.SourceDigest {
-			return fmt.Errorf("%w: recomputed source_digest=%s != stored=%s", ErrManifestTampered, recompSrc, bm.SourceDigest)
-		}
-		recompBH, err := computeBuildHash(bm.FQBN, recompEnv, recompSrc, bm.LinkPolicy, bm.BuildSemanticVersion)
-		if err != nil {
-			return fmt.Errorf("%w: recompute build_hash: %v", ErrManifestTampered, err)
-		}
-		if recompBH != expectedDigest {
-			return fmt.Errorf("%w: recomputed build_hash=%s != expected=%s", ErrManifestTampered, recompBH, expectedDigest)
-		}
-		return nil
+		return verifyBuildManifest(expectedDigest, &bm)
 	}
 
 	var em EnvironmentManifest
@@ -134,7 +102,12 @@ func VerifyRawManifest(expectedDigest string, raw []byte) error {
 	if em.EnvironmentDigest != expectedDigest {
 		return fmt.Errorf("%w: environment_digest=%s != expected=%s", ErrManifestTampered, em.EnvironmentDigest, expectedDigest)
 	}
-	recompEnv, err := ComputeEnvironmentDigest(&em)
+	return verifyEnvironmentManifest(&em)
+}
+
+func verifyEnvironmentManifest(em *EnvironmentManifest) error {
+	expectedDigest := em.EnvironmentDigest
+	recompEnv, err := ComputeEnvironmentDigest(em)
 	if err != nil {
 		return fmt.Errorf("%w: recompute env digest: %v", ErrManifestTampered, err)
 	}
@@ -144,31 +117,111 @@ func VerifyRawManifest(expectedDigest string, raw []byte) error {
 	return nil
 }
 
-// SaveEnvironment persists an EnvironmentManifest immutably keyed by environment_digest.
-func (s *Store) SaveEnvironment(m *EnvironmentManifest) error {
-	if m == nil || !hexDigestRe.MatchString(m.EnvironmentDigest) {
-		return errors.New("invalid environment manifest or digest")
+func verifyBuildManifest(expectedDigest string, bm *BuildManifest) error {
+	if bm.BuildHash != expectedDigest {
+		return fmt.Errorf("%w: build_hash=%s != expected=%s", ErrManifestTampered, bm.BuildHash, expectedDigest)
 	}
-	raw, err := json.MarshalIndent(m, "", "  ")
+	normCheck, err := boards.ValidateAndNormalize(bm.BaseFQBN, bm.BoardOptions, "void setup(){} void loop(){}", nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: invalid base_fqbn/board_options: %v", ErrManifestTampered, err)
 	}
-	if err := VerifyRawManifest(m.EnvironmentDigest, raw); err != nil {
-		return err
+	if normCheck.FullFQBN != bm.FQBN {
+		return fmt.Errorf("%w: fqbn=%q != canonical(%q, opts)=%q", ErrManifestTampered, bm.FQBN, bm.BaseFQBN, normCheck.FullFQBN)
 	}
-	return s.putImmutable(m.EnvironmentDigest, raw)
+	env := bm.ExtractEnvironment()
+	recompEnv, err := ComputeEnvironmentDigest(&env)
+	if err != nil {
+		return fmt.Errorf("%w: recompute env digest: %v", ErrManifestTampered, err)
+	}
+	if recompEnv != bm.EnvironmentDigest {
+		return fmt.Errorf("%w: recomputed environment_digest=%s != stored=%s", ErrManifestTampered, recompEnv, bm.EnvironmentDigest)
+	}
+	recompSrc, err := ComputeSourceDigest(bm.Sources)
+	if err != nil {
+		return fmt.Errorf("%w: recompute source digest: %v", ErrManifestTampered, err)
+	}
+	if recompSrc != bm.SourceDigest {
+		return fmt.Errorf("%w: recomputed source_digest=%s != stored=%s", ErrManifestTampered, recompSrc, bm.SourceDigest)
+	}
+	recompBH, err := computeBuildHash(bm.FQBN, recompEnv, recompSrc, bm.LinkPolicy, bm.BuildSemanticVersion)
+	if err != nil {
+		return fmt.Errorf("%w: recompute build_hash: %v", ErrManifestTampered, err)
+	}
+	if recompBH != expectedDigest {
+		return fmt.Errorf("%w: recomputed build_hash=%s != expected=%s", ErrManifestTampered, recompBH, expectedDigest)
+	}
+	return nil
 }
 
-// SaveBuild persists a BuildManifest immutably keyed by build_hash.
-func (s *Store) SaveBuild(m *BuildManifest) error {
-	if m == nil || !hexDigestRe.MatchString(m.BuildHash) {
-		return errors.New("invalid build manifest or digest")
-	}
+// PreparedManifest owns one verified encoding shared by both publication paths.
+// External JSON must still go through VerifyRawManifest.
+type PreparedManifest struct {
+	digest string
+	raw    []byte
+	sha    string
+}
+
+func (p *PreparedManifest) Reader() io.Reader { return bytes.NewReader(p.raw) }
+func (p *PreparedManifest) Size() int64       { return int64(len(p.raw)) }
+func (p *PreparedManifest) SHA256() string    { return p.sha }
+
+func prepareManifest(digest string, m any) (*PreparedManifest, error) {
 	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	// encoding/json can replace invalid UTF-8 in filesystem names. Check the
+	// round trip in that exceptional case before publishing either copy.
+	if bytes.Contains(raw, []byte("\\ufffd")) {
+		if err := VerifyRawManifest(digest, raw); err != nil {
+			return nil, err
+		}
+	}
+	sum := sha256.Sum256(raw)
+	return &PreparedManifest{digest: digest, raw: raw, sha: hex.EncodeToString(sum[:])}, nil
+}
+
+func PrepareEnvironment(m *EnvironmentManifest) (*PreparedManifest, error) {
+	if m == nil || !hexDigestRe.MatchString(m.EnvironmentDigest) {
+		return nil, errors.New("invalid environment manifest or digest")
+	}
+	if err := verifyEnvironmentManifest(m); err != nil {
+		return nil, err
+	}
+	return prepareManifest(m.EnvironmentDigest, m)
+}
+
+func PrepareBuild(m *BuildManifest) (*PreparedManifest, error) {
+	if m == nil || !hexDigestRe.MatchString(m.BuildHash) {
+		return nil, errors.New("invalid build manifest or digest")
+	}
+	if err := verifyBuildManifest(m.BuildHash, m); err != nil {
+		return nil, err
+	}
+	return prepareManifest(m.BuildHash, m)
+}
+
+func (s *Store) SavePrepared(p *PreparedManifest) error {
+	if p == nil || len(p.raw) == 0 {
+		return ErrInvalidDigest
+	}
+	return s.putImmutable(p.digest, p.raw)
+}
+
+func (s *Store) SaveEnvironment(m *EnvironmentManifest) error {
+	p, err := PrepareEnvironment(m)
 	if err != nil {
 		return err
 	}
-	return s.SaveBuildRaw(m.BuildHash, raw)
+	return s.SavePrepared(p)
+}
+
+func (s *Store) SaveBuild(m *BuildManifest) error {
+	p, err := PrepareBuild(m)
+	if err != nil {
+		return err
+	}
+	return s.SavePrepared(p)
 }
 
 // SaveBuildRaw verifies and immutably persists pre-marshaled BuildManifest JSON bytes,
@@ -204,7 +257,7 @@ func (s *Store) VerifyFileSHA(digest, expectedSHA string, expectedSize int64) bo
 }
 
 // putImmutable writes raw to <dir>/<digest>.json using create-only atomic linking (os.Link).
-// Callers MUST have already validated raw via VerifyRawManifest(digest, raw).
+// Callers must verify the typed manifest before encoding or verify raw JSON strictly.
 // Existing files are NEVER overwritten. Identical retries are idempotent; different bytes fail with ErrImmutableConflict.
 func (s *Store) putImmutable(digest string, raw []byte) error {
 	if !hexDigestRe.MatchString(digest) {

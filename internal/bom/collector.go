@@ -105,6 +105,21 @@ func normalizeEnvSlices(m *EnvironmentManifest) EnvironmentManifest {
 	return cp
 }
 
+// An unindented JSON encoder emits no literal newline except the terminator.
+// Omit it so we hash exactly json.Marshal's bytes without a second large buffer.
+type canonicalJSONWriter struct{ dst io.Writer }
+
+func (w canonicalJSONWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n != 0 && p[n-1] == '\n' {
+		p = p[:n-1]
+	}
+	if _, err := w.dst.Write(p); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ComputeEnvironmentDigest computes the canonical SHA-256 environment digest
 // over all audited fields of an EnvironmentManifest.
 func ComputeEnvironmentDigest(m *EnvironmentManifest) (string, error) {
@@ -115,15 +130,13 @@ func ComputeEnvironmentDigest(m *EnvironmentManifest) (string, error) {
 		return "", fmt.Errorf("bom: unsupported schema_version %d", m.SchemaVersion)
 	}
 	cp := normalizeEnvSlices(m)
-	canonBytes, err := json.Marshal(&cp)
-	if err != nil {
+	h := sha256.New()
+	if err := json.NewEncoder(canonicalJSONWriter{h}).Encode(&cp); err != nil {
 		return "", fmt.Errorf("bom: marshal environment manifest: %w", err)
 	}
-	sum := sha256.Sum256(canonBytes)
-	return hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// ComputeSourceDigest deterministically hashes a slice of source FileEntry records.
 func VerifyEnvironmentManifestDigest(m *EnvironmentManifest) error {
 	digest, err := ComputeEnvironmentDigest(m)
 	if err != nil {
@@ -406,19 +419,21 @@ func VerifyEnvironmentDrift(snap *EnvironmentSnapshot, m *EnvironmentManifest) e
 
 	now := time.Now()
 	for _, f := range snap.Files {
-		full := filepath.Join(snap.BaseDir, filepath.FromSlash(f.RelPath))
-		fi, err := os.Stat(full)
+		// CaptureEnvironmentSnapshot already cleaned and checked the relative path.
+		full := snap.BaseDir + string(os.PathSeparator) + filepath.FromSlash(f.RelPath)
+		regular, size, mtime, err := auditedFileStat(full)
 		if err != nil {
 			return fmt.Errorf("bom: audited file unavailable (%s): %w", f.RelPath, err)
 		}
-		if !fi.Mode().IsRegular() {
+		if !regular {
 			return fmt.Errorf("bom: audited file replaced by non-regular file: %s", f.RelPath)
 		}
-		if fi.Size() != f.Size {
-			return fmt.Errorf("bom: audited file size drifted (%s): got %d want %d", f.RelPath, fi.Size(), f.Size)
+		if size != f.Size {
+			return fmt.Errorf("bom: audited file size drifted (%s): got %d want %d", f.RelPath, size, f.Size)
 		}
-		mtimeChanged := fi.ModTime().UnixNano() != f.ModTimeNS
-		freshFile := now.Sub(fi.ModTime()) < 2*time.Second && now.Sub(fi.ModTime()) > -2*time.Second
+		mtimeChanged := mtime != f.ModTimeNS
+		age := now.Sub(time.Unix(0, mtime))
+		freshFile := age < 2*time.Second && age > -2*time.Second
 		if mtimeChanged || freshFile {
 			actual, herr := hashFileStrict(snap.BaseDir, full, f.Role, false)
 			if herr != nil {
@@ -432,6 +447,7 @@ func VerifyEnvironmentDrift(snap *EnvironmentSnapshot, m *EnvironmentManifest) e
 	return nil
 }
 
+// ComputeSourceDigest deterministically hashes a slice of source FileEntry records.
 func ComputeSourceDigest(sources []FileEntry) (string, error) {
 	if len(sources) == 0 {
 		return "", errors.New("bom: empty sources list")

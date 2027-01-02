@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -295,6 +296,89 @@ func TestLinkPolicySeparatesESP32CachesAndVerifiesLegacyManifests(t *testing.T) 
 	}
 	if !errors.Is(VerifyRawManifest(split.BuildHash, raw), ErrManifestTampered) {
 		t.Fatal("accepted a modified link policy")
+	}
+}
+
+func TestPreparedManifestMatchesLegacyBytes(t *testing.T) {
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	env, err := CollectEnvironment(CollectorOptions{
+		BaseDir: buildMockESP32BaseDir(t), RequirePrecompiledCore: true, SkipVersionExec: true,
+	}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.LibraryExcludedDirs = append(env.LibraryExcludedDirs, "a\nb<>&\u2028")
+	legacy, err := json.Marshal(normalizeEnvSlices(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(legacy)
+	env.EnvironmentDigest = hex.EncodeToString(sum[:])
+	check := func(p *PreparedManifest, input any, digest string) {
+		t.Helper()
+		want, err := json.MarshalIndent(input, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(want)
+		for i := 0; i < 2; i++ {
+			got, err := io.ReadAll(p.Reader())
+			if err != nil || !bytes.Equal(got, want) || p.Size() != int64(len(want)) || p.SHA256() != hex.EncodeToString(sum[:]) {
+				t.Fatal("prepared bytes or metadata differ from legacy encoding")
+			}
+			if err := VerifyRawManifest(digest, got); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p, err := PrepareEnvironment(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(p, env, env.EnvironmentDigest)
+	in, err := boards.ValidateAndNormalize(spec.BaseFQBN, nil, "void setup(){} void loop(){}", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := ComputeBuildManifest(env, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = PrepareBuild(bm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(p, bm, bm.BuildHash)
+	for _, change := range []func(*BuildManifest){
+		func(m *BuildManifest) { m.SchemaVersion++ },
+		func(m *BuildManifest) { m.LinkPolicy = "other" },
+		func(m *BuildManifest) { m.FQBN += ":bad" },
+		func(m *BuildManifest) { m.CoreVersion += "-modified" },
+		func(m *BuildManifest) { m.Sources = nil },
+	} {
+		bad := *bm
+		change(&bad)
+		if _, err := PrepareBuild(&bad); !errors.Is(err, ErrManifestTampered) {
+			t.Fatalf("expected tamper error, got %v", err)
+		}
+	}
+	env.CoreVersion += "-modified"
+	if _, err := PrepareEnvironment(env); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("modified SDK: %v", err)
+	}
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SavePrepared(&PreparedManifest{}); err == nil {
+		t.Fatal("empty prepared manifest accepted")
+	}
+	bm.Sources[0].Size++
+	if err := store.SavePrepared(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(bm.BuildHash); err != nil {
+		t.Fatal("published bytes changed with input:", err)
 	}
 }
 
