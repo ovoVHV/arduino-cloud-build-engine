@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for cold build manifests away from hourly GC
+
+[Timer]
+OnCalendar=*-*-* *:35:00
+RandomizedDelaySec=120
+Persistent=false
+
+[Install]
+WantedBy=timers.target

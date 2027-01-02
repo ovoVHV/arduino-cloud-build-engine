@@ -17,6 +17,7 @@ import (
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/keylock"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/manifestfile"
 )
 
 var (
@@ -182,26 +183,24 @@ func (s *Store) SaveBuildRaw(digest string, raw []byte) error {
 	return s.putImmutable(digest, raw)
 }
 
-// VerifyFileSHA checks that <dir>/<digest>.json exists on disk with exact size and raw SHA-256.
-// Used by workers on repeated cache hits to cryptographically confirm local BoM presence (~1ms)
+// VerifyFileSHA checks the exact decoded JSON size and raw SHA-256.
+// Used by workers on repeated cache hits to cryptographically confirm local BoM presence
 // without repeating multi-megabyte JSON marshal/unmarshal passes.
 func (s *Store) VerifyFileSHA(digest, expectedSHA string, expectedSize int64) bool {
 	if !hexDigestRe.MatchString(digest) || expectedSHA == "" || expectedSize <= 0 {
 		return false
 	}
-	f, err := os.Open(filepath.Join(s.dir, digest+".json"))
+	f, err := manifestfile.Open(filepath.Join(s.dir, digest+".json"))
 	if err != nil {
 		return false
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, expectedSize))
+	n, err := io.Copy(h, io.LimitReader(f, expectedSize+1))
 	if err != nil || n != expectedSize {
 		return false
 	}
-	var extra [1]byte
-	nExtra, eof := f.Read(extra[:])
-	return nExtra == 0 && eof == io.EOF && hex.EncodeToString(h.Sum(nil)) == expectedSHA
+	return hex.EncodeToString(h.Sum(nil)) == expectedSHA
 }
 
 // putImmutable writes raw to <dir>/<digest>.json using create-only atomic linking (os.Link).
@@ -219,7 +218,7 @@ func (s *Store) putImmutable(digest string, raw []byte) error {
 
 	// Fast path for idempotent retries / cache hits: if dst already exists on disk and is
 	// byte-identical to freshly-verified raw, skip temp-file fsync and redundant JSON re-parse.
-	if existing, readErr := os.ReadFile(dst); readErr == nil {
+	if existing, readErr := manifestfile.ReadFile(dst); readErr == nil {
 		if bytes.Equal(existing, raw) {
 			return nil
 		}
@@ -261,7 +260,7 @@ func (s *Store) putImmutable(digest string, raw []byte) error {
 	}
 
 	// dst already exists: verify existing content on disk before deciding idempotency vs conflict.
-	existing, readErr := os.ReadFile(dst)
+	existing, readErr := manifestfile.ReadFile(dst)
 	if readErr != nil {
 		return fmt.Errorf("read existing manifest %s: %w", dst, readErr)
 	}
@@ -281,7 +280,7 @@ func (s *Store) Get(digest string) ([]byte, error) {
 		return nil, ErrInvalidDigest
 	}
 	dst := filepath.Join(s.dir, digest+".json")
-	raw, err := os.ReadFile(dst)
+	raw, err := manifestfile.ReadFile(dst)
 	if err != nil {
 		return nil, err
 	}

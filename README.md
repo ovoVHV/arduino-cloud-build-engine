@@ -131,6 +131,7 @@ mkdir -p bin
 go build -trimpath -o bin/api-server ./cmd/api-server
 go build -trimpath -o bin/worker-agent ./cmd/worker-agent
 go build -trimpath -o bin/acbe-gc ./cmd/acbe-gc
+go build -trimpath -o bin/acbe-bom-pack ./cmd/acbe-bom-pack
 ```
 
 | 配置 | 用途 |
@@ -139,7 +140,7 @@ go build -trimpath -o bin/acbe-gc ./cmd/acbe-gc
 | `ACBE_STORAGE_BACKEND`、`ACBE_STORAGE_DIR` | 本地目录或 S3 兼容后端；对象存储另配端点、桶和访问凭据 |
 | `ACBE_SESSION_SECRET`、`ACBE_API_KEYS`、`ACBE_REQUIRE_AUTH` | 持久化浏览器会话签名；可选强制 API Key 模式会停用匿名构建 |
 | `ACBE_BASE_DIR`、`ACBE_TMP_BASE` | Worker 的工具链根目录与独立 tmpfs 工作区 |
-| `ACBE_ESP32_CORES`、`ACBE_ESP32_CORE_DIRS` | API 示例 `3.3.13,4.0.0`，首项默认；Worker 按 `版本=绝对路径` 逐项映射。滚动升级先 Worker 后 API，回滚顺序相反，详见[版本路由](docs/ARCHITECTURE.md#3-esp32-双内核共存) |
+| `ACBE_ESP32_CORES`、`ACBE_ESP32_CORE_DIRS` | 单版本默认 `4.0.0`，对应安装脚本；其他 SDK 必须显式配置。多版本示例 `3.3.13,4.0.0`，首项默认；Worker 按 `版本=绝对路径` 逐项映射。详见[版本路由](docs/ARCHITECTURE.md#3-esp32-双内核共存) |
 | `ACBE_ENABLE_AVR32U4`、`ACBE_ENABLE_BOARD_MODELS`、`ACBE_ENABLE_STM32`、`ACBE_ENABLE_EXTENDED_BOARDS` | 分组开放附加目标，不会自动安装工具链 |
 | `ACBE_INCREMENTAL`、`ACBE_ADAPTIVE_SLOTS` | 启用适用平台的增量编译、随负载调整准入槽位 |
 | `ACBE_SPLIT_LINK_MODE`、`ACBE_SPLIT_LINK_BOARDS` | ESP32 分体链接默认关闭，通用底包会增加 Flash 和静态 RAM，仅供隔离实验 |
@@ -147,6 +148,20 @@ go build -trimpath -o bin/acbe-gc ./cmd/acbe-gc
 | `ACBE_RUNTIME_GC`、`ACBE_RUNTIME_BUDGET_MB` | 运行缓存回收模式 `off / report / apply` 及预算；不负责删除用户项目 |
 
 配置、密钥、生产数据和 SDK 不属于公开源码。不要把真实的 `.env`、Cookie、数据库备份或私钥提交到 Git。限制运维端口的可见范围，只允许可信代理转发身份头。
+
+### 单机清单压缩与回退
+
+Linux 本地双副本可选。先升级全部 Worker、API、GC 和离线读取工具，再启用压缩。新写入仍是普通 JSON；后台只重写冷清单，不改固件、缓存键、元数据、权限或修改时间。`.json` 路径不变，通过 gzip 文件头识别，外部脚本也需要兼容。每份先验证构建摘要和对象元数据，再逐字节校验临时文件，在发布锁内原子替换。命令可中断重跑；遇错须检查退出码。
+
+```bash
+pack=(/usr/local/bin/acbe-bom-pack -storage-dir /var/lib/acbe/storage -bom-dir /var/lib/acbe/bom)
+"${pack[@]}"                         # 默认仅估算，跳过近 6 小时的文件
+"${pack[@]}" -limit 128 -apply       # 低峰分批处理
+```
+
+[可选定时器](deploy/systemd/acbe-bom-pack.timer)配套[单机服务](deploy/systemd/acbe-bom-pack.service)，默认每小时第 35 分钟检查本机 acbe 数据库和默认目录。只在无排队、运行任务和近 5 分钟无提交时启动。非默认路径或数据库请先改服务配置。不能用于 S3。
+
+**降级到不支持压缩的版本之前**：停用定时器、等压缩任务结束，暂停旧版 GC 切换。执行 `"${pack[@]}" -restore` 估算还原需要的额外空间，留足余量再运行 `"${pack[@]}" -restore -apply`。重复估算须成功且 `files=0`，方可回退 API、Worker 和 GC。还原不受文件年龄限制。
 
 ## API 示例
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=Pack cold local Arduino build manifests
+After=postgresql.service
+ConditionPathIsDirectory=/var/lib/acbe/storage/objects/bom/v3
+
+[Service]
+Type=oneshot
+# Single node only. A failed query or a busy queue skips this run.
+ExecCondition=/bin/bash -o pipefail -c "runuser -u postgres -- psql -XAtq -v ON_ERROR_STOP=1 -d acbe -c \"SELECT count(*) FROM build_jobs WHERE status IN ('queued','running') OR created_at > now() - interval '5 minutes'\" | grep -qx 0"
+ExecStart=/usr/local/bin/acbe-bom-pack -storage-dir /var/lib/acbe/storage -bom-dir /var/lib/acbe/bom -min-age 6h -limit 128 -apply
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=35%
+MemoryMax=384M
+TimeoutStartSec=5min

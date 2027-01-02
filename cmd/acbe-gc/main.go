@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/analytics"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/manifestfile"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
 
@@ -366,43 +370,33 @@ func prunePostgresAndCollectLiveRefs(ctx context.Context, pool *pgxpool.Pool, cf
 	return refs, nil
 }
 
-// isEnvironmentBoMFile inspects the top of a BoM v3 JSON file and returns true when it
-// represents an environment-level manifest (which we always preserve for auditability).
+// Only a complete, recognizable per-build manifest can expire. In particular
+// a damaged packed stream must never be mistaken for an unreferenced build.
 func isEnvironmentBoMFile(path string) bool {
-	f, err := os.Open(path)
+	f, err := manifestfile.Open(path)
 	if err != nil {
-		return true // fail-closed: never delete unreadable BoM manifests
-	}
-	defer f.Close()
-	buf := make([]byte, 512)
-	n, _ := f.Read(buf)
-	if n == 0 {
-		return false
-	}
-	head := string(buf[:n])
-	// Schema v3 environment manifests contain `"kind":"environment"` or lack `"build_hash"`.
-	if strings.Contains(head, `"environment"`) && strings.Contains(head, `"kind"`) {
 		return true
 	}
-	// Full parse fallback for small formatted manifests.
-	if st, err := f.Stat(); err == nil && st.Size() <= 2*1024*1024 {
-		if raw, err := os.ReadFile(path); err == nil {
-			var probe struct {
-				Kind      string `json:"kind"`
-				BuildHash string `json:"build_hash"`
-				EnvDigest string `json:"environment_digest"`
-			}
-			if json.Unmarshal(raw, &probe) == nil {
-				if strings.EqualFold(probe.Kind, "environment") {
-					return true
-				}
-				if probe.BuildHash == "" && probe.EnvDigest != "" {
-					return true
-				}
-			}
-		}
+	defer f.Close()
+	buf := bufio.NewReader(f)
+	// Environment records start with the schema and base_fqbn. Keeping
+	// these only needs a prefix; deletion always requires a full read.
+	if head, _ := buf.Peek(128); bytes.HasPrefix(head, []byte("{\n  \"schema_version\": 3,\n  \"base_fqbn\":")) {
+		return true
 	}
-	return false
+	raw, err := io.ReadAll(io.LimitReader(buf, manifestfile.MaxSize+1))
+	if err != nil || len(raw) > manifestfile.MaxSize {
+		return true
+	}
+	var probe struct {
+		Schema    int    `json:"schema_version"`
+		Kind      string `json:"kind"`
+		BuildHash string `json:"build_hash"`
+		EnvDigest string `json:"environment_digest"`
+	}
+	return json.Unmarshal(raw, &probe) != nil || probe.Schema != 3 ||
+		(probe.Kind != "" && probe.Kind != "build") || probe.EnvDigest == "" ||
+		probe.BuildHash == "" || probe.BuildHash+".json" != filepath.Base(path)
 }
 
 func sweepLocalStore(root string, refs *liveRefs, cutoff time.Time, dryRun bool, stats *gcStats) error {

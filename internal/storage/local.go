@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/keylock"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/manifestfile"
 )
 
 // LocalStore is a thread-safe, create-only immutable filesystem implementation of Store
@@ -82,8 +83,15 @@ func copyContextAndHash(ctx context.Context, dst io.Writer, src io.Reader) (int6
 	return total, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func hashFileOnDisk(path string) (int64, string, error) {
-	f, err := os.Open(path)
+func openObject(path, key string) (io.ReadCloser, error) {
+	if strings.HasPrefix(key, "bom/v3/") && strings.HasSuffix(key, ".json") {
+		return manifestfile.Open(path)
+	}
+	return os.Open(path)
+}
+
+func hashFileOnDisk(path, key string) (int64, string, error) {
+	f, err := openObject(path, key)
 	if err != nil {
 		return 0, "", err
 	}
@@ -148,7 +156,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 		mu.Lock()
 		dstData := filepath.Clean(s.objectPath(key))
 		if existingMeta, mErr := s.readMeta(key); mErr == nil && existingMeta.SHA256 == wantSHA && existingMeta.Size == opts.ExpectedSize {
-			if actualSize, actualSHA, hErr := hashFileOnDisk(dstData); hErr == nil && actualSize == opts.ExpectedSize && actualSHA == wantSHA {
+			if actualSize, actualSHA, hErr := hashFileOnDisk(dstData, key); hErr == nil && actualSize == opts.ExpectedSize && actualSHA == wantSHA {
 				mu.Unlock()
 				// Still verify caller reader matches expected size & digest fail-closed.
 				written, computedSHA, copyErr := copyContextAndHash(ctx, io.Discard, r)
@@ -262,7 +270,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, opts PutO
 			return nil, fmt.Errorf("storage: publish object %s: %w", key, err)
 		}
 		// Object already exists: verify existing bytes on disk to decide idempotency vs immutable conflict.
-		existSize, existSHA, hashErr := hashFileOnDisk(dstData)
+		existSize, existSHA, hashErr := hashFileOnDisk(dstData, key)
 		if hashErr != nil {
 			return nil, fmt.Errorf("storage: verify existing object %s: %w", key, hashErr)
 		}
@@ -347,7 +355,7 @@ func (s *LocalStore) Get(ctx context.Context, key string, opts GetOptions) (Veri
 		}
 	}
 
-	f, err := os.Open(s.objectPath(key))
+	f, err := openObject(s.objectPath(key), key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, fmt.Errorf("%w: object data missing for %s", ErrCorruptObject, key)

@@ -1,11 +1,40 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestPackedManifestRetention(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		body string
+		keep bool
+	}{
+		{`{"schema_version":3,"environment_digest":"abc"}`, true},
+		{`{"schema_version":3,"environment_digest":"env","build_hash":"abc"}`, false},
+		{`{"schema_version":3,"environment_digest":"env","build_hash":"def"}`, true},
+		{`{"schema_version":3}`, true},
+	} {
+		path := filepath.Join(dir, "abc.json")
+		var buf bytes.Buffer
+		z := gzip.NewWriter(&buf)
+		z.Write([]byte(tc.body))
+		z.Close()
+		for _, truncate := range []int{0, 1} {
+			if err := os.WriteFile(path, buf.Bytes()[:buf.Len()-truncate], 0600); err != nil {
+				t.Fatal(err)
+			}
+			if isEnvironmentBoMFile(path) != (tc.keep || truncate == 1) {
+				t.Fatalf("incorrect retention for %s (truncated=%d)", tc.body, truncate)
+			}
+		}
+	}
+}
 
 func TestSweepLocalStore_PreservesLiveFreshAndEnvBoM(t *testing.T) {
 	root := t.TempDir()
