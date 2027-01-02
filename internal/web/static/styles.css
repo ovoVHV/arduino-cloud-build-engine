@@ -2559,14 +2559,6 @@ input[type="text"].tab-pop-search:focus {
   gap: 1px;
 }
 
-#serialLog {
-  display: block;
-  flex: 1 1 0;
-  min-height: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .log-line {
   padding: 1px 5px;
   border-radius: 3px;
@@ -2583,33 +2575,114 @@ input[type="text"].tab-pop-search:focus {
 
 :root[data-theme="light"] .log-line-warn { color: #b45309; }
 
-.serial-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  background: var(--chrome-bg);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-  flex-shrink: 0;
+/* Serial console shares the existing editor split and mobile sheet. */
+.console-pane.serial-active:not(.compact) {
+  height: clamp(220px, 34dvh, 360px);
+  min-height: 188px;
 }
-
-.serial-bar::-webkit-scrollbar { display: none; }
-.serial-bar > * { flex-shrink: 0; }
-
-.serial-send-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px 7px;
-  border-top: 1px solid var(--border);
-  background: var(--chrome-bg);
-  flex-shrink: 0;
+.serial-active :is(#pipeline, #stagePill, #clearLogBtn, .progress-strip) { display: none !important; }
+.serial-counts { display: none; }
+.serial-active .serial-counts {
+  display: flex; gap: 14px; color: var(--text-muted);
+  font: 11px var(--mono); white-space: nowrap;
 }
-
-.serial-send-row input { flex: 1; min-width: 0; height: 26px; font-family: var(--mono); }
+.serial-counts b { color: var(--accent); font-weight: 600; }
+.serial-counts span + span b { color: var(--blue); }
+#serialPane { container-type: inline-size; }
+.serial-bar, .serial-send-row, .serial-device, .serial-tools, .serial-modes {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.serial-bar, .serial-send-row {
+  flex: none; padding: 6px 10px; background: var(--chrome-bg);
+}
+.serial-bar { justify-content: space-between; border-bottom: 1px solid var(--border); }
+.serial-send-row { border-top: 1px solid var(--border); }
+#serialPane .btn, #serialBaudPicker .csel-trigger { height: 28px; font-size: 12px; }
+#serialPane .btn-icon { width: 28px; }
+#serialPane .btn svg, .serial-empty svg { height: 15px; width: 15px; flex: none; }
+#serialBaudPicker { width: 114px; flex: none; }
+#serialSwitchPortBtn { min-width: 0; flex-shrink: 1; padding-inline: 5px; }
+#serialPortName { max-width: 130px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+#serialConnectBtn, #serialSendBtn {
+  background: var(--accent-bg); color: white; border-color: transparent; padding-inline: 10px;
+}
+#serialConnectBtn:hover:not(:disabled), #serialSendBtn:hover:not(:disabled) { background: var(--accent-bg-hover); }
+#serialPane.connected #serialConnectBtn { color: var(--red); background: var(--red-dim); }
+#serialPane.connected .lucide-plug, #serialPane:not(.connected) .lucide-unplug,
+#serialPauseBtn[aria-pressed=false] .lucide-play, #serialPauseBtn[aria-pressed=true] .lucide-pause { display: none; }
+#serialStatePill {
+  display: flex; align-items: center; gap: 6px; font-size: 12px;
+  color: var(--text-dim); white-space: nowrap;
+}
+#serialStatePill::before { content: ''; background: currentColor; width: 6px; height: 6px; border-radius: 50%; }
+.connected #serialStatePill { color: var(--accent); }
+.serial-tools { gap: 3px; flex: none; }
+.serial-modes {
+  flex: none; padding: 2px; gap: 1px; background: var(--editor-bg);
+  border: 1px solid var(--border-strong); border-radius: 6px;
+}
+.serial-modes button {
+  border: none; color: var(--text-dim); font-size: 12px; font-weight: 500; background: none;
+  border-radius: 4px; cursor: pointer; width: 42px; height: 22px; padding: 0;
+}
+.serial-modes button:hover { color: var(--text); }
+.serial-modes button[aria-pressed=true] { background: var(--surface-active); color: var(--text); }
+#serialPane .btn-icon[aria-pressed=true] { color: var(--accent); background: var(--accent-dim); }
+#serialPane #serialPauseBtn[aria-pressed=true] { color: var(--amber); background: var(--amber-dim); }
+.serial-terminal { flex: 1; position: relative; min-height: 0; }
+#serialLog { display: block; height: 100%; padding: 5px 0; color: var(--text); font-size: 12px; }
+.serial-empty {
+  display: flex; align-items: center; justify-content: center; position: absolute; inset: 0;
+  pointer-events: none; gap: 7px; font-size: 12px; color: var(--text-dim);
+}
+#serialLog:not(:empty) + .serial-empty { display: none; }
+.serial-line {
+  display: flex; align-items: baseline; gap: 12px; padding: 2px 12px;
+  min-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.serial-line:hover { background: var(--surface-hover); }
+.serial-line time { color: var(--text-dim); font-size: 11px; flex: none; }
+#serialPane.no-time time { display: none; }
+.serial-line b { flex: none; font-size: 11px; width: 28px; white-space: nowrap; color: var(--accent); }
+.serial-line.tx b { color: var(--blue); }
+.serial-line.sys, .serial-line.sys b { color: var(--text-dim); }
+.serial-line.error, .serial-line.error b { color: var(--red); }
+#serialInput, #serialEnding {
+  min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--border-strong);
+  background: var(--editor-bg); border-radius: var(--r-sm); font: 12px var(--mono); color: var(--text);
+}
+#serialInput { flex: 1; }
+#serialInput:focus { border-color: var(--accent); }
+#serialInput[aria-invalid=true] { border-color: var(--red); }
+#serialEnding { width: 82px; cursor: pointer; }
+#serialEnding:disabled { opacity: .55; cursor: default; }
+@container (max-width: 715px) {
+  .serial-bar { flex-direction: column; align-items: stretch; }
+  .serial-tools, .serial-device { justify-content: space-between; }
+  .serial-tools .serial-modes { margin-right: auto; }
+  #serialPortName { max-width: 110px; }
+  .serial-line { padding-inline: 8px; gap: 6px; }
+}
+@container (max-width: 460px) {
+  .serial-send-row, .serial-device { gap: 4px; }
+  .serial-send-row { padding-inline: 6px; }
+  #serialBaudPicker { width: 102px; }
+  #serialBaudPicker .csel-trigger { font-size: 11px; padding-inline: 5px; gap: 3px; }
+  #serialPortName { max-width: 62px; }
+  #serialSendBtn { width: 34px; padding: 0; }
+  #serialSendBtn span { display: none; }
+  #serialEnding { width: 65px; padding-inline: 3px; }
+  .serial-modes button { width: 34px; }
+}
+@container (max-width: 385px) {
+  #serialStatePill { font-size: 0; gap: 0; }
+  #serialSwitchPortBtn { padding-inline: 0; }
+}
+@media (max-width: 500px) {
+  .serial-active .serial-counts { gap: 5px; font-size: 10px; }
+  .serial-active .tab-btn { padding-inline: 5px; }
+  .serial-active .tab-ico { display: none; }
+}
 
 /* ================= Compact In-Build Banner ================= */
 .queue-card {
@@ -2825,6 +2898,9 @@ input[type="text"].tab-pop-search:focus {
 }
 
 .toast.show { opacity: 1; transform: translateY(0); }
+body:has(.console-pane.serial-active:not(.compact, .is-mobile-open)) .toast {
+  top: 68px; bottom: auto;
+}
 
 /* ================= Library Compatibility Request CTA & Modal ================= */
 .modal-backdrop {

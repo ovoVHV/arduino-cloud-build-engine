@@ -1,4 +1,5 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
+import { mountSerialMonitor } from './serial-monitor.mjs?v=1';
 import { flashAvrUno, flashMega2560, flashCaterina, caterinaMode, caterinaBootPort, caterinaFilters } from '/static/avr-flasher.js?v=6';
 import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=5';
 import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
@@ -100,7 +101,10 @@ const state = {
     writer: null,
     connected: false,
     baud: 115200,
-    keepReading: false,
+    operation: '',
+    closing: null,
+    sending: null,
+    revision: 0,
   },
 };
 
@@ -3408,7 +3412,9 @@ function updatePortUI() {
     }
   }
   if (switchBtn) {
-    switchBtn.textContent = port ? '换串口' : (caps.defaultMode === 'webusb' ? '选串口(OTG)' : '选串口');
+    const label = describeSerialPort(port);
+    $('serialPortName').textContent = label.short;
+    switchBtn.title = port ? label.detail + ' · 切换设备' : '选择串口设备';
   }
   const summary = $('portCurSummary');
   if (summary) {
@@ -3427,6 +3433,7 @@ function updatePortUI() {
 }
 
 async function selectSerialPort(reconnectIfConnected = true, preferredMode = null, forUpload = false) {
+  if (serialInUse()) return null;
   if (state.busy && !forUpload) {
     showToast('当前正在编译或烧录，请完成后再切换串口');
     return null;
@@ -3440,16 +3447,18 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
     appendBuildLog(`[提示] ${msg}`, 'log-line-err');
     return null;
   }
+  setSerialOperation('选择中');
   try {
     const newPort = await requestCompatSerialPort(preferredMode);
     if (isSameCompatPort(newPort, state.serial.port)) {
       updateSerialUI();
       showToast(`当前串口：${describeSerialPort(newPort).detail}`);
-      return newPort;
+      return state.serial.port;
     }
     const wasConnected = state.serial.connected;
-    if (wasConnected) {
-      await disconnectSerial(false);
+    if (wasConnected && !await disconnectSerial(false)) {
+      showToast('原串口释放失败，未切换设备');
+      return null;
     }
     chooseDevice(newPort);
     updateSerialUI();
@@ -3459,10 +3468,10 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
       coreVersion: state.coreVersion,
       meta: { transport: newPort.isWebUSB ? 'webusb' : 'webserial' },
     });
-    showToast(`已选择串口：${detail}`);
+    if ($('serialPane').classList.contains('hidden')) showToast(`已选择串口：${detail}`);
     appendBuildLog(`[串口] 已选择设备：${detail}`, 'log-line-info');
     if (wasConnected && reconnectIfConnected) {
-      await connectSerial(newPort);
+      await openMonitorPort(newPort);
     }
     return newPort;
   } catch (err) {
@@ -3481,6 +3490,8 @@ async function selectSerialPort(reconnectIfConnected = true, preferredMode = nul
     showToast(`选择串口失败：${msg}`);
     appendBuildLog(`[串口错误] ${msg}`, 'log-line-err');
     return null;
+  } finally {
+    setSerialOperation('');
   }
 }
 
@@ -3568,6 +3579,10 @@ function closeUsbDiagModal() {
 }
 
 async function runUsbDiagScan(mode) {
+  if (state.busy || serialInUse() || state.serial.connected) {
+    return appendUsbDiagLog('串口正在使用中，请先断开监视器或等待操作结束。');
+  }
+  setSerialOperation('扫描中');
   appendUsbDiagLog(`>>> 开始扫描 (${mode})...`);
   try {
     const port = await requestCompatSerialPort(mode);
@@ -3595,10 +3610,13 @@ async function runUsbDiagScan(mode) {
     } else {
       appendUsbDiagLog(`扫描报错: ${err?.name || 'Error'}: ${err?.message || err}`);
     }
+  } finally {
+    setSerialOperation('');
   }
 }
 
 async function runUsbDiagProbe() {
+  if (state.busy || serialInUse()) return appendUsbDiagLog('串口正在使用中，请稍候。');
   const port = state.serial.port;
   if (!port) {
     appendUsbDiagLog('请先扫描并选中一个设备。');
@@ -3609,6 +3627,7 @@ async function runUsbDiagProbe() {
     return;
   }
   appendUsbDiagLog(`>>> 尝试打开设备 (${describeSerialPort(port).detail}) @ 115200 baud...`);
+  setSerialOperation('检测中');
   try {
     await port.open({ baudRate: 115200 });
     appendUsbDiagLog(`✓ open(115200) 成功！${port.isWebUSB ? `实际启用驱动=${port.driverName}` : ''}`);
@@ -3625,6 +3644,8 @@ async function runUsbDiagProbe() {
   } catch (err) {
     appendUsbDiagLog(`✕ 试连失败: ${err?.name || 'Error'}: ${err?.message || err}`);
     try { await port.close(); } catch (_) {}
+  } finally {
+    setSerialOperation('');
   }
 }
 
@@ -3650,6 +3671,7 @@ async function hardResetPort(port, archPool = 'esp32') {
 }
 
 async function resetBoardHardware(fromSerialTab = false) {
+  if (serialInUse()) return showToast('串口正在使用中，请稍候');
   if (state.fqbn === BLUE_PILL) return showToast('请按蓝板上的 RESET 键复位');
   if (state.busy) {
     showToast('当前正在编译或烧录，请稍候');
@@ -3666,8 +3688,7 @@ async function resetBoardHardware(fromSerialTab = false) {
   }
   const board = currentBoard();
   const archPool = board?.arch_pool || 'esp32';
-  const resetBtn = $('resetBoardBtn');
-  if (resetBtn) resetBtn.disabled = true;
+  setSerialOperation('复位中');
   try {
     let port = state.serial.port;
     if (!port) {
@@ -3677,7 +3698,7 @@ async function resetBoardHardware(fromSerialTab = false) {
     }
     if (state.serial.connected) {
       await hardResetPort(port, archPool);
-      appendSerialText(`\n--- 已硬件复位开发板 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'}) ---\n`);
+      serialMonitor.note(`已硬件复位开发板 (${archPool === 'avr' ? 'DTR' : 'EN/RTS'})`);
       if (!fromSerialTab) appendBuildLog('[复位] 已通过当前串口硬件复位开发板。', 'log-line-ok');
     } else {
       let opened = false;
@@ -3696,11 +3717,11 @@ async function resetBoardHardware(fromSerialTab = false) {
   } catch (err) {
     if (err?.name === 'NotFoundError') return; // user cancelled port picker
     const msg = err?.message || String(err);
-    if (fromSerialTab) appendSerialText(`\n[复位失败] ${msg}\n`);
+    if (fromSerialTab) serialMonitor.note('复位失败：' + msg, true);
     else appendBuildLog(`[复位失败] ${msg}`, 'log-line-err');
     showToast('复位失败，请检查串口连接');
   } finally {
-    if (resetBtn) resetBtn.disabled = false;
+    setSerialOperation('');
   }
 }
 
@@ -3737,7 +3758,7 @@ async function selectCaterinaTarget(fw, request) {
   }
   if (!sameBuild(request.intended, currentInputs()) || state.lastFirmware !== fw) throw new Error('工程已变化，请重新编译。');
   if (current !== port) {
-    if (state.serial.connected) await disconnectSerial(false);
+    if (state.serial.connected) await releaseMonitorForUpload();
     chooseDevice(port);
     updateSerialUI();
   }
@@ -3788,7 +3809,7 @@ async function flashFirmwareToHardware(fw, request) {
       '\n将覆盖原程序并读回校验。烧录期间请勿断开 USB。确认写入？')) {
     throw new Error('已取消，未写入。');
   }
-  if (wasConnected) await disconnectSerial(false);
+  if (wasConnected) await releaseMonitorForUpload();
   assertFlashTarget(fw, request);
   // After the handshake, freeze edits for the physical write. Never abort a write midway on an edit.
   const beforeWrite = () => {
@@ -3967,8 +3988,9 @@ async function flashFirmwareToHardware(fw, request) {
   }));
 
   if (wasConnected) {
+    const revision = state.serial.revision;
     setTimeout(() => {
-      if (state.serial.port === port && !state.busy && !state.serial.connected) connectSerial(port);
+      if (state.serial.port === port && state.serial.revision === revision) connectSerial(port);
     }, 500);
   }
 }
@@ -4008,7 +4030,7 @@ async function handleAction(withFlash) {
   }
   const downloadOnly = withFlash && !!flashLimit();
   const upload = withFlash && !downloadOnly;
-  if (upload && state.serial.connecting) return showToast('串口正在连接，请连接完成后再烧录。');
+  if (upload && serialInUse()) return showToast('串口正在使用中，请完成后再烧录。');
   const controls = ['compileBtn', 'flashBtn', 'resetBoardBtn', 'selectPortBtn', 'serialConnectBtn', 'serialSwitchPortBtn', 'eraseAllChk'];
   const intended = currentInputs();
   const direct = [PICO, MINIMA].includes(intended.fqbn);
@@ -4017,6 +4039,7 @@ async function handleAction(withFlash) {
     baudrate: isExtended(intended.fqbn) || isBoardModel(intended.fqbn) ? 115200 : Number($('flashBaudSelect').value) || 460800 };
   state.busy = true;
   for (const id of controls) $(id).disabled = true;
+  updateSerialUI();
   let flashing = false;
   try {
     switchConsoleTab('build');
@@ -4120,119 +4143,166 @@ async function downloadLastFirmware() {
 }
 
 // Serial Monitor
-function appendSerialText(text) {
-  const el = $('serialLog');
-  el.textContent += text;
-  if (el.textContent.length > 120000) {
-    el.textContent = el.textContent.slice(-80000);
-  }
-  el.scrollTop = el.scrollHeight;
+let serialMonitor;
+
+function serialInUse() {
+  const { operation, closing, sending } = state.serial;
+  return Boolean(operation || closing || sending);
+}
+
+function setSerialOperation(operation) {
+  state.serial.operation = operation;
+  if (operation) state.serial.revision++;
+  updateSerialUI();
 }
 
 function updateSerialUI() {
-  const conn = state.serial.connected;
-  const port = state.serial.port;
-  $('serialConnectBtn').textContent = conn ? '断开串口' : '连接串口';
-  $('serialConnectBtn').className = conn ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
-  $('serialResetBtn').disabled = !conn;
-  $('serialInput').disabled = !conn;
-  $('serialSendBtn').disabled = !conn;
-  if (conn) {
-    const { short } = describeSerialPort(port);
-    $('serialStatePill').textContent = `已连接 ${short} (${state.serial.baud} baud)`;
-    $('serialStatePill').className = 'pill pill-green';
-  } else if (port) {
-    const { short } = describeSerialPort(port);
-    $('serialStatePill').textContent = `已选 ${short} · 未连接`;
-    $('serialStatePill').className = 'pill';
-  } else {
-    $('serialStatePill').textContent = '未连接';
-    $('serialStatePill').className = 'pill';
+  const { connected, operation, closing } = state.serial;
+  const busy = state.busy || serialInUse();
+  $('serialPane').classList.toggle('connected', connected);
+  $('serialConnectBtn').querySelector('span').textContent = connected ? '断开' : '连接';
+  $('serialStatePill').title = $('serialStatePill').textContent =
+    operation || (closing ? '断开中' : connected ? '已连接' : '未连接');
+  $('serialEmpty').textContent = connected ? '等待接收数据' : '等待连接';
+  for (const id of ['serialConnectBtn', 'serialSwitchPortBtn', 'serialBaudSelect', 'resetBoardBtn', 'selectPortBtn']) {
+    $(id).disabled = busy;
   }
+  $('serialBaudPicker').querySelector('.csel-trigger').disabled = busy;
+  $('serialResetBtn').disabled = busy || !connected;
+  $('serialSendBtn').disabled = busy || !connected;
   updatePortUI();
 }
 
-async function connectSerial(existingPort = null) {
-  if (state.busy || state.serial.connecting || state.serial.connected) return;
-  const caps = getSerialTransportCapabilities();
-  if (!caps.supported) {
-    const msg = caps.ios
-      ? 'iPhone / iPad 浏览器暂未开放 USB / 串口权限；请使用安卓 OTG 或电脑 Chrome / Edge。'
-      : '浏览器不支持 WebSerial 或 WebUSB，请使用 Chrome / Edge（HTTPS）。';
-    appendSerialText(`[错误] ${msg}\n`);
-    return;
-  }
-  state.serial.connecting = true;
+async function readSerial(reader) {
   try {
-    const port = existingPort || await requestCompatSerialPort();
-    const baud = parseInt($('serialBaudSelect').value, 10) || 115200;
+    while (state.serial.reader === reader) {
+      const { done, value } = await reader.read();
+      if (state.serial.reader !== reader) return;
+      if (done) break;
+      if (value?.length) serialMonitor.receive(value);
+    }
+  } catch (err) {
+    if (state.serial.reader === reader) serialMonitor.note(serialError(err), true);
+  }
+  if (state.serial.reader === reader) await disconnectSerial(true, '串口断开，请检查设备并重新选口');
+}
+
+async function openMonitorPort(port) {
+  const baud = Number($('serialBaudSelect').value);
+  let opened = false, reader, writer;
+  setSerialOperation('连接中');
+  try {
     await port.open({ baudRate: baud });
+    opened = true;
     if (isEspBoard(currentBoard())) {
-      // Ensure EN=HIGH & IO0=HIGH so opening Serial Monitor never holds ESP32 in reset/bootloader.
+      // Release EN and IO0 after opening an ESP serial port.
       try { await port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     }
-    chooseDevice(port);
-    state.serial.baud = baud;
-    state.serial.connected = true;
-    state.serial.keepReading = true;
-    state.serial.writer = port.writable.getWriter();
-    updateSerialUI();
-    appendSerialText(`\n--- 串口已连接：${describeSerialPort(port).detail} (${baud} baud) ---\n`);
-
-    const decoder = new TextDecoder();
-    const reader = port.readable.getReader();
-    state.serial.reader = reader;
-    (async () => {
-      try {
-        while (state.serial.keepReading) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (value) appendSerialText(decoder.decode(value, { stream: true }));
-        }
-      } catch (err) {
-        if (state.serial.reader === reader && state.serial.keepReading) appendSerialText('\n' + serialError(err) + '\n');
-      } finally {
-        try { reader.releaseLock(); } catch (_) {}
-        if (state.serial.reader === reader && state.serial.keepReading) {
-          state.serial.reader = null;
-          appendSerialText('\n[串口断开] 请检查连接后重新选口。\n');
-          await disconnectSerial(true);
-        }
-      }
-    })();
+    if (state.serial.port !== port) throw new Error('设备已拔出，请重新选择串口');
+    if (!port.readable || !port.writable) throw new Error('串口未提供可用的读写通道，请重新连接');
+    reader = port.readable.getReader();
+    writer = port.writable.getWriter();
   } catch (err) {
-    appendSerialText((err.name === 'NotFoundError' ? '[串口] ' : '[连接失败] ') + serialError(err) + '\n');
-    state.serial.connected = false;
-    updateSerialUI();
+    reader?.releaseLock();
+    if (opened) {
+      try { await port.close(); } catch (_) {}
+    }
+    const message = '连接失败：' + serialError(err);
+    serialMonitor.note(message, true);
+    showToast(message);
+    return;
+  }
+  Object.assign(state.serial, { reader, writer, baud, connected: true });
+  serialMonitor.note('已连接 ' + describeSerialPort(port).detail + ' · ' + baud + ' baud');
+  readSerial(reader);
+}
+
+async function connectSerial(existingPort = null) {
+  if (state.busy || serialInUse() || state.serial.connected) return;
+  const port = existingPort || await selectSerialPort(false);
+  if (!port || port !== state.serial.port || state.busy || serialInUse()) return;
+  try {
+    await openMonitorPort(port);
   } finally {
-    state.serial.connecting = false;
+    setSerialOperation('');
   }
 }
 
-async function disconnectSerial(forgetPort = false) {
-  const { port, reader, writer } = state.serial;
-  state.serial.keepReading = false;
-  state.serial.reader = state.serial.writer = null;
+// Only release a port owned by the monitor, never one held by a flasher.
+// Detach the reader first so a late read/cancel cannot close a new session.
+async function disconnectSerial(forgetPort = false, note = '') {
+  const serial = state.serial;
+  const { port, reader, writer, closing } = serial;
+  serial.revision++;
   if (forgetPort) chooseDevice(null);
-  state.serial.connected = false;
+  if (note) serialMonitor.note(note, forgetPort);
+  if (closing || !reader) {
+    updateSerialUI();
+    return closing || true;
+  }
+  serial.reader = serial.writer = null;
+  serial.sending = null;
+  serial.connected = false;
+  serial.closing = (async () => {
+    try { await reader.cancel(); } catch (_) {}
+    reader.releaseLock();
+    writer.releaseLock();
+    await port.close();
+    return true;
+  })().catch(err => {
+    if (serial.port === port) {
+      chooseDevice(null);
+      serialMonitor.note('释放串口失败：' + serialError(err), true);
+    }
+    return false;
+  }).finally(() => {
+    serial.closing = null;
+    updateSerialUI();
+  });
   updateSerialUI();
-  try { await reader?.cancel(); } catch (_) {}
-  try { writer?.releaseLock(); } catch (_) {}
-  try { await port?.close(); } catch (_) {}
+  return serial.closing;
 }
 
-async function sendSerialLine() {
-  if (!state.serial.connected || !state.serial.writer) return;
-  const input = $('serialInput');
-  const txt = input.value;
-  const bytes = new TextEncoder().encode(txt + '\r\n');
-  const writer = state.serial.writer;
+async function releaseMonitorForUpload() {
+  const port = state.serial.port;
+  if (!await disconnectSerial() || port !== state.serial.port) {
+    throw new Error('串口已断开或释放失败，未开始写入。请重新选口。');
+  }
+  serialMonitor.note('已为烧录释放串口');
+}
+
+async function changeMonitorBaud() {
+  const { connected, port, baud } = state.serial;
+  if (!connected || Number($('serialBaudSelect').value) === baud) return;
+  if (state.busy || serialInUse()) {
+    dropdownRegistry.get('serialBaud').setValue(String(baud));
+    return;
+  }
+  setSerialOperation('切换中');
+  try {
+    if (await disconnectSerial() && state.serial.port === port) await openMonitorPort(port);
+  } finally {
+    setSerialOperation('');
+  }
+}
+
+async function writeSerial(bytes) {
+  const { writer } = state.serial;
+  if (!writer || state.busy || serialInUse()) return false;
+  state.serial.sending = writer;
+  updateSerialUI();
   try {
     await writer.write(bytes);
-    if (input.value === txt) input.value = '';
+    return state.serial.writer === writer;
   } catch (err) {
-    appendSerialText('[发送失败] ' + serialError(err) + '\n');
-    if (state.serial.writer === writer) await disconnectSerial(true);
+    if (state.serial.writer === writer) {
+      serialMonitor.note('发送失败：' + serialError(err), true);
+      await disconnectSerial(true);
+    }
+    return false;
+  } finally {
+    if (state.serial.sending === writer) state.serial.sending = null;
+    updateSerialUI();
   }
 }
 
@@ -4248,6 +4318,9 @@ function switchConsoleTab(tab) {
   $('tabSerialBtn').classList.toggle('active', !isBuild);
   $('buildPane').classList.toggle('hidden', !isBuild);
   $('serialPane').classList.toggle('hidden', isBuild);
+  $('consolePane').classList.toggle('serial-active', !isBuild);
+  if (!isBuild) serialMonitor.refresh();
+  requestAnimationFrame(() => blocksStudio?.resize());
 }
 
 function setupConsoleResizer() {
@@ -5037,17 +5110,17 @@ function wireEvents() {
       showToast('请长按或手动复制日志内容');
     }
   });
-  $('serialSwitchPortBtn')?.addEventListener('click', () => selectSerialPort(true));
+  serialMonitor = mountSerialMonitor({ write: writeSerial, notify: showToast });
+  $('serialSwitchPortBtn').onclick = () => selectSerialPort(true);
   $('serialConnectBtn').onclick = () => {
-    if (state.serial.connected) disconnectSerial(false);
+    if (serialInUse() || state.busy) return;
+    if (state.serial.connected) disconnectSerial(false, '已断开串口');
     else connectSerial(state.serial.port);
   };
   $('serialResetBtn').onclick = () => resetBoardHardware(true);
-  $('serialClearBtn').onclick = () => { $('serialLog').textContent = ''; };
-  $('serialSendBtn').onclick = sendSerialLine;
-  $('serialInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') sendSerialLine();
-  });
+  $('serialBaudSelect').onchange = changeMonitorBaud;
+  $('serialSendBtn').setAttribute('aria-label', '发送数据');
+  updateSerialUI();
 
   setupConsoleResizer();
   setResource('files', false);
@@ -5097,25 +5170,25 @@ async function init() {
   updateSerialUI();
 
   getGrantedCompatSerialPorts().then((ports) => {
-    if (!state.serial.port && ports.length === 1) {
+    if (!state.busy && !serialInUse() && !state.serial.port && ports.length === 1) {
       chooseDevice(ports[0]);
       updateSerialUI();
     }
   }).catch(() => {});
 
-  if ('serial' in navigator) {
+  if (navigator.serial?.addEventListener) {
     navigator.serial.addEventListener('disconnect', async (ev) => {
       if (ev.target === caterinaResetPort) return;
       if (state.serial.port && !state.serial.port.isWebUSB && ev.target === state.serial.port) {
-        await disconnectSerial(true);
+        await disconnectSerial(true, '串口设备已拔出');
         showToast('串口设备已拔出');
       }
     });
   }
-  if ('usb' in navigator) {
+  if (navigator.usb?.addEventListener) {
     navigator.usb.addEventListener('disconnect', async (ev) => {
       if (state.serial.port && state.serial.port.isWebUSB && ev.device === state.serial.port.usbDevice) {
-        await disconnectSerial(true);
+        await disconnectSerial(true, 'OTG 串口设备已拔出');
         showToast('OTG 串口设备已拔出');
       }
     });

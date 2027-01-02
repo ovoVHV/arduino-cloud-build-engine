@@ -19,11 +19,12 @@ try {
   p.setDefaultTimeout(6000);
   await p.addInitScript(() => {
     let input;
-    const sim = window.sim = { writes: [], picks: 0, signature: [30,148,6], espWrites: [], chip: 'ESP32-C3',
+    const sim = window.sim = { writes: [], sessions: [], picks: 0, signature: [30,148,6], espWrites: [], chip: 'ESP32-C3',
       unplug: () => input.error(new DOMException('The device has been lost.', 'NetworkError')) };
     const fake = {
       getInfo: () => ({usbVendorId:0x1a86, usbProductId:0x7523}),
-      async open() {
+      async open({baudRate}) {
+        sim.sessions.push(['open', baudRate]);
         this.readable = new ReadableStream({ start(c) { input = c; } });
         this.writable = new WritableStream({ write(pkt) {
           sim.writes.push(pkt[0]);
@@ -45,7 +46,8 @@ try {
           input.enqueue(Uint8Array.from(pkt[0] === 117 ? [20,...sim.signature,16] : [20,16]));
         } });
       },
-      async setSignals() {}, async close() {},
+      async setSignals() {},
+      async close() { sim.sessions.push(['close', this.readable.locked, this.writable.locked]); },
     };
     navigator.serial.requestPort = async () => {
       sim.picks++;
@@ -82,10 +84,10 @@ try {
     if (offline) return r.fulfill({status:502,body:'<html>Bad Gateway</html>'});
     builds++;
     if (hold) await hold;
-    const { fqbn, board_options } = r.request().postDataJSON();
+    const { fqbn, board_options, core_version } = r.request().postDataJSON();
     if (fqbn === 'esp32:esp32:esp32s3') {
       return r.fulfill({json:{job_id:'fixture',status:'succeeded',firmware_size:esp.length,
-        base_fqbn:fqbn,full_fqbn:fqbn,arch_pool:'esp32_xtensa',partition_sha256:partitionSHA256(esp),
+        base_fqbn:fqbn,full_fqbn:fqbn,arch_pool:'esp32_xtensa',core_version,partition_sha256:partitionSHA256(esp),
         firmware_sha256:createHash('sha256').update(esp).digest('hex'),firmware_name:'firmware.merged.bin',compile_ms:50}});
     }
     const cpu = wrongCPU ? 'atmega1280' : board_options?.cpu;
@@ -148,16 +150,27 @@ try {
   assert.equal((await download).suggestedFilename(),'Blink-uno.hex');
   await flash();
   assert.equal(builds,1);
-  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117]);
+  // Optiboot requires sync, a clean confirmation sync, then the signature check.
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,48,117]);
   assert.match(await p.innerText('#headerRecovery'),/芯片不匹配/);
   await p.evaluate(()=>{ sim.signature = null; sim.writes = []; });
   await flash();
-  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117]);
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,48,117]);
   await p.evaluate(()=>{ sim.signature = [30,149,15]; sim.writes = []; });
   await flash();
-  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,117,80,85,100,81]);
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[48,48,117,80,85,100,81]);
   await click('#headerRecovery button');
   await p.waitForSelector('#serialSendBtn:enabled');
+  await p.selectOption('#serialBaudSelect','9600',{force:true});
+  await p.waitForFunction(()=>sim.sessions.at(-1)[1] === 9600);
+  const picksBeforeFlash = await p.evaluate(()=>{ sim.sessions = []; return sim.picks; });
+  await flash();
+  await p.waitForFunction(()=>sim.sessions.at(-1)?.[1] === 9600);
+  assert.deepEqual(await p.evaluate(()=>sim.sessions), [
+    ['close',false,false], ['open',115200], ['close',false,false], ['open',9600],
+  ]);
+  assert.equal(await p.evaluate(()=>sim.picks),picksBeforeFlash);
+  await click('#tabSerialBtn');
   await p.evaluate(()=>sim.unplug());
   await p.waitForSelector('#serialSendBtn:disabled');
   assert.equal(await p.innerText('#serialStatePill'),'未连接');
@@ -185,7 +198,8 @@ try {
   assert.match(await p.innerText('#flashNotice'), /Mega 2560.*测试中/);
   wrongCPU = true;
   await flash();
-  assert.match(await p.innerText('#buildLog'), /处理器不匹配/);
+  assert.match(await p.innerText('#buildLog'), /编译任务与所选板型或内核不匹配/);
+  assert.deepEqual(await p.evaluate(()=>sim.writes),[]);
   wrongCPU = false;
   p.once('dialog', d => d.dismiss());
   await flash();

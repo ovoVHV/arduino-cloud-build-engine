@@ -53,7 +53,7 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=63" />
+  <link rel="stylesheet" href="/static/styles.css?v=64" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -406,6 +406,10 @@
             </div>
 
             <div class="console-right-ctrls">
+              <div id="serialCounters" class="serial-counts">
+                <span title="已接收字节数">RX <b id="serialRx">0 B</b></span>
+                <span title="已发送字节数">TX <b id="serialTx">0 B</b></span>
+              </div>
               <span class="pill" id="stagePill">就绪</span>
               <button type="button" class="btn btn-ghost btn-xs" id="clearLogBtn">清空</button>
               <button type="button" class="btn btn-icon btn-xs console-fold-btn" id="toggleConsoleBtn" title="折叠或展开底部终端" aria-label="折叠或展开底部终端">
@@ -445,24 +449,56 @@
           <!-- Serial Monitor Tab -->
           <div id="serialPane" class="console-body hidden">
             <div class="serial-bar">
+              <div class="serial-device">
+              <button type="button" id="serialSwitchPortBtn" class="btn btn-ghost btn-xs" title="选择或切换设备"><svg aria-hidden="true" class="lucide-usb" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1" /><circle cx="4" cy="20" r="1" /><path d="M4.7 19.3 19 5" /><path d="m21 3-3 1 2 2Z" /><path d="M9.26 7.68 5 12l2 5" /><path d="m10 14 5 2 3.5-3.5" /><path d="m18 12 1-1 1 1-1 1Z" /></svg><span id="serialPortName">选串口</span></button>
               <div class="csel csel-sm csel-up" id="serialBaudPicker">
                 <select id="serialBaudSelect" class="sr-select" aria-label="串口波特率">
-                  <option value="115200" selected>115200 baud</option>
+                  <option value="2400">2400 baud</option>
+                  <option value="4800">4800 baud</option>
                   <option value="9600">9600 baud</option>
+                  <option value="19200">19200 baud</option>
+                  <option value="38400">38400 baud</option>
+                  <option value="57600">57600 baud</option>
                   <option value="74880">74880 baud</option>
+                  <option value="115200" selected>115200 baud</option>
+                  <option value="230400">230400 baud</option>
+                  <option value="460800">460800 baud</option>
                   <option value="921600">921600 baud</option>
                 </select>
               </div>
-              <button type="button" class="btn btn-compile btn-xs" id="serialConnectBtn">连接串口</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="serialSwitchPortBtn" title="选择或切换串口设备">选串口</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="serialResetBtn" disabled title="硬件复位开发板">硬件复位</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="serialClearBtn">清屏</button>
-              <span class="stage-label" id="serialStatePill">未连接</span>
+              <button type="button" class="btn btn-compile btn-xs" id="serialConnectBtn"><svg aria-hidden="true" class="lucide-plug" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5" /><path d="M9 8V2" /><path d="M15 8V2" /><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" /></svg><svg aria-hidden="true" class="lucide-unplug" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 5 3-3" /><path d="m2 22 3-3" /><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" /><path d="M7.5 13.5 10 11" /><path d="M10.5 16.5 13 14" /><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" /></svg><span>连接</span></button>
+              <button type="button" class="btn btn-icon btn-xs" id="serialResetBtn" title="硬件复位开发板" aria-label="硬件复位开发板" disabled><svg aria-hidden="true" class="lucide-rotate-ccw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg></button>
+              <span id="serialStatePill" role="status">未连接</span>
+              </div>
+              <div class="serial-tools">
+                <div class="serial-modes" role="group" aria-label="接收格式">
+                  <button type="button" data-view="text" aria-pressed="true">文本</button>
+                  <button type="button" data-view="hex" aria-pressed="false">HEX</button>
+                </div>
+                <button type="button" class="btn btn-icon btn-xs" id="serialTimeBtn" title="显示时间戳" aria-label="显示时间戳" aria-pressed="true"><svg aria-hidden="true" class="lucide-clock-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16.5 12" /></svg></button>
+                <button type="button" class="btn btn-icon btn-xs" id="serialFollowBtn" title="自动滚动" aria-label="自动滚动" aria-pressed="true"><svg aria-hidden="true" class="lucide-arrow-down-to-line" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17V3" /><path d="m6 11 6 6 6-6" /><path d="M19 21H5" /></svg></button>
+                <button type="button" class="btn btn-icon btn-xs" id="serialPauseBtn" title="暂停显示" aria-label="暂停显示" aria-pressed="false"><svg aria-hidden="true" class="lucide-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1" /><rect x="6" y="4" width="4" height="16" rx="1" /></svg><svg aria-hidden="true" class="lucide-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3" /></svg></button>
+                <button type="button" class="btn btn-icon btn-xs" id="serialExportBtn" title="下载串口日志" aria-label="下载串口日志" disabled><svg aria-hidden="true" class="lucide-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" /></svg></button>
+                <button type="button" class="btn btn-icon btn-xs" id="serialClearBtn" title="清空日志与计数" aria-label="清空日志与计数" disabled><svg aria-hidden="true" class="lucide-trash-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /><line x1="10" x2="10" y1="11" y2="17" /><line x1="14" x2="14" y1="11" y2="17" /></svg></button>
+              </div>
             </div>
-            <div class="log-output" id="serialLog"></div>
+            <div class="serial-terminal">
+              <div id="serialLog" class="log-output" tabindex="0" aria-label="串口收发记录"></div>
+              <div class="serial-empty"><svg aria-hidden="true" class="lucide-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg><span id="serialEmpty">等待连接</span></div>
+            </div>
             <div class="serial-send-row">
-              <input type="text" id="serialInput" placeholder="输入发送到串口的数据，回车发送 (\r\n)..." disabled />
-              <button type="button" class="btn btn-compile btn-xs" id="serialSendBtn" disabled>发送</button>
+              <div class="serial-modes" role="group" aria-label="发送格式">
+                <button type="button" data-send="text" aria-pressed="true">文本</button>
+                <button type="button" data-send="hex" aria-pressed="false">HEX</button>
+              </div>
+              <input type="text" id="serialInput" aria-label="发送数据" placeholder="输入发送内容" autocomplete="off" spellcheck="false" maxlength="16384" />
+              <select id="serialEnding" aria-label="发送行尾" title="发送行尾">
+                <option value="none">无行尾</option>
+                <option value="lf">LF</option>
+                <option value="cr">CR</option>
+                <option value="crlf" selected>CRLF</option>
+              </select>
+              <button type="button" class="btn btn-compile btn-xs" id="serialSendBtn" disabled><svg aria-hidden="true" class="lucide-send-horizontal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z" /><path d="M6 12h16" /></svg><span>发送</span></button>
             </div>
           </div>
         </section>
@@ -954,7 +990,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=76"></script>
+  <script type="module" src="/static/app.js?v=77"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>
