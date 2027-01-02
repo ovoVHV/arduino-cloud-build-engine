@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 import { blocksSupport, getBoardProfile, getPinOptionsForBoard, supportsBlocks } from './static/blocks-boards.mjs';
 import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks, sanitizeCppIdentifier } from './static/blocks-arduino.mjs';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './static/blocks-templates.mjs';
+import { boardModules, keywords, matches } from './static/blocks-catalog.mjs';
+import { sensors } from './static/blocks-modules.mjs';
 
 const require = createRequire(import.meta.url);
 const Blockly = require('./static/blockly/blockly_compressed.js');
@@ -212,6 +214,111 @@ test('pin fields keep their pin kind, not just their field name, through seriali
   }
 });
 
+test('module library uses the active board, including library header searches', () => {
+  for (const board of ['arduino:avr:uno', 'esp32:esp32:esp32s3']) {
+    const profile = getBoardProfile(board);
+    const modules = boardModules(buildToolbox(board));
+    for (const query of ['ESP32Servo.h', 'Preferences.h', 'HardwareSerial.h', 'SoftwareSerial.h', 'EEPROM.h']) {
+      const available = ['SoftwareSerial.h', 'EEPROM.h'].includes(query) !== profile.isEsp32;
+      assert.equal(modules.some(m => matches(keywords(m, profile), query)), available, board + query);
+      assert.equal(searchToolboxBlocks(board, query).length > 0, available, board + query);
+    }
+    const ids = modules.map(m => m.id);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.equal(ids.includes('mqtt_'), board.startsWith('esp32:'));
+    assert.equal(ids.includes('espnow_'), board.startsWith('esp32:'));
+    if (board.startsWith('esp32:')) assert.equal(ids.length, 47);
+    for (const item of modules) {
+      assert(item.blocks.length && item.blocks.every(b => Blockly.Blocks[b.type]), item.name);
+    }
+    for (const [query, type] of [
+      ['Adafruit_INA219.h', 'ck_ina219_read'], ['Adafruit_ADS1X15.h', 'ck_ads1115_read'],
+      ['U8x8lib.h', 'ck_u8x8_line'], ['SH1106', 'ck_oled_init'], ['FastLED.h', 'ck_fastled_strip'],
+      ['SimpleKalmanFilter.h', 'ck_kalman'], ['SHT31 温湿度', 'ck_sht31_read'],
+    ]) {
+      assert(modules.some(m => matches(keywords(m, profile), query) && m.blocks.some(b => b.type === type)), query);
+      assert(searchToolboxBlocks(board, query).some(b => b.type === type), query);
+    }
+  }
+});
+
+test('module examples keep pins, headers and generated code on all nine board profiles', () => {
+  const examples = BLOCK_TEMPLATES.filter(t => t.id.startsWith('lab_'));
+  assert.equal(examples.length, 12);
+  const headers = new Map(sensors.map(s => [s.type, (s.header || s.driver) + '.h']));
+  headers.set('ck_fastled_strip', 'FastLED.h');
+  headers.set('ck_kalman', 'SimpleKalmanFilter.h');
+  headers.set('ck_oled_init', 'Adafruit_SH110X.h');
+  headers.set('ck_u8x8_line', 'U8x8lib.h');
+  for (const board of [
+    ...['uno', 'nano', 'mega'].map(id => 'arduino:avr:' + id),
+    ...['esp32', 'esp32s2', 'esp32s3', 'esp32c3', 'esp32c5', 'esp32c6'].map(id => 'esp32:esp32:' + id),
+  ]) {
+    const gen = createArduinoGenerator(Blockly, () => board);
+    const ws = new Blockly.Workspace();
+    Blockly.Events.disable();
+    try {
+      for (const example of examples) {
+        const id = example.id.slice(4), context = board + ' ' + id;
+        Blockly.serialization.workspaces.load(example.buildWorkspace(board), ws);
+        refreshPinFields(ws, { restoring: true });
+        assert.equal(checkWorkspacePins(ws, board), '', context);
+        const code = gen.workspaceToCode(ws);
+        assert.equal(code.split('#include <' + headers.get(id) + '>').length, 2, context);
+        assert.doesNotMatch(code, /#error|CK_PIN_REQUIRED|undefined/, context);
+        const saved = Blockly.serialization.workspaces.save(ws);
+        Blockly.serialization.workspaces.load(saved, ws);
+        refreshPinFields(ws, { restoring: true });
+        assert.equal(checkWorkspacePins(ws, board), '', context);
+        assert.equal(gen.workspaceToCode(ws), code, context);
+      }
+    } finally {
+      ws.dispose();
+      Blockly.Events.enable();
+    }
+  }
+});
+
+function loopWith(...statements) {
+  const DO = statements.reduceRight((next, b) => ({ block: next ? { ...b, next } : b }), null);
+  return { blocks: { languageVersion: 0, blocks: [{ type: 'ck_loop', inputs: { DO } }] } };
+}
+
+test('drivers are initialized once per address and filters keep independent state', () => {
+  const read = (type, fields) => ({ type: 'ck_serial_print', inputs: { TEXT: { block: { type, fields } } } });
+  const code = generateFromJson(loopWith(
+    read('ck_sht31_read', { ADDR: '0x44' }), read('ck_sht31_read', { ADDR: '0x44', METRIC: '1' }),
+    read('ck_sht31_read', { ADDR: '0x45' }), read('ck_kalman'), read('ck_kalman'),
+  ), 'arduino:avr:uno');
+  assert.equal(code.split('.begin(0x44)').length, 2);
+  assert.equal(code.split('.begin(0x45)').length, 2);
+  assert.match(code, /Ready \? .*readHumidity\(\) : NAN/);
+  assert.match(code, /SimpleKalmanFilter ckKalman1/);
+  assert.match(code, /SimpleKalmanFilter ckKalman2/);
+});
+
+test('legacy OLED defaults to SSD1306; incompatible displays cannot be silently combined', () => {
+  const board = 'arduino:avr:uno';
+  const old = { type: 'ck_oled_init', fields: { ADDR: '0x3C' } };
+  const next = { type: 'ck_oled_init', fields: { DRIVER: 'SH1106' } };
+  assert.match(generateFromJson(loopWith(old), board), /Adafruit_SSD1306\.h/);
+  assert.match(generateFromJson(loopWith(next), board), /SH110X_WHITE/);
+  assert.match(generateFromJson(loopWith(old, next), board), /#error .*图形屏/);
+  const text = { type: 'ck_u8x8_line', fields: { ADDR: '0x3C' } };
+  assert.match(generateFromJson(loopWith(old, text), board), /#error .*I2C/);
+  assert.doesNotMatch(generateFromJson(loopWith(old, { ...text, fields: { ADDR: '0x3D' } }), board), /#error/);
+});
+
+test('FastLED sizes one buffer per pin and clears stale trailing pixels', () => {
+  const strip = (COUNT, FX) => ({ type: 'ck_fastled_strip', fields: { PIN: '6', COUNT, FX } });
+  const code = generateFromJson(loopWith(strip(4, 'solid'), strip(8, 'rainbow'), strip(6, 'off')), 'arduino:avr:uno');
+  assert.equal(code.split('FastLED.addLeds').length, 2);
+  assert.match(code, /CRGB ckStrip\w+\[8\]/);
+  assert.match(code, /fill_solid\(.+ \+ 4, 4, CRGB::Black\)/);
+  assert.match(code, /fill_rainbow/);
+  assert.match(code, /CHSV\(/);
+});
+
 test('sanitizeCppIdentifier handles Chinese names, reserved words, and uniqueness', () => {
   const used = new Map();
   const a = sanitizeCppIdentifier('温度', 'var', used);
@@ -223,8 +330,9 @@ test('sanitizeCppIdentifier handles Chinese names, reserved words, and uniquenes
   assert.notEqual(c, 'loop');
 });
 
-test('all 11 curated Mixly block templates generate clean, compilable Arduino C++', () => {
-  assert.equal(BLOCK_TEMPLATES.length, 11);
+test('all curated templates generate Arduino C++ with resolved pins and unique IDs', () => {
+  assert.equal(new Set(BLOCK_TEMPLATES.map(t => t.id)).size, BLOCK_TEMPLATES.length);
+  assert.equal(BLOCK_TEMPLATES.length, 23);
   for (const tpl of BLOCK_TEMPLATES) {
     const fqbn = tpl.fqbn || 'esp32:esp32:esp32s3';
     const wsJson = tpl.buildWorkspace(fqbn);

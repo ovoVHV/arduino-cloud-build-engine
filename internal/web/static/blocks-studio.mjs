@@ -2,8 +2,9 @@
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
 import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=5';
-import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=7';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=6';
+import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=8';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=7';
+import { setupBlockLibrary, setupDevicePanel, styleToolbox } from './blocks-panel.mjs?v=1';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -54,10 +55,10 @@ function buildThemes(Blockly) {
     base: Blockly.Themes.Zelos || Blockly.Themes.Classic,
     fontStyle,
     componentStyles: {
-      workspaceBackgroundColour: '#0b0f16',
-      toolboxBackgroundColour: '#0f141e',
+      workspaceBackgroundColour: '#101215',
+      toolboxBackgroundColour: '#16181c',
       toolboxForegroundColour: '#cbd5e1',
-      flyoutBackgroundColour: '#131a26',
+      flyoutBackgroundColour: '#1c2026',
       flyoutForegroundColour: '#e2e8f0',
       flyoutOpacity: 0.96,
       scrollbarColour: '#334155',
@@ -118,20 +119,20 @@ export async function createBlocksStudio({
   let lastCode = '';
   let syncTimer = null;
   let resizeObserver = null;
+  let updateDevices, updateLibrary;
 
   function renderCodePreview(code) {
     lastCode = code || '';
-    if (codePreviewEl) {
+    if (codePreviewEl && codePreviewEl.textContent !== lastCode) {
       codePreviewEl.innerHTML = highlightCpp(lastCode);
     }
+    updateDevices?.(lastCode, getBoardProfile(getFqbn()), getFqbn());
   }
 
   function updateBoardHint() {
     if (!boardHintEl) return;
     const p = getBoardProfile(getFqbn());
-    boardHintEl.textContent = p.hasWiFi
-      ? `${p.label} · 含 WiFi 积木`
-      : `${p.label} · 引脚已适配`;
+    boardHintEl.textContent = 'I2C · ' + p.i2cHint;
     boardHintEl.title = `当前工具箱已自动适配 ${p.label} 引脚与预编译库 (${p.i2cHint})`;
   }
 
@@ -186,7 +187,7 @@ export async function createBlocksStudio({
       zoom: {
         controls: true,
         wheel: true,
-        startScale: isCompact() ? 0.76 : 0.88,
+        startScale: isCompact() ? 0.76 : 0.96,
         maxScale: 1.8,
         minScale: 0.45,
         scaleSpeed: 1.15,
@@ -199,8 +200,22 @@ export async function createBlocksStudio({
       },
     });
 
+    updateDevices = setupDevicePanel({ workspace, openPreview: toggleCodePreview });
+    updateLibrary = setupBlockLibrary({
+      templates,
+      profile: () => getBoardProfile(getFqbn()),
+      selectTemplate: selectTemplateById,
+      showBlocks(m) {
+        document.getElementById('blocksSearchInput').value = m.name;
+        document.getElementById('blocksSearchClear').classList.remove('hidden');
+        showResults(m.name + ' · ' + (m.bus === 'I2C' ? getBoardProfile(getFqbn()).i2cHint : m.bus), m.blocks);
+      },
+    });
+    updateLibrary(buildToolbox(getFqbn()));
+    styleToolbox(containerEl);
     workspace.addChangeListener((ev) => {
       if (suppressChange || !ev) return;
+      if (ev.type === Blockly.Events.TOOLBOX_ITEM_SELECT && ev.newItem) resetSearch();
       if (ev.isUiEvent) return;
       const relevant =
         ev.type === Blockly.Events.BLOCK_CREATE ||
@@ -280,6 +295,9 @@ export async function createBlocksStudio({
     if (!workspace) return;
     clearTimeout(syncTimer);
     suppressChange = true;
+    resetSearch();
+    workspace.getToolbox()?.clearSelection();
+    workspace.getFlyout()?.hide();
     Blockly.Events.disable();
     try {
       workspace.clear();
@@ -304,8 +322,11 @@ export async function createBlocksStudio({
         if (!workspace) return;
         Blockly.svgResize(workspace);
         if (isCompact()) {
-          workspace.zoomToFit();
-          workspace.scroll(workspace.scrollX || 0, Math.max(workspace.scrollY || 0, 12));
+          const metrics = workspace.getMetrics();
+          const width = workspace.getBlocksBoundingBox().getWidth();
+          const fit = (metrics.viewWidth - 20) / Math.max(1, width + 28);
+          workspace.setScale(Math.max(0.54, Math.min(0.88, fit)));
+          workspace.scroll(0, 8);
         } else {
           workspace.scroll(16, 10);
         }
@@ -329,7 +350,13 @@ export async function createBlocksStudio({
   function refreshBoard({ emit = true } = {}) {
     if (!workspace) return;
     updateBoardHint();
-    workspace.updateToolbox(buildToolbox(getFqbn()));
+    const toolbox = buildToolbox(getFqbn());
+    resetSearch();
+    workspace.getToolbox()?.clearSelection();
+    workspace.getFlyout()?.hide();
+    workspace.updateToolbox(toolbox);
+    styleToolbox(containerEl);
+    updateLibrary(toolbox);
     // Re-generate code using the newly selected board's pin/header rules (e.g. Servo.h <-> ESP32Servo.h)
     if (emit) {
       refreshPinFields(workspace);
@@ -381,6 +408,9 @@ export async function createBlocksStudio({
     if (!codePaneEl) return false;
     const nextOpen = typeof force === 'boolean' ? force : codePaneEl.classList.contains('is-collapsed');
     codePaneEl.classList.toggle('is-collapsed', !nextOpen);
+    const toggle = document.getElementById('blocksCodeToggleBtn');
+    toggle.classList.toggle('is-active', nextOpen);
+    toggle.setAttribute('aria-expanded', String(nextOpen));
     requestAnimationFrame(() => resize());
     return nextOpen;
   }
@@ -397,22 +427,26 @@ export async function createBlocksStudio({
     return true;
   }
 
+  function resetSearch() {
+    document.getElementById('blocksSearchInput').value = '';
+    document.getElementById('blocksSearchClear').classList.add('hidden');
+  }
+
+  function showResults(title, matches) {
+    workspace.getToolbox()?.clearSelection();
+    workspace.getFlyout()?.show([{ kind: 'label', text: title }, ...matches]);
+    return matches.length;
+  }
+
   function searchBlocks(query) {
-    if (!workspace) return 0;
+    if (!workspace || !isActive()) return 0;
     const q = String(query || '').trim();
-    const flyout = workspace.getFlyout?.();
-    if (!flyout) return 0;
     if (!q) {
-      flyout.hide();
+      workspace.getFlyout()?.hide();
       return 0;
     }
     const matches = searchToolboxBlocks(getFqbn(), q);
-    if (matches.length === 0) {
-      flyout.show([{ kind: 'label', text: `未找到「${q}」相关积木` }]);
-      return 0;
-    }
-    flyout.show([{ kind: 'label', text: `搜索「${q}」(${matches.length} 块)` }, ...matches]);
-    return matches.length;
+    return showResults(matches.length ? `匹配 ${matches.length} 块积木` : '当前板型没有匹配积木', matches);
   }
 
   return {

@@ -6,7 +6,10 @@ import {
   registerPeripheralBlocks,
   registerPeripheralGenerators,
   buildPeripheralCategories,
-} from './blocks-peripherals.mjs?v=3';
+  PERIPH_COLORS,
+} from './blocks-peripherals.mjs?v=4';
+import { sensors, registerModules, moduleGenerators, screenConflict } from './blocks-modules.mjs?v=1';
+import { keywords, matches, moduleFor } from './blocks-catalog.mjs?v=1';
 
 export const ORDER = {
   ATOMIC: 0,
@@ -173,7 +176,7 @@ export function checkWorkspacePins(workspace, fqbn) {
       conflicts.add(inputOnly ? `GPIO ${pin}（仅输入，无内部上拉）` : pin);
     }
   }
-  if (!conflicts.size) return '';
+  if (!conflicts.size) return screenConflict(workspace.getAllBlocks(false));
   if (conflicts.has(UNRESOLVED_PIN)) return '部分引脚无法恢复。请重选标红引脚，暂不能烧录。';
   const pins = [...conflicts].slice(0, 5).join('、') + (conflicts.size > 5 ? ' 等' : '');
   return `当前板型不支持所选引脚：${pins}。请重选标红引脚或切回原板，暂不能烧录。`;
@@ -602,6 +605,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
 
   // Register all 70+ Mixly peripheral / sensor / actuator / display / IoT blocks
   registerPeripheralBlocks(Blockly, { pinDropdown });
+  registerModules(Blockly, pinDropdown, PERIPH_COLORS);
 }
 
 // ==================== Variable Type Inference ====================
@@ -612,11 +616,13 @@ const STRING_PRODUCERS = new Set([
   'ck_espnow_mac', 'ck_espnow_msg', 'ck_espnow_sender_mac',
 ]);
 const FLOAT_PRODUCERS = new Set([
+  ...sensors.filter(s => s.metrics).map(s => s.type), 'ck_kalman',
   'ck_dht_read', 'ck_ultrasonic_cm', 'ck_ds18b20_read', 'ck_bme280_read', 'ck_aht20_read',
   'ck_bh1750_read', 'ck_mlx90614_read', 'ck_mpu6050_read', 'ck_hx711_read', 'ck_esp_chip_temp',
   'math_single', 'math_trig', 'math_constant', 'math_random_float',
 ]);
 const BOOL_PRODUCERS = new Set([
+  'ck_mpr121_read',
   'logic_compare', 'logic_operation', 'logic_negate', 'logic_boolean', 'ck_text_starts_ends',
   'ck_serial_available', 'ck_uart2_available', 'ck_ir_recv_available', 'ck_button_pressed',
   'ck_wifi_connected', 'ck_espnow_send_ok',
@@ -680,6 +686,9 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     this._timerSeq = 0;
     this._routeSeq = 0;
     this._isrSeq = 0;
+    this._filterSeq = 0;
+    this._stripLengths = new Map();
+    this._oledDriver = 'SSD1306';
     this._hasExplicitSerialBegin = false;
     this._usedSerial = false;
     this._hasNeoPixelInit = false;
@@ -690,6 +699,7 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     this._hasEspNowInit = false;
 
     const allBlocks = workspace ? workspace.getAllBlocks(false) : [];
+    this._screenConflict = screenConflict(allBlocks);
     const varMap = workspace && workspace.getVariableMap ? workspace.getVariableMap() : null;
     const vars = varMap && varMap.getAllVariables ? varMap.getAllVariables() : [];
     for (const v of vars) {
@@ -708,7 +718,14 @@ export function createArduinoGenerator(Blockly, getFqbn) {
       if (b.isEnabled && !b.isEnabled()) continue;
       if (b.type === 'ck_serial_begin') this._hasExplicitSerialBegin = true;
       if (b.type === 'ck_neopixel_init') this._hasNeoPixelInit = true;
-      if (b.type === 'ck_oled_init') this._hasOledInit = true;
+      if (b.type === 'ck_oled_init') {
+        this._hasOledInit = true;
+        this._oledDriver = b.getFieldValue('DRIVER') || 'SSD1306';
+      }
+      if (b.type === 'ck_fastled_strip') {
+        const pin = resolvePinExpr(b.getFieldValue('PIN'));
+        this._stripLengths.set(pin, Math.max(this._stripLengths.get(pin) || 0, Number(b.getFieldValue('COUNT'))));
+      }
       if (b.type === 'ck_dfplayer_init') this._hasDfPlayerInit = true;
 
       if (b.type === 'ck_var_decl') {
@@ -806,6 +823,7 @@ export function createArduinoGenerator(Blockly, getFqbn) {
     const sections = [];
     sections.push(`// 由 CK Arduino Studio 图形化积木自动生成 · 目标板卡: ${this._profile.label}`);
 
+    if (this._screenConflict) sections.push(`#error "${this._screenConflict}"`);
     const includes = Array.from(this._includes.values());
     if (includes.length) sections.push(includes.join('\n'));
     if (this._rawTop.length) sections.push(this._rawTop.join('\n'));
@@ -1164,6 +1182,7 @@ export function createArduinoGenerator(Blockly, getFqbn) {
 
   // Register all peripheral / sensor / actuator / display / storage / IoT generators
   registerPeripheralGenerators(gen, { ORDER, resolvePinExpr, pinIdSuffix, escapeCppString });
+  moduleGenerators(gen, { ORDER, resolvePinExpr, pinIdSuffix });
 
   return gen;
 }
@@ -1318,15 +1337,15 @@ export function buildToolbox(fqbn) {
 export function searchToolboxBlocks(fqbn, rawQuery) {
   const q = String(rawQuery || '').trim().toLowerCase();
   if (!q) return [];
-  const tokens = q.split(/\s+/).filter(Boolean);
+  const profile = getBoardProfile(fqbn);
   const results = [];
   for (const cat of rawToolboxCategories(fqbn)) {
     if (!Array.isArray(cat.contents)) continue;
     const catName = String(cat.name || '').toLowerCase();
     for (const item of cat.contents) {
       if (item.kind !== 'block') continue;
-      const hay = `${catName} ${item.type} ${item._kw || ''}`.toLowerCase();
-      if (tokens.every((t) => hay.includes(t))) {
+      const hay = [catName, item.type, item._kw, keywords(moduleFor(item.type), profile)].join(' ');
+      if (matches(hay, q)) {
         results.push(stripSearchMeta(item));
         if (results.length >= 24) return results;
       }

@@ -9,6 +9,9 @@ export const PERIPH_COLORS = {
   storage: '#475569',
   esp32: '#db2777',
 };
+import { sensors } from './blocks-modules.mjs?v=1';
+
+const compactScreen = () => globalThis.matchMedia?.('(max-width: 520px)').matches;
 
 const COLOUR_PRESETS = [
   ['● 红色', '255, 0, 0'],
@@ -517,8 +520,11 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   });
 
   def('ck_oled_init', function () {
-    this.appendDummyInput()
-      .appendField('初始化 OLED 128×64 (I2C')
+    const line = this.appendDummyInput()
+      .appendField('初始化 OLED 128×64')
+      .appendField(new Blockly.FieldDropdown([['SSD1306', 'SSD1306'], ['SH1106', 'SH1106']]), 'DRIVER');
+    (compactScreen() ? this.appendDummyInput() : line)
+      .appendField('(I2C')
       .appendField(new Blockly.FieldDropdown([['0x3C (常用)', '0x3C'], ['0x3D', '0x3D']]), 'ADDR')
       .appendField(')');
     this.setPreviousStatement(true); this.setNextStatement(true);
@@ -536,7 +542,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
     this.appendValueInput('Y').setCheck('Number').appendField('Y');
     this.appendDummyInput().appendField('字号').appendField(new Blockly.FieldDropdown([['1 (小)', '1'], ['2 (中)', '2'], ['3 (大)', '3']]), 'SIZE').appendField('显示');
     this.appendValueInput('TEXT');
-    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setInputsInline(!compactScreen()); this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.display);
   });
 
@@ -551,7 +557,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
     this.appendValueInput('B').setCheck('Number').appendField('参数2');
     this.appendValueInput('C').setCheck('Number').appendField('参数3');
     this.appendValueInput('D').setCheck('Number').appendField('参数4');
-    this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
+    this.setInputsInline(!compactScreen()); this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.display);
   });
 
@@ -1226,14 +1232,18 @@ export function registerPeripheralGenerators(gen, { ORDER, resolvePinExpr, pinId
   };
 
   const ensureOled = (g, addr = '0x3C') => {
-    g.addInclude('Wire.h'); g.addInclude('Adafruit_GFX.h'); g.addInclude('Adafruit_SSD1306.h');
-    g.addGlobal('oled_obj', 'Adafruit_SSD1306 ckOled(128, 64, &Wire, -1);');
-    if (!g._hasOledInit) g.addSetup('oled_begin', `Wire.begin();\nckOled.begin(SSD1306_SWITCHCAPVCC, ${addr});\nckOled.clearDisplay();\nckOled.setTextColor(SSD1306_WHITE);`);
+    const sh = g._oledDriver === 'SH1106';
+    g.addInclude('Wire.h'); g.addInclude('Adafruit_GFX.h');
+    g.addInclude(sh ? 'Adafruit_SH110X.h' : 'Adafruit_SSD1306.h');
+    g.addGlobal('oled_obj', `${sh ? 'Adafruit_SH1106G' : 'Adafruit_SSD1306'} ckOled(128, 64, &Wire, -1);`);
+    const begin = sh ? `ckOled.begin(${addr}, true);` : `ckOled.begin(SSD1306_SWITCHCAPVCC, ${addr});`;
+    const code = `Wire.begin();\n${begin}\nckOled.clearDisplay();\nckOled.setTextColor(${sh ? 'SH110X_WHITE' : 'SSD1306_WHITE'});`;
+    if (!g._hasOledInit) g.addSetup('oled_begin', code);
+    return code;
   };
   fb['ck_oled_init'] = (b, g) => {
     const addr = b.getFieldValue('ADDR') || '0x3C';
-    ensureOled(g, addr);
-    return `Wire.begin();\nckOled.begin(SSD1306_SWITCHCAPVCC, ${addr});\nckOled.clearDisplay();\nckOled.setTextColor(SSD1306_WHITE);\nckOled.display();\n`;
+    return ensureOled(g, addr) + '\nckOled.display();\n';
   };
   fb['ck_oled_clear'] = (_b, g) => { ensureOled(g); return 'ckOled.clearDisplay();\n'; };
   fb['ck_oled_text'] = (b, g) => {
@@ -1251,11 +1261,12 @@ export function registerPeripheralGenerators(gen, { ORDER, resolvePinExpr, pinId
     const B = g.valueToCode(b, 'B', ORDER.NONE) || '0';
     const C = g.valueToCode(b, 'C', ORDER.NONE) || '20';
     const D = g.valueToCode(b, 'D', ORDER.NONE) || '20';
-    if (sh === 'line') return `ckOled.drawLine(${A}, ${B}, ${C}, ${D}, SSD1306_WHITE);\n`;
-    if (sh === 'rect') return `ckOled.drawRect(${A}, ${B}, ${C}, ${D}, SSD1306_WHITE);\n`;
-    if (sh === 'fillRect') return `ckOled.fillRect(${A}, ${B}, ${C}, ${D}, SSD1306_WHITE);\n`;
-    if (sh === 'circle') return `ckOled.drawCircle(${A}, ${B}, ${C}, SSD1306_WHITE);\n`;
-    return `ckOled.fillCircle(${A}, ${B}, ${C}, SSD1306_WHITE);\n`;
+    const white = g._oledDriver === 'SH1106' ? 'SH110X_WHITE' : 'SSD1306_WHITE';
+    if (sh === 'line') return `ckOled.drawLine(${A}, ${B}, ${C}, ${D}, ${white});\n`;
+    if (sh === 'rect') return `ckOled.drawRect(${A}, ${B}, ${C}, ${D}, ${white});\n`;
+    if (sh === 'fillRect') return `ckOled.fillRect(${A}, ${B}, ${C}, ${D}, ${white});\n`;
+    if (sh === 'circle') return `ckOled.drawCircle(${A}, ${B}, ${C}, ${white});\n`;
+    return `ckOled.fillCircle(${A}, ${B}, ${C}, ${white});\n`;
   };
   fb['ck_oled_show'] = (_b, g) => { ensureOled(g); return 'ckOled.display();\n'; };
 
@@ -1646,7 +1657,7 @@ export function buildPeripheralCategories(p) {
         { kind: 'block', type: 'ck_serial_read_byte', _kw: '串口 读取 字节 字符 read' },
         { kind: 'block', type: 'ck_serial_parse', _kw: '串口 解析 整数 小数 parseInt parseFloat' },
         { kind: 'label', text: '── 辅助串口 / 软串口 (蓝牙/GPS) ──' },
-        { kind: 'block', type: 'ck_uart2_init', fields: { RX: p.defaultMp3Rx, TX: p.defaultMp3Tx }, _kw: '软串口 蓝牙 辅助串口 SoftwareSerial UART' },
+        { kind: 'block', type: 'ck_uart2_init', fields: { RX: p.defaultMp3Rx, TX: p.defaultMp3Tx }, _kw: '软串口 蓝牙 辅助串口 UART' },
         { kind: 'block', type: 'ck_uart2_print', inputs: { TEXT: txtShadow('AT') }, _kw: '软串口 发送 蓝牙' },
         { kind: 'block', type: 'ck_uart2_available', _kw: '软串口 可读 蓝牙' },
         { kind: 'block', type: 'ck_uart2_read_string', _kw: '软串口 读取 蓝牙' },
@@ -1681,6 +1692,10 @@ export function buildPeripheralCategories(p) {
         { kind: 'block', type: 'ck_aht20_read', _kw: '温湿度 aht10 aht20' },
         { kind: 'block', type: 'ck_bh1750_read', _kw: '光照 亮度 lux bh1750' },
         { kind: 'block', type: 'ck_mlx90614_read', _kw: '红外 测温 体温 非接触 mlx90614' },
+        { kind: 'label', text: `I2C · ${p.i2cHint}` },
+        ...sensors.map(s => ({ kind: 'block', type: s.type,
+          _kw: [s.model, s.driver, s.header, s.label, 'I2C', ...(s.metrics || []).map(m => m[0])].join(' ') })),
+        { kind: 'block', type: 'ck_kalman', inputs: { VALUE: numShadow(0) }, _kw: '卡尔曼滤波 平滑 降噪 SimpleKalmanFilter' },
         { kind: 'label', text: '── 姿态 / 激光 / 称重 / RFID / 时钟 / 颜色 ──' },
         { kind: 'block', type: 'ck_mpu6050_read', _kw: '陀螺仪 倾角 加速度 六轴 mpu6050' },
         { kind: 'block', type: 'ck_vl53l0x_read', _kw: '激光 测距 tof vl53l0x' },
@@ -1698,7 +1713,7 @@ export function buildPeripheralCategories(p) {
       colour: PERIPH_COLORS.actuator,
       contents: [
         { kind: 'label', text: '── 舵机 & 16路舵机板 ──' },
-        { kind: 'block', type: 'ck_servo_write', fields: { PIN: p.defaultServoPin }, inputs: { ANGLE: numShadow(90) }, _kw: '舵机 角度 servo esp32servo' },
+        { kind: 'block', type: 'ck_servo_write', fields: { PIN: p.defaultServoPin }, inputs: { ANGLE: numShadow(90) }, _kw: '舵机 角度 servo' },
         { kind: 'block', type: 'ck_servo_detach', fields: { PIN: p.defaultServoPin }, _kw: '舵机 释放 detach' },
         { kind: 'block', type: 'ck_pca9685_servo', inputs: { CH: numShadow(0), ANGLE: numShadow(90) }, _kw: '舵机 16路 机械臂 pca9685 pwm' },
         { kind: 'label', text: '── 直流电机 / 智能小车 / 步进电机 ──' },
@@ -1724,8 +1739,10 @@ export function buildPeripheralCategories(p) {
         { kind: 'block', type: 'ck_neopixel_set_rgb', inputs: { IDX: numShadow(0), R: numShadow(0), G: numShadow(180), B: numShadow(255) }, _kw: '彩灯 rgb 调色 ws2812' },
         { kind: 'block', type: 'ck_neopixel_hsv', inputs: { IDX: numShadow(0), HUE: numShadow(20000) }, _kw: '彩灯 彩虹 hsv 渐变 ws2812' },
         { kind: 'block', type: 'ck_neopixel_fill', _kw: '彩灯 全部 熄灭 ws2812' },
+        { kind: 'block', type: 'ck_fastled_strip', fields: { PIN: p.defaultRgbPin }, inputs: { HUE: numShadow(0), BRIGHT: numShadow(32) }, _kw: 'FastLED 灯带 彩虹 WS2812B RGB 色相' },
         { kind: 'label', text: `── OLED 128×64 (${p.i2cHint}) ──` },
-        { kind: 'block', type: 'ck_oled_init', _kw: 'oled 屏幕 显示 ssd1306' },
+        { kind: 'block', type: 'ck_u8x8_line', inputs: { TEXT: txtShadow('CK Studio') }, _kw: 'U8g2 U8x8 文本 OLED SH1106 SSD1306 屏幕 显示 行' },
+        { kind: 'block', type: 'ck_oled_init', _kw: 'oled 屏幕 显示 初始化 ssd1306 sh1106 Adafruit_SH110X' },
         { kind: 'block', type: 'ck_oled_clear', _kw: 'oled 清屏' },
         { kind: 'block', type: 'ck_oled_text', inputs: { X: numShadow(0), Y: numShadow(0), TEXT: txtShadow('CK Studio') }, _kw: 'oled 文字 显示 字符' },
         { kind: 'block', type: 'ck_oled_shape', inputs: { A: numShadow(10), B: numShadow(10), C: numShadow(40), D: numShadow(24) }, _kw: 'oled 画图 直线 矩形 圆' },
@@ -1748,8 +1765,8 @@ export function buildPeripheralCategories(p) {
       colour: PERIPH_COLORS.storage,
       contents: [
         { kind: 'label', text: p.isEsp32 ? '── NVS 闪存 (Preferences) ──' : '── EEPROM 掉电存储 ──' },
-        { kind: 'block', type: 'ck_storage_write_int', inputs: { SLOT: numShadow(0), VAL: numShadow(100) }, _kw: '存储 保存 掉电 eeprom nvs preferences' },
-        { kind: 'block', type: 'ck_storage_read_int', inputs: { SLOT: numShadow(0) }, _kw: '读取 掉电 eeprom nvs preferences' },
+        { kind: 'block', type: 'ck_storage_write_int', inputs: { SLOT: numShadow(0), VAL: numShadow(100) }, _kw: '存储 保存 掉电' },
+        { kind: 'block', type: 'ck_storage_read_int', inputs: { SLOT: numShadow(0) }, _kw: '读取 掉电' },
       ],
     },
   ];

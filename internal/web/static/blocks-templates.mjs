@@ -1,7 +1,5 @@
-// Curated Mixly-grade graphical block templates (10 ready-to-run classroom & IoT templates).
-// Every template compiles cleanly on its target board via CK Arduino Studio cloud compiler.
-
-import { getBoardProfile } from './blocks-boards.mjs?v=2';
+import { getBoardProfile } from './blocks-boards.mjs?v=5';
+import { sensors } from './blocks-modules.mjs?v=1';
 
 const num = (n) => ({ block: { type: 'math_number', fields: { NUM: n } } });
 const txt = (s) => ({ block: { type: 'text', fields: { TEXT: s } } });
@@ -32,7 +30,7 @@ export function createStarterWorkspace(fqbn) {
               block: {
                 type: 'ck_serial_print',
                 fields: { MODE: 'println' },
-                inputs: { TEXT: txt('CK Arduino Studio 积木模式就绪!') },
+                inputs: { TEXT: txt('CK Ready') },
               },
             },
           },
@@ -42,7 +40,7 @@ export function createStarterWorkspace(fqbn) {
     {
       type: 'ck_loop',
       x: 28,
-      y: 196,
+      y: 224,
       inputs: {
         DO: {
           block: {
@@ -74,6 +72,27 @@ export function createStarterWorkspace(fqbn) {
     },
   ]);
 }
+
+function chain(...blocks) {
+  return blocks.reduceRight((next, block) => ({ block: next ? { ...block, next } : block }), null);
+}
+
+function moduleExample(id, name, activity, interval = 1000) {
+  return {
+    id: 'lab_' + id, name, badge: '当前板型', fqbn: '',
+    buildWorkspace(fqbn) {
+      const { setup, loop } = activity(getBoardProfile(fqbn));
+      return wrapBlocks([
+        ...(setup ? [{ type: 'ck_setup', x: 28, y: 24, inputs: { DO: chain(...setup) } }] : []),
+        { type: 'ck_loop', x: 28, y: setup ? (id === 'ck_oled_init' ? 218 : 182) : 24,
+          inputs: { DO: chain(...loop, { type: 'ck_delay', fields: { UNIT: 'ms' }, inputs: { TIME: num(interval) } }) } },
+      ]);
+    },
+  };
+}
+
+const serialSetup = [{ type: 'ck_serial_begin', fields: { BAUD: '115200' } }];
+const print = block => ({ type: 'ck_serial_print', fields: { MODE: 'println' }, inputs: { TEXT: { block } } });
 
 export const BLOCK_TEMPLATES = [
   {
@@ -785,4 +804,31 @@ export const BLOCK_TEMPLATES = [
       },
     ]),
   },
+  ...sensors.map(s => moduleExample(s.type, s.model + ' · ' + s.label, () => ({
+    setup: serialSetup,
+    loop: (s.metrics || [['触摸']]).map(([label], i) => print({
+      type: s.type, fields: s.metrics ? { METRIC: String(i) } : { CHANNEL: '0' },
+    })),
+  }))),
+  moduleExample('ck_kalman', '模拟输入 · 卡尔曼滤波', p => ({
+    setup: serialSetup,
+    loop: [print({ type: 'ck_kalman', inputs: { VALUE: { block: {
+      type: 'ck_analog_read', fields: { PIN: p.analogPins[0][1] },
+    } } } })],
+  }), 50),
+  moduleExample('ck_fastled_strip', 'FastLED · 流动彩虹', p => ({
+    loop: [{ type: 'ck_fastled_strip', fields: { PIN: p.defaultRgbPin, COUNT: 8 },
+      inputs: { HUE: num(0), BRIGHT: num(32) } }],
+  }), 30),
+  moduleExample('ck_u8x8_line', 'U8g2 · SH1106 运行计时', () => ({
+    loop: [{ type: 'ck_u8x8_line', fields: { ROW: '1' }, inputs: { TEXT: txt('Uptime (ms)') } },
+      { type: 'ck_u8x8_line', fields: { ROW: '3' }, inputs: { TEXT: { block: { type: 'ck_millis' } } } }],
+  })),
+  moduleExample('ck_oled_init', 'SH1106 · 图形与文字', () => ({
+    setup: [{ type: 'ck_oled_init', fields: { DRIVER: 'SH1106' } }],
+    loop: [{ type: 'ck_oled_clear' },
+      { type: 'ck_oled_shape', fields: { SHAPE: 'rect' }, inputs: { A: num(2), B: num(2), C: num(124), D: num(60) } },
+      { type: 'ck_oled_text', inputs: { X: num(12), Y: num(24), TEXT: txt('CK Studio') } },
+      { type: 'ck_oled_show' }],
+  })),
 ];

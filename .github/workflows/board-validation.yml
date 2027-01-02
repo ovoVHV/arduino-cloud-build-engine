@@ -84,6 +84,7 @@ jobs:
           curl -fsS --retry 5 --retry-connrefused "http://127.0.0.1:$STUDIO_TEST_PORT/healthz"
           node internal/web/caterina.browser.mjs
           node internal/web/board_picker.browser.mjs
+          node internal/web/blocks_library.browser.mjs
           node internal/web/serial_monitor.browser.mjs
           node internal/web/journey.browser.mjs
           export STUDIO_TEST_ALT_PORT=18287

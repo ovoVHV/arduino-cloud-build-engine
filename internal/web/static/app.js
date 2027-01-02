@@ -458,7 +458,7 @@ function syncResponsivePlaceholders() {
   const narrow = isPhoneViewport();
   const blkSearch = $('blocksSearchInput');
   if (blkSearch) {
-    blkSearch.placeholder = narrow ? '搜积木…' : '搜积木 (舵机/OLED/WiFi)';
+    blkSearch.placeholder = narrow ? '搜积木' : '搜积木、型号或库名';
   }
   const draftLbl = $('blocksDraftLabel');
   if (draftLbl) {
@@ -644,6 +644,7 @@ function updateModeButtonsUI(mode) {
   $('codeEditorArea')?.classList.toggle('hidden', isBlocks);
   $('blocksArea')?.classList.toggle('hidden', !isBlocks);
   document.querySelector('.main-col')?.classList.toggle('is-blocks-mode', isBlocks);
+  restoreSidebar();
   syncTemplatePickerForMode();
   const codePane = $('blocksCodePane');
   const toggleBtn = $('blocksCodeToggleBtn');
@@ -702,7 +703,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=12');
+      const mod = await import('/static/blocks-studio.mjs?v=13');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -751,24 +752,22 @@ async function ensureBlocksStudio() {
           if (!target) return showToast('该范例所需的开发板暂不可用');
           const { reason } = blocksSupport(target);
           if (reason) return showToast(reason);
+          // The draft board can differ from the protected handwritten project's target.
+          blocksStudio.syncForSave();
+          const sample = {
+            name: tpl.name,
+            fqbn: targetFqbn,
+            coreVersion: tpl.fqbn ? '' : state.coreVersion,
+            boardOptions: { ...(tpl.fqbn ? tpl.options : state.boardOptions) },
+            standardLink: !tpl.fqbn && $('standardLinkChk').checked,
+            files: { 'sketch.ino': '' },
+            activeFile: 'sketch.ino',
+            editorMode: 'blocks',
+            blocksWorkspace: wsJson,
+          };
+          if (!await projects.save()) return;
           trackEvent('example_load', { boardFqbn: targetFqbn, meta: { template: tpl.id, editor_mode: 'blocks' } });
-          if (tpl.fqbn) {
-            await projects.create({
-              name: tpl.name,
-              fqbn: tpl.fqbn,
-              boardOptions: tpl.options || {},
-              files: { 'sketch.ino': '' },
-              activeFile: 'sketch.ino',
-              editorMode: 'blocks',
-              blocksWorkspace: wsJson,
-            });
-          } else {
-            await projects.openSources(tpl.name, { 'sketch.ino': '' }, {
-              editorMode: 'blocks',
-              blocksWorkspace: wsJson,
-            });
-          }
-          showToast(`已载入积木范例：${tpl.name}`);
+          await projects.create(sample);
         },
         onEjectToCode: async (code, { draftProtected = false } = {}) => {
           if (draftProtected) {
@@ -896,7 +895,6 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   updateModeButtonsUI('blocks');
   syncCoreControls();
   renderOptionsDrawer();
-  if (window.innerWidth <= 1100) setSidebarOpen(false);
   // Maximize precious mobile canvas height: fold console pane into 31px strip in Block Mode on phones
   if (window.innerWidth <= 660 && !state.busy) {
     $('consolePane')?.classList.add('compact');
@@ -1305,9 +1303,13 @@ function bumpFileQuotaBadge() {
   badge.classList.add('is-bump');
 }
 
+function sidebarKey() {
+  return state.editorMode === 'blocks' ? SIDEBAR_KEY + '.blocks' : SIDEBAR_KEY;
+}
+
 function restoreSidebar() {
-  let collapsed = false;
-  try { collapsed = localStorage.getItem(SIDEBAR_KEY) === 'true'; } catch (_) {}
+  let collapsed = state.editorMode === 'blocks';
+  try { collapsed = (localStorage.getItem(sidebarKey()) ?? String(collapsed)) === 'true'; } catch (_) {}
   $('sidebar').classList.toggle('collapsed', mobileSidebar.matches || collapsed);
   syncResourceNavigation();
   syncMobileBackdrop();
@@ -1316,7 +1318,7 @@ function restoreSidebar() {
 function setSidebarOpen(open) {
   $('sidebar').classList.toggle('collapsed', !open);
   if (!mobileSidebar.matches) {
-    try { localStorage.setItem(SIDEBAR_KEY, String(!open)); } catch (_) {}
+    try { localStorage.setItem(sidebarKey(), String(!open)); } catch (_) {}
   }
   if (open && isPhoneViewport() && $('consolePane')?.classList.contains('is-mobile-open')) {
     $('consolePane').classList.remove('is-mobile-open');
@@ -4702,15 +4704,29 @@ function wireEvents() {
       blkSearchClr?.classList.toggle('hidden', !q.trim());
       blocksStudio?.searchBlocks(q);
     };
-    blkSearchEl.addEventListener('input', runBlkSearch);
+    let searchTimer;
+    const queueSearch = () => {
+      clearTimeout(searchTimer);
+      const value = blkSearchEl.value;
+      searchTimer = setTimeout(() => {
+        if (blkSearchEl.value === value) runBlkSearch();
+      }, 110);
+    };
+    blkSearchEl.addEventListener('input', (e) => {
+      clearTimeout(searchTimer);
+      if (!e.isComposing) queueSearch();
+    });
+    blkSearchEl.addEventListener('compositionend', queueSearch);
     blkSearchEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
+        clearTimeout(searchTimer);
         blkSearchEl.value = '';
         runBlkSearch();
         blkSearchEl.blur();
       }
     });
     blkSearchClr?.addEventListener('click', () => {
+      clearTimeout(searchTimer);
       blkSearchEl.value = '';
       runBlkSearch();
       blkSearchEl.focus();
