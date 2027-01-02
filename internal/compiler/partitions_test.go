@@ -38,8 +38,12 @@ func TestWholeMergedTableLimit(t *testing.T) {
 	for i := 4096; i < 0x8000; i++ {
 		data[i] = 0xff
 	}
-	if err := checkMergedLayout(input, data, table.Data); err != nil {
+	usage := MemoryUsage{FlashBytes: 123, FlashMaxBytes: 456, RAMBytes: 99}
+	if err := checkMergedLayout(input, data, table.Data, &usage); err != nil {
 		t.Fatal(err)
+	}
+	if usage.FlashBytes != 4096 || usage.FlashMaxBytes != 4096 || usage.RAMBytes != 99 {
+		t.Fatalf("must include digest, exclude bootloader and erased padding: %+v", usage)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -74,13 +78,13 @@ func TestWholeMergedTableLimit(t *testing.T) {
 				sum := md5.Sum(b[0x8000:0x8040])
 				copy(b[0x8050:], sum[:])
 			}
-			if checkMergedLayout(input, b, b[0x8000:0x8c00]) == nil {
+			if checkMergedLayout(input, b, b[0x8000:0x8c00], nil) == nil {
 				t.Fatal("accepted invalid image")
 			}
 		})
 	}
 	for _, end := range []int{0x8c00, 0x10018, 0x1001f, 0x10fff} {
-		if checkMergedLayout(input, data[:end], table.Data) == nil {
+		if checkMergedLayout(input, data[:end], table.Data, nil) == nil {
 			t.Fatalf("accepted truncation at %#x", end)
 		}
 	}

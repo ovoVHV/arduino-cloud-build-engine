@@ -500,7 +500,7 @@ func main() {
 			refreshLibraries(ctx, libraries, gate)
 		}()
 	}
-	if *warmPresets && capCompiles >= 2 && *enableFastPath && splitEnabled {
+	if *warmPresets && capCompiles >= 2 && *enableFastPath {
 		for _, target := range presetPlan(esp32CoreSpecs, esp32RunnersByVer, presetRunner, fixedPresets) {
 			wg.Add(1)
 			go func() {

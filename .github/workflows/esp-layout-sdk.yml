@@ -25,7 +25,7 @@ jobs:
       - name: Prepare disposable S3 and C3 profiles
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap python3-serial python-is-python3
+          sudo apt-get install -y bubblewrap ccache python3-serial python-is-python3
           export BASE="$RUNNER_TEMP/sdk"
           mkdir -p "$BASE"/{bin,data,user/libraries,precompiled-cores/cores} "$RUNNER_TEMP/images"
           install -m755 "$(command -v arduino-cli)" "$BASE/bin/"
@@ -45,7 +45,8 @@ jobs:
           go test -c ./internal/compiler -o "$RUNNER_TEMP/layout.test"
           cd internal/compiler
           sudo --preserve-env=ACBE_TEST_LAYOUT_CORE,ACBE_TEST_LAYOUT_SDK,ACBE_TEST_LAYOUT_EXPORT \
-            "$RUNNER_TEMP/layout.test" -test.v -test.timeout=25m -test.run='^Test(PartitionParity|SDKPartitionSwap|SDKRetentionSketch)$' | tee "$RUNNER_TEMP/layout.log"
+            "$RUNNER_TEMP/layout.test" -test.v -test.timeout=25m -test.run='^Test(PartitionParity|SDKPartitionSwap|SDKRetentionSketch|C3ResourceParity)$' | tee "$RUNNER_TEMP/layout.log"
+          grep -q '^--- PASS: TestC3ResourceParity ' "$RUNNER_TEMP/layout.log"
           grep -q '^--- PASS: TestPartitionParity ' "$RUNNER_TEMP/layout.log"
           grep -q '^--- PASS: TestSDKPartitionSwap ' "$RUNNER_TEMP/layout.log"
           grep -q '^--- PASS: TestSDKRetentionSketch ' "$RUNNER_TEMP/layout.log"

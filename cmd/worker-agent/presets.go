@@ -142,7 +142,7 @@ func refreshPresets(ctx context.Context, target presetTarget, gate *worker.Prior
 				next[id] = time.Now().Add(10 * time.Minute)
 				continue
 			}
-			log.Printf("preset %s core=%s ready split_ms=%d total_ms=%d", id, version, ms.Milliseconds(), time.Since(start).Milliseconds())
+			log.Printf("preset %s core=%s ready compile_ms=%d total_ms=%d", id, version, ms.Milliseconds(), time.Since(start).Milliseconds())
 			next[id] = time.Now().Add(30 * time.Minute)
 		}
 		timer.Reset(time.Minute)
@@ -156,7 +156,7 @@ func preparePresets(ctx context.Context, r *compiler.Runner, version string, fix
 			return err
 		}
 		if !r.CanWarmPreset(p.fqbn) {
-			return fmt.Errorf("preset %s requires an audited split-link board", p.id)
+			return fmt.Errorf("preset %s requires an audited fast-path board", p.id)
 		}
 		work, stop := context.WithTimeout(ctx, 4*time.Minute)
 		d, err := r.WarmPreset(work, in, func() bool { return ctx.Err() == nil }, true)
@@ -164,7 +164,7 @@ func preparePresets(ctx context.Context, r *compiler.Runner, version string, fix
 		if err != nil {
 			return fmt.Errorf("prebuild %s: %w", p.id, err)
 		}
-		log.Printf("prebuilt preset %s core=%s split_ms=%d", p.id, version, d.Milliseconds())
+		log.Printf("prebuilt preset %s core=%s compile_ms=%d", p.id, version, d.Milliseconds())
 	}
 	return nil
 }

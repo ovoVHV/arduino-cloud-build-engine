@@ -92,6 +92,86 @@ func TestSDKRetentionSketch(t *testing.T) {
 	}
 }
 
+// Exercise the small multi-file sketch that previously grew after warmup.
+// Both runners share the same SDK cache, including an actual Split-Link base.
+func TestC3ResourceParity(t *testing.T) {
+	base := os.Getenv("ACBE_TEST_LAYOUT_SDK")
+	if base == "" {
+		t.Skip("requires staged ESP32 SDK and ccache")
+	}
+	tmp, err := os.MkdirTemp("/dev/shm", "acbe-size-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmp)
+	const board = "esp32:esp32:esp32c3"
+	in, err := boards.ValidateAndNormalize(board, map[string]string{"CPUFreq": "20", "PartitionScheme": "huge_app", "FlashSize": "4M"}, "", map[string]string{
+		"sketch.ino": "#include \"Probe.h\"\nvoid setup(){probe();} void loop(){}\n",
+		"Probe.h":    "#pragma once\nvoid probe();\n",
+		"Probe.cpp":  "#include <Arduino.h>\n#include \"Probe.h\"\nvoid probe(){(void)millis();}\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := func(split bool) *Runner {
+		r, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, EnableFastPath: true, EnableSplitLink: split, ManagedCache: true, Incremental: true, RequireTmpfs: true,
+			Sandbox: sandbox.Config{BaseDir: base, EnableBwrap: true, EnableCgroupV2: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.BindEnvironment(board, "isolated-resource-parity")
+		return r
+	}
+	build := func(r *Runner, name string, force bool) *CompileOutput {
+		t.Helper()
+		out, err := r.Compile(context.Background(), CompileInput{OwnerID: "resource-test", JobID: "size-" + name, Input: in, StandardLink: force})
+		r.WaitPendingMaterializations()
+		if err != nil || out == nil || !out.FastPath {
+			t.Fatalf("%s: expected fast-path success: %v", name, err)
+		}
+		t.Logf("%s split=%t flash=%d ram=%d units=%d/%d elapsed=%s", name, out.SplitLink, out.Usage.FlashBytes, out.Usage.RAMBytes, out.Stages.UnitHits, out.Stages.Units, out.CompileTime)
+		if out.Usage.FlashBytes != out.FirmwareSize-0x10000 || out.Usage.FlashMaxBytes != 3<<20 || out.Usage.RAMBytes <= 0 {
+			t.Fatalf("%s: wrong resource accounting: %+v", name, out.Usage)
+		}
+		return out
+	}
+	lab, production := runner(true), runner(false)
+	build(lab, "warm", false)
+	split := build(lab, "experimental", false)
+	if !split.SplitLink {
+		t.Fatal("missing experimental reference")
+	}
+	profile, err := loadFastPathProfile(base, in.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, _ := splitBoardOptions(in.Spec.Chip, in.BoardOptions)
+	normalized, err := boards.ValidateAndNormalize(board, opts, "", in.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic, _, ok := lab.loadDynamicFastPathProfile(profile, normalized)
+	if !ok {
+		t.Fatal("missing dynamic C3 profile")
+	}
+	entry, err := loadSplitLinkBaseEntryFromDir(dynamicProfileSplitRoot(dynamic), in.Spec.Chip, "core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.meta.UserRAMMax == 0 || split.Usage.RAMBytes != entry.meta.BaseRAMB+int64(entry.meta.UserRAMMax) {
+		t.Fatal("reserved .bss arena missing or counted twice")
+	}
+	ref := build(lab, "standard", true)
+	first := build(production, "default", false)
+	repeat := build(production, "repeat", false)
+	if ref.SplitLink || first.SplitLink || repeat.SplitLink || first.Usage != ref.Usage || repeat.Usage != ref.Usage || first.SHA256 != ref.SHA256 || repeat.SHA256 != ref.SHA256 {
+		t.Fatal("default or incremental firmware differs from the standard link")
+	}
+	if repeat.Stages.UnitHits == 0 {
+		t.Fatal("standard policy lost incremental compilation")
+	}
+}
+
 func TestPartitionParity(t *testing.T) {
 	base := os.Getenv("ACBE_TEST_LAYOUT_SDK")
 	if base == "" {

@@ -1781,6 +1781,8 @@ func (r *Runner) tryCompileFastPathMode(ctx context.Context, in CompileInput, va
 	splitDiag := "na"
 	if !boards.IsAVRChip(validated.Spec.Chip) {
 		switch {
+		case in.StandardLink || !r.AllowsSplitLink(validated.Spec.BaseFQBN):
+			splitDiag = "standard"
 		case !allowSplitLink:
 			splitDiag = "fallback:post_link_check"
 		case mode == "adc":

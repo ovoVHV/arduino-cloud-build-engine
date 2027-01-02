@@ -12,7 +12,9 @@ import (
 // CanWarmPreset only permits boards bound by this process's environment audit.
 func (r *Runner) CanWarmPreset(fqbn string) bool {
 	digest, ok := r.environment.Load(fqbn)
-	return ok && digest != "" && r.AllowsSplitLink(fqbn)
+	spec, known := boards.Lookup(fqbn)
+	return ok && digest != "" && known && spec.ArchPool.IsESP32() && !boards.IsModelBoard(fqbn) &&
+		r.cfg.EnableFastPath && (!r.cfg.EnableSplitLink || r.AllowsSplitLink(fqbn))
 }
 
 // WarmPreset runs a trusted seed through the normal sandbox and cache keys.
@@ -20,7 +22,7 @@ func (r *Runner) CanWarmPreset(fqbn string) bool {
 // runner here would race with new foreground calls to WaitGroup.Add.
 func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, quiet func() bool, persist bool) (time.Duration, error) {
 	if input == nil || !r.CanWarmPreset(input.Spec.BaseFQBN) || quiet == nil {
-		return 0, errors.New("preset missing audit or split-link permission")
+		return 0, errors.New("preset requires an eligible audited fast-path board")
 	}
 	cfg := r.cfg
 	cfg.Sandbox.Background = true
@@ -45,7 +47,7 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 		if err != nil {
 			return 0, fmt.Errorf("preset compile: %w", err)
 		}
-		if out.SplitLink && len(out.FirmwareBytes) > 0 {
+		if out.FastPath && out.SplitLink == cfg.EnableSplitLink && len(out.FirmwareBytes) > 0 {
 			if persist && r.cfg.PresetDir != "" {
 				if pass == 0 && out.seedPCH == "" {
 					continue
@@ -71,10 +73,9 @@ func (r *Runner) WarmPreset(ctx context.Context, input *boards.NormalizedInput, 
 			}
 			return out.CompileTime, nil
 		}
-		// A cold first pass schedules the dynamic base. Confirm with a real
-		// overlay before reporting a warm preset. Never force split-link.
+		// The first pass can materialize a profile or an experimental base.
 	}
-	return 0, errors.New("preset still using standard link after warmup")
+	return 0, errors.New("preset did not reach the configured fast path after warmup")
 }
 
 var ErrWarmupBusy = errors.New("foreground work or disk pressure")

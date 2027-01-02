@@ -31,7 +31,9 @@
 
 在磁盘使用率 75% 至不足 85% 且未超过预算时，普通库最近 24 小时的保留上限为 256 MiB 与总预算 1/16 的较小值。重建至少 4 秒、至少 32 个单元、大归档及已知重库最后回收，最近七天保留上限为 384 MiB 与预算 1/10 的较小值，两档针对同一批库计算，不叠加。四款目标板的 U8g2 核心 PCH 另保留八小时，最多 1 GiB 或预算 1/5，取较小值。总预算、PCH 限额和高磁盘压力优先。
 
-在主 Worker 的默认 ESP32 SDK 中安装 U8g2 后，可用 `-prepare-presets -preset-dir "$PRESETS" -runtime-gc report` 离线预建。需沿用正式服务的 SDK 映射、板卡挂载、沙箱配置以及允许 S3 和 C3 的 Split-Link 策略。命令不领取线上任务。确认日志出现 `prebuilt preset s3_n16r8/u8g2`，私有目录出现 `*.seed.libs.u8g2`。未安装该库的 SDK 仍只处理原有固定预设。
+生产环境采用标准链接。可安装 [systemd 覆盖配置](../deploy/systemd/acbe-worker.service.d/90-resource-first.conf) 清除旧环境变量的分体链接白名单；同时检查启动参数中没有显式启用 `-splitlink` 或 `-splitlink-mode=on/allowlist`。重启后检查启动日志 `fastpath=true splitlink=off`。普通预热快照以 `.seed.standard` 结尾，不含分体底包，库和 PCH 仍可预热。用隔离 SDK 执行 `go test ./internal/compiler -run '^TestC3ResourceParity$' -count=1 -v`，要求预热后默认与增量固件均与标准对照相同，且重复编译命中增量缓存。
+
+在主 Worker 的默认 ESP32 SDK 中安装 U8g2 后，可用 `-prepare-presets -preset-dir "$PRESETS" -runtime-gc report` 离线预建。需沿用正式服务的 SDK 映射、板卡挂载和沙箱配置。命令不领取线上任务。确认日志出现 `prebuilt preset s3_n16r8/u8g2`，私有目录出现 `*.seed.libs.u8g2`。未安装该库的 SDK 仍只处理原有固定预设。
 
 离线预建仍针对默认 SDK。在线启用 `ACBE_WARM_PRESETS=true` 后，每套已配置的 ESP32 Core 会错峰刷新 S3 N16R8 和 C3 SuperMini；非默认 SDK 的固定示例不依赖 NeoPixel 或 U8g2。所有版本共享同一个空闲槽，受白名单、环境审计、前台负载和 85% 磁盘压力限制。按版本查找 `preset s3_n16r8 core=... ready` 及 `preset c3_supermini core=... ready`；快照按 SDK 路径和环境摘要隔离。
 

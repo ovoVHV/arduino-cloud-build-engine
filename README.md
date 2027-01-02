@@ -78,7 +78,7 @@ flowchart TB
 | 只改一个函数或一个 `.cpp` | 可用的库归档、预编译头和未受影响的编译单元 | 处理变更和受影响的依赖，重新链接、打包 |
 | 新增一个大型库 | 已安装的工具链和适用的核心 | 缓存缺失时仍须编译该库；库的数量不代表工作量 |
 | 更换板参或内核 | 只复用校验通过且兼容的结果 | 重算受影响的配置、对象或镜像，不跨 SDK 盲用 |
-| ESP32 命中 Split-Link | 已链接的基础运行时 | 编译用户代码和缺失的库，链接增量部分；不兼容时回退 |
+| ESP32 默认标准链接 | 核心、库归档、预编译头和增量对象 | 按工程实际引用链接，不随预热改用通用运行时 |
 
 `cache_hit` 指整份固件；`dynamic` 指动态预编译头（PCH）；`split-link` 指链接方式。三者独立。**跳过固件缓存不等于清空所有编译缓存。** 统计时把排队、编译、下载和真机烧录分开，别用重复下载的时间代表首编。
 
@@ -142,7 +142,7 @@ go build -trimpath -o bin/acbe-gc ./cmd/acbe-gc
 | `ACBE_ESP32_CORES`、`ACBE_ESP32_CORE_DIRS` | API 示例 `3.3.13,4.0.0`，首项默认；Worker 按 `版本=绝对路径` 逐项映射。滚动升级先 Worker 后 API，回滚顺序相反，详见[版本路由](docs/ARCHITECTURE.md#3-esp32-双内核共存) |
 | `ACBE_ENABLE_AVR32U4`、`ACBE_ENABLE_BOARD_MODELS`、`ACBE_ENABLE_STM32`、`ACBE_ENABLE_EXTENDED_BOARDS` | 分组开放附加目标，不会自动安装工具链 |
 | `ACBE_INCREMENTAL`、`ACBE_ADAPTIVE_SLOTS` | 启用适用平台的增量编译、随负载调整准入槽位 |
-| `ACBE_SPLIT_LINK_MODE`、`ACBE_SPLIT_LINK_BOARDS` | ESP32 分体链接默认关闭；建议从已验证的 `allowlist` 开始 |
+| `ACBE_SPLIT_LINK_MODE`、`ACBE_SPLIT_LINK_BOARDS` | ESP32 分体链接默认关闭，通用底包会增加 Flash 和静态 RAM，仅供隔离实验 |
 | `ACBE_WARM_PRESETS`、`ACBE_PRESET_DIR` | 空闲预热与私有快照；快照目录应位于沙箱和运行缓存之外 |
 | `ACBE_RUNTIME_GC`、`ACBE_RUNTIME_BUDGET_MB` | 运行缓存回收模式 `off / report / apply` 及预算；不负责删除用户项目 |
 
@@ -182,7 +182,8 @@ printf '%s  blink.hex\n' "$digest" | sha256sum --check -
 ```
 
 - 单文件也可传 `code`。多文件用 `files`，必须含非空的 `sketch.ino`，最多 20 个文件、合计 512 KiB。支持 `.ino`、`.h`、`.hpp`、`.c`、`.cpp`；不接收目录路径或平台保留的构建文件。
-- `fqbn` 传基础板型，选项放在 `board_options`，内核用 `core_version`。用 `no_cache: true` 跳过成品缓存，用 `standard_link: true` 对照 ESP32 标准链接。
+- `fqbn` 传基础板型，选项放在 `board_options`，内核用 `core_version`。用 `no_cache: true` 跳过成品缓存；ESP32 的 `standard_link: true` 强制标准链接并跳过成品及用户编译单元缓存，用于排障。
+- ESP32 的 Flash 用量按校验后的 APP 长度计算，含镜像头、对齐、校验及可选摘要，不含启动区或末尾擦除填充；上限取目标 APP 分区。RAM 是构建时静态估算，不是实机剩余堆。实验分体链接计入整个预留数据区。
 - ESP32 的分区菜单通过 `min_flash_mb` 提供每个选项需要的最小容量。不要为通过校验虚增 Flash；请按实物选择分区。S3 的 MSC/DFU 需要 USB-OTG，OPI Flash 仅支持 OPI PSRAM 组合。烧录前若读不出容量或芯片不符，将停止写入。
 - `sketch.ino.cpp` 是 Arduino 的中间文件名，请给自行编写的 C++ 文件使用其他名称。
 - `GET /v1/boards` 的兼容响应不一定列出全部板型。新版 IDE 同时发送 `X-ACBE-AVR32U4: download`、`X-ACBE-Board-Models: download`、`X-ACBE-Extended: flash-v1`，且服务端仍须启用对应组。请求头中的 `download` 是历史兼容值，不决定当前浏览器能否烧录。

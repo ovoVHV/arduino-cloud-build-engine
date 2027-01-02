@@ -6,7 +6,7 @@ const (
 	SchemaVersion = 3
 	// Bump when preprocessing, dependency resolution, code generation, linking
 	// or packaging changes the meaning of a build with otherwise identical inputs.
-	BuildSemanticVersion = 3
+	BuildSemanticVersion = 4
 	LibraryAuditPolicy   = "all_matching_library_files_excluding_declared_dirs_v3"
 )
 

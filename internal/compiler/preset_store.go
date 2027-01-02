@@ -61,10 +61,20 @@ func limitedRead(path string, limit int) ([]byte, error) {
 	return b, nil
 }
 
-// Snapshot only after a real split-link verification. Key includes the audited
+var standardPresetFiles = []string{"profile.json", "core.a", "bootloader.bin", "partitions.bin", "build_opt.h", "file_opts"}
+
+func (r *Runner) profileBundle(chip string) (string, []string) {
+	path := r.presetPath(chip)
+	if path != "" && !r.cfg.EnableSplitLink {
+		return path + ".standard", standardPresetFiles
+	}
+	return path, presetFiles
+}
+
+// Snapshot only after a verified fast-path compile. Key includes the audited
 // environment, compiler options, template digest and exact install prefix.
 func (r *Runner) SavePreset(input *boards.NormalizedInput) error {
-	path := r.presetPath(input.Spec.Chip)
+	path, files := r.profileBundle(input.Spec.Chip)
 	if path == "" {
 		return nil
 	}
@@ -90,7 +100,7 @@ func (r *Runner) SavePreset(input *boards.NormalizedInput) error {
 	if tmp {
 		return errors.New("cannot snapshot temporary cache")
 	}
-	return saveBundle(path, key, filepath.Join(root, "profiles", key), presetFiles)
+	return saveBundle(path, key, filepath.Join(root, "profiles", key), files)
 }
 
 // Hash the key, lengths and file contents together. Stream the large PCH
@@ -234,12 +244,12 @@ func restoreBundle(path, key, dest string, names []string) bool {
 }
 
 func (r *Runner) restorePreset(chip, key, dest string) bool {
-	path := r.presetPath(chip)
-	if path == "" || !restoreBundle(path, key, dest, presetFiles) {
+	path, files := r.profileBundle(chip)
+	if path == "" || !restoreBundle(path, key, dest, files) {
 		return false
 	}
 	invalidateSplitTierListCache(filepath.Join(dest, "split"))
-	log.Printf("preset %s restored verified core and split base", chip)
+	log.Printf("preset %s restored verified profile (split=%t)", chip, r.cfg.EnableSplitLink)
 	return true
 }
 

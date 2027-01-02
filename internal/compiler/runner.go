@@ -376,7 +376,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir)
 		if handled {
 			if fpErr == nil && fpOut != nil {
-				fpOut.PartitionSHA256, err = r.ValidateFirmware(validated, in.CoreVersion, fpOut.FirmwareBytes)
+				fpOut.PartitionSHA256, err = r.validateFirmware(validated, in.CoreVersion, fpOut.FirmwareBytes, &fpOut.Usage)
 				if err != nil {
 					return nil, err
 				}
@@ -479,7 +479,7 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		return out, fmt.Errorf("compiled firmware %s is empty", fwPath)
 	}
 
-	out.PartitionSHA256, err = r.ValidateFirmware(validated, in.CoreVersion, fwBytes)
+	out.PartitionSHA256, err = r.validateFirmware(validated, in.CoreVersion, fwBytes, &out.Usage)
 	if err != nil {
 		return out, err
 	}

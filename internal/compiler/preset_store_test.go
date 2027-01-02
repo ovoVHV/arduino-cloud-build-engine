@@ -47,6 +47,33 @@ func TestOLEDSeedIsIndependentAndAudited(t *testing.T) {
 	}
 }
 
+func TestStandardPresetWithoutSplitBase(t *testing.T) {
+	const board = "esp32:esp32:esp32c3"
+	root := t.TempDir()
+	r := &Runner{cfg: RunnerConfig{BaseDir: root, PresetDir: filepath.Join(root, "private"), EnableFastPath: true}}
+	r.BindEnvironment(board, "sdk")
+	if !r.CanWarmPreset(board) || r.AllowsSplitLink(board) {
+		t.Fatal("standard fast path should warm without split-link")
+	}
+	path, files := r.profileBundle("esp32c3")
+	for _, name := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := saveBundle(path, "key", root, files); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(root, "restored")
+	if !r.restorePreset("esp32c3", "key", dst) {
+		t.Fatal("failed to restore a standard preset")
+	}
+	r.cfg.EnableSplitLink = true
+	if r.restorePreset("esp32c3", "key", filepath.Join(root, "split")) {
+		t.Fatal("accepted a standard-only preset as a verified split base")
+	}
+}
+
 func TestPrivatePresetAtomicRestore(t *testing.T) {
 	root := t.TempDir()
 	src := filepath.Join(root, "source")

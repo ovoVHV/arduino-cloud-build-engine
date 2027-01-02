@@ -798,7 +798,6 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 
 	// 1. Fail-closed section audit: allow reserved DROM, IROM, DRAM, and (when base has UserIRAM) IRAM;
 	//    reject RTC sleep memory or any section outside reserved overlay windows -> A9 Full-Link fallback!
-	var userRAMBytes int64
 	for _, sec := range ef.Sections {
 		if (sec.Flags&elf.SHF_ALLOC) == 0 || sec.Size == 0 {
 			continue
@@ -817,9 +816,6 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 		inRAM := start >= meta.UserRAMAddr && end <= meta.UserRAMAddr+meta.UserRAMMax
 		if !inDROM && !inIROM && !inIRAM && !inRAM {
 			return nil, MemoryUsage{}, fmt.Errorf("splitlink: section %s [0x%x..0x%x) outside reserved overlay regions", sec.Name, start, end)
-		}
-		if inRAM || inIRAM {
-			userRAMBytes += int64(sec.Size)
 		}
 	}
 
@@ -1038,8 +1034,10 @@ func SpliceSplitLinkAppBin(chip string, meta *SplitLinkBaseMeta, baseSegBlob []b
 	usage := MemoryUsage{
 		FlashBytes:    int64(len(appBin)),
 		FlashMaxBytes: flashMax,
-		RAMBytes:      meta.BaseRAMB + userRAMBytes,
-		RAMMaxBytes:   ramMax,
+		// BaseRAMB removes the entire .bss arena. Even unused overlay
+		// space is unavailable to the heap; the IRAM window is not DRAM.
+		RAMBytes:    meta.BaseRAMB + int64(meta.UserRAMMax),
+		RAMMaxBytes: ramMax,
 	}
 	return appBin, usage, nil
 }
