@@ -71,6 +71,11 @@ jobs:
           curl -fsS --retry 5 --retry-connrefused "http://127.0.0.1:$STUDIO_TEST_PORT/healthz"
           node internal/web/caterina.browser.mjs
           node internal/web/board_picker.browser.mjs
+          export STUDIO_TEST_ALT_PORT=18287
+          "$RUNNER_TEMP/api-test" -addr "127.0.0.1:$STUDIO_TEST_ALT_PORT" -storage-dir "$RUNNER_TEMP/alt-storage" -esp32-cores 4.0.0,3.3.13 &
+          alt_pid=$!
+          trap 'kill "$api_pid" "$alt_pid" || true' EXIT
+          curl -fsS --retry 5 --retry-connrefused "http://127.0.0.1:$STUDIO_TEST_ALT_PORT/healthz"
           node internal/web/editor_target.browser.mjs
       - run: go build ./cmd/api-server ./cmd/worker-agent
         if: always()

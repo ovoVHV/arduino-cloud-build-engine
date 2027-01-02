@@ -6,6 +6,12 @@ const FORMAT = 'ck-arduino-project';
 const VERSION = 1;
 const encoder = new TextEncoder();
 
+export function boardMenusForCore(board, coreVersion) {
+  const menus = board?.options_by_core?.[coreVersion || board.default_core_version];
+  if (Array.isArray(menus)) return menus;
+  return Array.isArray(board?.options) ? board.options : [];
+}
+
 export function projectName(value) {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > 64 ||
       /[\u0000-\u001f\u007f]/.test(value)) throw new Error('项目名须为 1 到 64 个字符');

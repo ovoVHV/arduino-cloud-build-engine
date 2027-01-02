@@ -17,8 +17,8 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
   isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout, firmwareCoreVersion } from '/static/firmware.mjs?v=13';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
-import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=11';
+import { SOURCE_NAME, boardMenusForCore } from '/static/projects.mjs?v=3';
+import { createProjectUI } from '/static/project-ui.mjs?v=12';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
 import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=3';
 
@@ -2049,12 +2049,7 @@ function syncEditorFromState() {
 }
 
 function activeMenusForBoard(b) {
-  if (!b) return [];
-  const ver = activeCoreVersionForBoard(b);
-  if (ver && b.options_by_core && Array.isArray(b.options_by_core[ver])) {
-    return b.options_by_core[ver];
-  }
-  return Array.isArray(b.options) ? b.options : [];
+  return boardMenusForCore(b, activeCoreVersionForBoard(b));
 }
 
 function updateUploadOptionHighlights() {

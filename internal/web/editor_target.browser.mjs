@@ -1,10 +1,14 @@
 // Run against the isolated CI API with both ESP32 cores. Never enqueue a job.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
 const port = Number(process.env.STUDIO_TEST_PORT);
 assert(Number.isInteger(port) && port > 1024 && port <= 65535);
 const root = 'http://127.0.0.1:' + port + '/';
+const altPort = Number(process.env.STUDIO_TEST_ALT_PORT);
+assert(Number.isInteger(altPort) && altPort > 1024 && altPort <= 65535 && altPort !== port);
+const altRoot = 'http://127.0.0.1:' + altPort + '/';
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
 const s3 = 'esp32:esp32:esp32s3';
 const uno = 'arduino:avr:uno';
@@ -34,6 +38,72 @@ async function openBlocks(page) {
   await page.click('#modeBlocksBtn');
   await page.waitForSelector('#blocksUnsyncedBanner:visible');
   await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
+}
+
+async function exportBackup(page) {
+  await page.click('#projectsBtn');
+  const [file] = await Promise.all([page.waitForEvent('download'), page.click('#exportProject')]);
+  await page.keyboard.press('Escape');
+  assert.match(file.suggestedFilename(), /\.ckproj\.json$/);
+  return { name: file.suggestedFilename(), mimeType: 'application/json', buffer: await readFile(await file.path()) };
+}
+
+async function importBackup(page, file, reject = false) {
+  await page.click('#projectsBtn');
+  await page.setInputFiles('#projectInput', file);
+  await page.waitForSelector('#projectsDialog:not([open]), #projectMessage.error', { state: 'attached' });
+  const message = await page.textContent('#projectMessage');
+  assert.equal(await page.isVisible('#projectsDialog'), reject, message || 'unexpected import result');
+  if (reject) {
+    assert.match(message, /不支持的配置/);
+    await page.keyboard.press('Escape');
+  }
+}
+
+async function checkBackupRoundTrip() {
+  const page = await editor();
+  await page.goto(root + '?board=' + s3);
+  await page.waitForSelector('#coreSelect option', { state: 'attached' });
+  assert.equal(await page.inputValue('#coreSelect'), '3.3.13');
+  await page.click('#projectsBtn');
+  await page.click('#newProject');
+  await page.fill('#codeEditor', files['sketch.ino']);
+  await page.click('#toggleOptsBtn');
+  await page.locator('.core-seg-btn', { hasText: '4.0.0' }).click();
+  for (const [label, name] of [['Flash 容量', /^16MB/], ['分区方案', /Zigbee ZCZR 16MB with SPIFFS/]]) {
+    await page.locator('#optionsGrid .opt-row', { hasText: label }).locator('.csel-trigger').click();
+    await page.getByRole('option', { name }).click();
+  }
+  await page.click('#closeOptsBtn');
+  await page.press('#codeEditor', 'Control+s');
+  await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
+  const expected = { fqbn: s3, core_version: '4.0.0', board_options: boardOptions, files, no_cache: false };
+  await page.reload();
+  await page.waitForSelector('#coreSelect option', { state: 'attached' });
+  assert.deepEqual(await compile(page), expected);
+  const backup = await exportBackup(page);
+  await importBackup(page, backup);
+  assert.deepEqual(await compile(page), expected, 'import on the original server');
+
+  const other = await editor();
+  await other.goto(altRoot + '?board=' + s3);
+  await other.waitForSelector('#coreSelect option', { state: 'attached' });
+  assert.equal(await other.inputValue('#coreSelect'), '4.0.0');
+  await importBackup(other, backup);
+  assert.deepEqual(await compile(other), expected, 'migration to a Core 4 default');
+  const returned = await exportBackup(other);
+  assert.deepEqual(JSON.parse(returned.buffer), JSON.parse(backup.buffer));
+  const invalid = { ...JSON.parse(backup.buffer), coreVersion: '3.3.13' };
+  await importBackup(other, { ...backup, buffer: Buffer.from(JSON.stringify(invalid)) }, true);
+  assert.deepEqual(await compile(other), expected, 'invalid import must leave the open project alone');
+  await other.close();
+
+  await page.selectOption('#boardSelect', uno, { force: true });
+  await importBackup(page, returned);
+  await openBlocks(page);
+  await page.click('#modeCodeBtn');
+  assert.deepEqual(await compile(page), expected, 'migration back and return from blocks');
+  await page.close();
 }
 
 async function checkShareLink() {
@@ -133,6 +203,7 @@ async function checkProtectedTarget() {
 }
 
 try {
+  await checkBackupRoundTrip();
   const results = await Promise.allSettled([checkShareLink(), checkProtectedTarget()]);
   const failures = results.filter(r => r.status === 'rejected').map(r => r.reason);
   if (failures.length) throw new AggregateError(failures, 'editor target regression');

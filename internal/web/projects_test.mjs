@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeProject, encodeProject, legacyProject, snapshot } from './static/projects.mjs';
+import { boardMenusForCore, decodeProject, encodeProject, legacyProject, snapshot } from './static/projects.mjs';
 
 const data = {
   name: '实验 1', fqbn: 'esp32:esp32:esp32s3', coreVersion: '3.3.13',
@@ -8,6 +8,25 @@ const data = {
   files: { 'sketch.ino': '', 'config.h': '#define TEST "你好"\n', 'mode.cpp': '' },
   activeFile: 'mode.cpp',
 };
+
+test('the saved Core selects its own menus regardless of the deployment default', () => {
+  const v3 = [{ key: 'PartitionScheme', choices: [{ value: 'default' }] }];
+  const v4 = [{ key: 'PartitionScheme', choices: [{ value: 'zigbee_zczr_16MB' }] }];
+  const options_by_core = { '3.3.13': v3, '4.0.0': v4 };
+  for (const [default_core_version, options] of Object.entries(options_by_core)) {
+    const board = { default_core_version, options, options_by_core };
+    assert.deepEqual(boardMenusForCore(board, '3.3.13'), v3);
+    assert.deepEqual(boardMenusForCore(board, '4.0.0'), v4);
+    assert.deepEqual(boardMenusForCore(board, ''), options);
+  }
+});
+
+test('an explicit empty menu is distinct from a board without per-Core menus', () => {
+  const options = [{ key: 'CPU', choices: [{ value: 'default' }] }];
+  assert.deepEqual(boardMenusForCore({ options }, '3.3.13'), options);
+  assert.deepEqual(boardMenusForCore({ options, options_by_core: { '3.3.13': [] } }, '3.3.13'), []);
+  assert.deepEqual(boardMenusForCore(undefined, ''), []);
+});
 
 test('project files preserve empty code, Unicode, options and active tab, excluding ephemeral fields', () => {
   const src = { ...data, id: 48, revision: 9, lastFirmware: { token: 'x' }, serial: { port: {} } };

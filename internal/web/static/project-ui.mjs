@@ -1,6 +1,6 @@
 import {
-  LEGACY_KEY, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
-} from './projects.mjs?v=2';
+  LEGACY_KEY, boardMenusForCore, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
+} from './projects.mjs?v=3';
 import { trackEvent } from './telemetry.mjs?v=5';
 import { exportArduinoZip, extractProjectFromZip, extractProjectEntries } from './zip.mjs?v=1';
 import { prepareStandaloneProject } from './resources.mjs?v=6';
@@ -221,8 +221,9 @@ export function createProjectUI({ state, apply, toast, onImportHelpers }) {
     if (board?.core_versions?.length && data.coreVersion &&
         !board.core_versions.some(c => c.version === data.coreVersion))
       throw new Error('此内核版本不可用，未导入');
+    const menus = boardMenusForCore(board, data.coreVersion);
     if (board && Object.entries(data.boardOptions).some(([k, v]) =>
-      !board.options?.some(o => o.key === k && o.choices.some(c => c.value === v))))
+      !menus.some(o => o.key === k && o.choices.some(c => c.value === v))))
       throw new Error('项目包含当前开发板不支持的配置，未导入');
     return data;
   }
