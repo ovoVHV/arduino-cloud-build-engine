@@ -195,10 +195,10 @@ export function createProjectUI({ state, apply, toast, onImportHelpers }) {
       if (pending || !db) throw new Error(error || '请先保存当前项目');
       const row = await operation();
       current = row;
-      apply(current);
+      const modeNotice = apply(current);
       saved();
       dialog.close();
-      toast('已打开 · ' + row.name);
+      toast(modeNotice || '已打开 · ' + row.name);
     } catch (err) {
       const note = err.name === 'QuotaExceededError' ? '存储空间不足，请先导出项目' : err.message;
       if (dialog.open) message(note, true); else toast(note);

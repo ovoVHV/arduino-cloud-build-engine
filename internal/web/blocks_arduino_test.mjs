@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
-import { getBoardProfile, getPinOptionsForBoard, supportsBlocks } from './static/blocks-boards.mjs';
+import { blocksSupport, getBoardProfile, getPinOptionsForBoard, supportsBlocks } from './static/blocks-boards.mjs';
 import { createArduinoGenerator, buildToolbox, searchToolboxBlocks, sanitizeCppIdentifier } from './static/blocks-arduino.mjs';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './static/blocks-templates.mjs';
 
@@ -35,6 +35,23 @@ test('blocks use explicit profiles and never borrow Uno or S3 pins', () => {
   }
   assert.equal(getBoardProfile('arduino:avr:nano:cpu=atmega328old').label, 'Arduino Nano');
   assert(BLOCK_TEMPLATES.every(t => !t.fqbn || supportsBlocks(t.fqbn)));
+});
+
+test('ESP32 blocks only select installed Core 3.x versions, independently of the code default', () => {
+  const board = { base_fqbn: 'esp32:esp32:esp32s3', default_core_version: '4.0.0' };
+  for (const core_versions of [undefined, [], [{ version: '4.0.0' }]]) {
+    const support = blocksSupport({ ...board, core_versions }, '3.3.13');
+    assert.match(support.reason, /当前环境不支持 ESP32 积木模式.*Core 3\.x/);
+    assert.equal(support.coreVersion, undefined);
+  }
+  const v3 = { version: '3.3.13' };
+  const dual = { ...board, core_versions: [{ version: '4.0.0' }, v3] };
+  assert.deepEqual(blocksSupport(dual, '4.0.0'), { reason: '', coreVersion: v3.version });
+  assert.equal(blocksSupport({ ...board, core_versions: [v3] }).coreVersion, v3.version);
+  assert.equal(blocksSupport({ ...board, default_core_version: v3.version }).coreVersion, v3.version);
+  assert.equal(blocksSupport({ ...board, core_versions: [v3, { version: '3.3.10' }] }, '3.3.10').coreVersion, '3.3.10');
+  assert.equal(blocksSupport({ base_fqbn: 'arduino:avr:nano' }).reason, '');
+  assert(blocksSupport({ ...dual, base_fqbn: 'esp32:esp32:esp32cam' }).reason);
 });
 
 test('board profiles adapt pins, servo headers, toolbox IoT visibility, and instant keyword search', () => {

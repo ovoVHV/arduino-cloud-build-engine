@@ -18,9 +18,9 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=9';
+import { createProjectUI } from '/static/project-ui.mjs?v=10';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
-import { supportsBlocks } from './blocks-boards.mjs?v=2';
+import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=3';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
   prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
@@ -535,8 +535,10 @@ function chooseDevice(port) {
 
 function syncBlocksButton() {
   const btn = $('modeBlocksBtn');
-  btn.disabled = !supportsBlocks(state.fqbn) || !currentBoard();
-  btn.title = btn.disabled ? '当前开发板暂不支持积木编程' : '图形化积木编程';
+  const board = currentBoard();
+  // Keep the explanation accessible on touch screens when only the SDK is missing.
+  btn.disabled = !board || !supportsBlocks(state.fqbn);
+  btn.title = blocksSupport(board).reason || '图形化积木编程';
 }
 
 function flashCapabilities() {
@@ -570,8 +572,10 @@ function applyProject(data, initial = false) {
   state.boardOptions = { ...data.boardOptions };
   state.files = { ...data.files };
   state.activeFile = data.activeFile;
-  state.editorMode = data.editorMode === 'blocks' && supportsBlocks(state.fqbn) &&
-    (initial || currentBoard()) ? 'blocks' : 'code';
+  // During startup the board catalogue is not available until refreshBoards().
+  const wantsBlocks = data.editorMode === 'blocks' && supportsBlocks(state.fqbn);
+  const modeNotice = wantsBlocks && !initial ? blocksSupport(currentBoard()).reason : '';
+  state.editorMode = wantsBlocks && !modeNotice ? 'blocks' : 'code';
   state.blocksWorkspace = data.blocksWorkspace || null;
   state.blocksProtectedCode = false;
   state.blocksEditedSinceEnter = false;
@@ -602,6 +606,7 @@ function applyProject(data, initial = false) {
   renderOptionsDrawer();
   syncEditorFromState();
   setEditorMode(state.editorMode, { fromProject: true, silent: true });
+  return modeNotice;
 }
 
 /* ================= Lazy-Loaded Graphical Block Studio ================= */
@@ -723,9 +728,10 @@ async function ensureBlocksStudio() {
         },
         onSelectTemplate: async (tpl, wsJson) => {
           const targetFqbn = tpl.fqbn || state.fqbn;
-          if (!supportsBlocks(targetFqbn) || !state.boards.some(b => b.base_fqbn === targetFqbn)) {
-            return showToast('该范例所需的开发板暂不可用');
-          }
+          const target = state.boards.find(b => b.base_fqbn === targetFqbn);
+          if (!target) return showToast('该范例所需的开发板暂不可用');
+          const { reason } = blocksSupport(target);
+          if (reason) return showToast(reason);
           trackEvent('example_load', { boardFqbn: targetFqbn, meta: { template: tpl.id, editor_mode: 'blocks' } });
           if (tpl.fqbn) {
             await projects.create({
@@ -790,12 +796,11 @@ async function ensureBlocksStudio() {
 }
 
 async function setEditorMode(mode, { fromProject = false, silent = false, forceKeepCode = false } = {}) {
-  if (mode === 'blocks' && (!supportsBlocks(state.fqbn) || !currentBoard())) {
-    if (!silent) showToast('当前板卡仅支持代码模式');
-    return;
-  }
   const next = mode === 'blocks' ? 'blocks' : 'code';
   if (state.writing) return;
+  const boardAtEntry = state.fqbn;
+  const support = next === 'blocks' ? blocksSupport(currentBoard(), state.coreVersion) : null;
+  if (support?.reason) return showToast(support.reason);
   const revision = ++modeRevision;
 
   if (next === 'code') {
@@ -842,7 +847,12 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   blocksFqbn = state.fqbn;
   state.blocksProtectedCode = preserveExistingCode;
   state.blocksEditedSinceEnter = false;
-  const switchedFromV4 = enforceCore3xForBlocks();
+  const switchedCore = support.coreVersion && state.coreVersion && state.coreVersion !== support.coreVersion;
+  if (support.coreVersion) state.coreVersion = support.coreVersion;
+  if (switchedCore) {
+    sanitizeOptionsForBoard(currentBoard());
+    updateFqbnPreview();
+  }
   updateModeButtonsUI('blocks');
   syncCoreControls();
   renderOptionsDrawer();
@@ -876,8 +886,8 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
         meta: { editor_mode: 'blocks' },
       });
     }
-    if (switchedFromV4) {
-      showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + state.coreVersion);
+    if (switchedCore && state.coreVersion === support.coreVersion && state.fqbn === boardAtEntry) {
+      showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + support.coreVersion);
     } else if (!silent) {
       showToast(preserveExistingCode
         ? '已保护原手写 sketch.ino · 点「护码」浮窗可替换或返回'
@@ -886,27 +896,6 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   } catch {
     // Error already handled and reverted to code mode inside ensureBlocksStudio
   }
-}
-
-function defaultCore3xForBoard(b) {
-  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
-  const v3 = b.core_versions.find((c) => String(c.version || '').startsWith('3.'));
-  return v3 ? v3.version : (b.default_core_version || b.core_versions[0].version || '');
-}
-
-function enforceCore3xForBlocks() {
-  if (state.editorMode !== 'blocks') return false;
-  const b = currentBoard();
-  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return false;
-  const v3 = defaultCore3xForBoard(b);
-  if (v3 && state.coreVersion && !String(state.coreVersion).startsWith('3.')) {
-    state.coreVersion = v3;
-    sanitizeOptionsForBoard(b);
-    updateFqbnPreview();
-    return true;
-  }
-  if (v3 && !state.coreVersion) state.coreVersion = v3;
-  return false;
 }
 
 function currentBoard() {
@@ -920,13 +909,10 @@ function isEspBoard(board) {
 
 function activeCoreVersionForBoard(b) {
   if (b?.arch_pool === 'stm32' || b?.arch_pool === 'extended') return b.default_core_version;
-  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return b?.default_core_version || '';
-  if (state.editorMode === 'blocks') {
-    if (state.coreVersion && String(state.coreVersion).startsWith('3.') && b.core_versions.some((c) => c.version === state.coreVersion)) {
-      return state.coreVersion;
-    }
-    return defaultCore3xForBoard(b);
+  if (state.editorMode === 'blocks' && isEspBoard(b)) {
+    return blocksSupport(b, state.coreVersion).coreVersion || '';
   }
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return b?.default_core_version || '';
   if (state.coreVersion && b.core_versions.some((c) => c.version === state.coreVersion)) {
     return state.coreVersion;
   }
@@ -2679,7 +2665,7 @@ function syncBoardPicker(ctrl) {
   if (!ctrl) return;
   syncBlocksButton();
   const available = state.editorMode === 'blocks'
-    ? state.boards.filter(b => supportsBlocks(b.base_fqbn)) : state.boards;
+    ? state.boards.filter(b => !blocksSupport(b).reason) : state.boards;
   const sel = $('boardSelect');
   sel.replaceChildren(...available.map(b => new Option(b.display_name || b.base_fqbn, b.base_fqbn)));
   sel.value = state.fqbn;
@@ -2731,15 +2717,23 @@ async function refreshBoards(initial = false) {
       const requested = new URLSearchParams(location.search).get('board');
       const linked = state.boards.find(b => b.base_fqbn === requested);
       if (linked && state.fqbn !== requested) {
-        if (state.editorMode === 'blocks' && !supportsBlocks(requested)) {
-          showToast('请先切换到代码模式，再选择该板卡');
+        const reason = state.editorMode === 'blocks' && blocksSupport(linked).reason;
+        if (reason) {
+          showToast(reason);
         } else {
           state.fqbn = requested;
           state.boardOptions = {};
           clearErase();
         }
       }
-      if (!currentBoard()) state.editorMode = 'code';
+      if (state.editorMode === 'blocks') {
+        const { reason } = blocksSupport(currentBoard());
+        if (reason) {
+          state.editorMode = 'code';
+          state.blocksSyncedCode = null;
+          showToast(reason);
+        }
+      }
       sanitizeOptionsForBoard(currentBoard());
       syncBoardPicker(dropdownRegistry.get('board'));
       if (state.resource !== 'files') renderLibraries($('libSearch').value);
@@ -2893,6 +2887,12 @@ function hideBuildBadges() {
 }
 
 async function runCompile(withFlash = false) {
+  const board = currentBoard();
+  if (!board) throw new Error('尚未加载开发板列表');
+  if (state.editorMode === 'blocks') {
+    const { reason } = blocksSupport(board);
+    if (reason) throw new Error(reason);
+  }
   if (state.editorMode === 'blocks' && blocksStudio) {
     blocksStudio.flushForBuild();
   } else {
@@ -2900,8 +2900,6 @@ async function runCompile(withFlash = false) {
   }
   savePersisted();
 
-  const board = currentBoard();
-  if (!board) throw new Error('尚未加载开发板列表');
   const target = snapshotTarget(board, state.boardOptions);
   validateBoardLayout(activeMenusForBoard(board), target.boardOptions);
   const inputs = currentInputs();
@@ -3951,8 +3949,12 @@ function showResultActions(message, ...buttons) {
 }
 
 async function handleAction(withFlash) {
-  if (state.editorMode === 'blocks' && (!supportsBlocks(state.fqbn) || blocksFqbn !== state.fqbn || !blocksStudio)) {
-    return showToast('积木工作区尚未就绪，请检查板卡或切换至代码模式');
+  if (state.editorMode === 'blocks') {
+    const { reason } = blocksSupport(currentBoard());
+    if (reason) return showToast(reason);
+    if (blocksFqbn !== state.fqbn || !blocksStudio) {
+      return showToast('积木工作区尚未就绪，请检查板卡或切换至代码模式');
+    }
   }
   if (state.busy || !currentBoard()) {
     if (!state.busy) showToast('开发板列表尚未就绪，请检查网络并刷新。');
@@ -4470,12 +4472,14 @@ function wireEvents() {
   $('boardSelect').onchange = () => {
     const prevBoard = state.fqbn;
     const next = $('boardSelect').value;
-    if (state.writing || !state.boards.some(b => b.base_fqbn === next) ||
-        (state.editorMode === 'blocks' && !supportsBlocks(next))) {
+    const board = state.boards.find(b => b.base_fqbn === next);
+    const support = state.editorMode === 'blocks' ? blocksSupport(board, state.coreVersion) : null;
+    if (state.writing || !board || support?.reason) {
       syncBoardPicker(dropdownRegistry.get('board'));
-      return showToast('当前模式不可选择该开发板');
+      return showToast(support?.reason || '当前模式不可选择该开发板');
     }
     state.fqbn = next;
+    if (support?.coreVersion) state.coreVersion = support.coreVersion;
     if (prevBoard !== state.fqbn) {
       clearErase();
       trackEvent('board_select', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { from_board: prevBoard } });
@@ -4483,7 +4487,6 @@ function wireEvents() {
     dropdownRegistry.get('board')?.setValue(state.fqbn);
     if (state.resource !== 'files') renderLibraries($('libSearch').value);
     renderLocalHeaders();
-    enforceCore3xForBlocks();
     sanitizeOptionsForBoard(currentBoard());
     syncCoreControls();
     renderOptionsDrawer();
@@ -4618,9 +4621,8 @@ function wireEvents() {
   $('resetOptsBtn').onclick = () => {
     state.boardOptions = {};
     const b = currentBoard();
-    if (b && b.default_core_version) {
-      state.coreVersion = b.default_core_version;
-    }
+    const resetCore = state.editorMode === 'blocks' ? blocksSupport(b).coreVersion : b?.default_core_version;
+    if (resetCore) state.coreVersion = resetCore;
     if ($('eraseAllChk')) $('eraseAllChk').checked = false;
     if ($('standardLinkChk')) $('standardLinkChk').checked = false;
     if ($('flashBaudSelect')) {

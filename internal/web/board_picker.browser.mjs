@@ -1,5 +1,6 @@
 // Use the CI API without connecting hardware or submitting jobs.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
 const port = Number(process.env.STUDIO_TEST_PORT);
@@ -15,10 +16,91 @@ const grid = page.locator('.bp-section:not(.is-quick) .bp-card');
 const current = () => page.inputValue('#boardSelect');
 const d1 = 'esp8266:esp8266:d1_mini';
 const nano = 'arduino:avr:nano';
+const c3 = 'esp32:esp32:esp32c3';
 const pico = 'arduino:mbed_rp2040:pico';
-let step = 'direct link';
+const options = () => page.locator('#boardSelect option').evaluateAll(nodes => nodes.map(n => n.value).sort());
+const root = 'http://127.0.0.1:' + port + '/';
+const unavailable = /当前环境不支持 ESP32 积木模式.*Core 3\.x/;
+async function projectSnapshot() {
+  await page.click('#projectsBtn');
+  const [file] = await Promise.all([page.waitForEvent('download'), page.click('#exportProject')]);
+  await page.keyboard.press('Escape');
+  return JSON.parse(await readFile(await file.path(), 'utf8'));
+}
+
+let step = 'Core 4 only';
 try {
-  await page.goto('http://127.0.0.1:' + port + '/?board=' + nano);
+  // Keep the same origin and IndexedDB when simulating a change in installed SDKs.
+  let dual = false;
+  await page.route('**/v1/boards', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const b of json.boards.filter(b => b.base_fqbn.startsWith('esp32:'))) {
+      b.default_core_version = '4.0.0';
+      b.core_versions = [{ version: '4.0.0', label: 'Core 4.0.0' }];
+      if (dual) b.core_versions.push({ version: '3.3.13', label: 'Core 3.3.13' });
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.goto(root + '?board=' + c3);
+  await page.waitForSelector('#boardSelect option', { state: 'attached' });
+  const code = 'void setup() {}\nvoid loop() {} // keep me';
+  await page.fill('#codeEditor', code);
+  assert.equal(await page.inputValue('#codeEditor'), code);
+  await page.click('#modeBlocksBtn');
+  assert.match(await page.textContent('#toast'), unavailable);
+  assert.equal(await page.getAttribute('#modeCodeBtn', 'aria-selected'), 'true');
+  assert.equal(await page.inputValue('#coreSelect'), '4.0.0');
+  assert.equal(await page.inputValue('#codeEditor'), code);
+  await page.goto(root + '?board=' + c3 + '&mode=blocks');
+  await page.locator('#toast').filter({ hasText: unavailable }).waitFor();
+  assert.equal(await page.inputValue('#codeEditor'), code);
+  await page.selectOption('#boardSelect', nano, { force: true });
+  await page.click('#modeBlocksBtn');
+  await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
+  assert.deepEqual(await options(), ['arduino:avr:mega', 'arduino:avr:nano', 'arduino:avr:uno']);
+  await page.click('#modeCodeBtn');
+  assert.equal(await page.inputValue('#codeEditor'), code);
+
+  step = 'Core 4 default with 3.x installed';
+  dual = true;
+  await page.goto(root + '?board=' + c3);
+  await page.waitForSelector('#coreSelect option', { state: 'attached' });
+  await page.fill('#codeEditor', '');
+  await page.click('#modeBlocksBtn');
+  await page.locator('#toast').filter({ hasText: '已自动切换至 Core 3.3.13' }).waitFor();
+  assert.equal(await page.inputValue('#coreSelect'), '3.3.13');
+  await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
+  const original = await projectSnapshot();
+  assert.equal(original.editorMode, 'blocks');
+  assert(original.blocksWorkspace?.blocks);
+
+  step = 'restore and reopen blocks after removing 3.x';
+  dual = false;
+  await page.reload();
+  await page.locator('#toast').filter({ hasText: unavailable }).waitFor();
+  assert.equal(await page.getAttribute('#modeCodeBtn', 'aria-selected'), 'true');
+  assert.equal(await page.inputValue('#codeEditor'), original.files['sketch.ino']);
+  await page.click('#projectsBtn');
+  await page.click('#newProject');
+  await page.click('#projectsBtn');
+  await page.locator('.local-project').getByText('打开', { exact: true }).click();
+  await page.locator('#toast').filter({ hasText: unavailable }).waitFor();
+  const reopened = await projectSnapshot();
+  assert.deepEqual(reopened.blocksWorkspace, original.blocksWorkspace);
+  assert.deepEqual(reopened.files, original.files);
+
+  step = 'restore the saved blocks project when Core 3.x returns';
+  dual = true;
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
+  assert.equal(await page.getAttribute('#modeBlocksBtn', 'aria-selected'), 'true');
+  assert.equal(await page.inputValue('#coreSelect'), '3.3.13');
+  await page.click('#modeCodeBtn');
+  await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
+
+  step = 'direct link';
+  await page.goto(root + '?board=' + nano);
   await page.waitForSelector('#boardSelect option', { state: 'attached' });
   assert.equal(await current(), nano);
   assert.match(await picker.innerText(), /Nano/);
@@ -61,7 +143,6 @@ try {
     ...['uno', 'nano', 'mega'].map(id => 'arduino:avr:' + id),
     ...['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32s2', 'esp32s3'].map(id => 'esp32:esp32:' + id),
   ].sort();
-  const options = () => page.locator('#boardSelect option').evaluateAll(nodes => nodes.map(n => n.value).sort());
   await page.selectOption('#boardSelect', nano, { force: true });
   await page.click('#modeBlocksBtn');
   await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
@@ -80,7 +161,6 @@ try {
   }
   await search.fill('C3');
   await search.press('Enter');
-  const c3 = 'esp32:esp32:esp32c3';
   assert.equal(await current(), c3);
   assert.match(await picker.innerText(), /ESP32-C3/);
   assert.match(await page.textContent('#blocklyDiv'), /ESP32 物联网/);

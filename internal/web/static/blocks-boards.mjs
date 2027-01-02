@@ -290,6 +290,20 @@ export function supportsBlocks(fqbn) {
   return typeof fqbn === 'string' && Object.hasOwn(PROFILES, fqbn);
 }
 
+// A pin profile alone does not mean this deployment can compile its blocks.
+export function blocksSupport(board, preferred = '') {
+  if (!supportsBlocks(board?.base_fqbn)) return { reason: '当前开发板暂不支持积木编程' };
+  if (!PROFILES[board.base_fqbn].isEsp32) return { reason: '', coreVersion: '' };
+
+  const versions = Array.isArray(board.core_versions)
+    ? board.core_versions.map(c => c?.version)
+    : [board.default_core_version];
+  const compatible = versions.filter(v => typeof v === 'string' && v.startsWith('3.'));
+  const coreVersion = compatible.includes(preferred) ? preferred : compatible[0];
+  if (!coreVersion) return { reason: '当前环境不支持 ESP32 积木模式，需要安装 Core 3.x。可继续使用代码模式。' };
+  return { reason: '', coreVersion };
+}
+
 export function getBoardProfile(fqbn) {
   const key = String(fqbn || '').split(':').slice(0, 3).join(':');
   if (!supportsBlocks(key)) throw new RangeError('当前开发板没有积木引脚配置');
