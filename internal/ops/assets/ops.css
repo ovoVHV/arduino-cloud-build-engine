@@ -998,6 +998,10 @@ html.theme-animating * {
 .stage-bar span { display: block; height: 100%; }
 
 /* ==================== Tables ==================== */
+.ba-visitor-filter { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+.ba-visitor, .ba-no-visitor { margin-top: 3px; font-size: 11px; white-space: nowrap; }
+.ba-visitor { display: block; padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; }
+.ba-visitor:hover, .ba-visitor:focus-visible { text-decoration: underline; }
 .filter-bar {
   display: flex;
   align-items: center;

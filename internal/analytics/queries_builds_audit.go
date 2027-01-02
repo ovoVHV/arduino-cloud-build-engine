@@ -110,6 +110,7 @@ type BuildAuditFilter struct {
 	Status       string // all | succeeded | failed | cancelled
 	Board        string // optional base_fqbn
 	NoCacheOnly  bool
+	VisitorJob   string // resolve the exact visitor from an existing job, not a display prefix
 	Query        string
 	Limit        int
 }
@@ -335,6 +336,12 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 	}
 	if f.NoCacheOnly {
 		where = append(where, "f.no_cache = TRUE")
+	}
+	if job := strings.TrimSpace(f.VisitorJob); job != "" {
+		where = append(where, fmt.Sprintf(
+			"f.visitor_id = (SELECT NULLIF(visitor_id, '') FROM analytics_build_facts WHERE job_id = $%d)", argIdx))
+		args = append(args, job)
+		argIdx++
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := "%" + q + "%"

@@ -493,6 +493,13 @@ func main() {
 			}
 		}()
 	}
+	if len(pools) == 1 && pools[0] == boards.PoolExtended && *incremental && strings.EqualFold(os.Getenv("ACBE_EXTENDED_PREWARM"), "true") {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			warmVariants(ctx, baseRunner, gate)
+		}()
+	}
 	if *warmPresets && capCompiles >= 2 && *enableFastPath && len(libraries) > 0 {
 		wg.Add(1)
 		go func() {
@@ -517,4 +524,52 @@ func main() {
 		}
 	}
 	log.Printf("worker-agent shut down cleanly")
+}
+
+// A single-slot worker cannot reserve a gate slot for background work.
+// Cancel on foreground demand and bound retries on a busy host.
+func warmVariants(ctx context.Context, r *compiler.Runner, gate *worker.PriorityCompileGate) {
+	ctx, stop := context.WithTimeout(ctx, 5*time.Minute)
+	defer stop()
+	for _, id := range []string{boards.Pico, boards.Minima, boards.UnoR4WiFi} {
+		for attempt := 0; attempt < 2; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			if !gate.WarmupAllowed() {
+				continue
+			}
+			attempt++
+			build, cancel := context.WithCancel(ctx)
+			go func() {
+				tick := time.NewTicker(200 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-build.Done():
+						return
+					case <-tick.C:
+						if !gate.WarmupAllowed() {
+							cancel()
+							return
+						}
+					}
+				}
+			}()
+			size, err := r.WarmVariant(build, id)
+			interrupted := build.Err() != nil
+			cancel()
+			if interrupted {
+				continue
+			}
+			if err != nil {
+				log.Printf("variant prewarm skipped %s: %v", id, err)
+			} else {
+				log.Printf("variant prewarm ready %s bytes=%d", id, size)
+			}
+			break
+		}
+	}
 }

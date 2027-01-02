@@ -140,12 +140,19 @@ func (r *Runner) beginUnits(in CompileInput, jobDir string, count int) *unitSess
 		return nil
 	}
 	u := &unitSession{store: &r.units, scope: key, dir: dir}
-	u.restore()
+	if e := u.store.load(key); e != nil {
+		u.restoreEntry(e)
+	} else if in.Input.Spec.ArchPool == boards.PoolExtended {
+		u.restoreEntry(r.variantSeedFor(in.Input, env))
+	}
 	return u
 }
 
 func (u *unitSession) restore() {
-	e := u.store.load(u.scope)
+	u.restoreEntry(u.store.load(u.scope))
+}
+
+func (u *unitSession) restoreEntry(e *unitEntry) {
 	if e == nil {
 		return
 	}

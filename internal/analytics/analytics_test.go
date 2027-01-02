@@ -572,6 +572,36 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	if !found {
 		t.Fatal("audit lost compile stages after a legacy upsert")
 	}
+	var anchor string
+	for _, row := range auditBefore.Builds {
+		if row.VisitorID == "vid_spammer_00001" {
+			anchor = row.JobID
+			break
+		}
+	}
+	if anchor == "" {
+		t.Fatal("missing anchor for visitor filter")
+	}
+	for _, tc := range []struct {
+		job, status, query string
+		want               int
+	}{
+		{anchor, "failed", "SingleSpam", 8},
+		{anchor, "succeeded", "", 0},
+		{"job_missing", "", "", 0},
+	} {
+		got, err := store2.QueryBuildAudit(ctx, dr30, analytics.FilterAll, analytics.BuildAuditFilter{
+			VisitorJob: tc.job, Status: tc.status, Query: tc.query,
+		})
+		if err != nil || len(got.Builds) != tc.want || int(got.TotalMatched) != tc.want {
+			t.Fatalf("visitor filter %+v: rows=%d total=%d err=%v", tc, len(got.Builds), got.TotalMatched, err)
+		}
+		for _, row := range got.Builds {
+			if row.VisitorID != "vid_spammer_00001" {
+				t.Fatal("unrelated visitor in filtered list")
+			}
+		}
+	}
 	if auditBefore.RealBuilds != 12 || auditBefore.AutoTestBuilds != 1 || auditBefore.AITestBuilds != 0 {
 		t.Fatalf("unexpected audit counts before reclassify: real=%d auto=%d ai=%d",
 			auditBefore.RealBuilds, auditBefore.AutoTestBuilds, auditBefore.AITestBuilds)

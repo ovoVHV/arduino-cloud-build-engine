@@ -86,6 +86,7 @@ type CompileOutput struct {
 // Runner executes isolated arduino-cli compilations without owning HTTP, queues, or storage.
 type Runner struct {
 	bluePill        atomic.Pointer[bluePillSeeds]
+	variantSeeds    sync.Map // FQBN -> immutable variantSeed, at most three boards
 	libReuse        *libraryReuseMemo
 	units           unitStore
 	environment     sync.Map

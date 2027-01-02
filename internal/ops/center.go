@@ -144,6 +144,7 @@ func (p *portal) handleAPI(w http.ResponseWriter, r *http.Request) {
 				Status:       q.Get("status"),
 				Board:        q.Get("board"),
 				NoCacheOnly:  q.Get("no_cache") == "1" || q.Get("no_cache") == "true",
+				VisitorJob:   q.Get("visitor_job"),
 				Query:        q.Get("q"),
 				Limit:        120,
 			})

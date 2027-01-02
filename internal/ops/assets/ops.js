@@ -1260,6 +1260,7 @@ async function renderBuildsAudit(root) {
     status: f.status,
     board: f.board,
     no_cache: f.noCache ? '1' : '',
+    visitor_job: f.visitor?.job || '',
     q: f.q,
   });
   updateTopbarMeta(d.range);
@@ -1395,6 +1396,7 @@ function renderBuildAuditTab(host, d) {
           <button type="button" class="btn btn-sm btn-primary" id="baApplyBtn">查询</button>
           <button type="button" class="btn btn-sm btn-ghost" id="baResetBtn">重置</button>
         </div>
+        ${f.visitor ? `<div class="ba-visitor-filter"><button type="button" id="baClearVisitor" class="btn btn-sm btn-ghost" title="清除访客筛选" aria-label="清除访客筛选">访客 ${esc(f.visitor.label)} &times;</button><span class="soft">匹配 ${fmtNum(d.total_matched)} 条</span></div>` : ''}
         <div id="baLogTable"></div>
       </div>
     `;
@@ -1408,6 +1410,10 @@ function renderBuildAuditTab(host, d) {
       loadCurrentView();
     };
     $('baApplyBtn').addEventListener('click', applyFilter);
+    $('baClearVisitor')?.addEventListener('click', () => {
+      delete f.visitor;
+      loadCurrentView();
+    });
     $('baSearchInp').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyFilter(); });
     $('baResetBtn').addEventListener('click', () => {
       state.buildFilter = { classFilter: '', status: 'all', board: 'all', noCache: false, q: '' };
@@ -1461,7 +1467,10 @@ function renderBuildAuditTab(host, d) {
               r.flash_succeeded ? '<span class="tag tag-green">烧录✓</span>' : '',
               r.downloaded ? '<span class="tag tag-blue">下载</span>' : '',
             ].filter(Boolean).join(' ') || '<span class="soft">未交付</span>';
-            return `<div>${del}</div><div class="soft" style="font-size:11px;margin-top:2px">${esc(r.os_family)} · ${esc(r.browser_family)}</div>`;
+            const visitor = r.visitor_id && r.visitor_short
+              ? `<button type="button" class="ba-visitor mono" data-jid="${esc(r.job_id)}" title="只看此访客的编译记录">访客 ${esc(r.visitor_short)}</button>`
+              : '<div class="soft ba-no-visitor">无访客编号</div>';
+            return `<div>${del}</div><div class="soft" style="font-size:11px;margin-top:2px">${esc(r.os_family)} · ${esc(r.browser_family)}</div>${visitor}`;
           },
         },
         {
@@ -1474,6 +1483,14 @@ function renderBuildAuditTab(host, d) {
       searchable: false,
       emptyText: '当前筛选条件下暂无编译流水（可把顶部流量切到「全部流量」查看历史与测试记录）',
       onRender: (wrap) => {
+        wrap.querySelectorAll('.ba-visitor').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const row = rowById.get(btn.dataset.jid);
+            if (!row?.visitor_id) return;
+            f.visitor = { job: row.job_id, label: row.visitor_short };
+            loadCurrentView();
+          });
+        });
         wrap.querySelectorAll('.ba-inspect').forEach((btn) => {
           btn.addEventListener('click', () => {
             const row = rowById.get(btn.dataset.jid);
