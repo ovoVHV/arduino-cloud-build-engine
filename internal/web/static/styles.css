@@ -3499,6 +3499,14 @@ input[type="text"].tab-pop-search:focus {
   overflow-wrap: anywhere;
 }
 #flashNotice { padding: 5px 12px; background: var(--surface); border-bottom: 1px solid var(--border); }
+#flashNotice.pin-conflict { color: var(--red); font-weight: 600; }
+.blockly-host .ck-pin-conflict .blocklyFieldRect {
+  fill: #b91c1c !important;
+  fill-opacity: 1;
+  stroke: #fecaca !important;
+  stroke-width: 2px;
+}
+.blockly-host .ck-pin-conflict .blocklyText { fill: #fff !important; }
 .lib-warning { margin-top: 5px; }
 .lib-warning .source-action { display: block; margin-top: 4px; }
 .lib-target { padding: 0 10px 7px; font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
@@ -4574,6 +4582,10 @@ input[type="text"].bf-search:focus {
     left: 12px;
     text-align: center;
     transform: translateY(-6px);
+  }
+  body:has(#flashNotice.pin-conflict:not(.hidden)) .toast {
+    top: auto;
+    bottom: calc(34px + env(safe-area-inset-bottom));
   }
 }
 

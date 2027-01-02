@@ -106,6 +106,87 @@ async function checkBackupRoundTrip() {
   await page.close();
 }
 
+async function checkBlockPinRoundTrip() {
+  const page = await editor();
+  const c3 = 'esp32:esp32:esp32c3';
+  page.on('console', msg => {
+    if (msg.text().includes("Cannot set the dropdown's value")) errors.push(msg.text());
+  });
+  await page.addInitScript(() => {
+    window.picks = 0;
+    Object.defineProperty(navigator, 'serial', { configurable: true, value: Object.assign(new EventTarget(), {
+      getPorts: async () => [],
+      requestPort: async () => { window.picks++; throw new DOMException('test', 'NotFoundError'); },
+    }) });
+  });
+  const board = fqbn => page.selectOption('#boardSelect', fqbn, { force: true });
+  const pins = () => page.evaluate(() => {
+    const values = {};
+    for (const b of Blockly.getMainWorkspace().getAllBlocks(false)) {
+      for (const input of b.inputList) for (const f of input.fieldRow) {
+        if (f.pinKind) values[b.id + ':' + f.name] = f.getValue();
+      }
+    }
+    return values;
+  });
+  const checkConflict = async () => {
+    await page.waitForSelector('#flashNotice.pin-conflict');
+    assert.match(await page.innerText('#flashNotice'), /17.*重选.*不能烧录/);
+    const marked = page.locator('#blocklyDiv .ck-pin-conflict');
+    assert.equal(await marked.count(), 1);
+    assert.match(await marked.textContent(), /17/);
+    assert.equal(await marked.locator('.blocklyFieldRect').evaluate(el => getComputedStyle(el).fill), 'rgb(185, 28, 28)');
+    assert.ok(await page.isDisabled('#flashBtn'));
+    // Exercise the handler independently of the disabled button, as a retry action would.
+    await page.evaluate(() => document.querySelector('#flashBtn').onclick());
+    assert.equal(await page.evaluate(() => window.picks), 0);
+  };
+
+  await page.goto(root + '?board=' + s3);
+  await page.waitForSelector('#coreSelect option', { state: 'attached' });
+  await page.click('#projectsBtn');
+  await page.click('#newProject');
+  await page.click('#modeBlocksBtn');
+  await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('digitalWrite(2, LOW)'));
+  await page.evaluate(() => {
+    const low = Blockly.getMainWorkspace().getBlocksByType('ck_digital_write').find(b => b.getFieldValue('STATE') === 'LOW');
+    low.setFieldValue('17', 'PIN');
+  });
+  const expected = await pins();
+  assert.deepEqual(Object.values(expected).sort(), ['17', '2']);
+  await board(c3);
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
+  const backup = await exportBackup(page);
+  const original = await compile(page);
+  assert.equal(original.fqbn, c3);
+  assert.match(original.files['sketch.ino'], /digitalWrite\(2, HIGH\);[\s\S]*digitalWrite\(17, LOW\);/);
+  await checkConflict();
+  await page.reload();
+  await checkConflict();
+  assert.deepEqual(await pins(), expected, 'saved pin fields after refresh');
+  assert.deepEqual(await compile(page), original);
+  await board(s3);
+  await page.waitForSelector('#flashBtn:enabled');
+  assert.equal(await page.locator('.ck-pin-conflict').count(), 0);
+  await importBackup(page, backup);
+  await checkConflict();
+  assert.deepEqual(await pins(), expected, 'all pin fields after importing the original backup');
+  assert.deepEqual(await compile(page), original);
+  await page.click('#blocksFitBtn');
+  await page.locator('#blocklyDiv .ck-pin-conflict').click();
+  await page.locator('.blocklyMenuItem').filter({ hasText: /^GPIO 4$/ }).click();
+  await page.waitForSelector('#flashBtn:enabled');
+  assert.equal(await page.locator('.ck-pin-conflict').count(), 0);
+  assert.match((await compile(page)).files['sketch.ino'], /digitalWrite\(4, LOW\);/);
+  await page.click('#blocksUndoBtn');
+  await checkConflict();
+  assert.deepEqual(await pins(), expected, 'undo must restore the conflicting pin');
+  await page.click('#blocksRedoBtn');
+  await page.waitForSelector('#flashBtn:enabled');
+  await page.close();
+}
+
 async function checkShareLink() {
   const page = await editor();
   let releaseLibraries;
@@ -203,6 +284,7 @@ async function checkProtectedTarget() {
 }
 
 try {
+  await checkBlockPinRoundTrip();
   await checkBackupRoundTrip();
   const results = await Promise.allSettled([checkShareLink(), checkProtectedTarget()]);
   const failures = results.filter(r => r.status === 'rejected').map(r => r.reason);

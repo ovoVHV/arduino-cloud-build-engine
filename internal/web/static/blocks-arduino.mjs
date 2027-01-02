@@ -1,7 +1,7 @@
 // CK Arduino Studio — Mixly-grade universal Blockly blocks, clean Arduino C++ generator,
 // board-aware dynamic toolbox (12 categories, 120+ blocks), and instant keyword search.
 
-import { getBoardProfile, getPinOptionsForBoard } from './blocks-boards.mjs?v=2';
+import { getBoardProfile, getPinOptionsForBoard, supportsPin, UNRESOLVED_PIN } from './blocks-boards.mjs?v=4';
 import {
   registerPeripheralBlocks,
   registerPeripheralGenerators,
@@ -85,13 +85,8 @@ export function sanitizeCppIdentifier(rawName, prefix = 'v', usedMap = null) {
   return candidate;
 }
 
-function resolvePinExpr(rawPin, profile) {
-  const pin = String(rawPin || '').trim();
-  if (!pin) return profile.ledPin || '2';
-  if (pin === 'LED_BUILTIN' && profile.isEsp32) {
-    return profile.ledPin || '2';
-  }
-  return pin;
+function resolvePinExpr(rawPin) {
+  return rawPin || UNRESOLVED_PIN;
 }
 
 function pinIdSuffix(pinExpr) {
@@ -111,12 +106,65 @@ function indentLines(code, spaces = 2) {
 const fqbnGetterByBlockly = new WeakMap();
 
 function makePinDropdown(Blockly) {
-  return (kind = 'digital', fallback = '') => new Blockly.FieldDropdown(function () {
-    const getter = fqbnGetterByBlockly.get(Blockly);
-    const fqbn = getter ? getter() : 'esp32:esp32:esp32s3';
-    const cur = this && typeof this.getValue === 'function' ? this.getValue() : fallback;
-    return getPinOptionsForBoard(fqbn, kind, cur);
-  });
+  class PinDropdown extends Blockly.FieldDropdown {
+    constructor(kind) {
+      super(function () {
+        const fqbn = fqbnGetterByBlockly.get(Blockly)();
+        return getPinOptionsForBoard(fqbn, kind, this.pendingPin ?? this.getValue());
+      });
+      this.pinKind = kind;
+    }
+
+    // Blockly validates against a cached menu before assigning a restored or undone value.
+    doClassValidation_(value) {
+      const raw = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+      const pin = /^(?:0|[1-9]\d{0,2}|A\d{1,2}|LED_BUILTIN)$/.test(raw) ? raw : UNRESOLVED_PIN;
+      this.pendingPin = pin;
+      this.getOptions(false);
+      this.pendingPin = null;
+      return super.doClassValidation_(pin);
+    }
+
+    loadState(value) {
+      super.loadState(value ?? UNRESOLVED_PIN);
+      this.pinRestored = true;
+    }
+  }
+  return kind => new PinDropdown(kind);
+}
+
+function* workspacePinFields(workspace) {
+  for (const block of workspace.getAllBlocks(false)) {
+    for (const input of block.inputList) {
+      for (const field of input.fieldRow) if (field.pinKind) yield field;
+    }
+  }
+}
+
+export function refreshPinFields(workspace, { restoring = false } = {}) {
+  for (const field of workspacePinFields(workspace)) {
+    if (restoring) {
+      // An omitted field never receives loadState. Its constructor default is not user input.
+      if (!field.pinRestored) field.setValue(UNRESOLVED_PIN, false);
+    } else {
+      field.setValue(field.getValue(), false);
+      field.forceRerender();
+    }
+  }
+}
+
+export function checkWorkspacePins(workspace, fqbn) {
+  const conflicts = new Set();
+  for (const field of workspacePinFields(workspace)) {
+    const pin = field.getValue();
+    const invalid = !supportsPin(fqbn, field.pinKind, pin);
+    field.getSvgRoot()?.classList.toggle('ck-pin-conflict', invalid);
+    if (invalid) conflicts.add(pin);
+  }
+  if (!conflicts.size) return '';
+  if (conflicts.has(UNRESOLVED_PIN)) return '部分引脚无法恢复。请重选标红引脚，暂不能烧录。';
+  const pins = [...conflicts].slice(0, 5).join('、') + (conflicts.size > 5 ? ' 等' : '');
+  return `当前板型不支持所选引脚：${pins}。请重选标红引脚或切回原板，暂不能烧录。`;
 }
 
 const registeredBlockly = new WeakSet();

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import { blocksSupport, getBoardProfile, getPinOptionsForBoard, supportsBlocks } from './static/blocks-boards.mjs';
-import { createArduinoGenerator, buildToolbox, searchToolboxBlocks, sanitizeCppIdentifier } from './static/blocks-arduino.mjs';
+import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks, sanitizeCppIdentifier } from './static/blocks-arduino.mjs';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './static/blocks-templates.mjs';
 
 const require = createRequire(import.meta.url);
@@ -18,6 +18,7 @@ function generateFromJson(wsJson, fqbn) {
   Blockly.Events.disable();
   try {
     Blockly.serialization.workspaces.load(wsJson, ws);
+    refreshPinFields(ws, { restoring: true });
     return gen.workspaceToCode(ws);
   } finally {
     ws.dispose();
@@ -79,6 +80,84 @@ test('board profiles adapt pins, servo headers, toolbox IoT visibility, and inst
   assert.equal(opts[0][1], '48');
 });
 
+test('changing boards never rewires blink pins after save and reload', () => {
+  for (const [from, to, pin, conflict] of [
+    ['esp32c3', 'esp32', '8', true], ['esp32s2', 'esp32c3', '15', true],
+    ['esp32s3', 'esp32c3', '17', true], ['esp32s3', 'esp32c3', '2', false],
+  ]) {
+    let board = 'esp32:esp32:' + from;
+    const gen = createArduinoGenerator(Blockly, () => board);
+    const ws = new Blockly.Workspace();
+    Blockly.Events.disable();
+    try {
+      Blockly.serialization.workspaces.load(createStarterWorkspace(board), ws);
+      const low = () => ws.getBlocksByType('ck_digital_write').find(b => b.getFieldValue('STATE') === 'LOW');
+      low().setFieldValue(pin, 'PIN');
+      board = 'esp32:esp32:' + to;
+      refreshPinFields(ws);
+      assert.equal(!!checkWorkspacePins(ws, board), conflict);
+      const before = gen.workspaceToCode(ws);
+      assert.ok(before.includes(`digitalWrite(${pin}, LOW);`));
+      const saved = Blockly.serialization.workspaces.save(ws);
+      Blockly.serialization.workspaces.load(saved, ws);
+      refreshPinFields(ws, { restoring: true });
+      assert.equal(low().getFieldValue('PIN'), pin);
+      assert.equal(gen.workspaceToCode(ws), before);
+      assert.equal(!!checkWorkspacePins(ws, board), conflict);
+      board = 'esp32:esp32:' + from;
+      refreshPinFields(ws);
+      assert.equal(checkWorkspacePins(ws, board), '');
+    } finally {
+      ws.dispose();
+      Blockly.Events.enable();
+    }
+  }
+});
+
+test('pin fields keep their pin kind, not just their field name, through serialization', () => {
+  const board = 'arduino:avr:uno';
+  createArduinoGenerator(Blockly, () => board);
+  const ws = new Blockly.Workspace();
+  const blocks = [
+    { type: 'ck_digital_write', fields: { PIN: '4' } },
+    { type: 'ck_analog_write', fields: { PIN: '4' } },
+    { type: 'ck_analog_read', fields: { PIN: 'A7' } },
+    { type: 'ck_ultrasonic_cm', fields: { TRIG: '17', ECHO: '0' } },
+    { type: 'ck_uart2_init', fields: { RX: '20', TX: '21' } },
+    { type: 'ck_car_move', fields: { L1: '5', L2: '6', R1: '12', R2: '9' } },
+  ];
+  Blockly.Events.disable();
+  try {
+    Blockly.serialization.workspaces.load({ blocks: { languageVersion: 0, blocks } }, ws);
+    Blockly.serialization.workspaces.load(Blockly.serialization.workspaces.save(ws), ws);
+    for (const { type, fields } of blocks) {
+      const [block] = ws.getBlocksByType(type);
+      for (const [name, pin] of Object.entries(fields)) assert.equal(block.getFieldValue(name), pin);
+    }
+    const issue = checkWorkspacePins(ws, board);
+    assert.match(issue, /不支持/);
+    for (const { type } of blocks.slice(1)) {
+      const [block] = ws.getBlocksByType(type);
+      assert.match(checkWorkspacePins({ getAllBlocks: () => [block] }, board), /不支持/, type);
+    }
+    const field = ws.getBlocksByType('ck_analog_read')[0].getField('PIN');
+    field.loadState('not a pin');
+    assert.match(checkWorkspacePins(ws, board), /无法恢复/);
+    assert.equal(field.getValue(), 'CK_PIN_REQUIRED');
+    Blockly.serialization.workspaces.load({ blocks: { languageVersion: 0, blocks: [
+      { type: 'ck_uart2_init', fields: { TX: '11' } },
+    ] } }, ws);
+    refreshPinFields(ws, { restoring: true });
+    const [serial] = ws.getBlocksByType('ck_uart2_init');
+    assert.equal(serial.getFieldValue('RX'), 'CK_PIN_REQUIRED');
+    assert.equal(serial.getFieldValue('TX'), '11');
+    assert.match(checkWorkspacePins(ws, board), /无法恢复/);
+  } finally {
+    ws.dispose();
+    Blockly.Events.enable();
+  }
+});
+
 test('sanitizeCppIdentifier handles Chinese names, reserved words, and uniqueness', () => {
   const used = new Map();
   const a = sanitizeCppIdentifier('温度', 'var', used);
@@ -98,6 +177,7 @@ test('all 11 curated Mixly block templates generate clean, compilable Arduino C+
     const code = generateFromJson(wsJson, fqbn);
     assert.ok(code.includes('void setup()'), `${tpl.id} missing setup()`);
     assert.ok(code.includes('void loop()'), `${tpl.id} missing loop()`);
+    assert.ok(!code.includes('CK_PIN_REQUIRED'), `${tpl.id} missing pin`);
     assert.equal(/\b(float|long|int|String|bool)\s+[^\x00-\x7F]/.test(code), false, `${tpl.id} had non-ASCII C++ ident`);
   }
 
@@ -188,5 +268,6 @@ test('Mixly core & hardware abstractions adapt seamlessly between AVR and ESP32'
   const espCode = generateFromJson(wsJson, 'esp32:esp32:esp32');
   assert.ok(espCode.includes('#include <Preferences.h>'));
   assert.ok(espCode.includes('#include <HardwareSerial.h>'));
+  assert.ok(espCode.includes('ckUart2.begin(9600, SERIAL_8N1, 10, 11);'));
   assert.ok(espCode.includes('void IRAM_ATTR ckOnInterrupt_1()'));
 });

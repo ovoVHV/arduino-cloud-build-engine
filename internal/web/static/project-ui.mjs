@@ -44,7 +44,7 @@ async function recoverInterrupted(db, active) {
   return active;
 }
 
-export function createProjectUI({ state, apply, toast, onImportHelpers }) {
+export function createProjectUI({ state, apply, toast, onImportHelpers, beforeManualSnapshot }) {
   const dialog = $('projectsDialog');
   const title = $('projectTitle');
   let db, current, pending, saving, switching = false, error = '';
@@ -128,6 +128,7 @@ export function createProjectUI({ state, apply, toast, onImportHelpers }) {
   }
 
   async function manualSave() {
+    beforeManualSnapshot?.();
     if (await save()) {
       trackEvent('project_save', { boardFqbn: state.fqbn, coreVersion: state.coreVersion, meta: { file_count: Object.keys(state.files || {}).length } });
       toast('已保存到本机浏览器 · ' + current.name);
@@ -390,6 +391,7 @@ export function createProjectUI({ state, apply, toast, onImportHelpers }) {
     $('saveProjectBtn').onclick = manualSave;
     $('projectsBtn').onclick = async () => {
       if (switching) return;
+      beforeManualSnapshot?.();
       title.value = current.name;
       dialog.showModal();
       message(error, !!error);

@@ -310,13 +310,22 @@ export function getBoardProfile(fqbn) {
   return PROFILES[key];
 }
 
-export function getPinOptionsForBoard(fqbn, kind = 'digital', currentValue = '') {
+export const UNRESOLVED_PIN = 'CK_PIN_REQUIRED';
+
+function boardPins(fqbn, kind) {
   const p = getBoardProfile(fqbn);
-  const base = kind === 'analog' ? p.analogPins : kind === 'pwm' ? p.pwmPins : p.digitalPins;
-  const opts = base.map(([label, val]) => [label, val]);
-  const cur = String(currentValue || '').trim();
+  return kind === 'analog' ? p.analogPins : kind === 'pwm' ? p.pwmPins : p.digitalPins;
+}
+
+export function supportsPin(fqbn, kind, value) {
+  return boardPins(fqbn, kind).some(([, pin]) => pin === value);
+}
+
+export function getPinOptionsForBoard(fqbn, kind = 'digital', currentValue = '') {
+  const opts = boardPins(fqbn, kind).map(([label, val]) => [label, val]);
+  const cur = String(currentValue ?? '').trim();
   if (cur && !opts.some(([, v]) => v === cur)) {
-    opts.unshift([`自定义 (${cur})`, cur]);
+    opts.unshift([cur === UNRESOLVED_PIN ? '无法恢复，请重选' : `${cur} (待重选)`, cur]);
   }
   return opts;
 }

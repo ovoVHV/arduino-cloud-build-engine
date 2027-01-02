@@ -18,9 +18,9 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME, boardMenusForCore } from '/static/projects.mjs?v=3';
-import { createProjectUI } from '/static/project-ui.mjs?v=12';
+import { createProjectUI } from '/static/project-ui.mjs?v=13';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
-import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=3';
+import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=4';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
   prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
@@ -494,6 +494,7 @@ function loadTheme() {
 const projects = createProjectUI({
   state,
   apply: applyProject,
+  beforeManualSnapshot: () => blocksStudio?.syncForSave(),
   toast: showToast,
   onImportHelpers: importHelperRawItems,
 });
@@ -550,15 +551,22 @@ function flashLimit() {
   return flashRestriction(state.fqbn, state.boardOptions, flashCapabilities());
 }
 
+function blockPinConflict() {
+  return state.editorMode === 'blocks' ? blocksStudio?.pinConflict() || '' : '';
+}
+
 function refreshFlashAction() {
   const reason = flashLimit();
+  const conflict = blockPinConflict();
   const btn = $('flashBtn');
   const ext = state.fqbn === PICO ? 'UF2' : currentBoard()?.arch_pool === 'avr' ? 'HEX' : 'BIN';
   btn.querySelector('span').textContent = reason ? '下载 ' + ext : '烧录';
-  btn.title = reason || '校验固件并烧录到所选设备';
+  btn.disabled = state.busy || !currentBoard() || !!conflict;
+  btn.title = conflict || reason || '校验固件并烧录到所选设备';
   btn.classList.toggle('download-only', !!reason);
   const uart = state.fqbn === BLUE_PILL;
-  $('flashNotice').textContent = reason || flashHint(state.fqbn, state.boardOptions) || (uart
+  $('flashNotice').classList.toggle('pin-conflict', !!conflict);
+  $('flashNotice').textContent = conflict || reason || flashHint(state.fqbn, state.boardOptions) || (uart
     ? 'STM32 测试中 · 3.3V 串口：TX 接 PA10，RX 接 PA9，GND 共地。BOOT0=1、BOOT1=0，按复位后烧录。'
     : isMega2560(state.fqbn, state.boardOptions) ? 'Mega 2560 网页烧录测试中 · STK500v2 · 写入后自动读回校验'
     : $('eraseAllChk').checked ? '本次烧录将整片擦除，清除旧分区和设备数据' : '');
@@ -684,7 +692,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=10');
+      const mod = await import('/static/blocks-studio.mjs?v=11');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');
@@ -723,6 +731,7 @@ async function ensureBlocksStudio() {
           }
         },
         onWorkspaceChanged: () => {
+          refreshFlashAction();
           trackCodeEditOnce(state.fqbn, activeCoreVersionForBoard(currentBoard()));
           savePersisted();
         },
@@ -766,6 +775,8 @@ async function ensureBlocksStudio() {
               return;
             }
           }
+          const conflict = blockPinConflict();
+          if (conflict) return showToast(conflict);
           blocksStudio?.adoptIntoSketch();
           state.blocksEditedSinceEnter = false;
           state.blocksSyncedCode = code;
@@ -800,6 +811,11 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   const revision = ++modeRevision;
 
   if (next === 'code') {
+    // Keep a generated sketch with unresolved pins attached to its editable canvas.
+    if (!fromProject && !state.protectedBuild) {
+      const conflict = blockPinConflict();
+      if (conflict) return showToast(conflict);
+    }
     if (!fromProject && !forceKeepCode && state.protectedBuild && state.blocksEditedSinceEnter) {
       const choice = await promptModeSwitchDialog({
         title: '切回「代码」模式：如何处理积木修改？',
@@ -809,6 +825,8 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
       });
       if (choice === 'cancel') return;
       if (choice === 'overwrite' && blocksStudio) {
+        const conflict = blockPinConflict();
+        if (conflict) return showToast(conflict);
         blocksStudio.adoptIntoSketch();
         state.blocksEditedSinceEnter = false;
         showToast('已用积木生成代码更新 sketch.ino');
@@ -886,6 +904,7 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
     studio.refreshBoard({ emit: false });
     const hadEmptySketch = !(state.files['sketch.ino'] || '').trim();
     studio.loadWorkspace(targetWorkspace, { preserveExistingCode });
+    refreshFlashAction();
     updateBlocksProtectionBanner();
     if (!preserveExistingCode && (!fromProject || hadEmptySketch)) {
       savePersisted();
@@ -3728,6 +3747,8 @@ async function selectCaterinaTarget(fw, request) {
 let caterinaResetPort = null;
 
 function assertFlashTarget(fw, { port, eraseAll, intended }) {
+  const conflict = blockPinConflict();
+  if (conflict) throw new Error(conflict);
   if (!port || (![PICO, MINIMA].includes(fw.baseFqbn) && port !== state.serial.port)) throw new Error('设备已改变或断开，请重新选择。');
   if (!sameBuild(intended, fw.inputs) || fw.baseFqbn !== intended.fqbn) throw new Error('烧录目标已改变，请重试。');
   if (eraseAll && (!isEspBoard(fw) || isBoardModel(fw.baseFqbn))) throw new Error('该板型不支持整片擦除。');
@@ -3976,6 +3997,10 @@ async function handleAction(withFlash) {
     if (blocksFqbn !== state.fqbn || !blocksStudio) {
       return showToast('积木工作区尚未就绪，请检查板卡或切换至代码模式');
     }
+    if (withFlash) {
+      const conflict = blockPinConflict();
+      if (conflict) return showToast(conflict);
+    }
   }
   if (state.busy || !currentBoard()) {
     if (!state.busy) showToast('开发板列表尚未就绪，请检查网络并刷新。');
@@ -4062,6 +4087,7 @@ async function handleAction(withFlash) {
     if (upload) clearErase();
     state.busy = false;
     for (const id of controls) $(id).disabled = false;
+    refreshFlashAction();
     updateSerialUI();
   }
 }
@@ -4515,6 +4541,7 @@ function wireEvents() {
     if (state.editorMode === 'blocks') {
       blocksFqbn = state.fqbn;
       blocksStudio?.refreshBoard();
+      refreshFlashAction();
     }
     savePersisted();
   };

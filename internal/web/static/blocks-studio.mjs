@@ -1,8 +1,8 @@
 // Lazy-loaded graphical block programming workspace for CK Arduino Studio.
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
-import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=2';
-import { createArduinoGenerator, buildToolbox, searchToolboxBlocks } from './blocks-arduino.mjs?v=5';
+import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=4';
+import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=6';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=6';
 import { highlightCpp } from './highlighter.js?v=2';
 
@@ -287,6 +287,7 @@ export async function createBlocksStudio({
         ? wsJson
         : createStarterWorkspace(getFqbn());
       Blockly.serialization.workspaces.load(data, workspace);
+      refreshPinFields(workspace, { restoring: true });
       ensureTopClearance();
       draftProtected = Boolean(preserveExistingCode);
       editedSinceLoad = false;
@@ -330,7 +331,10 @@ export async function createBlocksStudio({
     updateBoardHint();
     workspace.updateToolbox(buildToolbox(getFqbn()));
     // Re-generate code using the newly selected board's pin/header rules (e.g. Servo.h <-> ESP32Servo.h)
-    if (emit) emitCode(dirtySinceLoad);
+    if (emit) {
+      refreshPinFields(workspace);
+      emitCode(dirtySinceLoad);
+    }
   }
 
   function resize() {
@@ -414,6 +418,8 @@ export async function createBlocksStudio({
   return {
     loadWorkspace,
     serialize,
+    pinConflict: () => checkWorkspacePins(workspace, getFqbn()),
+    syncForSave: () => { if (isActive()) emitCode(true); },
     setTheme,
     refreshBoard,
     resize,
