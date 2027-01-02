@@ -3026,6 +3026,7 @@ input[type="text"].tab-pop-search:focus {
 @media (max-width: 1400px) and (min-width: 1141px) {
   .top-cta-btn { width: 28px; padding: 0; justify-content: center; }
   .top-cta-btn span { display: none; }
+  .top-cta-btn::before { position: absolute; top: 3px; right: 3px; width: 4.5px; height: 4.5px; }
   #saveProjectBtn:not([data-state="pending"]):not([data-state="failed"]) { display: none; }
   #boardPicker .csel-trigger { max-width: 158px; }
 }
@@ -3384,67 +3385,107 @@ input[type="text"].tab-pop-search:focus {
 #saveProjectBtn[data-state="failed"] { color: var(--red); background: var(--red-dim); }
 #surveyBtn[hidden] { display: none; }
 .top-cta-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 26px;
-  padding: 0 7px;
-  border-radius: var(--r-sm);
+  padding: 0 9px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--text);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background 0.12s, color 0.12s;
+  transition: background 0.14s, border-color 0.14s, color 0.14s, box-shadow 0.14s;
+}
+.top-cta-btn::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: ctaMaintainPulse 2.8s ease-in-out infinite;
+}
+@keyframes ctaMaintainPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.42; transform: scale(0.84); }
 }
 .top-cta-btn svg {
   width: 13px;
   height: 13px;
   flex-shrink: 0;
   color: currentColor;
-  opacity: 0.78;
+  opacity: 0.95;
 }
-.top-cta-lib,
-.top-cta-survey {
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-dim);
+.top-cta-lib {
+  background: rgba(34, 184, 166, 0.14);
+  border-color: rgba(45, 212, 191, 0.44);
+  color: #5eead4;
 }
 .top-cta-lib:hover,
-.top-cta-survey:hover {
-  background: var(--surface-hover);
-  border-color: transparent;
-  color: var(--text);
+#openLibReqBtn:hover {
+  background: rgba(34, 184, 166, 0.24);
+  border-color: #2dd4bf;
+  color: #ccfbf1;
+  box-shadow: 0 0 0 2px rgba(34, 184, 166, 0.14);
 }
-.top-cta-lib:hover svg,
-.top-cta-survey:hover svg {
-  opacity: 1;
+:root[data-theme="light"] .top-cta-lib {
+  background: #ecfdf5;
+  border-color: rgba(15, 133, 120, 0.42);
+  color: #0b6e63;
+}
+:root[data-theme="light"] .top-cta-lib:hover,
+:root[data-theme="light"] #openLibReqBtn:hover {
+  background: #d1fae5;
+  border-color: #0f8578;
+  color: #064e3b;
+  box-shadow: 0 0 0 2px rgba(15, 133, 120, 0.12);
+}
+.top-cta-survey {
+  background: rgba(59, 130, 246, 0.15);
+  border-color: rgba(96, 165, 250, 0.46);
+  color: #93c5fd;
+}
+.top-cta-survey:hover,
+#surveyBtn:hover {
+  background: rgba(59, 130, 246, 0.25);
+  border-color: #60a5fa;
+  color: #dbeafe;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.16);
+}
+:root[data-theme="light"] .top-cta-survey {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.38);
+  color: #1d4ed8;
+}
+:root[data-theme="light"] .top-cta-survey:hover,
+:root[data-theme="light"] #surveyBtn:hover {
+  background: #dbeafe;
+  border-color: #2563eb;
+  color: #1e3a8a;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
 }
 #openLibReqBtn svg,
 #surveyBtn svg {
   color: currentColor;
 }
-#openLibReqBtn:hover,
-#surveyBtn:hover {
-  color: var(--text);
-  background: var(--surface-hover);
-  border-color: transparent;
-}
 .top-right-tools #surveyBtn.invited {
-  color: var(--text);
-  background: var(--surface);
-  border-color: var(--border-strong);
-  box-shadow: none;
+  background: rgba(59, 130, 246, 0.22);
+  border-color: #60a5fa;
+  color: #bfdbfe;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+}
+:root[data-theme="light"] .top-right-tools #surveyBtn.invited {
+  background: #dbeafe;
+  border-color: #2563eb;
+  color: #1d4ed8;
 }
 .top-right-tools #surveyBtn.invited::after {
-  position: static;
-  margin-left: 1px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
+  display: none;
 }
 .console-right-ctrls { display: inline-flex; align-items: center; gap: 6px; }
 .alpha-badge { display: none; }
