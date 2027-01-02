@@ -1,8 +1,8 @@
 // Lazy-loaded graphical block programming workspace for CK Arduino Studio.
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
-import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=4';
-import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=6';
+import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=5';
+import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=7';
 import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=6';
 import { highlightCpp } from './highlighter.js?v=2';
 

@@ -1,12 +1,12 @@
 // CK Arduino Studio — Mixly-grade universal Blockly blocks, clean Arduino C++ generator,
 // board-aware dynamic toolbox (12 categories, 120+ blocks), and instant keyword search.
 
-import { getBoardProfile, getPinOptionsForBoard, supportsPin, UNRESOLVED_PIN } from './blocks-boards.mjs?v=4';
+import { getBoardProfile, getPinOptionsForBoard, supportsPin, UNRESOLVED_PIN } from './blocks-boards.mjs?v=5';
 import {
   registerPeripheralBlocks,
   registerPeripheralGenerators,
   buildPeripheralCategories,
-} from './blocks-peripherals.mjs?v=2';
+} from './blocks-peripherals.mjs?v=3';
 
 export const ORDER = {
   ATOMIC: 0,
@@ -108,11 +108,19 @@ const fqbnGetterByBlockly = new WeakMap();
 function makePinDropdown(Blockly) {
   class PinDropdown extends Blockly.FieldDropdown {
     constructor(kind) {
+      const resolveKind = typeof kind === 'function' ? kind : () => kind;
       super(function () {
         const fqbn = fqbnGetterByBlockly.get(Blockly)();
-        return getPinOptionsForBoard(fqbn, kind, this.pendingPin ?? this.getValue());
+        return getPinOptionsForBoard(fqbn, resolveKind(), this.pendingPin ?? this.getValue());
       });
-      this.pinKind = kind;
+      this.resolveKind = resolveKind;
+      this.pinKind = resolveKind();
+    }
+
+    refreshLabel() {
+      this.pinKind = this.resolveKind();
+      this.setValue(this.getValue(), false);
+      this.forceRerender();
     }
 
     // Blockly validates against a cached menu before assigning a restored or undone value.
@@ -147,8 +155,7 @@ export function refreshPinFields(workspace, { restoring = false } = {}) {
       // An omitted field never receives loadState. Its constructor default is not user input.
       if (!field.pinRestored) field.setValue(UNRESOLVED_PIN, false);
     } else {
-      field.setValue(field.getValue(), false);
-      field.forceRerender();
+      field.refreshLabel();
     }
   }
 }
@@ -156,10 +163,15 @@ export function refreshPinFields(workspace, { restoring = false } = {}) {
 export function checkWorkspacePins(workspace, fqbn) {
   const conflicts = new Set();
   for (const field of workspacePinFields(workspace)) {
+    // MODE may change after the pin was loaded, including during undo and restore.
+    if (field.pinKind !== field.resolveKind()) field.refreshLabel();
     const pin = field.getValue();
     const invalid = !supportsPin(fqbn, field.pinKind, pin);
     field.getSvgRoot()?.classList.toggle('ck-pin-conflict', invalid);
-    if (invalid) conflicts.add(pin);
+    if (invalid) {
+      const inputOnly = supportsPin(fqbn, 'input', pin) && !supportsPin(fqbn, 'output', pin);
+      conflicts.add(inputOnly ? `GPIO ${pin}（仅输入，无内部上拉）` : pin);
+    }
   }
   if (!conflicts.size) return '';
   if (conflicts.has(UNRESOLVED_PIN)) return '部分引脚无法恢复。请重选标红引脚，暂不能烧录。';
@@ -183,7 +195,10 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_pin_mode', function () {
     this.appendDummyInput()
       .appendField('设置引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown(() => {
+        const mode = this.getFieldValue('MODE');
+        return mode === 'INPUT' ? 'input' : mode === 'INPUT_PULLUP' ? 'pullup' : 'output';
+      }), 'PIN')
       .appendField('模式为')
       .appendField(new Blockly.FieldDropdown([['输出 OUTPUT', 'OUTPUT'], ['输入 INPUT', 'INPUT'], ['上拉输入 INPUT_PULLUP', 'INPUT_PULLUP']]), 'MODE');
     this.setPreviousStatement(true); this.setNextStatement(true);
@@ -193,7 +208,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_digital_write', function () {
     this.appendDummyInput()
       .appendField('数字输出 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown('output'), 'PIN')
       .appendField('设为')
       .appendField(new Blockly.FieldDropdown([['高电平 HIGH (亮)', 'HIGH'], ['低电平 LOW (灭)', 'LOW']]), 'STATE');
     this.setPreviousStatement(true); this.setNextStatement(true);
@@ -203,7 +218,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_pin_toggle', function () {
     this.appendDummyInput()
       .appendField('翻转引脚电平 引脚')
-      .appendField(pinDropdown('digital'), 'PIN');
+      .appendField(pinDropdown('output'), 'PIN');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(COLOUR_MAP.io);
     this.setTooltip('高变低、低变高，常用于指示灯闪烁或按键切换开关');
@@ -212,7 +227,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_digital_read', function () {
     this.appendDummyInput()
       .appendField('读取数字引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown(() => this.getFieldValue('MODE') === 'INPUT_PULLUP' ? 'pullup' : 'input'), 'PIN')
       .appendField(new Blockly.FieldDropdown([['普通输入', 'INPUT'], ['上拉输入(按键)', 'INPUT_PULLUP']]), 'MODE');
     this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
   });
@@ -237,7 +252,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_attach_interrupt', function () {
     this.appendDummyInput()
       .appendField('⚡ 当硬件中断 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown(() => (this.getFieldValue('MODE') || 'FALLING') === 'FALLING' ? 'pullup' : 'input'), 'PIN')
       .appendField('触发方式')
       .appendField(new Blockly.FieldDropdown([
         ['下降沿 FALLING (按下)', 'FALLING'], ['上升沿 RISING', 'RISING'], ['电平变化 CHANGE', 'CHANGE'],
@@ -248,7 +263,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   });
 
   def('ck_detach_interrupt', function () {
-    this.appendDummyInput().appendField('取消硬件中断 引脚').appendField(pinDropdown('digital'), 'PIN');
+    this.appendDummyInput().appendField('取消硬件中断 引脚').appendField(pinDropdown('input'), 'PIN');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(COLOUR_MAP.io);
   });
@@ -256,7 +271,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_pulse_in', function () {
     this.appendDummyInput()
       .appendField('读取脉冲时长 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown('input'), 'PIN')
       .appendField(new Blockly.FieldDropdown([['高电平', 'HIGH'], ['低电平', 'LOW']]), 'STATE')
       .appendField('超时(us)');
     this.appendValueInput('TIMEOUT').setCheck('Number');
@@ -267,9 +282,9 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_shift_out', function () {
     this.appendDummyInput()
       .appendField('串行移位输出(74HC595) 数据')
-      .appendField(pinDropdown('digital'), 'DATA')
+      .appendField(pinDropdown('output'), 'DATA')
       .appendField('时钟')
-      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(pinDropdown('output'), 'CLK')
       .appendField(new Blockly.FieldDropdown([['高位先出 MSBFIRST', 'MSBFIRST'], ['低位先出 LSBFIRST', 'LSBFIRST']]), 'ORDER');
     this.appendValueInput('VAL').setCheck('Number').appendField('字节');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
@@ -279,15 +294,15 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   def('ck_shift_in', function () {
     this.appendDummyInput()
       .appendField('串行移位输入 数据')
-      .appendField(pinDropdown('digital'), 'DATA')
+      .appendField(pinDropdown('input'), 'DATA')
       .appendField('时钟')
-      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(pinDropdown('output'), 'CLK')
       .appendField(new Blockly.FieldDropdown([['高位先入 MSBFIRST', 'MSBFIRST'], ['低位先入 LSBFIRST', 'LSBFIRST']]), 'ORDER');
     this.setOutput(true, 'Number'); this.setColour(COLOUR_MAP.io);
   });
 
   def('ck_tone', function () {
-    this.appendDummyInput().appendField('蜂鸣器 引脚').appendField(pinDropdown('digital'), 'PIN').appendField('频率(Hz)');
+    this.appendDummyInput().appendField('蜂鸣器 引脚').appendField(pinDropdown('output'), 'PIN').appendField('频率(Hz)');
     this.appendValueInput('FREQ').setCheck('Number');
     this.appendValueInput('DUR').setCheck('Number').appendField('持续(ms)');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
@@ -295,7 +310,7 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
   });
 
   def('ck_no_tone', function () {
-    this.appendDummyInput().appendField('停止蜂鸣器 引脚').appendField(pinDropdown('digital'), 'PIN');
+    this.appendDummyInput().appendField('停止蜂鸣器 引脚').appendField(pinDropdown('output'), 'PIN');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(COLOUR_MAP.io);
   });

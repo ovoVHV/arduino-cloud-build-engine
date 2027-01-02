@@ -20,7 +20,7 @@ import { waitForJob, deliveryTiming, transportDetail } from '/static/job-deliver
 import { SOURCE_NAME, boardMenusForCore } from '/static/projects.mjs?v=3';
 import { createProjectUI } from '/static/project-ui.mjs?v=13';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
-import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=4';
+import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=5';
 
 import { boardLibraries, checkSourceNames, decodeSourceBytes, includesIn, isHeader, missingHeader,
   prepareStandaloneProject, readSources, matchesLibrary, compatible, sketchEntry, asSketch } from './resources.mjs?v=6';
@@ -692,7 +692,7 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=11');
+      const mod = await import('/static/blocks-studio.mjs?v=12');
       const codePane = $('blocksCodePane');
       if (codePane && window.innerWidth < 1120) {
         codePane.classList.add('is-collapsed');

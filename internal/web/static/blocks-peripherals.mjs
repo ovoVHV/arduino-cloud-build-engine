@@ -106,9 +106,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_uart2_init', function () {
     this.appendDummyInput()
       .appendField('初始化辅助串口/软串口 RX')
-      .appendField(pinDropdown('digital'), 'RX')
+      .appendField(pinDropdown('input'), 'RX')
       .appendField('TX')
-      .appendField(pinDropdown('digital'), 'TX')
+      .appendField(pinDropdown('output'), 'TX')
       .appendField('波特率')
       .appendField(new Blockly.FieldDropdown([['9600', '9600'], ['115200', '115200'], ['38400', '38400']]), 'BAUD');
     this.setPreviousStatement(true); this.setNextStatement(true);
@@ -159,7 +159,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_ir_recv_init', function () {
     this.appendDummyInput()
       .appendField('初始化红外接收 引脚')
-      .appendField(pinDropdown('digital'), 'PIN');
+      .appendField(pinDropdown('input'), 'PIN');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.comm);
     this.setTooltip('初始化红外遥控接收头（使用 IRremote 库）');
@@ -186,7 +186,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_ir_send_nec', function () {
     this.appendDummyInput()
       .appendField('红外发射(NEC) 引脚')
-      .appendField(pinDropdown('digital'), 'PIN');
+      .appendField(pinDropdown('output'), 'PIN');
     this.appendValueInput('ADDR').setCheck('Number').appendField('地址');
     this.appendValueInput('CMD').setCheck('Number').appendField('命令码');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
@@ -217,7 +217,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_button_pressed', function () {
     this.appendDummyInput()
       .appendField('按键模块 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown(() => this.getFieldValue('TRIG') === 'high' ? 'input' : 'pullup'), 'PIN')
       .appendField(new Blockly.FieldDropdown([['被按下 (低电平/内部上拉)', 'low'], ['被触发 (高电平/人体PIR)', 'high']]), 'TRIG');
     this.setOutput(true, 'Boolean'); this.setColour(PERIPH_COLORS.sensor);
     this.setTooltip('检测轻触按键、红外避障、触摸或人体热释电 PIR 传感器是否触发');
@@ -234,9 +234,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_ultrasonic_cm', function () {
     this.appendDummyInput()
       .appendField('HC-SR04 超声波测距(cm) Trig')
-      .appendField(pinDropdown('digital'), 'TRIG')
+      .appendField(pinDropdown('output'), 'TRIG')
       .appendField('Echo')
-      .appendField(pinDropdown('digital'), 'ECHO');
+      .appendField(pinDropdown('input'), 'ECHO');
     this.setOutput(true, 'Number'); this.setColour(PERIPH_COLORS.sensor);
   });
 
@@ -245,7 +245,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
       .appendField('读取')
       .appendField(new Blockly.FieldDropdown([['DHT11', 'DHT11'], ['DHT22', 'DHT22']]), 'MODEL')
       .appendField('引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown('output'), 'PIN')
       .appendField('的')
       .appendField(new Blockly.FieldDropdown([['温度 (°C)', 'temp'], ['湿度 (%)', 'hum']]), 'METRIC');
     this.setOutput(true, 'Number'); this.setColour(PERIPH_COLORS.sensor);
@@ -254,7 +254,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_ds18b20_read', function () {
     this.appendDummyInput()
       .appendField('读取 DS18B20 防水温度(°C) 引脚')
-      .appendField(pinDropdown('digital'), 'PIN');
+      .appendField(pinDropdown('output'), 'PIN');
     this.setOutput(true, 'Number'); this.setColour(PERIPH_COLORS.sensor);
   });
 
@@ -305,9 +305,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_hx711_init', function () {
     this.appendDummyInput()
       .appendField('初始化 HX711 电子秤 DOUT')
-      .appendField(pinDropdown('digital'), 'DOUT')
+      .appendField(pinDropdown('input'), 'DOUT')
       .appendField('SCK')
-      .appendField(pinDropdown('digital'), 'SCK');
+      .appendField(pinDropdown('output'), 'SCK');
     this.appendValueInput('SCALE').setCheck('Number').appendField('校准系数');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.sensor);
@@ -321,9 +321,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_rfid_init', function () {
     this.appendDummyInput()
       .appendField('初始化 MFRC522 RFID (SPI) SS/SDA')
-      .appendField(pinDropdown('digital'), 'SS')
+      .appendField(pinDropdown('output'), 'SS')
       .appendField('RST')
-      .appendField(pinDropdown('digital'), 'RST');
+      .appendField(pinDropdown('output'), 'RST');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.sensor);
   });
@@ -410,10 +410,10 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_stepper_init', function () {
     this.appendValueInput('STEPS').setCheck('Number').appendField('初始化 4线步进电机 每圈步数');
     this.appendDummyInput()
-      .appendField('IN1').appendField(pinDropdown('digital'), 'P1')
-      .appendField('IN2').appendField(pinDropdown('digital'), 'P2')
-      .appendField('IN3').appendField(pinDropdown('digital'), 'P3')
-      .appendField('IN4').appendField(pinDropdown('digital'), 'P4');
+      .appendField('IN1').appendField(pinDropdown('output'), 'P1')
+      .appendField('IN2').appendField(pinDropdown('output'), 'P2')
+      .appendField('IN3').appendField(pinDropdown('output'), 'P3')
+      .appendField('IN4').appendField(pinDropdown('output'), 'P4');
     this.appendValueInput('RPM').setCheck('Number').appendField('转速(RPM)');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.actuator);
@@ -428,7 +428,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_relay_set', function () {
     this.appendDummyInput()
       .appendField('继电器 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown('output'), 'PIN')
       .appendField(new Blockly.FieldDropdown([['吸合 (开)', 'on'], ['断开 (关)', 'off']]), 'STATE')
       .appendField(new Blockly.FieldDropdown([['高电平触发', 'high'], ['低电平触发', 'low']]), 'ACTIVE');
     this.setPreviousStatement(true); this.setNextStatement(true);
@@ -438,7 +438,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_buzzer_note', function () {
     this.appendDummyInput()
       .appendField('蜂鸣器演奏 引脚')
-      .appendField(pinDropdown('digital'), 'PIN')
+      .appendField(pinDropdown('output'), 'PIN')
       .appendField('音符')
       .appendField(new Blockly.FieldDropdown(NOTES), 'FREQ')
       .appendField('节拍')
@@ -450,9 +450,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_dfplayer_init', function () {
     this.appendDummyInput()
       .appendField('初始化 DFPlayer MP3 串口 RX')
-      .appendField(pinDropdown('digital'), 'RX')
+      .appendField(pinDropdown('input'), 'RX')
       .appendField('TX')
-      .appendField(pinDropdown('digital'), 'TX');
+      .appendField(pinDropdown('output'), 'TX');
     this.appendValueInput('VOL').setCheck('Number').appendField('音量(0~30)');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.actuator);
@@ -473,7 +473,7 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_neopixel_init', function () {
     this.appendDummyInput()
       .appendField('初始化 WS2812 彩灯 引脚')
-      .appendField(pinDropdown('digital'), 'PIN');
+      .appendField(pinDropdown('output'), 'PIN');
     this.appendValueInput('COUNT').setCheck('Number').appendField('灯珠数');
     this.appendValueInput('BRIGHT').setCheck('Number').appendField('亮度(0~255)');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
@@ -586,9 +586,9 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_tm1637_init', function () {
     this.appendDummyInput()
       .appendField('初始化 TM1637 四位数码管 CLK')
-      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(pinDropdown('output'), 'CLK')
       .appendField('DIO')
-      .appendField(pinDropdown('digital'), 'DIO');
+      .appendField(pinDropdown('output'), 'DIO');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.display);
   });
@@ -609,11 +609,11 @@ export function registerPeripheralBlocks(Blockly, { pinDropdown }) {
   def('ck_max7219_init', function () {
     this.appendDummyInput()
       .appendField('初始化 MAX7219 8×8 点阵 DIN')
-      .appendField(pinDropdown('digital'), 'DIN')
+      .appendField(pinDropdown('output'), 'DIN')
       .appendField('CLK')
-      .appendField(pinDropdown('digital'), 'CLK')
+      .appendField(pinDropdown('output'), 'CLK')
       .appendField('CS')
-      .appendField(pinDropdown('digital'), 'CS');
+      .appendField(pinDropdown('output'), 'CS');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(PERIPH_COLORS.display);
   });

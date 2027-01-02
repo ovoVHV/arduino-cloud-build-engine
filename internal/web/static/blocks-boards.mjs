@@ -42,13 +42,13 @@ const AVR_MEGA_ANALOG = [
   ['A8', 'A8'], ['A9', 'A9'], ['A10', 'A10'], ['A11', 'A11'],
 ];
 
-const ESP32_CLASSIC_DIGITAL = [
+const ESP32_CLASSIC_IO = [
   ['GPIO 2 (板载灯)', '2'],
   ['GPIO 4', '4'], ['GPIO 5', '5'], ['GPIO 12', '12'], ['GPIO 13', '13'],
   ['GPIO 14', '14'], ['GPIO 15', '15'], ['GPIO 16 (RX2)', '16'], ['GPIO 17 (TX2)', '17'],
   ['GPIO 18', '18'], ['GPIO 19', '19'], ['GPIO 21 (SDA)', '21'], ['GPIO 22 (SCL)', '22'],
   ['GPIO 23', '23'], ['GPIO 25', '25'], ['GPIO 26', '26'], ['GPIO 27', '27'],
-  ['GPIO 32', '32'], ['GPIO 33', '33'], ['GPIO 34 (仅输入)', '34'], ['GPIO 35 (仅输入)', '35'],
+  ['GPIO 32', '32'], ['GPIO 33', '33'],
 ];
 
 const ESP32_CLASSIC_ANALOG = [
@@ -185,8 +185,11 @@ const PROFILES = {
     defaultMp3Tx: '17',
     servoHeader: 'ESP32Servo.h',
     i2cHint: 'SDA=21, SCL=22',
-    digitalPins: ESP32_CLASSIC_DIGITAL,
-    pwmPins: ESP32_CLASSIC_DIGITAL.filter(([, v]) => v !== '34' && v !== '35'),
+    // Classic GPIO34-39 are input-only and have no internal pull resistors.
+    digitalPins: [...ESP32_CLASSIC_IO, ['GPIO 34 (仅输入)', '34'], ['GPIO 35 (仅输入)', '35']],
+    outputPins: ESP32_CLASSIC_IO,
+    pullupPins: ESP32_CLASSIC_IO,
+    pwmPins: ESP32_CLASSIC_IO,
     analogPins: ESP32_CLASSIC_ANALOG,
   },
   'esp32:esp32:esp32s3': {
@@ -314,7 +317,15 @@ export const UNRESOLVED_PIN = 'CK_PIN_REQUIRED';
 
 function boardPins(fqbn, kind) {
   const p = getBoardProfile(fqbn);
-  return kind === 'analog' ? p.analogPins : kind === 'pwm' ? p.pwmPins : p.digitalPins;
+  switch (kind) {
+    case 'digital':
+    case 'input': return p.digitalPins;
+    case 'output': return p.outputPins ?? p.digitalPins;
+    case 'pullup': return p.pullupPins ?? p.digitalPins;
+    case 'pwm': return p.pwmPins;
+    case 'analog': return p.analogPins;
+    default: throw new RangeError('未知的引脚用途');
+  }
 }
 
 export function supportsPin(fqbn, kind, value) {

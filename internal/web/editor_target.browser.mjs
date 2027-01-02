@@ -184,7 +184,57 @@ async function checkBlockPinRoundTrip() {
   assert.deepEqual(await pins(), expected, 'undo must restore the conflicting pin');
   await page.click('#blocksRedoBtn');
   await page.waitForSelector('#flashBtn:enabled');
+  await checkClassicPinModes(page, backup);
   await page.close();
+}
+
+async function checkClassicPinModes(page, backup) {
+  const project = JSON.parse(backup.buffer);
+  project.fqbn = 'esp32:esp32:esp32';
+  project.blocksWorkspace.blocks.blocks = [{
+    type: 'ck_setup', x: 28, y: 28, inputs: { DO: { block: {
+      type: 'ck_pin_mode', fields: { PIN: '34', MODE: 'INPUT' },
+      next: { block: { type: 'ck_digital_write', fields: { PIN: '2', STATE: 'LOW' } } },
+    } } },
+  }];
+  await importBackup(page, { ...backup, buffer: Buffer.from(JSON.stringify(project)) });
+  const waitForMode = mode => page.waitForFunction(mode =>
+    document.querySelector('#blocksCodePreview').textContent.includes('pinMode(34, ' + mode + ');'), mode);
+  await waitForMode('INPUT');
+  await page.waitForSelector('#flashBtn:enabled');
+  const choices = await page.evaluate(() => {
+    const pins = type => Blockly.getMainWorkspace().getBlocksByType(type)[0].getField('PIN')
+      .getOptions(false).map(([, value]) => value).filter(v => v === '34' || v === '35');
+    return [pins('ck_pin_mode'), pins('ck_digital_write')];
+  });
+  assert.deepEqual(choices, [['34', '35'], []]);
+  for (const mode of ['OUTPUT', 'INPUT_PULLUP', 'INPUT']) {
+    await page.evaluate(mode => Blockly.getMainWorkspace().getBlocksByType('ck_pin_mode')[0]
+      .setFieldValue(mode, 'MODE'), mode);
+    await waitForMode(mode);
+    if (mode === 'INPUT') {
+      await page.waitForSelector('#flashBtn:enabled');
+      assert.equal(await page.locator('.ck-pin-conflict').count(), 0);
+    } else {
+      await page.waitForSelector('#flashBtn:disabled');
+      assert.match(await page.innerText('#flashNotice'), /GPIO 34.*仅输入.*无内部上拉/);
+      assert.match(await page.locator('.ck-pin-conflict').textContent(), /34.*待重选/);
+      await page.evaluate(() => document.querySelector('#flashBtn').onclick());
+      assert.equal(await page.evaluate(() => window.picks), 0);
+    }
+  }
+  // A legacy output must remain visible for repair even though new menus omit it.
+  await page.evaluate(() => Blockly.getMainWorkspace().getBlocksByType('ck_digital_write')[0].setFieldValue('35', 'PIN'));
+  await page.waitForSelector('#flashBtn:disabled');
+  await page.keyboard.press('Control+s');
+  await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
+  await page.reload();
+  await page.waitForSelector('#flashNotice.pin-conflict');
+  assert.match(await page.innerText('#flashNotice'), /GPIO 35.*仅输入/);
+  assert.match(await page.textContent('#blocksCodePreview'), /digitalWrite\(35, LOW\);/);
+  assert.ok(await page.isDisabled('#flashBtn'));
+  await page.evaluate(() => document.querySelector('#flashBtn').onclick());
+  assert.equal(await page.evaluate(() => window.picks), 0);
 }
 
 async function checkShareLink() {
