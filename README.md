@@ -25,7 +25,7 @@
 | --- | ---: | :---: | --- | --- |
 | Arduino Uno、Nano、Mega 2560 / 1280 | 3 | 有 | `.hex` | STK500v1；Mega 2560 用桌面串口 STK500v2 |
 | Leonardo、Micro、Pro / Pro Mini | 3 | 无 | `.hex` | 32U4 用 Caterina 启动串口；Pro Mini 需匹配电压的 USB 转串口 |
-| ESP32 Dev Module、S2、S3、C3、C5、C6 | 6 | 有 | `.merged.bin` | ESP 下载协议，写入合并镜像 |
+| ESP32 Dev Module、S2、S3、C3、C5、C6 | 6 | 有 | `.merged.bin` | 网页按有效段写入，逐段校验 |
 | ESP32-CAM、DOIT DEVKIT V1、Wrover、LOLIN32、NodeMCU-32S、XIAO ESP32C3 / C6 / S3 | 8 | 无 | `.merged.bin` | 桌面串口；部分板需手动进入下载模式 |
 | ESP8266 D1 mini / D1 R2、Generic、NodeMCU 1.0 | 3 | 无 | `.bin` | 桌面串口，核对 Flash 容量 |
 | STM32F103C8T6 Blue Pill | 1 | 无 | `.bin` | [串口引导与 3.3 V USB-TTL](docs/STM32_BLUE_PILL.md)，应用地址 `0x08000000` |
@@ -66,7 +66,7 @@ flowchart TB
 2. **派发**：[队列](internal/queue/)按架构池、Core 和基础板型分流。提交前明确没有匹配节点时，API 返回 `503` 和 `Retry-After`，不创建新任务。[Worker](internal/worker/) 领取租约，核对构建指纹和产物缓存。未命中时申请编译槽；租约失效的旧进程不能覆盖新结果。
 3. **编译**：[编译器](internal/compiler/) 解析项目和库依赖，选择适用的快速路径或 Arduino CLI。生产环境通过 [bubblewrap 与 cgroup v2](internal/sandbox/) 隔离网络、工具链、临时目录和资源。
 4. **发布**：Worker 记录[构建清单](internal/bom/)，将固件写入[存储](internal/storage/)，提交结果和事件。浏览器通过 SSE 跟踪进度，断线可按任务号恢复，不必重新提交。
-5. **写入**：浏览器检查固件长度、SHA-256 和工程快照，再走目标板的写入流程。ESP32 合并固件在打包后和写入前都校验分区表校验和、对齐、边界、重叠及应用镜像长度。服务器不直接访问用户的 USB 设备。
+5. **写入**：ESP32 在打包、命中缓存和网页写入前校验分区、引导程序及应用。Worker 用对应 Core 的 `boards.txt` 和 CSV 独立比对表内容，任务与缓存记录 `partition_sha256`。网页比对[官方工具生成的清单](internal/web/static/esp-layouts.mjs)，只写引导、分区表、实际存在的 OTA 初始化区及应用。默认跳过 NVS 和文件系统；读不到板上分区表摘要时停止，布局不一致时必须确认风险。**整片擦除、改变布局、程序主动格式化，或用其他工具把下载的合并镜像从零地址连续写入，均可能丢失数据。**
 
 五个逻辑池是 `avr`、`esp32_xtensa`、`esp32_riscv`、`stm32` 和 `extended`。常见单机布局是前三池共用一个进程，STM32 和扩展板各用独立进程。**池数不等于主机数，也不等于并发槽数。**
 
@@ -214,7 +214,11 @@ node --test internal/web/*_test.mjs
 
 工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；任务、分析及 Worker 路由测试均要求数据库名以 `acbe_test_` 开头。
 
-在带隔离工具链的 Linux 环境指定 `ACBE_TEST_LAYOUT_SDK`，运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`。每个配置依次检查官方 CLI、标准快速链接、预热和分体链接的宏与分区表。预热允许回退，最后一次必须实际命中 Split-Link。可将 `ACBE_TEST_LAYOUT_EXPORT` 设为独立空目录，再用同一变量运行 `node --test internal/web/flash_layout_test.mjs`，让网页校验器读取这 12 份固件。通过不等于已实板烧录或串口验收。
+在隔离的 Linux 环境指定 `ACBE_TEST_LAYOUT_SDK`、`ACBE_TEST_LAYOUT_CORE`（如 `3.3.13`）和 `ACBE_TEST_LAYOUT_EXPORT`（空目录），运行 `go test ./internal/compiler -run '^Test(PartitionParity|SDKPartitionSwap)$' -count=1 -v`。每个配置检查官方 CLI、标准快速链接、预热和实际分体链接。保留相同变量运行 `node --test internal/web/flash_layout_test.mjs internal/web/esp_write_test.mjs`。见[每周 SDK 验证](.github/workflows/esp-layout-sdk.yml)，缺少工具链或未导出 12 个镜像均失败。升级 Core 时用 `python3 deploy/scripts/esp-layouts.py <3.3.13 平台目录> <4.0.0 平台目录>` 重新生成清单。
+
+**实板数据保留验收**：只用已备份的空白测试板，首次初始化可能格式化文件系统。使用 4 MB S3、`huge_app`，不选整片擦除。网页烧录[验收程序](docs/esp-retention/esp-retention.ino)，用 115200 串口发送 `SEED`（LF 结尾）并记录 `SEEDED` 随机值。只把 `PHASE` 改成 2，重新编译并网页烧录，复位后和断电重启后都必须读到相同的 `RETAINED` 值。再切换 `default` 并取消分区变更，复位复查。分别记录板型、Core、两个任务号和串口输出；模拟串口或编译通过不能代替此验收。
+
+Worker 在每个架构池内共享轮询游标，每个空闲槽最多领取一条消息；空路由不阻塞后续路由。监控 `acbe_delivery_slot_wait_seconds`（已投递至槽位接手）和 `acbe_compile_gate_wait_seconds`（准备完成后等待主机编译额度）。旧版升级时先在低峰执行 [DDL](internal/jobs/migrations/001_phase3a_jobs.sql) 中两条新增 `partition_sha256` 列的语句，再启动 Worker，最后启动 API。
 
 反馈问题时请提供板型、内核、选项、最小复现代码、错误信息，以及首次编译和修改后编译的耗时。请移除源码中的敏感信息。[提交 Issue](https://github.com/ovoVHV/arduino-cloud-build-engine/issues)
 

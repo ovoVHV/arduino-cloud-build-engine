@@ -68,6 +68,7 @@ type Job struct {
 	FirmwareName      string            `json:"firmware_name,omitempty"`
 	FirmwareSize      int64             `json:"firmware_size,omitempty"`
 	FirmwareSHA256    string            `json:"firmware_sha256,omitempty"`
+	PartitionSHA256   string            `json:"partition_sha256,omitempty"`
 	FlashBytes        int64             `json:"flash_bytes,omitempty"`
 	FlashMaxBytes     int64             `json:"flash_max_bytes,omitempty"`
 	RAMBytes          int64             `json:"ram_bytes,omitempty"`
@@ -103,6 +104,7 @@ type ArtifactCacheEntry struct {
 	FirmwareName      string          `json:"firmware_name"`
 	FirmwareSize      int64           `json:"firmware_size"`
 	FirmwareSHA256    string          `json:"firmware_sha256"`
+	PartitionSHA256   string          `json:"partition_sha256,omitempty"`
 	FlashBytes        int64           `json:"flash_bytes,omitempty"`
 	FlashMaxBytes     int64           `json:"flash_max_bytes,omitempty"`
 	RAMBytes          int64           `json:"ram_bytes,omitempty"`
@@ -126,6 +128,7 @@ type CompletionResult struct {
 	FirmwareName      string
 	FirmwareSize      int64
 	FirmwareSHA256    string
+	PartitionSHA256   string
 	FlashBytes        int64
 	FlashMaxBytes     int64
 	RAMBytes          int64
@@ -393,6 +396,7 @@ func successEventPayload(j *Job) map[string]any {
 		"firmware_name":      j.FirmwareName,
 		"firmware_size":      j.FirmwareSize,
 		"firmware_sha256":    j.FirmwareSHA256,
+		"partition_sha256":   j.PartitionSHA256,
 		"flash_bytes":        j.FlashBytes,
 		"flash_max_bytes":    j.FlashMaxBytes,
 		"ram_bytes":          j.RAMBytes,

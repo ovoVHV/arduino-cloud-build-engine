@@ -108,6 +108,7 @@ func NewRegistry() *Registry {
 	r.RegisterCounter("acbe_http_requests_total", "Total HTTP API requests by route and status class")
 
 	r.RegisterHistogram("acbe_compile_gate_wait_seconds", "Wait after preparation for a physical compiler slot", QueueWaitBuckets)
+	r.RegisterHistogram("acbe_delivery_slot_wait_seconds", "Time from queue delivery to worker slot dispatch", QueueWaitBuckets)
 	r.RegisterHistogram("acbe_build_join_wait_seconds", "Time spent waiting for an identical in-flight build before retrying the cache", QueueWaitBuckets)
 	r.RegisterCounter("acbe_compile_paths_total", "Compiler output path and bounded reason categories")
 	r.RegisterGauge("acbe_compile_slot_limit", "Current compile admission limit")

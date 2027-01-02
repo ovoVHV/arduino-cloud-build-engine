@@ -55,7 +55,7 @@ type Route struct {
 
 // RoutedBroker binds durable readers once, before a worker reports ready.
 type RoutedBroker interface {
-	BindRoute(ctx context.Context, route Route) (Consume, func(), error)
+	BindRoutes(ctx context.Context, routes []Route) (Consume, func(), error)
 }
 
 type Consume func(context.Context, func(context.Context, Delivery) error) error

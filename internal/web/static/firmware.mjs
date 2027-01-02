@@ -1,4 +1,5 @@
 import { md5 } from './partition-md5.mjs';
+import { layouts } from './esp-layouts.mjs?v=1';
 
 const verified = new Map();
 
@@ -137,8 +138,8 @@ function erased(bytes, start, end) {
 
 // CLI images may be padded to flash capacity. Count the segment headers,
 // payload, aligned checksum and optional digest against the actual app slot.
-async function validApp(bytes, view, capacity) {
-  const app = 0x10000, limit = Math.min(bytes.length, app + capacity);
+async function imageEnd(bytes, view, app, capacity) {
+  const limit = Math.min(bytes.length, app + capacity);
   const count = bytes[app+1], hash = bytes[app+23];
   if (app+24 > limit || !count || count > 16 || hash > 1) return false;
   let pos = app+24, checksum = 0xef;
@@ -158,25 +159,52 @@ async function validApp(bytes, view, capacity) {
     if (!digest.every((v, i) => v === bytes[pos+i])) return false;
     pos += 32;
   }
-  return erased(bytes, pos, bytes.length);
+  return erased(bytes, pos, limit) ? pos : false;
 }
 
-function validPartitions(bytes, limit) {
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+const sha256 = async bytes => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+const md5hex = bytes => hex(md5(bytes));
+
+async function espSegments(fw, boot, limit) {
+  const bytes = fw.bytes;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const spans = [];
-  let capacity = 0;
+  let capacity = 0, ota = false;
   for (let i = 0x8000; i < 0x8c00; i += 32) {
     const magic = view.getUint16(i, true);
     if (magic === 0xebeb) {
       if (!capacity || !erased(bytes, i+2, i+16) || !erased(bytes, i+32, 0x8c00)) return false;
       const sum = md5(bytes.subarray(0x8000, i));
       if (!sum.every((v, j) => v === bytes[i+16+j])) return false;
-      return validApp(bytes, view, capacity);
+      const bootEnd = await imageEnd(bytes, view, boot, 0x8000-boot);
+      const appEnd = await imageEnd(bytes, view, 0x10000, capacity);
+      if (!bootEnd || !appEnd || !erased(bytes, appEnd, bytes.length)) return false;
+      const core = layouts[fw.coreVersion];
+      const scheme = fw.boardOptions?.PartitionScheme || core?.defaults[fw.baseFqbn.split(':')[2]];
+      const table = bytes.subarray(0x8000, 0x8c00);
+      const digest = await sha256(table);
+      if (digest !== core?.schemes[scheme] || digest !== fw.partitionSHA256) {
+        throw new Error('分区表与所选板型、内核、分区方案或构建记录不符，未写入。请重新编译。');
+      }
+      const files = [{address:boot, data:bytes.subarray(boot, bootEnd)}, {address:0x8000, data:table}];
+      // Never infer OTA from non-FF bytes. Some schemes use this space for data.
+      if (ota) {
+        const data = bytes.subarray(0xe000, 0x10000);
+        if (await sha256(data) !== core.ota) return false;
+        files.push({address:0xe000, data});
+      }
+      files.push({address:0x10000, data:bytes.subarray(0x10000, appEnd)});
+      return files;
     }
     const start = view.getUint32(i + 4, true), len = view.getUint32(i + 8, true);
     if (magic !== 0x50aa || !len || start < 0x9000 || start + len > limit) return false;
     const app = bytes[i+2] === 0;
-    if (start % (app ? 0x10000 : 0x1000)) return false;
+    if (len % 0x1000 || start % (app ? 0x10000 : 0x1000)) return false;
+    if (bytes[i+2] === 1 && bytes[i+3] === 0) {
+      if (start !== 0xe000 || len !== 0x2000) return false;
+      ota = true;
+    }
     if (spans.some(([lo, hi]) => start < hi && lo < start+len)) return false;
     spans.push([start, start+len]);
     if (app && start === 0x10000 && [0, 0x10].includes(bytes[i+3])) capacity = len;
@@ -192,6 +220,7 @@ export async function verifyEspModel(fw, loader) {
   const mb = espModels.has(fw.baseFqbn) ? (fw.baseFqbn.endsWith(':generic') ? 1 : chip === 'ESP32-S3' ? 8 : 4)
     : /^(2|4|8|16|32)M$/.test(configured) ? parseInt(configured, 10) : 0;
   const legacy = chip === 'ESP8266';
+  let files;
   const boot = chip === 'ESP32-C5' ? 8192 : ['ESP32','ESP32-S2'].includes(chip) ? 4096 : 0;
   const app = legacy ? 4096 : 65536;
   const chipId = { ESP32: 0, 'ESP32-S2': 2, 'ESP32-C3': 5, 'ESP32-S3': 9, 'ESP32-C6': 13, 'ESP32-C5': 23 }[chip];
@@ -199,7 +228,7 @@ export async function verifyEspModel(fw, loader) {
       b.length < app + 24 || b.length > mb * 1048576 || b[boot] !== 0xe9 || b[app] !== 0xe9 ||
       (legacy ? (b[3] >> 4) !== (mb === 1 ? 2 : 4) || b.length > (mb === 1 ? 0xeb000 : 0x100000)
         : [boot, app].some(i => b[i+12] !== chipId || b[i+13] !== 0) ||
-          2 ** (b[boot+3] >> 4) !== mb || !(await validPartitions(b, mb * 1048576)))) {
+          2 ** (b[boot+3] >> 4) !== mb || !(files = await espSegments(fw, boot, mb * 1048576)))) {
     throw new Error('固件格式、地址或芯片标识不匹配，未写入。');
   }
   let size;
@@ -207,6 +236,35 @@ export async function verifyEspModel(fw, loader) {
   if (!/^\d+MB$/.test(size) || parseInt(size, 10) < mb) {
     throw new Error('无法确认 Flash 容量达到 ' + mb + ' MB，未写入。');
   }
+  return legacy ? [{address:0, data:b}] : files;
+}
+
+export async function writeEspFirmware(fw, loader, {eraseAll, confirmChange, beforeWrite, progress}) {
+  const fileArray = await verifyEspModel(fw, loader);
+  const legacy = loader.chip.CHIP_NAME === 'ESP8266';
+  if (!legacy) {
+    if (!loader.IS_STUB) throw new Error('无法加载安全分段烧录所需的 Stub，未写入。');
+    if (!eraseAll) {
+      const table = fileArray.find(f => f.address === 0x8000).data;
+      let device;
+      try { device = await loader.flashMd5sum(0x8000, table.length); } catch {}
+      if (!/^[a-f0-9]{32}$/i.test(device)) throw new Error('无法核对设备分区表，未写入。请检查串口后重试。');
+      if (device.toLowerCase() !== md5hex(table) &&
+          !await confirmChange('板上分区表与本次固件不同或为空。继续会改变分区布局，可能导致 WiFi 配置、NVS 和文件系统数据丢失。\n请先备份。确认要更改分区并烧录吗？')) {
+        throw new Error('已取消分区变更，未写入。');
+      }
+    }
+  }
+  const total = fileArray.reduce((n, f) => n + f.data.length, 0);
+  beforeWrite();
+  await loader.writeFlash({
+    fileArray, flashSize:'keep', flashMode:'keep', flashFreq:'keep', eraseAll, compress:true,
+    ...(!legacy && {calculateMD5Hash: md5hex}),
+    reportProgress(index, written, compressed) {
+      const done = fileArray.slice(0, index).reduce((n, f) => n + f.data.length, 0);
+      progress(done + Math.round(fileArray[index].data.length * written / compressed), total);
+    },
+  });
 }
 
 export function firmwareFilename(name, fw) {
@@ -244,7 +302,9 @@ async function fetchVerified(fw) {
 
   if (!globalThis.crypto?.subtle) throw new Error('无法在浏览器校验 SHA-256，请使用 HTTPS');
   const start = performance.now();
-  const resp = await fetch(`/v1/jobs/${fw.jobId}/firmware`);
+  const resp = await fetch(`/v1/jobs/${fw.jobId}/firmware`, {
+    headers: fw.baseFqbn?.startsWith('esp32:') ? {'X-ACBE-ESP-Flash':'segments-v1'} : {},
+  });
   if (!resp.ok) throw new Error(`下载固件失败 HTTP ${resp.status}`);
   const header = resp.headers.get('X-Firmware-SHA256');
   if (fw.archPool === 'stm32' && (resp.headers.get('X-Flash-Offset') !== fw.flashOffset ||

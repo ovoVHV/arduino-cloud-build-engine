@@ -56,6 +56,9 @@ jobs:
           bash -n deploy/scripts/activate-extended.sh
       - run: node --test internal/web/*_test.mjs
         if: always()
+      - name: Report SDK coverage separately
+        if: always()
+        run: echo 'This job uses synthetic ESP fixtures. See ESP32 SDK layout and Split-Link for real SDK results.' >> "$GITHUB_STEP_SUMMARY"
       - name: Check board picker and simulated Web Serial in Chrome
         shell: bash
         run: |

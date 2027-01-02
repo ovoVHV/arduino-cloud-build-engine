@@ -1241,6 +1241,13 @@ func (s *Server) handleDownloadFirmware(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusInternalServerError, "job succeeded without valid artifact metadata")
 		return
 	}
+	// Stale IDE tabs write the whole merged image. Keep explicit file
+	// navigation and non-browser API downloads backwards compatible.
+	if j.ArchPool.IsESP32() && r.Header.Get("Sec-Fetch-Site") == "same-origin" &&
+		r.Header.Get("Sec-Fetch-Dest") == "empty" && r.Header.Get("X-ACBE-ESP-Flash") != "segments-v1" {
+		writeJSONError(w, http.StatusPreconditionRequired, "Refresh the IDE before flashing ESP32 firmware")
+		return
+	}
 
 	gzipEligible := j.FirmwareSize >= smallFirmwareBuffer
 	useGzip := gzipEligible && r.Method == http.MethodGet && acceptsFirmwareGzip(r.Header)

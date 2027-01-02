@@ -31,7 +31,14 @@ func TestWholeMergedTableLimit(t *testing.T) {
 	for i := 4096; i < len(app); i++ {
 		app[i] = 0xff
 	}
-	if err := checkMergedLayout(input, data); err != nil {
+	copy(data[:0x8000], app)
+	data[3] = 0x20
+	digest = sha256.Sum256(data[:4096-32])
+	copy(data[4096-32:], digest[:])
+	for i := 4096; i < 0x8000; i++ {
+		data[i] = 0xff
+	}
+	if err := checkMergedLayout(input, data, table.Data); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -39,6 +46,8 @@ func TestWholeMergedTableLimit(t *testing.T) {
 		offset int
 		value  uint32
 	}{
+		{"missing boot", 0, 0}, {"boot checksum", 32, 1}, {"boot digest", 4090, 0},
+		{"boot chip", 12, 2}, {"boot beyond table", 28, 0x8000},
 		{"past flash", 0x8004, 0x400000},
 		{"overflow", 0x8004, 0xfffff000},
 		{"overlap", 0x8028, 0x2000},
@@ -65,13 +74,13 @@ func TestWholeMergedTableLimit(t *testing.T) {
 				sum := md5.Sum(b[0x8000:0x8040])
 				copy(b[0x8050:], sum[:])
 			}
-			if checkMergedLayout(input, b) == nil {
+			if checkMergedLayout(input, b, b[0x8000:0x8c00]) == nil {
 				t.Fatal("accepted invalid image")
 			}
 		})
 	}
 	for _, end := range []int{0x8c00, 0x10018, 0x1001f, 0x10fff} {
-		if checkMergedLayout(input, data[:end]) == nil {
+		if checkMergedLayout(input, data[:end], table.Data) == nil {
 			t.Fatalf("accepted truncation at %#x", end)
 		}
 	}

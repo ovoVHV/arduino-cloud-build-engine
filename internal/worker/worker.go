@@ -425,7 +425,7 @@ func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 			}
 		}()
 	}
-	readers, release, err := a.bindReaders(intake)
+	reader, release, err := a.bindReader(intake)
 	if err != nil {
 		return err
 	}
@@ -434,28 +434,31 @@ func (a *Agent) RunReady(ctx context.Context, ready func()) error {
 		ready()
 	}
 	var wg sync.WaitGroup
-	slots := make(chan int, a.cfg.Slots)
-	for i := 0; i < a.cfg.Slots; i++ {
-		slots <- i
-	}
-	errCh := make(chan error, len(readers)*a.cfg.Slots)
-	for _, reader := range readers {
-		for i := 0; i < a.cfg.Slots; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				err := reader(intake, func(c context.Context, del queue.Delivery) error {
-					if a.cfg.DrainTimeout > 0 {
-						c = work
-					}
-					return a.dispatch(intake, c, slots, del)
-				})
-				if err != nil && !errors.Is(err, context.Canceled) {
-					errCh <- err
-					stop()
+	// One synchronous consume loop per slot, never per route. Do not
+	// pull again until the preceding delivery is completely settled.
+	errCh := make(chan error, a.cfg.Slots)
+	for slot := 0; slot < a.cfg.Slots; slot++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := reader(intake, func(c context.Context, del queue.Delivery) error {
+				if intake.Err() != nil {
+					return del.Nak(0)
 				}
-			}()
-		}
+				if a.cfg.DrainTimeout > 0 {
+					c = work
+				}
+				if timed, ok := del.(interface{ ReceivedAt() time.Time }); ok {
+					a.cfg.Metrics.ObserveHistogram("acbe_delivery_slot_wait_seconds",
+						map[string]string{"arch_pool": string(a.cfg.ArchPool)}, time.Since(timed.ReceivedAt()).Seconds())
+				}
+				return a.ProcessDelivery(c, slot, del)
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				errCh <- err
+				stop()
+			}
+		}()
 	}
 	wg.Wait()
 	close(errCh)
@@ -743,7 +746,21 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		}
 		if cacheErr == nil && cacheEntry != nil {
 			// NEVER trust cache index blindly: stream-verify stored artifact SHA-256 & exact size in A5!
-			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, io.Discard, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
+			var cached bytes.Buffer
+			var dst io.Writer = io.Discard
+			validator, validate := targetCompiler.(interface {
+				ValidateFirmware(*boards.NormalizedInput, string, []byte) (string, error)
+			})
+			if validate && job.ArchPool.IsESP32() {
+				dst = &cached
+			}
+			res := storage.FetchVerifiedCacheArtifact(jobCtx, a.cfg.Storage, cacheEntry.ArtifactKey, dst, cacheEntry.FirmwareSHA256, cacheEntry.FirmwareSize)
+			if res.Hit && validate && job.ArchPool.IsESP32() {
+				digest, err := validator.ValidateFirmware(normIn, env.CoreVersion, cached.Bytes())
+				if err != nil || digest == "" || digest != cacheEntry.PartitionSHA256 {
+					res = storage.CacheLookupResult{Invalidated: true, Reason: "layout_mismatch"}
+				}
+			}
 			if res.Hit {
 				trace.Class = "cached"
 				trace.Prepare = time.Since(claimedAt).Milliseconds()
@@ -778,6 +795,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					FirmwareName:      cacheEntry.FirmwareName,
 					FirmwareSize:      cacheEntry.FirmwareSize,
 					FirmwareSHA256:    cacheEntry.FirmwareSHA256,
+					PartitionSHA256:   cacheEntry.PartitionSHA256,
 					FlashBytes:        cacheEntry.FlashBytes,
 					FlashMaxBytes:     cacheEntry.FlashMaxBytes,
 					RAMBytes:          cacheEntry.RAMBytes,
@@ -907,6 +925,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 	compileStart := time.Now()
 	out, compileErr := targetCompiler.Compile(jobCtx, compiler.CompileInput{
 		OwnerID: job.OwnerID, JobID: runnerJobID,
+		CoreVersion:  env.CoreVersion,
 		Input:        normIn,
 		StandardLink: job.StandardLink,
 		OnLogLine: func(line string) {
@@ -1101,6 +1120,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		FirmwareName:      out.FirmwareName,
 		FirmwareSize:      out.FirmwareSize,
 		FirmwareSHA256:    out.SHA256,
+		PartitionSHA256:   out.PartitionSHA256,
 		FlashBytes:        out.Usage.FlashBytes,
 		FlashMaxBytes:     out.Usage.FlashMaxBytes,
 		RAMBytes:          out.Usage.RAMBytes,

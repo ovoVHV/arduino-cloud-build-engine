@@ -81,6 +81,27 @@ type firmwareBenchResponse struct {
 	status int
 }
 
+func TestStaleESPFlasher(t *testing.T) {
+	srv, _, _, _ := newFirmwareFixture(t, []byte("fixture"))
+	for _, tc := range []struct {
+		dest, protocol string
+		status         int
+	}{
+		{"empty", "", 428}, {"empty", "segments-v1", 200}, {"document", "", 200},
+	} {
+		req := httptest.NewRequest("GET", firmwareTestURL, nil)
+		req.Header.Set("X-API-Key", firmwareTestAPIKey)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Dest", tc.dest)
+		req.Header.Set("X-ACBE-ESP-Flash", tc.protocol)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Fatalf("%+v: got %d", tc, w.Code)
+		}
+	}
+}
+
 func TestVerifiedFirmwareDownloadBufferAndSpool(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

@@ -767,7 +767,8 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 	}
 	if _, err := repo.CompleteJob(ctx, j1, "w1", cl1.LeaseToken, CompletionResult{
 		BuildHash: bhOK, EnvironmentDigest: envD, ArtifactKey: "artifacts/v3/aa/" + bhOK + "/firmware-healed.hex",
-		FirmwareName: "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
+		PartitionSHA256: strings.Repeat("b", 64),
+		FirmwareName:    "firmware.hex", FirmwareSize: 100, FirmwareSHA256: shaGood,
 		UpdateCacheIndex: true, HealedFromKey: "artifacts/v3/aa/" + bhOK + "/firmware.hex",
 	}); !errors.Is(err, ErrLeaseMismatch) {
 		t.Fatalf("expected ErrLeaseMismatch on cancelled job, got %v", err)
@@ -846,7 +847,10 @@ func TestLivePostgresCompleteJobTransactionalArtifactHealedEvent(t *testing.T) {
 	if _, err := repo.CompleteJob(ctx, j3, "w1", newClaim.LeaseToken, res); err != nil {
 		t.Fatalf("valid CompleteJob failed: %v", err)
 	}
-	if entry, err := repo.LookupCache(ctx, bhOK); err != nil || entry.LinkMode != res.LinkMode || entry.LinkMode == "" {
+	if j, err := repo.GetJobMetadata(ctx, j3); err != nil || j.PartitionSHA256 != res.PartitionSHA256 {
+		t.Fatal("missing job partition digest", err)
+	}
+	if entry, err := repo.LookupCache(ctx, bhOK); err != nil || entry.PartitionSHA256 != res.PartitionSHA256 || entry.LinkMode != res.LinkMode || entry.LinkMode == "" {
 		t.Fatalf("missing cached link mode: entry=%+v err=%v", entry, err)
 	}
 	evs, err := repo.ListEvents(ctx, j3, 0)

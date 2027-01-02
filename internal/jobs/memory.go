@@ -469,6 +469,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 				FirmwareName:      res.FirmwareName,
 				FirmwareSize:      res.FirmwareSize,
 				FirmwareSHA256:    res.FirmwareSHA256,
+				PartitionSHA256:   res.PartitionSHA256,
 				FlashBytes:        res.FlashBytes,
 				FlashMaxBytes:     res.FlashMaxBytes,
 				RAMBytes:          res.RAMBytes,
@@ -488,6 +489,7 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	j.FirmwareName = res.FirmwareName
 	j.FirmwareSize = res.FirmwareSize
 	j.FirmwareSHA256 = res.FirmwareSHA256
+	j.PartitionSHA256 = res.PartitionSHA256
 	j.FlashBytes = res.FlashBytes
 	j.FlashMaxBytes = res.FlashMaxBytes
 	j.RAMBytes = res.RAMBytes

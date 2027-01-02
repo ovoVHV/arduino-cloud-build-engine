@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { espImage } from './esp_fixture.mjs';
+import { sdkImage, partitionSHA256 } from './esp_fixture.mjs';
 import { flashPico, flashMinima, flashR4WiFi, validateImage } from './static/extended-flasher.mjs';
 import { PICO, MINIMA, R4_WIFI, flashRestriction, verifyEspModel, firmwareFilename } from './static/firmware.mjs';
 
@@ -127,12 +127,14 @@ test('all 11 ESP variants reject wrong chip, capacity, offset and damaged image 
   ]) for (const name of names) {
     const legacy = chip==='ESP8266';
     const app = legacy ? 4096 : 65536, boot = chip==='ESP32' ? 4096 : 0;
-    const bytes = legacy ? new Uint8Array(70000) : espImage(num, boot, chip === 'ESP32-S3' ? 0x30 : 0x20);
+    const scheme = name === 'esp32cam' ? 'huge_app' : chip === 'ESP32-S3' ? 'default_8MB' : 'default';
+    const bytes = legacy ? new Uint8Array(70000) : sdkImage(num, boot, chip === 'ESP32-S3' ? 0x30 : 0x20, scheme);
     if (legacy) {
       bytes[app] = bytes[boot] = 0xe9;
       bytes[3] = name==='generic' ? 0x20 : 0x40;
     }
     const fw = {bytes,baseFqbn:(legacy ? 'esp8266:esp8266:' : 'esp32:esp32:')+name,flashOffset:'0x0',ext:legacy ? '.bin' : '.merged.bin'};
+    Object.assign(fw, {coreVersion:'3.3.13', partitionSHA256:partitionSHA256(bytes)});
     const run = (chipName=chip,size='8MB') => verifyEspModel(fw,{chip:{CHIP_NAME:chipName},detectFlashSize:async()=>size});
     await run();
     await assert.rejects(run(legacy?'ESP32':'ESP8266'));

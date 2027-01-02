@@ -114,18 +114,23 @@ func (b *NATSBroker) PublishJob(ctx context.Context, msg JobMessage) error {
 	if _, err := b.js.Publish(ctx, subject, raw, jetstream.WithMsgID(msgID)); err != nil {
 		return fmt.Errorf("queue: publish %s to %s: %w", msg.JobID, subject, err)
 	}
+	// A hint, not a second delivery. Send only after JetStream persisted
+	// the job; lost hints and redeliveries are covered by the periodic scan.
+	_ = b.nc.Publish("_ACBE.wake."+b.subjectForPool(route.Pool), nil)
 	return nil
 }
 
 type natsDelivery struct {
-	raw jetstream.Msg
-	msg JobMessage
+	received time.Time
+	raw      jetstream.Msg
+	msg      JobMessage
 }
 
-func (d *natsDelivery) Message() JobMessage { return d.msg }
-func (d *natsDelivery) Ack() error          { return d.raw.Ack() }
-func (d *natsDelivery) InProgress() error   { return d.raw.InProgress() }
-func (d *natsDelivery) Term() error         { return d.raw.Term() }
+func (d *natsDelivery) ReceivedAt() time.Time { return d.received }
+func (d *natsDelivery) Message() JobMessage   { return d.msg }
+func (d *natsDelivery) Ack() error            { return d.raw.Ack() }
+func (d *natsDelivery) InProgress() error     { return d.raw.InProgress() }
+func (d *natsDelivery) Term() error           { return d.raw.Term() }
 func (d *natsDelivery) Nak(delay time.Duration) error {
 	if delay > 0 {
 		return d.raw.NakWithDelay(delay)
@@ -168,6 +173,16 @@ func (b *NATSBroker) RouteOffline(ctx context.Context, route Route) bool {
 }
 
 func (b *NATSBroker) BindRoute(ctx context.Context, route Route) (Consume, func(), error) {
+	reader, release, err := b.bindConsumer(ctx, route)
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(ctx context.Context, handler func(context.Context, Delivery) error) error {
+		return consume(ctx, reader, handler)
+	}, release, nil
+}
+
+func (b *NATSBroker) bindConsumer(ctx context.Context, route Route) (jetstream.Consumer, func(), error) {
 	subject, err := b.routeSubject(route)
 	if err != nil {
 		return nil, nil, err
@@ -196,8 +211,97 @@ func (b *NATSBroker) BindRoute(ctx context.Context, route Route) (Consume, func(
 			return nil, nil, err
 		}
 	}
+	return reader, release, nil
+}
+
+// Only an idle worker slot calls next. Share one rotating cursor so empty
+// routes cannot block a busy one and idle polling cost is independent of slots.
+func (b *NATSBroker) BindRoutes(ctx context.Context, routes []Route) (Consume, func(), error) {
+	if len(routes) == 0 {
+		return nil, nil, errors.New("queue: no routes")
+	}
+	var readers []jetstream.Consumer
+	var releases []func()
+	wake := make(chan struct{}, 1)
+	sub, err := b.nc.Subscribe("_ACBE.wake."+b.subjectForPool(routes[0].Pool), func(*nats.Msg) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	release := func() {
+		_ = sub.Unsubscribe()
+		for _, closeRoute := range releases {
+			closeRoute()
+		}
+	}
+	for _, route := range routes {
+		reader, closeRoute, err := b.bindConsumer(ctx, route)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		readers = append(readers, reader)
+		releases = append(releases, closeRoute)
+	}
+	cursor := 0
+	poll := make(chan struct{}, 1)
+	next := func(ctx context.Context) (Delivery, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case poll <- struct{}{}:
+		}
+		defer func() { <-poll }()
+		for ctx.Err() == nil {
+			for range readers {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				reader := readers[cursor]
+				cursor = (cursor + 1) % len(readers)
+				batch, err := reader.FetchNoWait(1)
+				if err != nil {
+					return nil, fmt.Errorf("queue: poll: %w", err)
+				}
+				for raw := range batch.Messages() {
+					received := time.Now()
+					var jm JobMessage
+					if err := json.Unmarshal(raw.Data(), &jm); err != nil {
+						_ = raw.Term()
+						continue
+					}
+					return &natsDelivery{raw: raw, msg: jm, received: received}, nil
+				}
+				if err := batch.Error(); err != nil && !errors.Is(err, jetstream.ErrNoMessages) && !errors.Is(err, nats.ErrTimeout) {
+					return nil, err
+				}
+			}
+			select {
+			case <-ctx.Done():
+			case <-wake:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		return nil, ctx.Err()
+	}
 	return func(ctx context.Context, handler func(context.Context, Delivery) error) error {
-		return consume(ctx, reader, handler)
+		for {
+			del, err := next(ctx)
+			if err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				_ = del.Nak(0)
+				return ctx.Err()
+			}
+			if err := handler(ctx, del); err != nil {
+				_ = del.Nak(2 * time.Second)
+			}
+		}
 	}, release, nil
 }
 
@@ -245,12 +349,13 @@ func consume(ctx context.Context, consumer jetstream.Consumer, handler func(cont
 			return fmt.Errorf("queue: fetch: %w", err)
 		}
 		for raw := range msgs.Messages() {
+			received := time.Now()
 			var jm JobMessage
 			if err := json.Unmarshal(raw.Data(), &jm); err != nil {
 				_ = raw.Term()
 				continue
 			}
-			del := &natsDelivery{raw: raw, msg: jm}
+			del := &natsDelivery{raw: raw, msg: jm, received: received}
 			if err := handler(ctx, del); err != nil {
 				_ = del.Nak(2 * time.Second)
 			}

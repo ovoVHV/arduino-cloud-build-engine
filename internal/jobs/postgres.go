@@ -249,7 +249,7 @@ func scanJob(row pgx.Row) (*Job, error) {
 		&status, &j.Attempt, &j.MaxAttempts,
 		&j.WorkerID, &j.LeaseToken, &j.LeaseExpiresAt,
 		&j.BuildHash, &j.EnvironmentDigest, &j.CacheHit,
-		&j.ArtifactKey, &j.FirmwareName, &j.FirmwareSize, &j.FirmwareSHA256,
+		&j.ArtifactKey, &j.FirmwareName, &j.FirmwareSize, &j.FirmwareSHA256, &j.PartitionSHA256,
 		&j.FlashBytes, &j.FlashMaxBytes, &j.RAMBytes, &j.RAMMaxBytes,
 		&j.CompileMS, &j.LogTail, &j.LogTruncated, &j.ErrorMessage,
 		&j.CreatedAt, &j.StartedAt, &j.FinishedAt, &j.UpdatedAt,
@@ -284,7 +284,7 @@ const jobSelectSuffix = `, no_cache,
 	status, attempt, max_attempts,
 	worker_id, lease_token, lease_expires_at,
 	build_hash, environment_digest, cache_hit,
-	artifact_key, firmware_name, firmware_size, firmware_sha256,
+	artifact_key, firmware_name, firmware_size, firmware_sha256, partition_sha256,
 	flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes,
 	compile_ms, log_tail, log_truncated, error_message,
 	created_at, started_at, finished_at, updated_at,
@@ -643,7 +643,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		    error_message = '',
 		    finished_at = clock_timestamp(),
 		    updated_at = clock_timestamp(),
-		    link_mode = $18
+		    link_mode = $18, partition_sha256 = $19
 		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
 		  AND lease_expires_at > clock_timestamp()
 		RETURNING `+jobSelectCols,
@@ -651,7 +651,7 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
 		res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
 		res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
-		res.CompileMS, res.LogTail, res.LogTruncated, res.LinkMode,
+		res.CompileMS, res.LogTail, res.LogTruncated, res.LinkMode, res.PartitionSHA256,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -665,12 +665,12 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 			INSERT INTO artifact_cache_index (
 				build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 				artifact_key, firmware_name, firmware_size, firmware_sha256,
-				flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+				flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode, partition_sha256
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 			ON CONFLICT (build_hash) DO NOTHING`,
 			res.BuildHash, j.BaseFQBN, j.FullFQBN, string(j.ArchPool), res.EnvironmentDigest,
 			res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
-			res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes, res.LinkMode,
+			res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes, res.LinkMode, res.PartitionSHA256,
 		)
 		if err != nil {
 			return nil, err
@@ -931,13 +931,13 @@ func (p *PostgresRepository) LookupCache(ctx context.Context, buildHash string) 
 	err := p.pool.QueryRow(ctx, `
 		SELECT build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 		       artifact_key, firmware_name, firmware_size, firmware_sha256,
-		       flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, created_at, link_mode
+		       flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, created_at, link_mode, partition_sha256
 		FROM artifact_cache_index
 		WHERE build_hash = $1`, buildHash,
 	).Scan(
 		&e.BuildHash, &e.BaseFQBN, &e.FullFQBN, &poolStr, &e.EnvironmentDigest,
 		&e.ArtifactKey, &e.FirmwareName, &e.FirmwareSize, &e.FirmwareSHA256,
-		&e.FlashBytes, &e.FlashMaxBytes, &e.RAMBytes, &e.RAMMaxBytes, &e.CreatedAt, &e.LinkMode,
+		&e.FlashBytes, &e.FlashMaxBytes, &e.RAMBytes, &e.RAMMaxBytes, &e.CreatedAt, &e.LinkMode, &e.PartitionSHA256,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -957,12 +957,12 @@ func (p *PostgresRepository) PutCacheEntry(ctx context.Context, entry *ArtifactC
 		INSERT INTO artifact_cache_index (
 			build_hash, base_fqbn, full_fqbn, arch_pool, environment_digest,
 			artifact_key, firmware_name, firmware_size, firmware_sha256,
-			flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			flash_bytes, flash_max_bytes, ram_bytes, ram_max_bytes, link_mode, partition_sha256
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		ON CONFLICT (build_hash) DO NOTHING`,
 		entry.BuildHash, entry.BaseFQBN, entry.FullFQBN, string(entry.ArchPool), entry.EnvironmentDigest,
 		entry.ArtifactKey, entry.FirmwareName, entry.FirmwareSize, entry.FirmwareSHA256,
-		entry.FlashBytes, entry.FlashMaxBytes, entry.RAMBytes, entry.RAMMaxBytes, entry.LinkMode,
+		entry.FlashBytes, entry.FlashMaxBytes, entry.RAMBytes, entry.RAMMaxBytes, entry.LinkMode, entry.PartitionSHA256,
 	)
 	if err != nil {
 		return err

@@ -1,0 +1,60 @@
+name: ESP32 SDK layout and Split-Link
+on:
+  schedule:
+    - cron: '27 18 * * 2'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        core: ['3.3.13', '4.0.0']
+    env:
+      ACBE_TEST_LAYOUT_CORE: ${{ matrix.core }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: arduino/setup-arduino-cli@7ef629dcdf0f458ab7ae83149d629443deac6eac
+        with:
+          version: 1.4.1
+      - name: Prepare disposable S3 and C3 profiles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap python3-serial python-is-python3
+          export BASE="$RUNNER_TEMP/sdk"
+          mkdir -p "$BASE"/{bin,data,user/libraries,precompiled-cores/cores} "$RUNNER_TEMP/images"
+          install -m755 "$(command -v arduino-cli)" "$BASE/bin/"
+          export ARDUINO_DIRECTORIES_DATA="$BASE/data" ARDUINO_DIRECTORIES_USER="$BASE/user"
+          export ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@$ACBE_TEST_LAYOUT_CORE"
+          test -s "$BASE/data/packages/esp32/hardware/esp32/$ACBE_TEST_LAYOUT_CORE/boards.txt"
+          bash deploy/scripts/prepare-fastpath.sh esp32s3,esp32c3
+          echo "ACBE_TEST_LAYOUT_SDK=$BASE" >> "$GITHUB_ENV"
+          echo "ACBE_TEST_LAYOUT_EXPORT=$RUNNER_TEMP/images" >> "$GITHUB_ENV"
+      - name: Require actual SDK, CLI, FastPath and Split-Link
+        shell: bash
+        run: |
+          test -d "${ACBE_TEST_LAYOUT_SDK:?}"
+          test -d "${ACBE_TEST_LAYOUT_EXPORT:?}"
+          go test -c ./internal/compiler -o "$RUNNER_TEMP/layout.test"
+          cd internal/compiler
+          sudo --preserve-env=ACBE_TEST_LAYOUT_CORE,ACBE_TEST_LAYOUT_SDK,ACBE_TEST_LAYOUT_EXPORT \
+            "$RUNNER_TEMP/layout.test" -test.v -test.timeout=25m -test.run='^Test(PartitionParity|SDKPartitionSwap|SDKRetentionSketch)$' | tee "$RUNNER_TEMP/layout.log"
+          grep -q '^--- PASS: TestPartitionParity ' "$RUNNER_TEMP/layout.log"
+          grep -q '^--- PASS: TestSDKPartitionSwap ' "$RUNNER_TEMP/layout.log"
+          grep -q '^--- PASS: TestSDKRetentionSketch ' "$RUNNER_TEMP/layout.log"
+          test "$(find "$ACBE_TEST_LAYOUT_EXPORT" -name '*.merged.bin' -type f | wc -l)" -eq 12
+          sudo chown "$(id -u):$(id -g)" "$ACBE_TEST_LAYOUT_EXPORT"/*.merged.bin
+      - name: Cross-check every exported image with the browser flasher
+        run: |
+          test -n "$ACBE_TEST_LAYOUT_EXPORT"
+          node --test internal/web/flash_layout_test.mjs internal/web/esp_write_test.mjs
+      - name: Flag incomplete SDK verification
+        if: failure() || cancelled()
+        run: echo "::error::Core $ACBE_TEST_LAYOUT_CORE real SDK verification incomplete. Unit tests are not a substitute."

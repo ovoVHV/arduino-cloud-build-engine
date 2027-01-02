@@ -115,12 +115,72 @@ func partitionProfileMatches(prof *FastPathProfile, scheme string) bool {
 	return true
 }
 
-// Check the actual merged image on both CLI and fast paths. A short app
-// does not imply that OTA, data or coredump partitions fit the flash.
-func checkMergedLayout(input *boards.NormalizedInput, data []byte) error {
-	if !input.Spec.ArchPool.IsESP32() {
-		return nil
+// Resolve the board menu in the selected SDK, independently of the fast
+// profile, packaging aliases and the bytes supplied by the compiler.
+func (r *Runner) expectedPartitions(input *boards.NormalizedInput, core string) ([]byte, error) {
+	root := filepath.Join(r.cfg.BaseDir, input.Spec.PlatSubdir)
+	if core == "" {
+		dirs, err := os.ReadDir(root)
+		if err != nil {
+			return nil, err
+		}
+		for _, d := range dirs {
+			if boards.IsValidCoreVersion(d.Name()) {
+				if core != "" {
+					return nil, fmt.Errorf("ambiguous ESP32 SDK version")
+				}
+				core = d.Name()
+			}
+		}
 	}
+	if !boards.IsValidCoreVersion(core) {
+		return nil, fmt.Errorf("invalid ESP32 core version")
+	}
+	platform := filepath.Join(root, core)
+	key := input.Spec.ProfileKey()
+	if scheme := input.BoardOptions["PartitionScheme"]; scheme != "" {
+		key += ".menu.PartitionScheme." + scheme
+	}
+	key += ".build.partitions"
+	var name string
+	if cached, ok := r.partitionTables.Load(platform + ":" + key); ok {
+		return cached.([]byte), nil
+	}
+	raw, err := os.ReadFile(filepath.Join(platform, "boards.txt"))
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if value, found := strings.CutPrefix(line, key+"="); found {
+			name = strings.TrimSpace(value)
+		}
+	}
+	if name == "" || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return nil, fmt.Errorf("missing or invalid ESP32 %s on %s", key, core)
+	}
+	table, err := CompilePartitionCSVFile(filepath.Join(platform, "tools", "partitions", name+".csv"))
+	if err != nil {
+		return nil, err
+	}
+	r.partitionTables.Store(platform+":"+key, table.Data)
+	return table.Data, nil
+}
+
+func (r *Runner) ValidateFirmware(input *boards.NormalizedInput, core string, data []byte) (string, error) {
+	if !input.Spec.ArchPool.IsESP32() {
+		return "", nil
+	}
+	want, err := r.expectedPartitions(input, core)
+	if err != nil {
+		return "", err
+	}
+	if err := checkMergedLayout(input, data, want); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data[0x8000:0x8c00])), nil
+}
+
+func checkMergedLayout(input *boards.NormalizedInput, data, expected []byte) error {
 	mb := boards.FlashMB(input.Spec.Chip, input.BoardOptions)
 	if input.Spec.BaseFQBN == "esp32:esp32:XIAO_ESP32S3" {
 		mb = 8
@@ -129,6 +189,20 @@ func checkMergedLayout(input *boards.NormalizedInput, data []byte) error {
 	const appStart = 0x10000
 	if len(data) < appStart+espHeaderTotalBytes || uint64(len(data)) > limit {
 		return fmt.Errorf("invalid ESP32 merged image length for %dMB flash", mb)
+	}
+	boot := 0
+	switch input.Spec.Chip {
+	case "esp32", "esp32s2":
+		boot = 0x1000
+	case "esp32c5":
+		boot = 0x2000
+	}
+	chip, ok := espChipImageSpecs[input.Spec.Chip]
+	if !ok || 1<<(data[boot+3]>>4) != mb {
+		return fmt.Errorf("unexpected ESP32 bootloader flash size or chip")
+	}
+	if err := checkESPImage(data[boot:0x8000], 0x8000-boot, chip.chipID); err != nil {
+		return fmt.Errorf("bootloader: %w", err)
 	}
 	type span struct{ start, end uint64 }
 	var used []span
@@ -144,18 +218,20 @@ func checkMergedLayout(input *boards.NormalizedInput, data []byte) error {
 			if appSize == 0 {
 				return fmt.Errorf("missing factory or ota_0 app at %#x", appStart)
 			}
-			chip, ok := espChipImageSpecs[input.Spec.Chip]
-			if !ok || binary.LittleEndian.Uint16(data[appStart+12:]) != chip.chipID {
-				return fmt.Errorf("unexpected ESP32 app chip")
+			if !bytes.Equal(data[0x8000:0x8c00], expected) {
+				return fmt.Errorf("ESP32 partition table does not match requested board and scheme")
 			}
-			return checkESPApp(data[appStart:], appSize)
+			if err := checkESPImage(data[appStart:], appSize, chip.chipID); err != nil {
+				return fmt.Errorf("application: %w", err)
+			}
+			return nil
 		}
 		start := uint64(binary.LittleEndian.Uint32(rec[4:]))
 		size := uint64(binary.LittleEndian.Uint32(rec[8:]))
 		if magic != 0x50aa || size == 0 || start < espDefaultTableEndAddr || start+size > limit {
 			return fmt.Errorf("invalid or out-of-range ESP32 partition at %#x for %dMB flash", pos, mb)
 		}
-		if start%0x1000 != 0 || (rec[2] == 0 && start%0x10000 != 0) {
+		if size%0x1000 != 0 || start%0x1000 != 0 || (rec[2] == 0 && start%0x10000 != 0) {
 			return fmt.Errorf("misaligned ESP32 partition at %#x", start)
 		}
 		for _, other := range used {
@@ -180,12 +256,11 @@ func erased(b []byte) bool {
 	return true
 }
 
-// The CLI may pad the merged flash image with erased bytes. Measure the
-// application from its segments, including the aligned checksum and digest.
-func checkESPApp(app []byte, capacity int) error {
+// Both executable images end at the aligned checksum and optional digest.
+func checkESPImage(app []byte, capacity int, chipID uint16) error {
 	limit := min(len(app), capacity)
-	if limit < espHeaderTotalBytes || app[0] != espImageMagic || app[1] == 0 || app[1] > 16 || app[23] > 1 {
-		return fmt.Errorf("invalid ESP32 app header")
+	if limit < espHeaderTotalBytes || app[0] != espImageMagic || app[1] == 0 || app[1] > 16 || app[23] > 1 || binary.LittleEndian.Uint16(app[12:]) != chipID {
+		return fmt.Errorf("invalid ESP32 image header")
 	}
 	pos, checksum := espHeaderTotalBytes, byte(espChecksumMagic)
 	for i := 0; i < int(app[1]); i++ {
@@ -195,7 +270,7 @@ func checkESPApp(app []byte, capacity int) error {
 		n := binary.LittleEndian.Uint32(app[pos+4:])
 		pos += 8
 		if n%4 != 0 || n > uint32(limit-pos) {
-			return fmt.Errorf("invalid ESP32 app segment length")
+			return fmt.Errorf("invalid ESP32 image segment length")
 		}
 		for _, v := range app[pos : pos+int(n)] {
 			checksum ^= v
@@ -204,17 +279,17 @@ func checkESPApp(app []byte, capacity int) error {
 	}
 	end := (pos + 16) &^ 15
 	if end > limit || app[end-1] != checksum {
-		return fmt.Errorf("invalid ESP32 app checksum or length")
+		return fmt.Errorf("invalid ESP32 image checksum or length")
 	}
 	if app[23] == 1 {
 		sum := sha256.Sum256(app[:end])
 		if end+len(sum) > limit || !bytes.Equal(app[end:end+len(sum)], sum[:]) {
-			return fmt.Errorf("invalid ESP32 app digest or length")
+			return fmt.Errorf("invalid ESP32 image digest or length")
 		}
 		end += len(sum)
 	}
 	if !erased(app[end:]) {
-		return fmt.Errorf("unexpected data after ESP32 app")
+		return fmt.Errorf("unexpected data after ESP32 image")
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno, flashMega2560, flashCaterina, caterinaMode, caterinaBootPort, caterinaFilters } from '/static/avr-flasher.js?v=6';
-import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=4';
+import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=5';
 import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
@@ -13,8 +13,8 @@ import {
 import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
-import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
-  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=11';
+import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, writeEspFirmware, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
+  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=12';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -3223,6 +3223,7 @@ async function runCompile(withFlash = false) {
     size: job.firmware_size,
     name: job.firmware_name || `firmware${target.ext}`,
     sha256: job.firmware_sha256,
+    partitionSHA256: job.partition_sha256,
   };
   fwRecord.name = firmwareFilename($('projectName').textContent, fwRecord);
   state.lastFirmware = fwRecord;
@@ -3849,18 +3850,10 @@ async function flashFirmwareToHardware(fw, request) {
       try {
         appendBuildLog(`[ESP] 正在握手并加载烧录 Stub（目标波特率 ${baudrate}）...`, 'log-line-info');
         const chipName = await loader.main('default_reset');
-        await verifyEspModel(fw, loader);
         appendBuildLog(`[ESP] 已识别芯片: ${chipName}`, 'log-line-ok');
-        const offset = parseInt(fw.flashOffset || '0x0', 16) || 0;
-        beforeWrite();
-        await loader.writeFlash({
-          fileArray: [{ data: fw.bytes, address: offset }],
-          flashSize: 'keep',
-          flashMode: 'keep',
-          flashFreq: 'keep',
-          eraseAll,
-          compress: true,
-          reportProgress: (_idx, written, total) => {
+        await writeEspFirmware(fw, loader, {
+          eraseAll, beforeWrite, confirmChange: message => confirm(message),
+          progress: (written, total) => {
             const pct = Math.round((written / total) * 100);
             setProgress(pct, false);
             setStage(`ESP 烧录 ${pct}% (${formatBytes(written)}/${formatBytes(total)})`, 'pill-amber');

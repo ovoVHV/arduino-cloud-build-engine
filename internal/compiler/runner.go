@@ -42,6 +42,7 @@ type RunnerConfig struct {
 
 // CompileInput is a single validated compilation task passed into the kernel.
 type CompileInput struct {
+	CoreVersion  string
 	OwnerID      string
 	JobID        string
 	Input        *boards.NormalizedInput
@@ -72,6 +73,7 @@ type CompileOutput struct {
 	FirmwareBytes    []byte        `json:"-"`
 	FirmwareSize     int64         `json:"firmware_size"`
 	SHA256           string        `json:"sha256"`
+	PartitionSHA256  string        `json:"partition_sha256,omitempty"`
 	CompileTime      time.Duration `json:"compile_time"`
 	Usage            MemoryUsage   `json:"usage"`
 	Logs             string        `json:"logs,omitempty"`
@@ -87,6 +89,7 @@ type Runner struct {
 	libReuse        *libraryReuseMemo
 	units           unitStore
 	environment     sync.Map
+	partitionTables sync.Map
 	cfg             RunnerConfig
 	bgWG            sync.WaitGroup
 	activeSubBuilds atomic.Int32
@@ -373,7 +376,8 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		fpOut, handled, fpErr := r.tryCompileFastPath(ctx, in, validated, jobDir, sketchDir, outDir)
 		if handled {
 			if fpErr == nil && fpOut != nil {
-				if err := checkMergedLayout(validated, fpOut.FirmwareBytes); err != nil {
+				fpOut.PartitionSHA256, err = r.ValidateFirmware(validated, in.CoreVersion, fpOut.FirmwareBytes)
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -475,7 +479,8 @@ func (r *Runner) compile(ctx context.Context, in CompileInput, capture *bluePill
 		return out, fmt.Errorf("compiled firmware %s is empty", fwPath)
 	}
 
-	if err := checkMergedLayout(validated, fwBytes); err != nil {
+	out.PartitionSHA256, err = r.ValidateFirmware(validated, in.CoreVersion, fwBytes)
+	if err != nil {
 		return out, err
 	}
 	sum := sha256.Sum256(fwBytes)

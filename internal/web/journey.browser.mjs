@@ -3,12 +3,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chromium } from 'playwright-core';
+import { sdkImage, partitionSHA256 } from './esp_fixture.mjs';
 
 const port = Number(process.env.STUDIO_TEST_PORT);
 assert(Number.isInteger(port) && port > 1024 && port <= 65535);
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
 const hex = Buffer.from(':020000000000FE\n:00000001FF\n');
 const sha = createHash('sha256').update(hex).digest('hex');
+const esp = Buffer.from(sdkImage(9, 0, 0x20));
+const tableMD5 = createHash('md5').update(esp.subarray(0x8000,0x8c00)).digest('hex');
 const errors = [];
 try {
   const p = await browser.newPage({ viewport: {width:1366,height:768} });
@@ -54,9 +57,13 @@ try {
   await p.route('**/static/esptool.bundle.js', r => r.fulfill({contentType:'text/javascript', body:`
     export class Transport { async disconnect() {} }
     export class ESPLoader {
+      IS_STUB = true;
+      async detectFlashSize() { return '4MB'; }
+      async flashMd5sum() { return '${tableMD5}'; }
       async main() { this.chip = { CHIP_NAME: window.sim.chip }; return this.chip.CHIP_NAME; }
       async writeFlash(opts) {
         window.dispatchEvent(new Event('resize'));
+        if (opts.fileArray.map(f=>f.address).join() !== '0,32768,57344,65536') throw Error('unsafe flash segments');
         window.sim.espWrites.push({ erase: opts.eraseAll,
           locked: ['.editor-area','#sidebar','#coreStatusPill'].every(s => document.querySelector(s).inert) });
       }
@@ -68,11 +75,19 @@ try {
   ]}}));
   let builds = 0, hold, offline = false, wrongCPU = false;
   await p.route(/\/v1\/jobs(?:[/?]|$)/, async r => {
-    if (r.request().url().endsWith('/firmware')) return r.fulfill({body:hex});
+    if (r.request().url().endsWith('/firmware')) {
+      const segmented = r.request().headers()['x-acbe-esp-flash'] === 'segments-v1';
+      return r.fulfill({body:segmented ? esp : hex});
+    }
     if (offline) return r.fulfill({status:502,body:'<html>Bad Gateway</html>'});
     builds++;
     if (hold) await hold;
     const { fqbn, board_options } = r.request().postDataJSON();
+    if (fqbn === 'esp32:esp32:esp32s3') {
+      return r.fulfill({json:{job_id:'fixture',status:'succeeded',firmware_size:esp.length,
+        base_fqbn:fqbn,full_fqbn:fqbn,arch_pool:'esp32_xtensa',partition_sha256:partitionSHA256(esp),
+        firmware_sha256:createHash('sha256').update(esp).digest('hex'),firmware_name:'firmware.merged.bin',compile_ms:50}});
+    }
     const cpu = wrongCPU ? 'atmega1280' : board_options?.cpu;
     return r.fulfill({json:{job_id:'fixture',status:'succeeded',firmware_size:hex.length,
       base_fqbn:fqbn, full_fqbn:fqbn + (cpu ? ':cpu=' + cpu : ''), arch_pool:fqbn.split(':')[1],
