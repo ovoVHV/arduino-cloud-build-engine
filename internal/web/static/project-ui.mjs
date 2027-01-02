@@ -51,8 +51,10 @@ export function createProjectUI({ state, apply, toast, onImportHelpers }) {
   let recoveryWritten = false;
   const read = (name = current.name) => snapshot(name, {
     ...state,
-    editorMode: state.blocksProtectedCode ? 'code' : state.editorMode,
     standardLink: $('standardLinkChk')?.checked,
+    // Draft edits, manual saves and exports must all keep the handwritten build target.
+    ...state.protectedBuild,
+    editorMode: state.protectedBuild ? 'code' : state.editorMode,
   });
 
   function message(text, failed = false) {

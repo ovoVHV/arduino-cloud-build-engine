@@ -18,7 +18,7 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
-import { createProjectUI } from '/static/project-ui.mjs?v=10';
+import { createProjectUI } from '/static/project-ui.mjs?v=11';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
 import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=3';
 
@@ -77,7 +77,7 @@ const state = {
   activeFile: 'sketch.ino',
   editorMode: 'code', // 'code' | 'blocks'
   blocksWorkspace: null,
-  blocksProtectedCode: false,
+  protectedBuild: null,
   blocksSyncedCode: null,
   blocksEditedSinceEnter: false,
   activeLine: 1,
@@ -499,7 +499,7 @@ const projects = createProjectUI({
 });
 function currentInputs() {
   const board = currentBoard();
-  const effectiveState = (state.editorMode === 'blocks' && state.blocksProtectedCode && blocksStudio)
+  const effectiveState = (state.editorMode === 'blocks' && state.protectedBuild && blocksStudio)
     ? { ...state, files: { 'sketch.ino': blocksStudio.getCode() || '' } }
     : state;
   return buildInputs(effectiveState, activeCoreVersionForBoard(board), isEspBoard(board) && !isBoardModel(board.base_fqbn) && $('standardLinkChk').checked);
@@ -577,7 +577,7 @@ function applyProject(data, initial = false) {
   const modeNotice = wantsBlocks && !initial ? blocksSupport(currentBoard()).reason : '';
   state.editorMode = wantsBlocks && !modeNotice ? 'blocks' : 'code';
   state.blocksWorkspace = data.blocksWorkspace || null;
-  state.blocksProtectedCode = false;
+  state.protectedBuild = null;
   state.blocksEditedSinceEnter = false;
   state.blocksSyncedCode = state.editorMode === 'blocks' ? (data.files['sketch.ino'] || '') : null;
   $('standardLinkChk').checked = data.standardLink;
@@ -662,8 +662,8 @@ function updateBlocksProtectionBanner() {
   const txt = $('blocksUnsyncedText');
   const lbl = $('blocksDraftLabel');
   if (!pill) return;
-  pill.classList.toggle('hidden', !state.blocksProtectedCode);
-  if (!state.blocksProtectedCode) {
+  pill.classList.toggle('hidden', !state.protectedBuild);
+  if (!state.protectedBuild) {
     $('blocksDraftPopover')?.classList.add('hidden');
   }
   if (lbl) {
@@ -672,7 +672,7 @@ function updateBlocksProtectionBanner() {
       ? (narrow ? '草稿*' : '草稿已改')
       : (narrow ? '护码' : '已保原码');
   }
-  if (txt && state.blocksProtectedCode) {
+  if (txt && state.protectedBuild) {
     txt.textContent = state.blocksEditedSinceEnter
       ? '积木草稿已修改（原手写 sketch.ino 仍安全保留）；直接编译将使用当前积木，切回「代码」时可二选一。'
       : '原手写 sketch.ino 不会被自动改写；直接点「代码」可无损恢复，直接编译将使用当前积木。';
@@ -702,7 +702,7 @@ async function ensureBlocksStudio() {
         getTheme: () => (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'),
         onCodeGenerated: (code, wsJson) => {
           state.blocksWorkspace = wsJson;
-          state.blocksProtectedCode = false;
+          state.protectedBuild = null;
           state.blocksSyncedCode = code;
           state.files['sketch.ino'] = code;
           if (state.activeFile === 'sketch.ino') {
@@ -767,7 +767,6 @@ async function ensureBlocksStudio() {
             }
           }
           blocksStudio?.adoptIntoSketch();
-          state.blocksProtectedCode = false;
           state.blocksEditedSinceEnter = false;
           state.blocksSyncedCode = code;
           state.files['sketch.ino'] = code;
@@ -786,9 +785,6 @@ async function ensureBlocksStudio() {
     })().catch((err) => {
       blocksLoadingPromise = null;
       $('blocksLoading')?.classList.add('hidden');
-      showToast(err?.message || '图形化积木引擎加载失败');
-      state.editorMode = 'code';
-      updateModeButtonsUI('code');
       throw err;
     });
   }
@@ -797,14 +793,14 @@ async function ensureBlocksStudio() {
 
 async function setEditorMode(mode, { fromProject = false, silent = false, forceKeepCode = false } = {}) {
   const next = mode === 'blocks' ? 'blocks' : 'code';
-  if (state.writing) return;
+  if (state.writing || (!fromProject && next === state.editorMode)) return;
   const boardAtEntry = state.fqbn;
   const support = next === 'blocks' ? blocksSupport(currentBoard(), state.coreVersion) : null;
   if (support?.reason) return showToast(support.reason);
   const revision = ++modeRevision;
 
   if (next === 'code') {
-    if (!fromProject && !forceKeepCode && state.editorMode === 'blocks' && state.blocksProtectedCode && state.blocksEditedSinceEnter) {
+    if (!fromProject && !forceKeepCode && state.protectedBuild && state.blocksEditedSinceEnter) {
       const choice = await promptModeSwitchDialog({
         title: '切回「代码」模式：如何处理积木修改？',
         desc: '你在积木画布中做了改动，当前项目同时保留有原有手写 sketch.ino（及项目内其他文件）。',
@@ -814,21 +810,30 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
       if (choice === 'cancel') return;
       if (choice === 'overwrite' && blocksStudio) {
         blocksStudio.adoptIntoSketch();
-        state.blocksProtectedCode = false;
         state.blocksEditedSinceEnter = false;
         showToast('已用积木生成代码更新 sketch.ino');
       }
     }
-    const keptOriginal = state.editorMode === 'blocks' && state.blocksProtectedCode;
+    const original = state.protectedBuild;
     state.editorMode = 'code';
     state.blocksEditedSinceEnter = false;
+    if (original) {
+      state.protectedBuild = null;
+      state.fqbn = original.fqbn;
+      state.coreVersion = original.coreVersion;
+      state.boardOptions = original.boardOptions;
+      $('standardLinkChk').checked = original.standardLink;
+      $('noCacheChk').checked = original.noCache;
+      $('eraseAllChk').checked = false;
+      renderLocalHeaders();
+    }
     updateModeButtonsUI('code');
     syncCoreControls();
     renderOptionsDrawer();
     syncEditorFromState();
     if (!fromProject) {
       savePersisted();
-      if (keptOriginal && !silent) showToast('已切回代码模式（原手写代码已无损保留）');
+      if (original && !silent) showToast('已恢复原手写代码和编译配置');
     }
     return;
   }
@@ -841,11 +846,18 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   const isEmptyOrBlank = !currentCode || /^void\s+setup\s*\(\s*\)\s*\{\s*\}\s*void\s+loop\s*\(\s*\)\s*\{\s*\}$/.test(currentCode);
   const matchesSyncedBlocks = Boolean(state.blocksSyncedCode && currentCode === state.blocksSyncedCode.trim());
   const openedAsPureBlockProject = fromProject && state.editorMode === 'blocks' && !hasExtraFiles;
-  const preserveExistingCode = !openedAsPureBlockProject && !isEmptyOrBlank && !matchesSyncedBlocks;
+  const preserveExistingCode = hasExtraFiles || (!openedAsPureBlockProject && !isEmptyOrBlank && !matchesSyncedBlocks);
 
+  // Capture the code target before the blocks SDK filters out incompatible options.
+  state.protectedBuild = preserveExistingCode ? {
+    fqbn: state.fqbn,
+    coreVersion: state.coreVersion,
+    boardOptions: { ...state.boardOptions },
+    standardLink: $('standardLinkChk').checked,
+    noCache: $('noCacheChk').checked,
+  } : null;
   state.editorMode = 'blocks';
   blocksFqbn = state.fqbn;
-  state.blocksProtectedCode = preserveExistingCode;
   state.blocksEditedSinceEnter = false;
   const switchedCore = support.coreVersion && state.coreVersion && state.coreVersion !== support.coreVersion;
   if (support.coreVersion) state.coreVersion = support.coreVersion;
@@ -893,8 +905,10 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
         ? '已保护原手写 sketch.ino · 点「护码」浮窗可替换或返回'
         : '已切换至图形化积木模式 · 拖拽积木即可云端秒编');
     }
-  } catch {
-    // Error already handled and reverted to code mode inside ensureBlocksStudio
+  } catch (err) {
+    if (revision !== modeRevision) return;
+    await setEditorMode('code', { fromProject: true, forceKeepCode: true, silent: true });
+    showToast(err?.message || '图形化积木引擎加载失败');
   }
 }
 
@@ -2714,7 +2728,9 @@ async function refreshBoards(initial = false) {
     applyQueueSnapshot(statsByPool, data.max_queue_depth || 500, Date.now());
 
     if (initial) {
-      const requested = new URLSearchParams(location.search).get('board');
+      const entry = new URL(location.href);
+      const requested = entry.searchParams.get('board');
+      const openBlocks = entry.searchParams.get('mode') === 'blocks';
       const linked = state.boards.find(b => b.base_fqbn === requested);
       if (linked && state.fqbn !== requested) {
         const reason = state.editorMode === 'blocks' && blocksSupport(linked).reason;
@@ -2741,6 +2757,16 @@ async function refreshBoards(initial = false) {
       renderOptionsDrawer();
       updateFqbnPreview();
       syncTemplatePickerForMode();
+
+      // Consume link presets with the board catalogue, even if libraries are still loading.
+      if (state.boards.length && (linked || openBlocks)) {
+        if (linked) entry.searchParams.delete('board');
+        if (openBlocks) entry.searchParams.delete('mode');
+        history.replaceState(history.state, '', entry);
+      }
+      if (openBlocks || state.editorMode === 'blocks') {
+        setEditorMode('blocks', { fromProject: true, silent: true });
+      }
     }
   } catch (_) {
     queueFailCount++;
@@ -2931,7 +2957,7 @@ async function runCompile(withFlash = false) {
   setStage('提交中...', 'pill-blue');
   setProgress(12, true);
   const coreVer = activeCoreVersionForBoard(board);
-  if (state.editorMode === 'blocks' && state.blocksProtectedCode) {
+  if (state.editorMode === 'blocks' && state.protectedBuild) {
     appendBuildLog('[积木模式] 正在编译当前画布积木生成的 sketch.ino（原手写代码未改动）', 'log-line-info');
   }
   appendBuildLog(`[提交] ${board.display_name}${coreVer ? ` · Core ${coreVer}` : ''} · ${$('fqbnPreview').textContent}`, 'log-line-info');
@@ -4557,7 +4583,6 @@ function wireEvents() {
     });
     if (choice === 'overwrite' && blocksStudio) {
       blocksStudio.adoptIntoSketch();
-      state.blocksProtectedCode = false;
       state.blocksEditedSinceEnter = false;
       updateBlocksProtectionBanner();
       savePersisted();
@@ -5046,11 +5071,6 @@ async function init() {
   }
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
   await Promise.all([refreshBoards(true), fetchLibraries()]);
-  const urlParams = new URLSearchParams(window.location.search);
-  const urlMode = urlParams.get('mode');
-  if (urlMode === 'blocks' || state.editorMode === 'blocks') {
-    setEditorMode('blocks', { fromProject: true, silent: true });
-  }
   connectQueueStream(true);
   updateSerialUI();
 
