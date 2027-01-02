@@ -6,6 +6,7 @@ import { supportsPin, UNRESOLVED_PIN } from './blocks-boards.mjs?v=5';
 const $ = id => document.getElementById(id);
 const favoriteKey = 'ck.blockModules.favorites';
 const categoryIcons = {
+  '常用': 'star', '引脚': 'cpu', '运算': 'calculator',
   '输入/输出': 'cpu', '控制': 'repeat', '数学与逻辑': 'calculator', '文本': 'type',
   '变量': 'variable', '数组与声明': 'braces', '函数': 'square-function', '通信': 'radio',
   '传感器': 'thermometer', '执行器': 'cog', '显示与灯效': 'monitor', '存储': 'database', 'ESP32 物联网': 'wifi',
@@ -17,14 +18,33 @@ const element = (tag, className, value) => {
   return el;
 };
 
-export function styleToolbox(host) {
+// Keep the full board catalogue for search and the module picker.
+export function classroomToolbox(full, modules, active) {
+  const category = name => full.contents.find(c => c.name === name);
+  const blocks = new Map(full.contents.flatMap(c => c.contents || []).map(item => [item.type, item]));
+  const pick = types => types.split(' ').map(type => blocks.get(type)).filter(Boolean);
+  return { kind: full.kind, contents: [
+    { kind: 'category', name: '常用', colour: '#e89116',
+      contents: pick('ck_loop ck_digital_write ck_delay controls_if controls_repeat_ext ck_digital_read ck_tone') },
+    { ...category('控制'), contents: pick('ck_setup ck_loop ck_delay controls_if controls_repeat_ext controls_whileUntil controls_for controls_flow_statements') },
+    { ...category('输入/输出'), name: '引脚', contents: pick('ck_digital_write ck_digital_read ck_analog_read ck_analog_write ck_pin_mode ck_tone ck_no_tone') },
+    { ...category('数学与逻辑'), name: '运算', contents: pick('math_number math_arithmetic logic_compare logic_operation logic_negate logic_boolean ck_math_random ck_math_map') },
+    { ...category('文本'), contents: pick('text ck_text_join ck_text_length ck_to_string ck_to_number') },
+    category('变量'),
+    ...modules.filter(m => active.has(m.id)).map(m => ({
+      kind: 'category', name: m.name, colour: '#157ec3', contents: m.blocks,
+    })),
+  ] };
+}
+
+export function styleToolbox(host, modules) {
   for (const row of host.querySelectorAll('.blocklyToolboxCategory')) {
     const label = row.querySelector('.blocklyToolboxCategoryLabel')?.textContent;
     const slot = row.querySelector('.blocklyToolboxCategoryIcon');
     if (!slot) continue;
     row.title = label;
     row.style.setProperty('--category', row.style.borderLeftColor);
-    slot.innerHTML = icon(categoryIcons[label]);
+    slot.innerHTML = icon(categoryIcons[label] || modules.find(m => m.name === label)?.icon);
   }
 }
 
@@ -95,7 +115,7 @@ export function setupBlockLibrary({ profile, templates, selectTemplate, showBloc
     group = '全部';
     search.value = '';
     $('blBoard').textContent = board.label;
-    $('blWire').textContent = board.i2cHint;
+    $('blBoard').title = board.i2cHint;
     $('blFilters').replaceChildren();
     for (const category of new Set(['全部', '收藏', ...modules.map(m => m.group)])) {
       const btn = element('button', '', category);
@@ -105,6 +125,10 @@ export function setupBlockLibrary({ profile, templates, selectTemplate, showBloc
     render();
     dialog.showModal();
     search.focus();
+  };
+  $('blRequest').onclick = () => {
+    dialog.close();
+    $('openLibReqBtn').click();
   };
   $('blClose').onclick = () => dialog.close();
   search.oninput = render;
@@ -116,6 +140,7 @@ export function setupBlockLibrary({ profile, templates, selectTemplate, showBloc
   return toolbox => {
     const board = profile();
     modules = boardModules(toolbox).map(m => ({ ...m, searchText: keywords(m, board) }));
+    return modules;
   };
 }
 
@@ -134,6 +159,8 @@ export function setupDevicePanel({ workspace, openPreview }) {
     $('panelCode').setAttribute('aria-pressed', String(!hardware));
     $('panelDevices').setAttribute('aria-pressed', String(hardware));
     if (hardware) render();
+    $('blocksCodeToggleBtn').setAttribute('aria-pressed', String(!hardware));
+    $('blocksCodeToggleBtn').classList.toggle('is-active', !hardware);
   }
   function render() {
     if (!data) return;
@@ -172,6 +199,11 @@ export function setupDevicePanel({ workspace, openPreview }) {
   }
   check.disabled = false;
   check.onclick = () => { openPreview(true); display(true); };
+  $('blocksCodeToggleBtn').onclick = () => {
+    const showingCode = devices.hidden && !$('blocksCodePane').classList.contains('is-collapsed');
+    display(false);
+    openPreview(!showingCode);
+  };
   $('panelCode').onclick = () => display(false);
   $('panelDevices').onclick = () => display(true);
   return (code, board, fqbn) => {
@@ -206,7 +238,8 @@ export function setupDevicePanel({ workspace, openPreview }) {
     check.classList.toggle('invalid', invalid || !!issue);
     const count = new Set([...pins.values()].map(p => p.value)).size;
     check.querySelector('span').textContent = invalid ? '引脚冲突 · 定位' : issue ? '屏幕冲突 · 定位' :
-      [count + ' 个引脚', bus.size ? 'I2C × ' + bus.size : '', headers.length + ' 个库'].filter(Boolean).join(' · ');
+      '查看接线';
+    check.title = count + ' 个引脚，' + headers.length + ' 个库';
     $('blockCount').textContent = blocks.length + ' 块积木';
     if (!devices.hidden) render();
   };

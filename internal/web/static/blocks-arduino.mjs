@@ -47,7 +47,7 @@ const RESERVED_CPP = new Set([
 
 const COLOUR_MAP = {
   io: '#059669',
-  control: '#0d9488',
+  control: '#6653ba',
   math: '#2563eb',
   text: '#7c3aed',
   variables: '#d97706',
@@ -114,7 +114,8 @@ function makePinDropdown(Blockly) {
       const resolveKind = typeof kind === 'function' ? kind : () => kind;
       super(function () {
         const fqbn = fqbnGetterByBlockly.get(Blockly)();
-        return getPinOptionsForBoard(fqbn, resolveKind(), this.pendingPin ?? this.getValue());
+        return getPinOptionsForBoard(fqbn, resolveKind(), this.pendingPin ?? this.getValue())
+          .map(([label, value]) => [label.replace(' (LED_BUILTIN)', ''), value]);
       });
       this.resolveKind = resolveKind;
       this.pinKind = resolveKind();
@@ -203,17 +204,17 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
         return mode === 'INPUT' ? 'input' : mode === 'INPUT_PULLUP' ? 'pullup' : 'output';
       }), 'PIN')
       .appendField('模式为')
-      .appendField(new Blockly.FieldDropdown([['输出 OUTPUT', 'OUTPUT'], ['输入 INPUT', 'INPUT'], ['上拉输入 INPUT_PULLUP', 'INPUT_PULLUP']]), 'MODE');
+      .appendField(new Blockly.FieldDropdown([['输出', 'OUTPUT'], ['输入', 'INPUT'], ['上拉输入', 'INPUT_PULLUP']]), 'MODE');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(COLOUR_MAP.io);
   });
 
   def('ck_digital_write', function () {
     this.appendDummyInput()
-      .appendField('数字输出 引脚')
+      .appendField('将')
       .appendField(pinDropdown('output'), 'PIN')
       .appendField('设为')
-      .appendField(new Blockly.FieldDropdown([['高电平 HIGH (亮)', 'HIGH'], ['低电平 LOW (灭)', 'LOW']]), 'STATE');
+      .appendField(new Blockly.FieldDropdown([['高电平', 'HIGH'], ['低电平', 'LOW']]), 'STATE');
     this.setPreviousStatement(true); this.setNextStatement(true);
     this.setColour(COLOUR_MAP.io);
   });
@@ -320,22 +321,22 @@ export function registerArduinoBlocks(Blockly, getFqbn) {
 
   // ==================== 2. 控制 (Control) ====================
   def('ck_setup', function () {
-    this.appendDummyInput().appendField('⚡ 当开发板启动时 (setup)');
+    this.appendDummyInput().appendField('当程序开始运行');
     this.appendStatementInput('DO');
     this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_loop', function () {
-    this.appendDummyInput().appendField('🔁 一直重复执行 (loop)');
+    this.appendDummyInput().appendField('一直重复');
     this.appendStatementInput('DO');
     this.setColour(COLOUR_MAP.control);
   });
 
   def('ck_delay', function () {
     this.appendValueInput('TIME').setCheck('Number').appendField('等待');
-    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['毫秒 (ms)', 'ms'], ['微秒 (us)', 'us']]), 'UNIT');
+    this.appendDummyInput().appendField(new Blockly.FieldDropdown([['毫秒', 'ms'], ['秒', 's'], ['微秒', 'us']]), 'UNIT');
     this.setInputsInline(true); this.setPreviousStatement(true); this.setNextStatement(true);
-    this.setColour(COLOUR_MAP.control);
+    this.setColour('#b35b12');
   });
 
   def('ck_millis', function () {
@@ -930,8 +931,13 @@ export function createArduinoGenerator(Blockly, getFqbn) {
   fb['ck_setup'] = (b, g) => { g._setupUser.push(g.statementToCode(b, 'DO')); return ''; };
   fb['ck_loop'] = (b, g) => { g._loopUser.push(g.statementToCode(b, 'DO')); return ''; };
   fb['ck_delay'] = (b, g) => {
-    const t = g.valueToCode(b, 'TIME', ORDER.NONE) || '1000';
-    return b.getFieldValue('UNIT') === 'us' ? `delayMicroseconds(${t});\n` : `delay(${t});\n`;
+    const unit = b.getFieldValue('UNIT');
+    const t = g.valueToCode(b, 'TIME', ORDER.NONE) || (unit === 's' ? '1' : '1000');
+    if (unit === 's') {
+      const ms = /^\d+(?:\.\d+)?$/.test(t) ? Math.round(Number(t) * 1000) : `((${t}) * 1000.0)`;
+      return `delay(${ms});\n`;
+    }
+    return unit === 'us' ? `delayMicroseconds(${t});\n` : `delay(${t});\n`;
   };
   fb['ck_millis'] = (b) => [b.getFieldValue('UNIT') === 'micros' ? 'micros()' : 'millis()', ORDER.ATOMIC];
   fb['ck_every_ms'] = (b, g) => {
@@ -1223,7 +1229,7 @@ function rawToolboxCategories(fqbn) {
       contents: [
         { kind: 'block', type: 'ck_setup', _kw: '初始化 启动 setup' },
         { kind: 'block', type: 'ck_loop', _kw: '主循环 重复 loop' },
-        { kind: 'block', type: 'ck_delay', inputs: { TIME: numShadow(1000) }, _kw: '等待 延时 delay 毫秒 微秒' },
+        { kind: 'block', type: 'ck_delay', fields: { UNIT: 's' }, inputs: { TIME: numShadow(1) }, _kw: '等待 延时 delay 秒 毫秒 微秒' },
         { kind: 'block', type: 'ck_every_ms', inputs: { MS: numShadow(1000) }, _kw: '定时 每隔 非阻塞 millis 计时器' },
         { kind: 'block', type: 'ck_millis', _kw: '运行时间 millis micros' },
         { kind: 'block', type: 'controls_if', _kw: '如果 判断 分支 if else' },

@@ -15,62 +15,13 @@ function wrapBlocks(blocks, variables = []) {
 }
 
 export function createStarterWorkspace(fqbn) {
-  const p = getBoardProfile(fqbn);
-  return wrapBlocks([
-    {
-      type: 'ck_setup',
-      x: 28,
-      y: 28,
-      inputs: {
-        DO: {
-          block: {
-            type: 'ck_serial_begin',
-            fields: { BAUD: '115200' },
-            next: {
-              block: {
-                type: 'ck_serial_print',
-                fields: { MODE: 'println' },
-                inputs: { TEXT: txt('CK Ready') },
-              },
-            },
-          },
-        },
-      },
-    },
-    {
-      type: 'ck_loop',
-      x: 28,
-      y: 224,
-      inputs: {
-        DO: {
-          block: {
-            type: 'ck_digital_write',
-            fields: { PIN: p.ledPin, STATE: 'HIGH' },
-            next: {
-              block: {
-                type: 'ck_delay',
-                fields: { UNIT: 'ms' },
-                inputs: { TIME: num(500) },
-                next: {
-                  block: {
-                    type: 'ck_digital_write',
-                    fields: { PIN: p.ledPin, STATE: 'LOW' },
-                    next: {
-                      block: {
-                        type: 'ck_delay',
-                        fields: { UNIT: 'ms' },
-                        inputs: { TIME: num(500) },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  ]);
+  const { ledPin } = getBoardProfile(fqbn);
+  const light = STATE => ({ type: 'ck_digital_write', fields: { PIN: ledPin, STATE } });
+  const wait = () => ({ type: 'ck_delay', fields: { UNIT: 's' }, inputs: { TIME: num(0.5) } });
+  return wrapBlocks([{
+    type: 'ck_loop', x: 28, y: 28,
+    inputs: { DO: chain(light('HIGH'), wait(), light('LOW'), wait()) },
+  }]);
 }
 
 function chain(...blocks) {
@@ -97,7 +48,7 @@ const print = block => ({ type: 'ck_serial_print', fields: { MODE: 'println' }, 
 export const BLOCK_TEMPLATES = [
   {
     id: 'blk_blink_serial',
-    name: '闪烁板载灯 + 串口心跳',
+    name: '让灯闪起来',
     badge: '全板通用',
     fqbn: '',
     buildWorkspace: (fqbn) => createStarterWorkspace(fqbn),

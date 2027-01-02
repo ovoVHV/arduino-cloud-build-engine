@@ -2,9 +2,10 @@
 // Only fetched & initialized when the user activates Block Mode (0 KB overhead for Code Mode).
 
 import { getBoardProfile, supportsBlocks } from './blocks-boards.mjs?v=5';
-import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=8';
-import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=7';
-import { setupBlockLibrary, setupDevicePanel, styleToolbox } from './blocks-panel.mjs?v=1';
+import { createArduinoGenerator, buildToolbox, checkWorkspacePins, refreshPinFields, searchToolboxBlocks } from './blocks-arduino.mjs?v=9';
+import { BLOCK_TEMPLATES, createStarterWorkspace } from './blocks-templates.mjs?v=8';
+import { setupBlockLibrary, setupDevicePanel, styleToolbox, classroomToolbox } from './blocks-panel.mjs?v=2';
+import { moduleFor } from './blocks-catalog.mjs?v=1';
 import { highlightCpp } from './highlighter.js?v=2';
 
 let runtimePromise = null;
@@ -120,6 +121,24 @@ export async function createBlocksStudio({
   let syncTimer = null;
   let resizeObserver = null;
   let updateDevices, updateLibrary;
+  let fullToolbox = buildToolbox(getFqbn());
+  let modules = [];
+  const activeModules = new Set();
+  const categories = document.getElementById('blocksAllCategories');
+  function refreshCategories() {
+    const all = categories.getAttribute('aria-pressed') === 'true';
+    workspace.getToolbox()?.clearSelection();
+    workspace.getFlyout()?.hide();
+    workspace.updateToolbox(all ? fullToolbox : classroomToolbox(fullToolbox, modules, activeModules));
+    styleToolbox(containerEl, modules);
+    Blockly.svgResize(workspace);
+  }
+  function includeUsedModules() {
+    for (const block of workspace.getAllBlocks(false)) {
+      const module = moduleFor(block.type);
+      if (module) activeModules.add(module.id);
+    }
+  }
 
   function renderCodePreview(code) {
     lastCode = code || '';
@@ -172,7 +191,7 @@ export async function createBlocksStudio({
   function mount() {
     const isLight = getTheme() === 'light';
     workspace = Blockly.inject(containerEl, {
-      toolbox: buildToolbox(getFqbn()),
+      toolbox: fullToolbox,
       renderer: 'zelos',
       theme: isLight ? themes.light : themes.dark,
       media: '/static/blockly/media/',
@@ -187,7 +206,7 @@ export async function createBlocksStudio({
       zoom: {
         controls: true,
         wheel: true,
-        startScale: isCompact() ? 0.76 : 0.96,
+        startScale: isCompact() ? 0.80 : 1,
         maxScale: 1.8,
         minScale: 0.45,
         scaleSpeed: 1.15,
@@ -206,13 +225,22 @@ export async function createBlocksStudio({
       profile: () => getBoardProfile(getFqbn()),
       selectTemplate: selectTemplateById,
       showBlocks(m) {
+        activeModules.add(m.id);
+        refreshCategories();
         document.getElementById('blocksSearchInput').value = m.name;
         document.getElementById('blocksSearchClear').classList.remove('hidden');
         showResults(m.name + ' · ' + (m.bus === 'I2C' ? getBoardProfile(getFqbn()).i2cHint : m.bus), m.blocks);
       },
     });
-    updateLibrary(buildToolbox(getFqbn()));
-    styleToolbox(containerEl);
+    modules = updateLibrary(fullToolbox);
+    categories.onclick = () => {
+      const all = categories.getAttribute('aria-pressed') !== 'true';
+      categories.setAttribute('aria-pressed', String(all));
+      categories.textContent = all ? '精简分类' : '全部分类';
+      if (!all) includeUsedModules();
+      resetSearch();
+      refreshCategories();
+    };
     workspace.addChangeListener((ev) => {
       if (suppressChange || !ev) return;
       if (ev.type === Blockly.Events.TOOLBOX_ITEM_SELECT && ev.newItem) resetSearch();
@@ -306,6 +334,9 @@ export async function createBlocksStudio({
         : createStarterWorkspace(getFqbn());
       Blockly.serialization.workspaces.load(data, workspace);
       refreshPinFields(workspace, { restoring: true });
+      activeModules.clear();
+      includeUsedModules();
+      refreshCategories();
       ensureTopClearance();
       draftProtected = Boolean(preserveExistingCode);
       editedSinceLoad = false;
@@ -323,9 +354,10 @@ export async function createBlocksStudio({
         Blockly.svgResize(workspace);
         if (isCompact()) {
           const metrics = workspace.getMetrics();
-          const width = workspace.getBlocksBoundingBox().getWidth();
-          const fit = (metrics.viewWidth - 20) / Math.max(1, width + 28);
-          workspace.setScale(Math.max(0.54, Math.min(0.88, fit)));
+          const bounds = workspace.getBlocksBoundingBox();
+          const fit = (metrics.viewWidth - 20) / Math.max(1, bounds.getWidth() + 28);
+          const heightFit = (metrics.viewHeight - 26) / Math.max(1, bounds.getHeight() + 28);
+          workspace.setScale(Math.max(0.54, Math.min(0.88, fit, heightFit)));
           workspace.scroll(0, 8);
         } else {
           workspace.scroll(16, 10);
@@ -350,13 +382,10 @@ export async function createBlocksStudio({
   function refreshBoard({ emit = true } = {}) {
     if (!workspace) return;
     updateBoardHint();
-    const toolbox = buildToolbox(getFqbn());
+    fullToolbox = buildToolbox(getFqbn());
+    modules = updateLibrary(fullToolbox);
     resetSearch();
-    workspace.getToolbox()?.clearSelection();
-    workspace.getFlyout()?.hide();
-    workspace.updateToolbox(toolbox);
-    styleToolbox(containerEl);
-    updateLibrary(toolbox);
+    if (emit) refreshCategories();
     // Re-generate code using the newly selected board's pin/header rules (e.g. Servo.h <-> ESP32Servo.h)
     if (emit) {
       refreshPinFields(workspace);
@@ -409,7 +438,9 @@ export async function createBlocksStudio({
     const nextOpen = typeof force === 'boolean' ? force : codePaneEl.classList.contains('is-collapsed');
     codePaneEl.classList.toggle('is-collapsed', !nextOpen);
     const toggle = document.getElementById('blocksCodeToggleBtn');
-    toggle.classList.toggle('is-active', nextOpen);
+    const hardware = !document.getElementById('blockDevices').hidden;
+    toggle.classList.toggle('is-active', nextOpen && !hardware);
+    toggle.setAttribute('aria-pressed', String(nextOpen && !hardware));
     toggle.setAttribute('aria-expanded', String(nextOpen));
     requestAnimationFrame(() => resize());
     return nextOpen;

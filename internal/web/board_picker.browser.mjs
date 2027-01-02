@@ -146,6 +146,8 @@ try {
   await page.selectOption('#boardSelect', nano, { force: true });
   await page.click('#modeBlocksBtn');
   await page.waitForFunction(() => document.querySelector('#blocksCodePreview').textContent.includes('void setup('));
+  await page.click('#blocksAllCategories');
+  assert(await page.locator('.blocklyToolboxCategory').count() >= 10);
   assert.doesNotMatch(await page.textContent('#blocklyDiv'), /ESP32 物联网/);
   assert.deepEqual(await options(), supported);
   await picker.click();

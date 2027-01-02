@@ -28,8 +28,10 @@ async function editor() {
 }
 async function compile(p) {
   const n = requests.length;
-  await p.click('#compileBtn');
-  await p.waitForSelector('#compileBtn:enabled');
+  const blocks = await p.isVisible('#blocksArea');
+  if (blocks) await p.click('#mobileMoreBtn');
+  await p.click(blocks ? '#blocksCompileBtn' : '#compileBtn');
+  await p.waitForSelector('#compileBtn:enabled', { state: 'attached' });
   assert.equal(requests.length, n + 1);
   return requests.at(-1);
 }
@@ -149,6 +151,11 @@ try {
   await visit(b, blocks);
   await b.waitForFunction(preview);
   assert.deepEqual(await compile(b), await compile(a));
+  assert.equal(await b.innerText('#flashBtn'), '上传运行');
+  const beforePicks = await b.evaluate(() => window.picks);
+  await b.click('#flashBtn');
+  await b.waitForSelector('#flashBtn:enabled');
+  assert.equal(await b.evaluate(() => window.picks), beforePicks + 1);
   await b.setViewportSize({ width: 375, height: 760 });
   await b.click('#mobileMoreBtn');
   await b.click('#mobProjectsBtn');

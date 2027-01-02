@@ -70,6 +70,10 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
     $('saveProjectBtn').dataset.state = mode;
     $('saveProjectBtn').title = detail;
     $('saveState').textContent = label;
+    const note = $('blocksSaved');
+    note.textContent = label;
+    note.dataset.state = mode;
+    note.title = detail;
     if (dialog.open && mode === 'failed') message(detail, true);
   }
 
@@ -445,7 +449,8 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
       } catch (err) { message(err.message, true); }
     };
     $('newProject').onclick = () => create({
-      ...read(UNTITLED), editorMode: 'code', blocksWorkspace: null, files: { 'sketch.ino': blank }, activeFile: 'sketch.ino',
+      ...read(UNTITLED), editorMode: state.editorMode, blocksWorkspace: null,
+      files: { 'sketch.ino': state.editorMode === 'blocks' ? '' : blank }, activeFile: 'sketch.ino',
     });
     $('exportZip').onclick = () => exportCurrentZip(title.value);
     $('exportProject').onclick = () => {
@@ -494,7 +499,12 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
         try { return legacyProject(raw); }
         catch { toast('旧版草稿无法读取，原数据已保留。请检查浏览器站点存储。'); }
       }
-      return read(UNTITLED);
+      const fresh = read(UNTITLED);
+      // Only the first visit via the blocks entry starts without a sample sketch.
+      if (new URL(location.href).searchParams.get('mode') === 'blocks' && !location.hash.startsWith('#share=')) {
+        fresh.files['sketch.ino'] = '';
+      }
+      return fresh;
     };
     try {
       db = await openProjects();

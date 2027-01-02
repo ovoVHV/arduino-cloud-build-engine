@@ -377,6 +377,8 @@ test('all curated templates generate Arduino C++ with resolved pins and unique I
   const c3Blink = generateFromJson(createStarterWorkspace('esp32:esp32:esp32c3'), 'esp32:esp32:esp32c3');
   assert.equal(c3Blink.includes('LED_BUILTIN'), false);
   assert.ok(c3Blink.includes('digitalWrite(8, HIGH);'));
+  assert.doesNotMatch(c3Blink, /Serial|CK Ready/);
+  assert.equal(c3Blink.match(/delay\(500\);/g)?.length, 2);
 });
 
 test('Mixly core & hardware abstractions adapt seamlessly between AVR and ESP32', () => {

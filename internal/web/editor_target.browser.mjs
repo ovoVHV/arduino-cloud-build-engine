@@ -25,11 +25,13 @@ async function editor() {
 }
 
 async function compile(page) {
+  const blocks = await page.isVisible('#blocksArea');
+  if (blocks) await page.click('#mobileMoreBtn');
   const [req] = await Promise.all([
     page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/jobs'),
-    page.click('#compileBtn'),
+    page.click(blocks ? '#blocksCompileBtn' : '#compileBtn'),
   ]);
-  await page.waitForSelector('#compileBtn:enabled');
+  await page.waitForSelector('#compileBtn:enabled', { state: 'attached' });
   await page.waitForSelector('#saveProjectBtn[data-state=saved]', { state: 'attached' });
   return req.postDataJSON();
 }
@@ -290,7 +292,8 @@ async function checkProtectedTarget() {
   assert.deepEqual(await compile(page), original, 'temporary board changes');
 
   await openBlocks(page);
-  await page.click('#toggleOptsBtn');
+  await page.click('#mobileMoreBtn');
+  await page.click('#blocksOptionsBtn');
   await page.click('#resetOptsBtn');
   await page.click('#closeOptsBtn');
   await compile(page);

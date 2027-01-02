@@ -53,7 +53,7 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=66" />
+  <link rel="stylesheet" href="/static/styles.css?v=67" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -159,7 +159,7 @@
           <div class="project-tools">
             <button type="button" id="projectsBtn" aria-haspopup="dialog" aria-label="项目管理" title="我的项目 · 新建、切换、导入和导出">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3Z"/><path d="M3 10h18"/></svg>
-              <span>项目</span><span id="projectName"></span>
+              <span id="projectBtnLabel">项目</span><span id="projectName"></span>
             </button>
             <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
               <span id="saveState">读取中</span>
@@ -324,9 +324,10 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><line x1="14" y1="6" x2="21" y2="6"/><line x1="14" y1="12" x2="21" y2="12"/><line x1="14" y1="18" x2="21" y2="18"/></svg>
               <span>分类</span>
             </button>
-            <button type="button" class="bf-btn" id="blockLibraryBtn" title="积木模块库" aria-haspopup="dialog" disabled>
-              <svg aria-hidden="true" class="lucide lucide-blocks" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <rect width="7" height="7" x="14" y="3" rx="1" /> <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" /></svg>模块库
+            <button type="button" class="bf-btn" id="blockLibraryBtn" title="添加模块" aria-haspopup="dialog" disabled>
+              <svg aria-hidden="true" class="lucide lucide-blocks" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <rect width="7" height="7" x="14" y="3" rx="1" /> <path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3" /></svg>添加模块
             </button>
+            <button type="button" class="bf-btn" id="blocksAllCategories" aria-pressed="false" title="切换精简与完整分类">全部分类</button>
             <div class="bf-search-wrap">
               <svg class="bf-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
               <input type="text" id="blocksSearchInput" class="bf-search" placeholder="搜积木 (舵机/OLED/WiFi)" aria-label="搜索积木块" autocomplete="off" spellcheck="false" />
@@ -353,7 +354,7 @@
               <span class="bf-sep"></span>
               <button type="button" class="bf-btn" id="blocksCodeToggleBtn" aria-label="代码与接线" aria-controls="blocksCodePane" title="代码与接线">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-                <span>代码</span>
+                <span>查看代码</span>
               </button>
               <button type="button" class="bf-btn bf-eject" id="blocksEjectBtn" title="把当前积木生成的代码转入代码编辑器继续自由手写">
                 <span>转手写</span>
@@ -366,7 +367,7 @@
               <div class="blocks-loading hidden" id="blocksLoading">正在加载图形化积木引擎…</div>
               <div id="blocklyDiv" class="blockly-host"></div>
             </div>
-            <aside class="blocks-code-pane" id="blocksCodePane" aria-label="实时生成的 Arduino C++ 代码预览">
+            <aside class="blocks-code-pane is-collapsed" id="blocksCodePane" aria-label="实时生成的 Arduino C++ 代码预览">
               <div class="blocks-code-head">
                 <div class="blocks-code-title">
                   <button type="button" id="panelCode" aria-pressed="true">sketch.ino</button>
@@ -385,17 +386,22 @@
             <button type="button" id="blockCheck" title="查看引脚、接线与依赖库" disabled><svg aria-hidden="true" class="lucide lucide-cable" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M17 21v-2a1 1 0 0 1-1-1v-1a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1" /> <path d="M19 15V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V9" /> <path d="M21 21v-2h-4" /> <path d="M3 5h4V3" /> <path d="M7 5a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1V3" /></svg><span></span></button>
             <span id="blocksBoardHint"></span>
             <span id="blockCount"></span>
+            <span id="blocksSaved" role="status"></span>
+            <button type="button" class="link-btn" id="blocksCancel">取消编译</button>
+            <button type="button" class="bf-btn" id="blocksOutput" aria-controls="consolePane" title="打开运行详情">
+              <span id="blocksStage" role="status"></span><span>详情</span>
+            </button>
           </div>
           <dialog id="blockLibrary" aria-labelledby="blockLibraryTitle">
             <div class="bl-head">
-              <h2 id="blockLibraryTitle">积木模块库</h2>
+              <h2 id="blockLibraryTitle">添加模块</h2>
               <span id="blBoard"></span>
               <button type="button" class="btn btn-icon" id="blClose" aria-label="关闭模块库" title="关闭"><svg aria-hidden="true" class="lucide lucide-x" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M18 6 6 18" /> <path d="m6 6 12 12" /></svg></button>
             </div>
             <div class="bl-query"><svg aria-hidden="true" class="lucide lucide-search" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <circle cx="11" cy="11" r="8" /> <path d="m21 21-4.3-4.3" /></svg><input id="blQuery" type="search" placeholder="搜型号、用途或库名" aria-label="搜索模块" autocomplete="off" /></div>
             <div class="bl-filters" id="blFilters" role="group" aria-label="筛选模块"></div>
             <div id="blGrid"></div>
-            <div class="bl-foot"><span id="blSummary" aria-live="polite"></span><span id="blWire"></span></div>
+            <div class="bl-foot"><span id="blSummary" aria-live="polite"></span><button type="button" class="link-btn" id="blRequest">申请新库</button></div>
           </dialog>
         </section>
 
@@ -693,6 +699,14 @@
           <strong>我的项目 <em class="mm-save-tag" id="mobSaveState">已存本机</em></strong>
           <span id="mobProjectSub">新建 / 切换 / 导入导出</span>
         </button>
+      </div>
+      <div id="blockTools" class="mm-grid" hidden>
+        <button type="button" class="mm-chip" id="blocksCompileBtn">只编译</button>
+        <button type="button" class="mm-chip" id="blocksOptionsBtn">开发板设置</button>
+        <button type="button" class="mm-chip" id="blocksSerialBtn">串口监视器</button>
+        <button type="button" class="mm-chip" id="blocksFilesBtn">文件与库</button>
+        <button type="button" class="mm-chip" id="blocksShareBtn">分享作品</button>
+        <button type="button" class="mm-chip" id="blocksHandwriteBtn">转为手写</button>
       </div>
       <div class="mm-grid">
         <button type="button" class="mm-chip" id="mobResetBtn">硬件复位</button>
@@ -1053,7 +1067,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=79"></script>
+  <script type="module" src="/static/app.js?v=80"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>

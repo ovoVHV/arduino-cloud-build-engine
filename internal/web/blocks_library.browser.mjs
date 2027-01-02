@@ -21,11 +21,13 @@ async function editor(width, height) {
 }
 
 async function compile(page) {
+  const blocks = await page.isVisible('#blocksArea');
+  if (blocks) await page.click('#mobileMoreBtn');
   const [req] = await Promise.all([
     page.waitForRequest(r => r.method() === 'POST' && new URL(r.url()).pathname === '/v1/jobs'),
-    page.click('#compileBtn'),
+    page.click(blocks ? '#blocksCompileBtn' : '#compileBtn'),
   ]);
-  await page.waitForSelector('#compileBtn:enabled');
+  await page.waitForSelector('#compileBtn:enabled', { state: 'attached' });
   return req.postDataJSON();
 }
 
@@ -35,7 +37,11 @@ async function checkRail(page) {
     const icon = row.querySelector('svg');
     return !!icon && getComputedStyle(icon).visibility === 'visible' && icon.getBoundingClientRect().width >= 16;
   }));
-  assert(icons.length >= 10 && icons.every(Boolean));
+  assert(icons.length >= 6 && icons.every(Boolean));
+  for (const id of ['blocksCanvasBar', 'boardPicker', 'flashBtn', 'mobileMoreBtn', 'blockLibraryBtn']) {
+    const bounds = await page.locator('#' + id).boundingBox();
+    assert(bounds && bounds.x >= -1 && bounds.x + bounds.width <= page.viewportSize().width + 1, id);
+  }
 }
 
 async function open(page, query) {
@@ -54,7 +60,13 @@ async function desktop() {
   await page.click('#modeBlocksBtn');
   await page.waitForSelector('#blocksUnsyncedBanner');
   await checkRail(page);
-  await page.click('#themeBtn');
+  assert.equal(await page.locator('.blocklyToolboxCategory').count(), 6);
+  await page.click('#blocksAllCategories');
+  assert(await page.locator('.blocklyToolboxCategory').count() >= 10);
+  await page.click('#blocksAllCategories');
+  assert.equal(await page.locator('.blocklyToolboxCategory').count(), 6);
+  await page.click('#mobileMoreBtn');
+  await page.click('#mobThemeBtn');
   await checkRail(page);
   await open(page, 'Adafruit_INA219.h');
   assert.equal(await page.locator('.bl-item').count(), 1);
@@ -63,6 +75,7 @@ async function desktop() {
   await page.waitForSelector('#blockLibrary', { state: 'hidden' });
   assert.equal(await page.inputValue('#blocksSearchInput'), 'INA219');
   await page.waitForSelector('.blocklyFlyout .blocklyDraggable');
+  await page.waitForSelector('.blocklyToolboxCategory[title="INA219"]');
   await page.click('.blocklyToolboxCategory[title="控制"]');
   await page.waitForFunction(() => !document.querySelector('#blocksSearchInput').value);
   const search = page.locator('#blocksSearchInput');
@@ -101,6 +114,7 @@ async function desktop() {
   assert(await page.isVisible('#blocksCodePreview'));
   await page.reload();
   await checkRail(page);
+  await page.waitForSelector('.blocklyToolboxCategory[title="OLED 图形屏"]');
   assert.deepEqual(await compile(page), sample);
   await open(page, '');
   await page.getByRole('button', { name: '收藏', exact: true }).click();
@@ -130,6 +144,15 @@ async function smallScreen(width, height) {
   const page = await editor(width, height);
   await page.goto(root + '?mode=blocks');
   await checkRail(page);
+  assert.equal(await page.isVisible('#blocksUnsyncedBanner'), false);
+  assert.equal(await page.isVisible('#blocksCodePane'), false);
+  assert.equal(await page.isVisible('#buildPane'), false);
+  assert.equal(await page.isVisible('#compileBtn'), false);
+  assert.equal(await page.innerText('#flashBtn'), '上传运行');
+  assert.equal(await page.innerText('#portBtnText'), '连接设备');
+  await page.click('#blocksCodeToggleBtn');
+  assert(await page.isVisible('#blocksCodePreview'));
+  await page.click('#blocksCloseCodeBtn');
   await open(page, 'FastLED.h');
   const dialog = await page.locator('#blockLibrary').boundingBox();
   assert(dialog.x >= 0 && dialog.y >= 0 && dialog.x + dialog.width <= width && dialog.y + dialog.height <= height);
@@ -148,6 +171,31 @@ async function smallScreen(width, height) {
 
 try {
   await desktop();
+  const page = await editor(1366, 768);
+  await page.goto(root + '?board=' + s3 + '&mode=blocks');
+  await checkRail(page);
+  assert.equal(await page.isVisible('#blocksCodePane'), false);
+  assert.equal(await page.isVisible('#buildPane'), false);
+  assert.equal(await page.isVisible('#blocksUnsyncedBanner'), false);
+  await page.click('#mobileMoreBtn');
+  await page.click('#blocksOptionsBtn');
+  await page.waitForSelector('#optionsDrawer.open');
+  await page.click('#closeOptsBtn');
+  await page.click('#projectsBtn');
+  await page.click('#newProject');
+  await page.waitForSelector('#projectsDialog', { state: 'hidden' });
+  await checkRail(page);
+  await page.waitForSelector('#blocksSaved[data-state=saved]');
+  const input = await compile(page);
+  await page.waitForSelector('#buildPane');
+  await page.click('#blocksOutput');
+  assert.equal(await page.isVisible('#buildPane'), false);
+  assert.doesNotMatch(input.files['sketch.ino'], /Serial/);
+  assert.match(input.files['sketch.ino'], /delay\(500\);/);
+  await page.reload();
+  await checkRail(page);
+  assert.deepEqual(await compile(page), input);
+  await page.close();
   await smallScreen(390, 844);
   await smallScreen(320, 740);
   await smallScreen(844, 390);

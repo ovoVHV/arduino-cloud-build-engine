@@ -19,7 +19,7 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME, boardMenusForCore } from '/static/projects.mjs?v=3';
-import { createProjectUI } from '/static/project-ui.mjs?v=14';
+import { createProjectUI } from '/static/project-ui.mjs?v=15';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
 import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=5';
 
@@ -167,7 +167,7 @@ function repositionOpenPopovers() {
   const qPop = $('queuePopover');
   if (qPop && !qPop.classList.contains('hidden')) positionAnchoredPopover(qPop, $('queuePill'));
   const oPop = $('optionsDrawer');
-  if (oPop && oPop.classList.contains('open')) positionAnchoredPopover(oPop, $('toggleOptsBtn'), { preferCenter: true });
+  if (oPop && oPop.classList.contains('open')) positionAnchoredPopover(oPop, state.editorMode === 'blocks' ? $('mobileMoreBtn') : $('toggleOptsBtn'), { preferCenter: true });
   const pPop = $('portPopover');
   if (pPop && !pPop.classList.contains('hidden')) positionAnchoredPopover(pPop, $('selectPortBtn'));
   const mPop = $('mobileMorePopover');
@@ -458,13 +458,13 @@ function syncResponsivePlaceholders() {
   const narrow = isPhoneViewport();
   const blkSearch = $('blocksSearchInput');
   if (blkSearch) {
-    blkSearch.placeholder = narrow ? '搜积木' : '搜积木、型号或库名';
+    blkSearch.placeholder = narrow ? '搜积木' : '搜积木，例如灯、舵机';
   }
   const draftLbl = $('blocksDraftLabel');
   if (draftLbl) {
     draftLbl.textContent = state.blocksEditedSinceEnter
-      ? (narrow ? '草稿*' : '草稿已改')
-      : (narrow ? '护码' : '已保原码');
+      ? (narrow ? '草稿*' : '积木草稿已修改')
+      : (narrow ? '原代码' : '原代码已保留');
   }
 }
 
@@ -477,21 +477,24 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
-function applyTheme(theme) {
+function applyTheme(theme, remember = true) {
   const isLight = theme === 'light';
   document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
   $('themeIconSun').classList.toggle('hidden', !isLight);
   $('themeIconMoon').classList.toggle('hidden', isLight);
-  try { localStorage.setItem(THEME_KEY, isLight ? 'light' : 'dark'); } catch (_) {}
+  if (remember) {
+    try { localStorage.setItem(THEME_KEY, isLight ? 'light' : 'dark'); } catch (_) {}
+  }
   blocksStudio?.setTheme(isLight ? 'light' : 'dark');
 }
 
 function loadTheme() {
   try {
     const savedTheme = localStorage.getItem(THEME_KEY);
-    applyTheme(savedTheme === 'light' ? 'light' : 'dark');
+    const useLight = savedTheme ? savedTheme === 'light' : state.editorMode === 'blocks';
+    applyTheme(useLight ? 'light' : 'dark', false);
   } catch (_) {
-    applyTheme('dark');
+    applyTheme(state.editorMode === 'blocks' ? 'light' : 'dark', false);
   }
 }
 
@@ -570,9 +573,10 @@ function refreshFlashAction() {
   const conflict = blockPinConflict();
   const btn = $('flashBtn');
   const ext = state.fqbn === PICO ? 'UF2' : currentBoard()?.arch_pool === 'avr' ? 'HEX' : 'BIN';
-  btn.querySelector('span').textContent = reason ? '下载 ' + ext : '烧录';
+  const blocks = state.editorMode === 'blocks';
+  btn.querySelector('span').textContent = reason ? '下载 ' + ext : blocks ? '上传运行' : '烧录';
   btn.disabled = state.busy || !currentBoard() || !!conflict;
-  btn.title = conflict || reason || '校验固件并烧录到所选设备';
+  btn.title = conflict || reason || (blocks ? '把作品上传到开发板' : '校验固件并烧录到所选设备');
   btn.classList.toggle('download-only', !!reason);
   const uart = state.fqbn === BLUE_PILL;
   $('flashNotice').classList.toggle('pin-conflict', !!conflict);
@@ -634,8 +638,26 @@ let blocksOpenedOnce = false;
 let blocksFqbn = '';
 let modeRevision = 0;
 
+let codeConsoleCompact = false;
 function updateModeButtonsUI(mode) {
   const isBlocks = mode === 'blocks';
+  const pane = $('consolePane');
+  if (document.body.classList.contains('classroom') !== isBlocks) {
+    if (isBlocks) codeConsoleCompact = pane.classList.contains('compact');
+    pane.classList.toggle('compact', isBlocks || codeConsoleCompact);
+    setMobileConsoleOpen(false);
+    document.body.classList.toggle('classroom', isBlocks);
+    $('blockTools').hidden = !isBlocks;
+    $('projectBtnLabel').textContent = isBlocks ? '我的作品' : '项目';
+    closeTopPopovers();
+    loadTheme();
+    updatePortUI();
+  }
+  if (isBlocks) {
+    blocksStudio?.toggleCodePreview(false);
+    $('blocksCodePane').classList.add('is-collapsed');
+    $('blocksStage').textContent = $('stagePill').textContent;
+  }
   syncBoardPicker(dropdownRegistry.get('board'));
   $('modeCodeBtn')?.classList.toggle('active', !isBlocks);
   $('modeCodeBtn')?.setAttribute('aria-selected', String(!isBlocks));
@@ -688,8 +710,8 @@ function updateBlocksProtectionBanner() {
   if (lbl) {
     const narrow = window.innerWidth <= 660;
     lbl.textContent = state.blocksEditedSinceEnter
-      ? (narrow ? '草稿*' : '草稿已改')
-      : (narrow ? '护码' : '已保原码');
+      ? (narrow ? '草稿*' : '积木草稿已修改')
+      : (narrow ? '原代码' : '原代码已保留');
   }
   if (txt && state.protectedBuild) {
     txt.textContent = state.blocksEditedSinceEnter
@@ -703,11 +725,9 @@ async function ensureBlocksStudio() {
   if (!blocksLoadingPromise) {
     $('blocksLoading')?.classList.remove('hidden');
     blocksLoadingPromise = (async () => {
-      const mod = await import('/static/blocks-studio.mjs?v=13');
+      const mod = await import('/static/blocks-studio.mjs?v=14');
       const codePane = $('blocksCodePane');
-      if (codePane && window.innerWidth < 1120) {
-        codePane.classList.add('is-collapsed');
-      }
+      codePane.classList.add('is-collapsed');
       const inst = await mod.createBlocksStudio({
         containerEl: $('blocklyDiv'),
         codePreviewEl: $('blocksCodePreview'),
@@ -895,14 +915,6 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
   updateModeButtonsUI('blocks');
   syncCoreControls();
   renderOptionsDrawer();
-  // Maximize precious mobile canvas height: fold console pane into 31px strip in Block Mode on phones
-  if (window.innerWidth <= 660 && !state.busy) {
-    $('consolePane')?.classList.add('compact');
-  }
-  if (window.innerWidth <= 960) {
-    $('blocksCodePane')?.classList.add('is-collapsed');
-    $('blocksCodeToggleBtn')?.classList.remove('is-active');
-  }
 
   try {
     const targetWorkspace = state.blocksWorkspace;
@@ -929,8 +941,8 @@ async function setEditorMode(mode, { fromProject = false, silent = false, forceK
       showToast('ESP32 积木模式仅支持 Core 3.x，已自动切换至 Core ' + support.coreVersion);
     } else if (!silent) {
       showToast(preserveExistingCode
-        ? '已保护原手写 sketch.ino · 点「护码」浮窗可替换或返回'
-        : '已切换至图形化积木模式 · 拖拽积木即可云端秒编');
+        ? '原代码已保留，切回代码模式即可恢复'
+        : '已打开积木画布');
     }
   } catch (err) {
     if (revision !== modeRevision) return;
@@ -1191,6 +1203,10 @@ function setStage(text, pillClass = '', fullTitle = '') {
   pill.textContent = text;
   pill.title = fullTitle || text;
   pill.className = 'pill' + (pillClass ? ' ' + pillClass : '');
+  const stage = $('blocksStage');
+  stage.textContent = text === '烧录完成' ? '上传完成' : text === '固件已就绪' ? '编译通过' : text;
+  stage.className = pillClass;
+  stage.title = pill.title;
   const dot = $('mobConsoleDot');
   if (dot) {
     dot.classList.remove('is-busy', 'is-ok', 'is-err');
@@ -2973,7 +2989,7 @@ async function runCompile(withFlash = false) {
     throw new Error(`工程源码总大小超限（当前 ${formatBytes(totalBytes)}，上限 ${formatBytes(state.maxSourceBytes)}）`);
   }
 
-  switchConsoleTab('build');
+  if (state.editorMode !== 'blocks') switchConsoleTab('build');
   clearBuildLog();
   clearErrors();
   hideBuildBadges();
@@ -3407,7 +3423,7 @@ function updatePortUI() {
     btn.classList.toggle('has-port', Boolean(port));
     btn.classList.toggle('is-open', Boolean(port && conn));
     if (!port) {
-      txt.textContent = caps.defaultMode === 'webusb' ? '选串口 (OTG)' : '选串口';
+      txt.textContent = state.editorMode === 'blocks' ? '连接设备' : caps.defaultMode === 'webusb' ? '选串口 (OTG)' : '选串口';
       if (caps.ios && !caps.supported) {
         btn.title = 'iOS / iPadOS 浏览器暂未开放 USB / 串口权限；手机 OTG 烧录请使用安卓 Chrome / Edge';
       } else if (caps.defaultMode === 'webusb') {
@@ -4054,7 +4070,7 @@ async function handleAction(withFlash) {
   updateSerialUI();
   let flashing = false;
   try {
-    switchConsoleTab('build');
+    if (state.editorMode !== 'blocks') switchConsoleTab('build');
     if (upload && !caterina) {
       // Ask while the user gesture is still active. Never silently re-pick a detached device.
       if (direct) {
@@ -4104,6 +4120,7 @@ async function handleAction(withFlash) {
     const message = flashing && !direct ? serialError(err) : network ? '编译服务连接异常，请检查网络后重试。' : err.message;
     const title = flashing ? (state.writing ? '写入可能中断' : '未写入设备') :
       network ? '连接异常' : err.message === '编译已取消' ? '已取消' : '编译未完成';
+    if (state.editorMode === 'blocks') switchConsoleTab('build');
     setStage(title, 'pill-red');
     setProgress(0, false);
     if (flashing || network || !$('cancelJobBtn').classList.contains('hidden')) $('queueCard').classList.add('hidden');
@@ -4732,10 +4749,13 @@ function wireEvents() {
       blkSearchEl.focus();
     });
   }
-  $('blocksCodeToggleBtn')?.addEventListener('click', () => {
-    const open = blocksStudio?.toggleCodePreview();
-    $('blocksCodeToggleBtn')?.classList.toggle('is-active', !!open);
-  });
+  $('blocksOutput').onclick = () => {
+    const pane = $('consolePane');
+    const open = isPhoneViewport() ? pane.classList.contains('is-mobile-open') : !pane.classList.contains('compact');
+    if (open && !pane.classList.contains('serial-active')) $('toggleConsoleBtn').click();
+    else switchConsoleTab('build');
+  };
+  $('blocksCancel').onclick = () => $('cancelJobBtn').click();
   $('blocksCloseCodeBtn')?.addEventListener('click', () => {
     blocksStudio?.toggleCodePreview(false);
     $('blocksCodeToggleBtn')?.classList.remove('is-active');
@@ -4757,7 +4777,7 @@ function wireEvents() {
     closeAllDropdowns();
     closeTopPopovers(opening ? 'options' : null);
     drawer.classList.toggle('open', opening);
-    if (opening) positionAnchoredPopover(drawer, $('toggleOptsBtn'), { preferCenter: true });
+    if (opening) positionAnchoredPopover(drawer, state.editorMode === 'blocks' ? $('mobileMoreBtn') : $('toggleOptsBtn'), { preferCenter: true });
   };
   $('closeOptsBtn').onclick = () => {
     closeAllDropdowns();
@@ -4960,6 +4980,10 @@ function wireEvents() {
   });
 
   function syncMobileMoreUI() {
+    $('blocksCompileBtn').disabled = $('compileBtn').disabled;
+    $('blocksOptionsBtn').disabled = $('toggleOptsBtn').disabled;
+    $('blocksShareBtn').hidden = $('shareProjectBtn').classList.contains('hidden') || $('shareProjectBtn').hidden;
+    $('blocksShareBtn').disabled = $('shareProjectBtn').disabled;
     if ($('mobTemplateTitle')) {
       $('mobTemplateTitle').textContent = state.editorMode === 'blocks' ? '积木范例' : '示例模板';
     }
@@ -4975,6 +4999,21 @@ function wireEvents() {
     if ($('mobNoCacheChk') && $('noCacheChk')) {
       $('mobNoCacheChk').checked = $('noCacheChk').checked;
     }
+  }
+  const blockActions = {
+    blocksCompileBtn: () => $('compileBtn').click(),
+    blocksOptionsBtn: () => $('toggleOptsBtn').click(),
+    blocksSerialBtn: () => switchConsoleTab('serial'),
+    blocksFilesBtn: () => setSidebarOpen(true),
+    blocksHandwriteBtn: () => $('blocksEjectBtn').click(),
+    blocksShareBtn: () => $('shareProjectBtn').click(),
+  };
+  for (const [id, action] of Object.entries(blockActions)) {
+    $(id).onclick = e => {
+      e.stopPropagation();
+      $('mobileMorePopover').classList.add('hidden');
+      if (!state.writing && state.editorMode === 'blocks') action();
+    };
   }
   $('mobileMoreBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();

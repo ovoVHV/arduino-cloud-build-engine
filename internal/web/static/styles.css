@@ -5401,3 +5401,121 @@ input[type="text"].bf-search:focus {
 @media (max-width: 660px) {
   body:has(.is-blocks-mode) .toast { top: auto; bottom: calc(34px + env(safe-area-inset-bottom)); }
 }
+
+/* The classroom shares the IDE controls and their safety checks. */
+#blockTools[hidden], #blocksShareBtn[hidden],
+.classroom :is(.alpha-badge, .top-sep, .strip-sep, .top-right-secondary, .top-right-tools,
+  #corePicker, #optsAnchor, #mobileConsoleBtn, #compileBtn, #themeBtn, #blocksEjectBtn,
+  #blocksBoardHint, .statusbar, #consoleResizer, #mobLibReqBtn),
+.classroom #toggleSidebarBtn[aria-expanded=false],
+.classroom #queuePillWrap:has(.status-green),
+.classroom .console-pane.compact:not(.is-mobile-open) { display: none !important; }
+.classroom #mobileMorePopover { overflow-y: auto; max-height: calc(100dvh - 90px); }
+.classroom #blockTools { padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.classroom .topbar { height: 60px; padding-inline: 16px; gap: 12px; background: var(--sidebar-bg); }
+.classroom .brand-mark { color: white; background: var(--accent-bg); width: 32px; height: 32px; border: 0; }
+.classroom .brand-name { font-size: 16px; font-weight: 700; }
+.classroom .mode-switch { margin-left: 12px; }
+.classroom .mode-btn { height: 30px; font-size: 13px; padding-inline: 10px; }
+.classroom .cmd-strip {
+  display: flex; width: 100%; gap: 8px; padding: 0; height: auto;
+  background: transparent; border: 0; box-shadow: none;
+}
+.classroom #templatePicker { order: -1; }
+.classroom .cmd-strip .project-tools { order: -2; display: inline-flex; flex: none; }
+.classroom #boardPicker { margin-left: auto; }
+.classroom .topbar :is(#boardPicker, #templatePicker) .csel-trigger,
+.classroom .cmd-strip .project-tools button,
+.classroom .cmd-strip .strip-btn {
+  height: 36px; padding-inline: 10px; border-radius: 6px; font-size: 14px; color: var(--text);
+}
+.classroom #mobileMoreBtn { display: inline-flex !important; }
+.classroom #mobileMoreBtn span { display: none; }
+.classroom #mobileMoreBtn svg { width: 18px; height: 18px; }
+.classroom #saveProjectBtn[data-state=failed] { color: var(--red); }
+.classroom #flashBtn { min-height: 38px; padding-inline: 18px; font-size: 15px; font-weight: 650; border-radius: 7px; }
+.classroom #portBtnText { max-width: 112px; }
+.classroom .blocks-canvas-bar { background: var(--chrome-bg); height: 52px; padding-inline: 14px; gap: 8px; }
+.classroom .bf-btn, .classroom .bf-right-group .btn { min-height: 34px; border-radius: 6px; font-size: 14px; }
+.classroom .bf-right-group .btn { width: 34px; }
+.classroom .bf-right-group svg { width: 17px; height: 17px; }
+.classroom #blockLibraryBtn { color: var(--accent); padding-inline: 12px; font-weight: 600; background: var(--accent-dim); }
+.classroom #blocksAllCategories[aria-pressed=true] { background: var(--surface-active); color: var(--text); }
+.classroom .bf-search-wrap { height: 34px; border-radius: 6px; }
+.classroom input.bf-search { font-size: 14px; }
+.classroom .blocklyToolbox { width: 154px; }
+.classroom .blocks-area .blocklyToolboxCategory {
+  height: 48px !important; line-height: 48px !important; margin: 3px !important;
+  padding: 0 12px !important; border-radius: 7px !important;
+}
+.classroom .blocklyToolboxCategoryLabel { font-size: 15px !important; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.classroom .blocklyTreeRowContentContainer { min-width: 0; }
+.classroom .blocklyToolboxCategoryIcon { background: none !important; }
+.classroom #blockLibraryBtn, .classroom #blocksAllCategories { white-space: nowrap; }
+.classroom .topbar #boardPicker .csel-trigger { max-width: 214px; }
+.classroom .blocklyToolboxCategoryIcon, .classroom .blocklyToolboxCategoryIcon svg { width: 21px; height: 21px; }
+.classroom .block-status { height: 39px; font-size: 13px; gap: 12px; }
+.classroom #blockCheck, .classroom #blocksOutput { font-size: 13px; height: 32px; }
+.classroom #blocksOutput { max-width: 55%; min-width: 0; }
+.classroom #blocksStage { padding: 3px 7px; border-radius: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.classroom #blRequest { margin-left: auto; }
+.classroom #blocksSaved { white-space: nowrap; }
+.classroom #blocksSaved[data-state=failed] { color: var(--red); }
+.classroom #saveProjectBtn[data-state=saved],
+.classroom #blocksArea:has(#blocksUnsyncedBanner:not(.hidden)) #blocksSaved:not([data-state=failed]) { display: none; }
+.classroom #blocksArea.is-toolbox-hidden #blocksToolboxToggleBtn { display: inline-flex !important; }
+.classroom #blocksStage:empty { display: none; }
+#blocksCancel { display: none; }
+.classroom:has(#queueCard:not(.hidden) #cancelJobBtn:not(.hidden):enabled) #blocksCancel { display: inline; }
+@media (max-width: 440px) {
+  .classroom:has(#cancelJobBtn:not(.hidden)) #blocksSaved { display: none; }
+  .classroom #blocksOutput { margin-left: auto; }
+}
+.classroom #blocksOutput { flex: 0 1 auto; }
+.classroom #blocksOutput span:last-child, .classroom #blocksCancel { white-space: nowrap; flex-shrink: 0; }
+.classroom .bf-search-wrap:focus-within { border-color: var(--accent); }
+@media (max-width: 1240px) {
+  .classroom .topbar { padding-inline: 8px; gap: 6px; }
+  .classroom .cmd-strip { gap: 4px; }
+  .classroom .brand-name { display: none; }
+  .classroom .mode-switch { margin-left: 2px; }
+}
+@media (max-width: 960px) {
+  .classroom .topbar { height: 48px; }
+  .classroom .topbar .cmd-strip :is(#templatePicker, .project-tools), .classroom .brand-mark { display: none !important; }
+  .classroom .cmd-strip #boardPicker { flex: 1 1 0; }
+  .classroom .topbar #boardPicker .csel-trigger { min-width: 0; max-width: none; font-size: 13px; }
+  .classroom .topbar #flashBtn { min-height: 32px; padding-inline: 10px; font-size: 13px; }
+  .classroom .blocks-canvas-bar { height: 44px; padding: 0 6px; gap: 4px; }
+  .classroom .bf-btn { font-size: 13px; padding-inline: 6px; }
+  .classroom #blockLibraryBtn { padding-inline: 6px; }
+  .classroom .bf-draft-pill span { display: none; }
+  .classroom .bf-right-group { gap: 2px; }
+  .classroom .bf-right-group .btn { width: 29px; }
+  .classroom .bf-sep { display: none; }
+  .classroom .block-status { height: 34px; }
+}
+@media (max-width: 730px), (max-height: 500px) {
+  .classroom .blocks-area .blocklyToolbox { width: 72px; padding: 3px !important; }
+  .classroom .blocks-area .blocklyToolboxCategory { height: 54px !important; line-height: 16px !important; margin: 1px 0 !important; padding: 0 !important; }
+  .classroom .blocklyToolboxCategory .blocklyTreeRowContentContainer { display: flex; flex-direction: column; justify-content: center; height: 100%; gap: 4px; }
+  .classroom .blocks-area .blocklyToolboxCategoryLabel { position: static; clip-path: none; width: auto; max-width: 64px; font-size: 12px !important; }
+  .classroom .bf-right-group #blocksCleanBtn, .classroom .bf-right-group #blocksFitBtn { display: none; }
+  .classroom .topbar .mode-btn { padding-inline: 5px; }
+  .classroom .block-status { gap: 4px; padding-inline: 4px; }
+}
+@media (max-width: 660px) and (min-height: 501px), (max-width: 559px) {
+  .classroom .topbar { height: 85px !important; flex-wrap: wrap; padding: 5px 8px; gap: 5px; }
+  .classroom .topbar .top-left { order: 1; margin-right: auto; }
+  .classroom .top-center { flex: 1 1 100%; order: 3; }
+  .classroom .topbar #boardPicker .csel-trigger, .classroom .cmd-strip .strip-btn { height: 34px !important; font-size: 13px !important; }
+  .classroom .cmd-strip .port-btn #portBtnText { display: inline; max-width: 75px; }
+  .classroom .blocks-canvas-bar { gap: 3px; }
+  .classroom .blocks-canvas-bar .bf-btn { min-height: 32px; padding-inline: 4px; font-size: 12px; }
+  .classroom #blocksToolboxToggleBtn, .classroom #blockLibraryBtn svg, .classroom #blockCount { display: none !important; }
+  .classroom #blocksOutput { margin-left: auto; }
+  .classroom #blocksAllCategories { flex-shrink: 0; }
+  .classroom .blocks-area .bf-search-wrap { min-width: 36px; }
+  .classroom input.bf-search { font-size: 12px; }
+  .classroom .bf-right-group .btn { width: 25px; }
+}
