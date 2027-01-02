@@ -87,7 +87,7 @@ func main() {
 	enableAVR32U4 := flag.Bool("avr-32u4", strings.EqualFold(os.Getenv("ACBE_ENABLE_AVR32U4"), "true"), "expose Leonardo and Micro after AVR worker audit")
 	enableExtended := flag.Bool("extended-boards", strings.EqualFold(os.Getenv("ACBE_ENABLE_EXTENDED_BOARDS"), "true"), "enable audited ESP8266, UNO R4 and Pico targets")
 	enableModels := flag.Bool("board-models", strings.EqualFold(os.Getenv("ACBE_ENABLE_BOARD_MODELS"), "true"), "expose Pro Mini and ESP32 models after worker audit")
-	esp32CoresRaw := flag.String("esp32-cores", envOrDefault("ACBE_ESP32_CORES", ""), "optional comma-separated selectable ESP32 core versions (first is default, e.g. 3.3.13,4.0.0)")
+	esp32CoresRaw := flag.String("esp32-cores", envOrDefault("ACBE_ESP32_CORES", boards.DefaultESP32Core), "installed ESP32 core versions (first is default, e.g. 3.3.13,4.0.0)")
 	sweepInterval := flag.Duration("sweep-interval", 5*time.Second, "expired-lease crash recovery sweep interval")
 	defaultStaleQueued := 60 * time.Second
 	if raw := os.Getenv("ACBE_STALE_QUEUED_AGE"); raw != "" {

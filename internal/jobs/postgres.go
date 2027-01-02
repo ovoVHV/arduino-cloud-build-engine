@@ -643,15 +643,17 @@ func (p *PostgresRepository) CompleteJob(ctx context.Context, jobID, workerID, l
 		    error_message = '',
 		    finished_at = clock_timestamp(),
 		    updated_at = clock_timestamp(),
-		    link_mode = $18, partition_sha256 = $19
+		    link_mode = $18, partition_sha256 = $19,
+		    core_version = COALESCE(NULLIF($20, ''), core_version)
 		WHERE job_id = (SELECT job_id FROM locked) AND status = 'running' AND worker_id = $2 AND lease_token = $3
+		  AND ($20 = '' OR core_version = '' OR core_version = $20)
 		  AND lease_expires_at > clock_timestamp()
 		RETURNING `+jobSelectCols,
 		jobID, workerID, leaseToken,
 		res.BuildHash, res.EnvironmentDigest, res.CacheHit,
 		res.ArtifactKey, res.FirmwareName, res.FirmwareSize, res.FirmwareSHA256,
 		res.FlashBytes, res.FlashMaxBytes, res.RAMBytes, res.RAMMaxBytes,
-		res.CompileMS, res.LogTail, res.LogTruncated, res.LinkMode, res.PartitionSHA256,
+		res.CompileMS, res.LogTail, res.LogTruncated, res.LinkMode, res.PartitionSHA256, res.CoreVersion,
 	))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {

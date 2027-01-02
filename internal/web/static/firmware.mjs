@@ -166,6 +166,14 @@ const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).joi
 const sha256 = async bytes => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
 const md5hex = bytes => hex(md5(bytes));
 
+export function firmwareCoreVersion(selected, submitted, completed) {
+  const version = completed || submitted;
+  if (!version || (selected && selected !== version) || (submitted && submitted !== version)) {
+    throw new Error('服务器未返回一致的 ESP32 Core 版本，无法确认固件，请检查编译服务配置。');
+  }
+  return version;
+}
+
 async function espSegments(fw, boot, limit) {
   const bytes = fw.bytes;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

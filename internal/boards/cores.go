@@ -38,6 +38,9 @@ func describeESP32Core(ver string, isDefault bool) CoreOption {
 	return opt
 }
 
+// DefaultESP32Core matches the single SDK installed by deploy/scripts/prepare-worker-env.sh.
+const DefaultESP32Core = "4.0.0"
+
 // ParseESP32CoreVersions parses a comma-separated list of ESP32 core versions
 // (e.g. "3.3.13,4.0.0"). The first valid entry becomes the default core version.
 func ParseESP32CoreVersions(spec string) ([]CoreOption, error) {

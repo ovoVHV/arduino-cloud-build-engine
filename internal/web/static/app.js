@@ -14,7 +14,7 @@ import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, writeEspFirmware, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
-  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=12';
+  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout, firmwareCoreVersion } from '/static/firmware.mjs?v=13';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';
@@ -920,7 +920,7 @@ function isEspBoard(board) {
 
 function activeCoreVersionForBoard(b) {
   if (b?.arch_pool === 'stm32' || b?.arch_pool === 'extended') return b.default_core_version;
-  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return '';
+  if (!b || !Array.isArray(b.core_versions) || b.core_versions.length === 0) return b?.default_core_version || '';
   if (state.editorMode === 'blocks') {
     if (state.coreVersion && String(state.coreVersion).startsWith('3.') && b.core_versions.some((c) => c.version === state.coreVersion)) {
       return state.coreVersion;
@@ -3217,8 +3217,9 @@ async function runCompile(withFlash = false) {
        (job.base_fqbn && job.base_fqbn !== target.baseFqbn) || (job.full_fqbn && job.full_fqbn !== submitData.full_fqbn))) {
     throw new Error('返回固件与编译任务或目标板型不匹配。');
   }
+  const builtCore = isEspBoard(board) ? firmwareCoreVersion(coreVer, submitData.core_version, job.core_version) : coreVer;
   const fwRecord = {
-    ...target, jobId, inputs, coreVersion: coreVer,
+    ...target, jobId, inputs, coreVersion: builtCore,
     fullFqbn: submitData.full_fqbn,
     size: job.firmware_size,
     name: job.firmware_name || `firmware${target.ext}`,

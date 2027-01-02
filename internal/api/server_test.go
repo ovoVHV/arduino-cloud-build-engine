@@ -530,6 +530,27 @@ func TestESPLayoutAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
+	list := httptest.NewRecorder()
+	srv.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/v1/boards", nil))
+	var catalog struct {
+		Boards []struct {
+			Base    string              `json:"base_fqbn"`
+			Default string              `json:"default_core_version"`
+			Cores   []boards.CoreOption `json:"core_versions"`
+		} `json:"boards"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, b := range catalog.Boards {
+		if b.Base == "esp32:esp32:esp32s3" {
+			found = b.Default == "4.0.0" && len(b.Cores) == 1 && b.Cores[0].Version == b.Default
+		}
+	}
+	if !found {
+		t.Fatal("default ESP32-S3 catalog does not match the installed SDK")
+	}
 	for _, tc := range []struct {
 		size   string
 		status int
@@ -539,6 +560,12 @@ func TestESPLayoutAdmission(t *testing.T) {
 		srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body)))
 		if w.Code != tc.status {
 			t.Fatalf("%s: %d %s", tc.size, w.Code, w.Body.String())
+		}
+		if w.Code == http.StatusAccepted {
+			var job jobs.Job
+			if err := json.Unmarshal(w.Body.Bytes(), &job); err != nil || job.CoreVersion != "4.0.0" {
+				t.Fatalf("default job missing SDK version: %s", w.Body)
+			}
 		}
 	}
 }

@@ -30,6 +30,19 @@ func TestSDKPartitionSwap(t *testing.T) {
 	}
 	version := os.Getenv("ACBE_TEST_LAYOUT_CORE")
 	image := bytes.Repeat([]byte{0xff}, 0x11000)
+	dir := version
+	if dir == "" {
+		dir = "*"
+	}
+	paths, err := filepath.Glob(filepath.Join(base, input("default").Spec.PlatSubdir, dir, "tools/partitions/boot_app0.bin"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("expected a single SDK boot_app0.bin: %v %v", paths, err)
+	}
+	ota, err := os.ReadFile(paths[0])
+	if err != nil || len(ota) != 0x2000 {
+		t.Fatalf("read OTA seed: %d bytes, %v", len(ota), err)
+	}
+	copy(image[0xe000:], ota)
 	for _, start := range []int{0, 0x10000} {
 		clear(image[start : start+48])
 		image[start], image[start+1], image[start+3], image[start+12] = 0xe9, 1, 0x20, 9
@@ -48,6 +61,11 @@ func TestSDKPartitionSwap(t *testing.T) {
 		if _, err := r.ValidateFirmware(input(pair[1]), version, image); err == nil {
 			t.Fatalf("accepted %s as %s", pair[0], pair[1])
 		}
+		image[0xe000] ^= 1
+		if _, err := r.ValidateFirmware(target, version, image); err == nil {
+			t.Fatalf("accepted damaged %s OTA seed", pair[0])
+		}
+		image[0xe000] ^= 1
 	}
 }
 

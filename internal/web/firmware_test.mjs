@@ -1,10 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
+import { firmwareCoreVersion } from './static/firmware.mjs';
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, checkEspChip, firmwareFilename, isBoardModel, boardMatches } from './static/firmware.mjs';
 
 const digest = body => createHash('sha256').update(body).digest('hex');
 const firmware = body => ({ jobId: 'demo', sha256: digest(body), size: body.length });
+
+test('ESP32 firmware uses the server core and rejects inconsistent results', () => {
+  assert.equal(firmwareCoreVersion('', '', '4.0.0'), '4.0.0');
+  assert.equal(firmwareCoreVersion('3.3.13', '3.3.13', undefined), '3.3.13');
+  assert.throws(() => firmwareCoreVersion('4.0.0', '', ''));
+  assert.throws(() => firmwareCoreVersion('', '3.3.13', '4.0.0'));
+  assert.throws(() => firmwareCoreVersion('3.3.13', '4.0.0', '4.0.0'));
+});
 
 test('firmware eligibility covers every file, board option, core and link mode', () => {
   const state = { fqbn:'esp32:esp32:esp32s3', boardOptions:{a:1,b:2}, files:{'sketch.ino':'a','pins.h':'4'} };

@@ -94,6 +94,7 @@ services:
         condition: service_completed_successfully
     environment:
       ACBE_ADDR: ":8080"
+      ACBE_ESP32_CORES: "${ACBE_ESP32_CORES:-4.0.0}"
       ACBE_POSTGRES_DSN: "postgres://${ACBE_PG_USER:-acbe}:${ACBE_PG_PASSWORD:-acbe_dev_password}@postgres:5432/${ACBE_PG_DB:-acbe}?sslmode=disable"
       ACBE_NATS_URL: "nats://nats:4222"
       ACBE_STORAGE_BACKEND: "minio"

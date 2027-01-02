@@ -121,6 +121,7 @@ type LeaseClaim struct {
 
 // CompletionResult carries immutable build outputs committed under a worker's lease fencing token.
 type CompletionResult struct {
+	CoreVersion       string // actual SDK from the worker's audited environment
 	BuildHash         string
 	EnvironmentDigest string
 	CacheHit          bool
@@ -390,6 +391,7 @@ func successEventPayload(j *Job) map[string]any {
 		"started_at":         j.StartedAt,
 		"finished_at":        j.FinishedAt,
 		"status":             j.Status,
+		"core_version":       j.CoreVersion,
 		"build_hash":         j.BuildHash,
 		"environment_digest": j.EnvironmentDigest,
 		"cache_hit":          j.CacheHit,

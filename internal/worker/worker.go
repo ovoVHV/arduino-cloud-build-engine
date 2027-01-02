@@ -613,6 +613,13 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		targetCompiler = a.cfg.Compiler
 	}
 
+	// AVR jobs intentionally have no version selector, including in the IDE.
+	builtCore := job.CoreVersion
+	if job.ArchPool.IsESP32() {
+		builtCore = env.CoreVersion
+		trace.Core = builtCore
+	}
+
 	if snap != nil {
 		if err := bom.VerifyEnvironmentDrift(snap, env); err != nil {
 			stopHeartbeat()
@@ -787,6 +794,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 					return nil
 				}
 				_, compErr := a.commitPublished(job.JobID, claim.LeaseToken, jobs.CompletionResult{
+					CoreVersion:       builtCore,
 					BuildHash:         bm.BuildHash,
 					EnvironmentDigest: env.EnvironmentDigest,
 					CacheHit:          true,
@@ -1113,6 +1121,7 @@ func (a *Agent) ProcessDelivery(ctx context.Context, slotID int, del queue.Deliv
 		linkMode = "split-link"
 	}
 	result := jobs.CompletionResult{
+		CoreVersion:       builtCore,
 		BuildHash:         bm.BuildHash,
 		EnvironmentDigest: env.EnvironmentDigest,
 		CacheHit:          false,

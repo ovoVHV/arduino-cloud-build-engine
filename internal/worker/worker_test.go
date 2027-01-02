@@ -1148,7 +1148,7 @@ func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing
 
 	// 1. Default (empty core_version) routes to 3.3.13.
 	j3a := runOne("job_mc_3a", "")
-	if j3a.Status != jobs.StatusSucceeded || j3a.EnvironmentDigest != env3.EnvironmentDigest || c3.calls.Load() != 1 || c4.calls.Load() != 0 {
+	if j3a.Status != jobs.StatusSucceeded || j3a.CoreVersion != "3.3.13" || j3a.EnvironmentDigest != env3.EnvironmentDigest || c3.calls.Load() != 1 || c4.calls.Load() != 0 {
 		t.Fatalf("default core routing failed: j=%+v c3=%d c4=%d", j3a, c3.calls.Load(), c4.calls.Load())
 	}
 
@@ -1159,8 +1159,8 @@ func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing
 	}
 
 	// 3. Second 3.3.13 submit hits 3.3.13 cache cleanly without recompiling.
-	j3b := runOne("job_mc_3b", "3.3.13")
-	if j3b.Status != jobs.StatusSucceeded || !j3b.CacheHit || j3b.FirmwareSHA256 != j3a.FirmwareSHA256 || c3.calls.Load() != 1 {
+	j3b := runOne("job_mc_3b", "")
+	if j3b.Status != jobs.StatusSucceeded || j3b.CoreVersion != "3.3.13" || !j3b.CacheHit || j3b.FirmwareSHA256 != j3a.FirmwareSHA256 || c3.calls.Load() != 1 {
 		t.Fatalf("3.3.13 cache hit failed: %+v c3=%d", j3b, c3.calls.Load())
 	}
 

@@ -54,7 +54,7 @@ type Config struct {
 	RateLimitPerIPBurst    int                 // per-IP submit burst
 	MaxActivePerOwner      int                 // max concurrent queued+running jobs per guest session (<=0 disables)
 	MaxActivePerTenant     int                 // max concurrent queued+running jobs per API-key tenant (<=0 disables)
-	ESP32CoreVersions      []boards.CoreOption // optional selectable ESP32 core versions (first entry is default)
+	ESP32CoreVersions      []boards.CoreOption // defaults to the SDK installed by prepare-worker-env.sh
 	EnableSTM32            bool                // expose only after provisioning a dedicated STM32 worker
 	EnableAVR32U4          bool                // requires both 32U4 profiles on every AVR worker
 	EnableExtended         bool
@@ -220,6 +220,9 @@ func NewServer(cfg Config) (*Server, error) {
 		sessionTTL = defaultSessionTTL
 	}
 	esp32Cores := append([]boards.CoreOption(nil), cfg.ESP32CoreVersions...)
+	if len(esp32Cores) == 0 {
+		esp32Cores, _ = boards.ParseESP32CoreVersions(boards.DefaultESP32Core)
+	}
 	esp32CoreAllow := make(map[string]bool, len(esp32Cores))
 	defaultESP32Core := ""
 	for i := range esp32Cores {
@@ -515,12 +518,6 @@ func (s *Server) resolveRequestedCoreVersion(spec boards.Spec, raw string) (stri
 			return "", nil
 		}
 		return "", fmt.Errorf("unsupported AVR core_version %q (supported: 1.8.8)", v)
-	}
-	if len(s.esp32CoreAllow) == 0 {
-		if v != "" && !boards.IsValidCoreVersion(v) {
-			return "", fmt.Errorf("invalid core_version %q", v)
-		}
-		return v, nil
 	}
 	if v == "" {
 		return s.defaultESP32Core, nil

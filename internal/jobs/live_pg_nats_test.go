@@ -44,6 +44,44 @@ func liveNATSURL(t *testing.T) string {
 	return u
 }
 
+func TestLivePostgresCompletedCore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	repo, err := NewPostgresRepository(ctx, livePGDSN(t), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	for _, requested := range []string{"", "4.0.0"} {
+		id := NewJobID()
+		const board = "esp32:esp32:esp32s3"
+		_, _, err := repo.CreateJob(ctx, &Job{JobID: id, CoreVersion: requested, BaseFQBN: board, FullFQBN: board,
+			ArchPool: boards.PoolESP32Xtensa, SourceFiles: map[string]string{"sketch.ino": "void loop(){}"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repo.pool.Exec(context.Background(), `DELETE FROM build_jobs WHERE job_id=$1`, id)
+		claim, err := repo.ClaimJob(ctx, id, "core", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if requested != "" {
+			if _, err := repo.CompleteJob(ctx, id, "core", claim.LeaseToken, CompletionResult{CoreVersion: "3.3.13"}); !errors.Is(err, ErrLeaseMismatch) {
+				t.Fatalf("unexpected core mismatch result: %v", err)
+			}
+		}
+		done, err := repo.CompleteJob(ctx, id, "core", claim.LeaseToken, CompletionResult{CoreVersion: "4.0.0"})
+		if err != nil || done.CoreVersion != "4.0.0" {
+			t.Fatalf("actual core not persisted: %+v %v", done, err)
+		}
+		var core string
+		err = repo.pool.QueryRow(ctx, `SELECT payload->>'core_version' FROM build_job_events WHERE job_id=$1 AND event_type='succeeded'`, id).Scan(&core)
+		if err != nil || core != done.CoreVersion {
+			t.Fatalf("incorrect SSE core: %q %v", core, err)
+		}
+	}
+}
+
 func TestLivePostgresJobMetadata(t *testing.T) {
 	dsn := livePGDSN(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

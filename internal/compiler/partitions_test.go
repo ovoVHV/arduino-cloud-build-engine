@@ -88,6 +88,27 @@ func TestWholeMergedTableLimit(t *testing.T) {
 			t.Fatalf("accepted truncation at %#x", end)
 		}
 	}
+	ota, err := CompilePartitionCSV("otadata,data,ota,0xe000,8K\napp,app,factory,0x10000,4K\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(data[0x8000:], ota.Data)
+	for i := 0xe000; i < 0x10000; i++ {
+		data[i] = 0xff
+	}
+	binary.LittleEndian.PutUint32(data[0xe000:], 1)
+	binary.LittleEndian.PutUint32(data[0xe01c:], 0x4743989a)
+	binary.LittleEndian.PutUint32(data[0xf000:], 0)
+	if err := checkMergedLayout(input, data, ota.Data, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range []int{0xe000, 0xe01c, 0xf000, 0xffff} {
+		data[pos] ^= 1
+		if checkMergedLayout(input, data, ota.Data, nil) == nil {
+			t.Fatalf("accepted corrupted otadata at %#x", pos)
+		}
+		data[pos] ^= 1
+	}
 }
 
 func TestCompilePartitionCSVAndBoardOptionSplit(t *testing.T) {

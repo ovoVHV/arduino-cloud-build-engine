@@ -447,6 +447,9 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 		return nil, ErrLeaseMismatch
 	}
 
+	if res.CoreVersion != "" && j.CoreVersion != "" && res.CoreVersion != j.CoreVersion {
+		return nil, ErrLeaseMismatch
+	}
 	ts := m.now()
 	if res.UpdateCacheIndex && res.BuildHash != "" && res.ArtifactKey != "" && res.FirmwareSHA256 != "" && res.FirmwareSize > 0 {
 		if existing, exists := m.cache[res.BuildHash]; exists {
@@ -480,6 +483,9 @@ func (m *MemoryRepository) CompleteJob(ctx context.Context, jobID, workerID, lea
 	}
 
 	j.Status = StatusSucceeded
+	if res.CoreVersion != "" {
+		j.CoreVersion = res.CoreVersion
+	}
 	j.LeaseExpiresAt = nil
 	j.LeaseToken = ""
 	j.BuildHash = res.BuildHash

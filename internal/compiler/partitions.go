@@ -251,6 +251,14 @@ func checkMergedLayout(input *boards.NormalizedInput, data, expected []byte, usa
 			}
 		}
 		used = append(used, span{start, start + size})
+		if rec[2] == 1 && rec[3] == 0 {
+			// Only otadata authorizes this write. Both audited SDKs ship the
+			// same boot_app0.bin; keep the pin in sync with esp-layouts.mjs.
+			const otaSHA = "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+			if start != 0xe000 || size != 0x2000 || fmt.Sprintf("%x", sha256.Sum256(data[0xe000:appStart])) != otaSHA {
+				return fmt.Errorf("invalid ESP32 OTA initialization data or layout")
+			}
+		}
 		if rec[2] == 0 && start == appStart && (rec[3] == 0 || rec[3] == 0x10) {
 			appSize = int(size)
 		}
