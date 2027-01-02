@@ -178,6 +178,34 @@ func TestBluePillSeedIsolation(t *testing.T) {
 	check(false)
 }
 
+func TestBluePillCaseCollision(t *testing.T) {
+	dir := t.TempDir()
+	seeds := &bluePillSeeds{sdkNames: map[string]string{"config.h": "config.h", "hal_conf_extra.h": ""}}
+	files := map[string]string{"Config.h": ""}
+	if seeds.compatible(files, dir) {
+		t.Fatal("missing sketch file cannot establish case sensitivity")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Config.h"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Lstat(filepath.Join(dir, "config.h"))
+	if seeds.compatible(files, dir) != os.IsNotExist(err) {
+		t.Fatal("seed eligibility does not match sketch filesystem case sensitivity")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.h"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seeds.compatible(files, dir) || seeds.compatible(map[string]string{"config.h": ""}, dir) {
+		t.Fatal("SDK spelling reachable in sketch directory")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "HAL_CONF_EXTRA.h"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if seeds.compatible(map[string]string{"HAL_CONF_EXTRA.h": ""}, dir) {
+		t.Fatal("reserved HAL hook must be protected in all cases")
+	}
+}
+
 func TestBluePillMultiFileSeed(t *testing.T) {
 	root := t.TempDir()
 	if bluePillSDKNames(root) != nil {

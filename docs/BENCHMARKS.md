@@ -2,6 +2,48 @@
 
 这份记录汇总了单台 **4 核 4 GiB** Ubuntu 22.04 服务器（`cgroup v2`、`tmpfs`、`bubblewrap`、PostgreSQL、NATS JetStream、本地对象存储，并行编译槽位 `max_compiles=4`）上的几次典型测试数据，方便评估单机大概能撑多大负载。
 
+## 27 款板的多文件增量编译
+
+2027-01-02，服务器隔离运行 [TestLiveBoardEdits](../internal/compiler/board_matrix_linux_test.go)。每个板型和 Core 使用独立的空私有缓存、已审计 SDK、默认菜单、两路编译和标准链接。工程为一个 .ino、两个 .cpp、两个 .h，仅把 Pulse.cpp 引用的 Config.h 中 PERIOD_MS 从 111 改成 567。表内为**首次编译 / 改头文件后编译**（毫秒），各一次，不是版本间加速比。计时不含队列、下载和烧录；首编仍可复用已装好的 SDK 预编译内容。后台低优先级实编，有负载波动。
+
+| 板型 | Core | 首次 / 编辑 | 另测 4.0.0 首次 / 编辑 | 编辑命中 / 总单元 |
+| --- | --- | ---: | ---: | ---: |
+| `arduino:avr:mega` | 1.8.8 | 296 / 178 | - | 2/3 |
+| `arduino:avr:nano` | 1.8.8 | 264 / 145 | - | 2/3 |
+| `arduino:avr:uno` | 1.8.8 | 242 / 203 | - | 2/3 |
+| `arduino:avr:leonardo` | 1.8.8 | 442 / 332 | - | 2/3 |
+| `arduino:avr:micro` | 1.8.8 | 442 / 390 | - | 2/3 |
+| `arduino:avr:pro` | 1.8.8 | 251 / 159 | - | 2/3 |
+| `arduino:mbed_rp2040:pico` | 4.6.0 | 10128 / 3680 | - | 4/5 |
+| `arduino:renesas_uno:minima` | 1.6.0 | 6075 / 2687 | - | 6/7 |
+| `arduino:renesas_uno:unor4wifi` | 1.6.0 | 5720 / 2546 | - | 6/7 |
+| `esp8266:esp8266:d1_mini` | 3.1.2 | 6075 / 4287 | - | 2/3 |
+| `esp8266:esp8266:generic` | 3.1.2 | 5656 / 4368 | - | 2/3 |
+| `esp8266:esp8266:nodemcuv2` | 3.1.2 | 5854 / 4719 | - | 2/3 |
+| `esp32:esp32:esp32` | 3.3.13 | 7271 / 4535 | 8508 / 5298 | 2/3 |
+| `esp32:esp32:esp32c3` | 3.3.13 | 4511 / 1629 | 5257 / 1655 | 2/3 |
+| `esp32:esp32:esp32c5` | 3.3.13 | 4657 / 1773 | 4743 / 1929 | 2/3 |
+| `esp32:esp32:esp32c6` | 3.3.13 | 4574 / 2045 | 4409 / 1858 | 2/3 |
+| `esp32:esp32:lolin32` | 3.3.13 | 5075 / 3761 | 6762 / 5140 | 2/3 |
+| `esp32:esp32:nodemcu-32s` | 3.3.13 | 5319 / 3389 | 6210 / 4942 | 2/3 |
+| `esp32:esp32:esp32s2` | 3.3.13 | 5531 / 2046 | 4765 / 2283 | 2/3 |
+| `esp32:esp32:esp32s3` | 3.3.13 | 5198 / 3312 | 5537 / 2965 | 2/3 |
+| `esp32:esp32:XIAO_ESP32C3` | 3.3.13 | 3605 / 1811 | 3693 / 1542 | 2/3 |
+| `esp32:esp32:XIAO_ESP32C6` | 3.3.13 | 4075 / 1788 | 3701 / 2056 | 2/3 |
+| `esp32:esp32:XIAO_ESP32S3` | 3.3.13 | 4784 / 2936 | 4738 / 2604 | 2/3 |
+| `esp32:esp32:esp32cam` | 3.3.13 | 6136 / 3975 | 7068 / 5069 | 2/3 |
+| `esp32:esp32:esp32doit-devkit-v1` | 3.3.13 | 6113 / 3671 | 6454 / 5760 | 2/3 |
+| `esp32:esp32:esp32wrover` | 3.3.13 | 5597 / 3521 | 7554 / 6168 | 2/3 |
+| `STMicroelectronics:stm32:GenF1` | 2.12.0 | 8557 / 6272 | - | 独立快照 |
+
+共 41 组，修改后均生成不同摘要。除 ESP32 外的 13 组另做一次无私有缓存编译，修改后的固件均与对照 SHA-256 一致；ESP32 两套 Core 未做这项逐字节对照。共计 95 次实编。STM32 使用独立 CLI 快照，不以 ccache 命中数衡量。
+
+**STM32 对照**：同一组文件，旧索引把工程的 `Config.h` 和 SDK 的 `config.h` 当作同名，首编 57752 ms；在实际工程目录确认二者不同后，使用预热对象首编 8557 ms。首编及编辑后的摘要均与修正前相同，修改后禁用私有快照和公共预热的对照为 50273 ms。单次对照不能外推到其他文件名或所有 STM32 工程。
+
+**缓存写入对照**：在相同服务器上对 `de68b10` 和新版运行 `go test -run '^$' -bench '^BenchmarkUnitCommit$' -benchmem -benchtime=16x -count=3 ./internal/compiler`（基线需附加同一基准测试文件）。64 个 64 KiB 记录提交的三次中位数从 8.99 MB/op、32.30 ms 降至 4.33 MB/op、23.72 ms。这里测的是分配字节和提交用时，不是进程常驻内存或整次编译。
+
+复现时使用隔离 Linux SDK 和可写的独立运行缓存，设置 `ACBE_MATRIX_SDK`、`ACBE_MATRIX_BOARDS`（同一个 SDK 的逗号分隔板型列表），可用 `ACBE_MATRIX_CORE` 指定期望版本、`ACBE_MATRIX_PRESETS` 指向匹配环境的 STM32 预热目录、`ACBE_MATRIX_CLEAN=1` 启用确定性镜像对照。运行 `go test -count=1 -v -timeout 20m -run '^TestLiveBoardEdits$' ./internal/compiler`。不要直接在生产缓存上运行。
+
 ## 重库预热与草图编译
 
 2027-01-01 在服务器隔离 SDK 视图中，运行 [TestPreparedLibraries](../internal/compiler/heavy_live_test.go)。默认 ESP32 Core 3.3.13 与 Arduino Nano；独立执行编译器，不使用成品缓存，不含排队、下载或实板烧录。两轮各 14 次完整实编，均通过。各板每个默认组合只有一次样本，主机负载存在波动。

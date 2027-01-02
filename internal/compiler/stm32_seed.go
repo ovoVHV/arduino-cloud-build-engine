@@ -18,20 +18,21 @@ import (
 // SrcWrapper objects. Keep each profile's objects and discovery indexes together.
 type bluePillSeeds struct {
 	base, wire *bluePillSeed
-	sdkNames   map[string]bool
+	sdkNames   map[string]string
 }
 
 // STM32duino searches the sketch directory before its own include paths.
 // Index the audited SDK once, including toolchain headers omitted by -MMD.
 // Optional hooks don't necessarily exist in the SDK tree.
-func bluePillSDKNames(base string) map[string]bool {
+func bluePillSDKNames(base string) map[string]string {
 	root, err := filepath.EvalSymlinks(filepath.Join(base, "data", "packages", "STMicroelectronics"))
 	if err != nil {
 		return nil
 	}
-	names := map[string]bool{
-		"hal_conf_extra.h": true, "hal_conf_custom.h": true, "pinnamesvar.h": true,
-		"requiredlibraries.cpp": true, "build_opt.h": true, "sketch.ino.cpp": true,
+	// Empty spellings reserve every case variant of hooks and ambiguous names.
+	names := map[string]string{
+		"hal_conf_extra.h": "", "hal_conf_custom.h": "", "pinnamesvar.h": "",
+		"requiredlibraries.cpp": "", "build_opt.h": "", "sketch.ino.cpp": "",
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -45,22 +46,48 @@ func bluePillSDKNames(base string) map[string]bool {
 		}
 		switch strings.ToLower(filepath.Ext(d.Name())) {
 		case ".h", ".hpp", ".c", ".cpp":
-			names[strings.ToLower(d.Name())] = true
+			key := strings.ToLower(d.Name())
+			if old, ok := names[key]; ok && old != d.Name() {
+				names[key] = ""
+			} else {
+				names[key] = d.Name()
+			}
 		}
 		return nil
 	})
-	if err != nil || !names["arduino.h"] || !names["wire.h"] || !names["stm32f1xx_hal_conf.h"] {
+	if err != nil {
 		return nil
+	}
+	for _, key := range []string{"arduino.h", "wire.h", "stm32f1xx_hal_conf.h"} {
+		if _, found := names[key]; !found {
+			return nil
+		}
+		names[key] = ""
 	}
 	return names
 }
 
-func (seeds *bluePillSeeds) compatible(files map[string]string) bool {
+func (seeds *bluePillSeeds) compatible(files map[string]string, sketchDir string) bool {
 	for name := range files {
 		if strings.EqualFold(filepath.Ext(name), ".ino") {
 			continue
 		}
-		if seeds.sdkNames == nil || seeds.sdkNames[strings.ToLower(name)] {
+		if seeds.sdkNames == nil {
+			return false
+		}
+		sdk, found := seeds.sdkNames[strings.ToLower(name)]
+		if !found {
+			continue
+		}
+		if sdk == "" || sdk == name || sketchDir == "" {
+			return false
+		}
+		// Config.h cannot shadow config.h if the actual sketch directory
+		// distinguishes them. Fail closed on missing sources or lookup errors.
+		if st, err := os.Lstat(filepath.Join(sketchDir, name)); err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+		if _, err := os.Lstat(filepath.Join(sketchDir, sdk)); !errors.Is(err, fs.ErrNotExist) {
 			return false
 		}
 	}
@@ -301,7 +328,7 @@ func (s *bluePillSeed) collect(cache string) error {
 		if !info.Mode().IsRegular() || size > bluePillSeedBytes || len(s.files) >= bluePillSeedFiles {
 			return errors.New("invalid STM32 SDK cache")
 		}
-		s.files[name], err = os.ReadFile(path)
+		s.files[name], err = readSizedFile(path, info)
 		return err
 	})
 	if err == nil && len(s.files) == 0 {
@@ -360,7 +387,7 @@ func stm32RestoreOrder[T any](files map[string]T) []string {
 
 func (r *Runner) restoreBluePill(in *boards.NormalizedInput, cache string) error {
 	seeds := r.bluePill.Load()
-	if seeds == nil || !r.cfg.Sandbox.EnableBwrap || !seeds.compatible(in.Files) {
+	if seeds == nil || !r.cfg.Sandbox.EnableBwrap || !seeds.compatible(in.Files, filepath.Join(filepath.Dir(cache), "sketch")) {
 		return nil
 	}
 	s := seeds.base

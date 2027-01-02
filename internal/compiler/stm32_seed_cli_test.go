@@ -180,8 +180,8 @@ func TestBluePillMultiFileCLI(t *testing.T) {
 	files["Pulse.h"] = "#pragma once\nint readPulse();\nint offsetValue();\n#define PULSE_BASE 13\n"
 	files["Pulse.cpp"] = "#include <Arduino.h>\n#include <Wire.h>\n#include \"Pulse.h\"\nint readPulse(){Wire.begin();return analogRead(1)+PULSE_BASE;}\n"
 	files["Offset.cpp"] = "#include <Arduino.h>\nint offsetValue(){return millis()%17;}\n"
-	if _, unit := bluePillUnits(files); !seeds.compatible(files) || unit != "Pulse.cpp" {
-		t.Fatalf("incorrect profile eligibility: compatible=%t, wire=%q", seeds.compatible(files), unit)
+	if _, unit := bluePillUnits(files); !seeds.compatible(files, "") || unit != "Pulse.cpp" {
+		t.Fatalf("incorrect profile eligibility: compatible=%t, wire=%q", seeds.compatible(files, ""), unit)
 	}
 	build("warmup", map[string]string{"sketch.ino": warmup}, false)
 	first := build("seeded", files, true)

@@ -49,14 +49,24 @@ func limitedRead(path string, limit int) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > int64(limit) {
 		return nil, errors.New("invalid seed file")
 	}
+	return readSizedFile(path, st)
+}
+
+// These are completed compiler outputs. Allocate exactly once, and reject a
+// short read, replacement or size change instead of caching partial contents.
+func readSizedFile(path string, st os.FileInfo) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if err != nil || len(b) > limit {
+	b := make([]byte, st.Size())
+	if _, err := io.ReadFull(f, b); err != nil {
 		return nil, errors.New("incomplete seed read")
+	}
+	got, err := f.Stat()
+	if err != nil || !os.SameFile(st, got) || got.Size() != st.Size() || !got.ModTime().Equal(st.ModTime()) {
+		return nil, errors.New("seed file changed during read")
 	}
 	return b, nil
 }

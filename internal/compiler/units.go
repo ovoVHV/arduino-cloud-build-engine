@@ -199,6 +199,7 @@ func (u *unitSession) commit() int {
 	type candidate struct {
 		name string
 		used time.Time
+		info os.FileInfo
 	}
 	var results []candidate
 	now := time.Now()
@@ -216,12 +217,12 @@ func (u *unitSession) commit() int {
 		if err != nil || !recordName.MatchString(name) {
 			return nil
 		}
-		if info, err := de.Info(); err == nil && info.Size() > 0 && info.Size() <= unitLimit {
+		if info, err := de.Info(); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= unitLimit {
 			used := info.ModTime()
 			if used.After(now) {
 				used = now
 			}
-			results = append(results, candidate{name, used})
+			results = append(results, candidate{name, used, info})
 		}
 		return nil
 	})
@@ -231,7 +232,10 @@ func (u *unitSession) commit() int {
 		if len(e.files) >= unitRecords || e.bytes == unitLimit {
 			break
 		}
-		b, err := limitedRead(filepath.Join(u.dir, result.name), unitLimit-e.bytes)
+		if result.info.Size() > int64(unitLimit-e.bytes) {
+			continue
+		}
+		b, err := readSizedFile(filepath.Join(u.dir, result.name), result.info)
 		if err == nil && len(b) > 0 {
 			e.files[result.name] = unitRecord{b, sha256.Sum256(b)}
 			e.used[result.name] = result.used
