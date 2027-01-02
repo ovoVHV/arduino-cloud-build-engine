@@ -19,7 +19,7 @@ import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestrictio
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME, boardMenusForCore } from '/static/projects.mjs?v=3';
-import { createProjectUI } from '/static/project-ui.mjs?v=13';
+import { createProjectUI } from '/static/project-ui.mjs?v=14';
 import { boardChipLabel, createBoardPicker } from './board-picker.mjs?v=2';
 import { blocksSupport, supportsBlocks } from './blocks-boards.mjs?v=5';
 
@@ -499,6 +499,12 @@ const projects = createProjectUI({
   state,
   apply: applyProject,
   beforeManualSnapshot: () => blocksStudio?.syncForSave(),
+  shareInputs: () => {
+    if (state.editorMode === 'blocks' && (!blocksStudio || blocksFqbn !== state.fqbn)) {
+      throw new Error('积木工作区尚未就绪，请稍后重试');
+    }
+    return currentInputs();
+  },
   toast: showToast,
   onImportHelpers: importHelperRawItems,
 });
@@ -2730,6 +2736,9 @@ async function refreshBoards(initial = false) {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     state.boards = data.boards || [];
+    for (const id of ['shareProjectBtn', 'shareProject']) {
+      $(id).classList.toggle('hidden', !data.project_sharing);
+    }
     if (typeof data.max_source_files === 'number' && data.max_source_files > 0) {
       state.maxSourceFiles = data.max_source_files;
     }
@@ -2747,8 +2756,9 @@ async function refreshBoards(initial = false) {
 
     if (initial) {
       const entry = new URL(location.href);
-      const requested = entry.searchParams.get('board');
-      const openBlocks = entry.searchParams.get('mode') === 'blocks';
+      const sharing = entry.hash.startsWith('#share=');
+      const requested = sharing ? null : entry.searchParams.get('board');
+      const openBlocks = !sharing && entry.searchParams.get('mode') === 'blocks';
       const linked = state.boards.find(b => b.base_fqbn === requested);
       if (linked && state.fqbn !== requested) {
         const reason = state.editorMode === 'blocks' && blocksSupport(linked).reason;
@@ -5165,7 +5175,16 @@ async function init() {
     }
   }
   trackEvent('editor_open', { boardFqbn: state.fqbn, coreVersion: state.coreVersion });
-  await Promise.all([refreshBoards(true), fetchLibraries()]);
+  const shared = location.hash.startsWith('#share=');
+  const regions = document.querySelectorAll('.workspace, .topbar');
+  if (shared) regions.forEach(el => { el.inert = true; });
+  const libraries = fetchLibraries();
+  await refreshBoards(true);
+  if (shared) {
+    try { await projects.receiveShare(); }
+    finally { regions.forEach(el => { el.inert = false; }); }
+  }
+  await libraries;
   connectQueueStream(true);
   updateSerialUI();
 

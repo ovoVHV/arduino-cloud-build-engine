@@ -2,6 +2,7 @@ import {
   LEGACY_KEY, boardMenusForCore, decodeProject, encodeProject, legacyProject, openProjects, projectName, snapshot,
 } from './projects.mjs?v=3';
 import { trackEvent } from './telemetry.mjs?v=5';
+import { setupSharing } from './project-share.mjs?v=1';
 import { exportArduinoZip, extractProjectFromZip, extractProjectEntries } from './zip.mjs?v=1';
 import { prepareStandaloneProject } from './resources.mjs?v=6';
 
@@ -44,10 +45,11 @@ async function recoverInterrupted(db, active) {
   return active;
 }
 
-export function createProjectUI({ state, apply, toast, onImportHelpers, beforeManualSnapshot }) {
+export function createProjectUI({ state, apply, toast, onImportHelpers, beforeManualSnapshot, shareInputs }) {
   const dialog = $('projectsDialog');
   const title = $('projectTitle');
   let db, current, pending, saving, switching = false, error = '';
+  let sharing;
   let recoveryWritten = false;
   const read = (name = current.name) => snapshot(name, {
     ...state,
@@ -183,9 +185,10 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
   }
 
   // Do not change the editor until the old draft and the new project are safe.
-  async function change(operation) {
+  async function change(operation, shared = false) {
     if (switching || state.busy) {
       const note = '请等待当前操作完成再切换项目';
+      if (shared) throw new Error(note);
       if (dialog.open) message(note, true); else toast(note);
       return;
     }
@@ -201,9 +204,10 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
       const modeNotice = apply(current);
       saved();
       dialog.close();
-      toast(modeNotice || '已打开 · ' + row.name);
+      toast(modeNotice || (shared ? '分享项目已另存到本机 · ' : '已打开 · ') + row.name);
     } catch (err) {
       const note = err.name === 'QuotaExceededError' ? '存储空间不足，请先导出项目' : err.message;
+      if (shared) throw new Error(note);
       if (dialog.open) message(note, true); else toast(note);
     } finally {
       switching = false;
@@ -388,6 +392,26 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
   }
 
   function wire() {
+    sharing = setupSharing({
+      snapshot() {
+        if (switching || state.busy) throw new Error('请等待当前操作完成再分享');
+        beforeManualSnapshot?.();
+        if (!state.boards.length) throw new Error('开发板信息不可用，请稍后重试');
+        // Share what Compile uses, never the hidden handwritten source behind a block preview.
+        const { files, coreVersion, standardLink } = shareInputs();
+        const data = snapshot(dialog.open ? title.value : current.name, {
+          ...state, files, coreVersion, standardLink,
+          activeFile: state.editorMode === 'blocks' ? 'sketch.ino' : state.activeFile,
+        });
+        return JSON.parse(encodeProject(validateDecodedProject(data)));
+      },
+      async importCopy(raw) {
+        if (!state.boards.length) throw new Error('未能读取开发板配置，请刷新重试');
+        const data = validateDecodedProject(decodeProject(JSON.stringify(raw), state));
+        await change(() => db.save(data), true);
+      },
+    });
+    window.addEventListener('hashchange', sharing.receive);
     $('saveProjectBtn').onclick = manualSave;
     $('projectsBtn').onclick = async () => {
       if (switching) return;
@@ -490,5 +514,6 @@ export function createProjectUI({ state, apply, toast, onImportHelpers, beforeMa
     return create({ ...read(name), editorMode: 'code', blocksWorkspace: null, files, activeFile: 'sketch.ino', ...extra });
   }
 
-  return { init, save, create, openSources, exportZip: exportCurrentZip, importFiles, downloadText: download };
+  return { init, save, create, openSources, exportZip: exportCurrentZip, importFiles, downloadText: download,
+    receiveShare: () => sharing.receive() };
 }

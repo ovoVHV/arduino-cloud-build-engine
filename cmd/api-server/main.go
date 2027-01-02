@@ -20,6 +20,7 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/shares"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/web"
 )
@@ -103,6 +104,7 @@ func main() {
 
 	var repo jobs.Repository
 	var analyticsStore *analytics.Store
+	var shareStore *shares.Store
 	if *pgDSN != "" {
 		pgRepo, err := jobs.NewPostgresRepository(ctx, *pgDSN, true)
 		if err != nil {
@@ -110,6 +112,11 @@ func main() {
 		}
 		defer pgRepo.Close()
 		repo = pgRepo
+		shareStore, err = shares.New(ctx, pgRepo.Pool())
+		if err != nil {
+			log.Fatalf("init project shares: %v", err)
+		}
+		go shareStore.RunCleanup(ctx)
 		analyticsStore = analytics.NewStore(pgRepo.Pool(), []byte(*sessionSecret))
 		defer analyticsStore.Close()
 		log.Printf("connected to PostgreSQL and applied Phase-3A + Product Operations schema")
@@ -212,6 +219,7 @@ func main() {
 		BoMStore:               bomStore,
 		Metrics:                reg,
 		Analytics:              analyticsStore,
+		Shares:                 shareStore,
 		CORSOrigin:             *corsOrigin,
 		MaxQueueDepth:          *maxQueueDepth,
 		LibrariesDir:           *librariesDir,

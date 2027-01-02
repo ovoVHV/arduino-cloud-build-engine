@@ -22,6 +22,7 @@ import (
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/jobs"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/metrics"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/shares"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/storage"
 )
 
@@ -33,6 +34,7 @@ type Config struct {
 	Repo                   jobs.Repository
 	Broker                 queue.Broker
 	Storage                storage.Store
+	Shares                 *shares.Store // only available with a persistent database
 	BoMStore               *bom.Store // optional local BoM store; falls back to Storage(BoMObjectKey)
 	Metrics                *metrics.Registry
 	Analytics              *analytics.Store // optional durable product analytics store (non-blocking)
@@ -75,6 +77,9 @@ type Server struct {
 	libReqOwnerLimiter  *rateLimiter
 	libReqIPLimiter     *rateLimiter
 	surveyIPLimiter     *rateLimiter
+	shareCreateLimiter  *rateLimiter
+	shareReadLimiter    *rateLimiter
+	shareSlots          chan struct{}
 	telemetryIPLimiter  *rateLimiter
 	telemetryVisLimiter *rateLimiter
 	esp32Cores          []boards.CoreOption
@@ -254,6 +259,9 @@ func NewServer(cfg Config) (*Server, error) {
 		libReqOwnerLimiter:  newRateLimiter(2, 5),
 		libReqIPLimiter:     newRateLimiter(6, 15),
 		surveyIPLimiter:     newRateLimiter(30, 60),
+		shareCreateLimiter:  newRateLimiter(6, 10),
+		shareReadLimiter:    newRateLimiter(120, 80),
+		shareSlots:          make(chan struct{}, 2),
 		telemetryIPLimiter:  newRateLimiter(120, 60),
 		telemetryVisLimiter: newRateLimiter(60, 30),
 		esp32Cores:          esp32Cores,
@@ -270,6 +278,9 @@ func NewServer(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("/v1/libraries", s.handleListLibraries)
 	s.mux.HandleFunc("/v1/library-requests", s.handleLibraryRequests)
 	s.mux.HandleFunc("/v1/survey", s.handleSurvey)
+	s.mux.HandleFunc("/v1/shares", s.handleShare)
+	s.mux.HandleFunc("/v1/shares/open", s.handleShare)
+	s.mux.HandleFunc("/v1/shares/revoke", s.handleShare)
 	s.mux.HandleFunc("/v1/telemetry", s.handleTelemetry)
 	s.mux.HandleFunc("/v1/ai-session", s.handleAISession)
 	s.mux.HandleFunc("/v1/jobs", s.handleJobsCollection)
@@ -420,6 +431,7 @@ func (s *Server) handleListBoards(w http.ResponseWriter, r *http.Request) {
 		"max_queue_depth":  s.cfg.MaxQueueDepth,
 		"max_source_files": boards.MaxSourceFiles,
 		"max_source_bytes": boards.MaxTotalSourceSize,
+		"project_sharing":  s.cfg.Shares != nil,
 	})
 }
 

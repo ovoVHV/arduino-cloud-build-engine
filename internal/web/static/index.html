@@ -53,7 +53,7 @@
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2314b8a6'/%3E%3Cstop offset='1' stop-color='%230284c7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' transform='translate(5.5 5.5) scale(0.875)'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3'/%3E%3C/g%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=64" />
+  <link rel="stylesheet" href="/static/styles.css?v=65" />
   <link rel="stylesheet" href="/static/survey.css?v=2" />
 </head>
 <body>
@@ -164,6 +164,7 @@
             <button type="button" id="saveProjectBtn" title="保存项目到此浏览器 (Ctrl / ⌘ + S)" aria-keyshortcuts="Control+s Meta+s">
               <span id="saveState">读取中</span>
             </button>
+            <button type="button" class="hidden" id="shareProjectBtn" title="分享项目" aria-label="分享项目" aria-haspopup="dialog"><svg aria-hidden="true" class="lucide-share-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><line x1="8.59" x2="15.42" y1="13.51" y2="17.49" /><line x1="15.41" x2="8.59" y1="6.51" y2="10.49" /></svg><span>分享</span></button>
           </div>
 
           <button type="button" class="btn btn-ghost strip-btn mobile-console-btn" id="mobileConsoleBtn" aria-label="打开输出与串口监视器" title="查看编译输出与串口监视器">
@@ -785,6 +786,47 @@
       <div class="project-row"><button class="btn btn-primary" value="new" autofocus>作为新项目打开</button><button id="appendSource" class="btn" value="append">追加到当前项目</button></div>
     </form>
   </dialog>
+  <dialog id="shareDialog" aria-labelledby="shareTitle">
+    <div class="projects-header">
+      <h2 id="shareTitle">分享项目</h2>
+      <button type="button" class="btn btn-icon" id="closeShare" aria-label="关闭分享" title="关闭"><svg aria-hidden="true" class="lucide-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg></button>
+    </div>
+    <div id="shareSetup">
+      <strong id="shareName"></strong>
+      <p id="shareTarget"></p>
+      <div class="share-duration">
+        <span>有效期</span>
+        <div role="group" aria-label="分享有效期">
+          <label><input type="radio" name="shareDays" value="5" checked />5 天</label>
+          <label><input type="radio" name="shareDays" value="10" />10 天</label>
+          <label><input type="radio" name="shareDays" value="30" />30 天</label>
+        </div>
+      </div>
+      <p class="projects-note">持链接者可查看、复制全部源码和积木。链接到期或撤销后失效，已保存的副本不受影响。</p>
+      <label class="share-check"><input type="checkbox" id="shareReview" />我已检查项目，不含密码、密钥等隐私信息</label>
+      <button type="button" class="btn btn-primary" id="makeShare" disabled><svg aria-hidden="true" class="lucide-link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 6 1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13" /><path d="m13 18-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11" /><path d="m9 15 6-6" /></svg>生成免费链接</button>
+      <p class="share-contact">长期或永久分享，请<a href="mailto:1302600171@qq.com?subject=CK%20Arduino%20Studio%20项目长期分享">联系作者</a></p>
+    </div>
+    <div id="shareResult" hidden>
+      <p id="shareExpiry"></p>
+      <div class="project-row">
+        <input readonly id="shareURL" aria-label="分享链接" />
+        <button type="button" class="btn btn-primary" id="copyShare"><svg aria-hidden="true" class="lucide-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></svg>复制链接</button>
+      </div>
+    </div>
+    <p role="status" id="shareStatus"></p>
+    <details id="shareHistory" hidden>
+      <summary>此浏览器创建的链接</summary>
+      <div id="shareList"></div>
+    </details>
+    <template id="shareActions">
+      <div class="local-project">
+        <div><strong></strong><small></small></div>
+        <button type="button" class="btn btn-icon" title="复制链接" aria-label="复制链接"><svg aria-hidden="true" class="lucide-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></svg></button>
+        <button type="button" class="btn btn-icon" title="撤销分享" aria-label="撤销分享"><svg aria-hidden="true" class="lucide-link-2-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H7A5 5 0 0 1 7 7" /><path d="M15 7h2a5 5 0 0 1 4 8" /><line x1="8" x2="12" y1="12" y2="12" /><line x1="2" x2="22" y1="2" y2="22" /></svg></button>
+      </div>
+    </template>
+  </dialog>
   <dialog id="projectsDialog" aria-labelledby="projectsTitle">
     <div class="projects-header">
       <h2 id="projectsTitle">我的项目</h2>
@@ -805,6 +847,7 @@
       <div class="project-row project-transfers">
         <button type="button" class="btn" id="importProject" title="支持多选 .ino + .h + .cpp、.zip 压缩包或 .ckproj.json">导入项目 / 源码 / ZIP</button>
         <button type="button" class="btn" id="importFolder" title="选择本地整个 Arduino 工程文件夹，自动导入全部 .ino/.h/.cpp">导入文件夹</button>
+        <button type="button" class="btn hidden" id="shareProject" aria-haspopup="dialog"><svg aria-hidden="true" class="lucide-share-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><line x1="8.59" x2="15.42" y1="13.51" y2="17.49" /><line x1="15.41" x2="8.59" y1="6.51" y2="10.49" /></svg>分享项目</button>
         <input id="projectInput" type="file" accept=".json,.zip,.ino,.h,.hpp,.c,.cpp" multiple hidden />
         <input id="folderInput" type="file" webkitdirectory multiple hidden />
       </div>
@@ -990,7 +1033,7 @@
   </dialog>
 
   <div class="toast" id="toast" role="status"></div>
-  <script type="module" src="/static/app.js?v=77"></script>
+  <script type="module" src="/static/app.js?v=78"></script>
   <script type="module" src="/static/survey.mjs?v=4"></script>
 </body>
 </html>

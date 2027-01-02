@@ -3598,7 +3598,7 @@ body:has(.console-pane.serial-active:not(.compact, .is-mobile-open)) .toast {
 #buildPane { overflow-y: auto; }
 #buildLog { min-height: 45px; }
 #buildPane:has(.header-recovery:not(.hidden)) .queue-card.mode-err { display: none; }
-#importChoice, #projectsDialog {
+#importChoice, #projectsDialog, #shareDialog {
   margin: auto;
   width: min(550px, calc(100vw - 24px));
   max-height: 88vh;
@@ -3612,7 +3612,47 @@ body:has(.console-pane.serial-active:not(.compact, .is-mobile-open)) .toast {
   color: var(--text);
   box-shadow: 0 18px 70px #0005;
 }
-#importChoice::backdrop, #projectsDialog::backdrop { background: #05081199; }
+#importChoice::backdrop, #projectsDialog::backdrop, #shareDialog::backdrop { background: #05081199; }
+.cmd-strip #shareProjectBtn, .cmd-strip #shareProjectBtn svg, #shareProject { color: var(--accent); }
+@media (max-width: 1140px) {
+  #shareProjectBtn span { display: none; }
+  .cmd-strip #shareProjectBtn { padding-inline: 4px; }
+}
+#shareDialog {
+  width: min(426px, calc(100vw - 24px)); border-radius: 8px;
+  font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+#shareDialog svg, #shareProject svg { width: 16px; height: 16px; flex: none; }
+#shareDialog .btn { height: 34px; font-size: 13px; }
+#shareDialog .btn-primary { color: white; background: var(--accent-bg); border-color: transparent; }
+#shareDialog .btn-primary:hover:not(:disabled) { background: var(--accent-bg-hover); }
+#shareDialog .btn-icon { width: 32px; height: 32px; }
+#shareName { display: block; margin: 12px 0 2px; font-size: 15px; }
+#shareTarget, .share-contact { font-size: 12px; color: var(--text-muted); }
+.share-duration, .share-check { display: flex; align-items: center; gap: 8px; }
+.share-duration { justify-content: space-between; margin: 18px 0 12px; }
+.share-duration div { display: flex; padding: 2px; border-radius: 6px; gap: 2px; background: var(--editor-bg); }
+.share-duration label {
+  position: relative; text-align: center; padding: 5px 12px; cursor: pointer;
+  border-radius: 4px; color: var(--text-muted);
+}
+.share-duration input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.share-duration label:has(:checked) { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+.share-duration label:focus-within { outline: 1px solid var(--accent); }
+.share-check { cursor: pointer; align-items: baseline; }
+.share-check input { flex: none; accent-color: var(--accent); }
+#makeShare { width: 100%; margin-top: 16px; }
+.share-contact { text-align: center; margin-top: 10px; }
+.share-contact a { color: var(--accent); }
+#shareHistory { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+#shareHistory summary { cursor: pointer; color: var(--text-muted); }
+#shareExpiry { color: var(--text-muted); margin: 12px 0 8px; }
+#shareURL {
+  flex: 1; min-width: 0; border: 1px solid var(--border-strong); background: var(--editor-bg);
+  border-radius: var(--r-sm); font: 12px var(--mono); color: var(--text); padding: 8px;
+}
+#shareStatus:not(:empty) { margin-top: 12px; color: var(--accent); }
+#shareStatus.error:not(:empty), #shareList button:last-child { color: var(--red); }
 #importChoice { border-radius: 8px; width: min(425px, calc(100vw - 24px)); }
 #importDetail { font-size: 14px; overflow-wrap: anywhere; }
 #importChoice .btn:not(.btn-icon) { border-color: var(--border-strong); min-height: 36px; }
