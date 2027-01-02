@@ -1057,7 +1057,7 @@ func (p *PostgresRepository) ListPendingOutbox(ctx context.Context, now time.Tim
 		WHERE o.job_id = j.job_id AND j.status <> 'queued'`)
 
 	rows, err := p.pool.Query(ctx, `
-		SELECT o.outbox_id, o.job_id, o.arch_pool, o.attempt, o.enqueued_at, o.publish_tries, j.core_version
+		SELECT o.outbox_id, o.job_id, o.arch_pool, o.attempt, o.enqueued_at, o.publish_tries, j.core_version, j.base_fqbn
 		FROM job_dispatch_outbox o
 		JOIN build_jobs j ON j.job_id = o.job_id
 		WHERE j.status = 'queued' AND o.next_retry_at <= $1
@@ -1073,7 +1073,7 @@ func (p *PostgresRepository) ListPendingOutbox(ctx context.Context, now time.Tim
 	for rows.Next() {
 		var e OutboxEntry
 		var poolStr string
-		if err := rows.Scan(&e.OutboxID, &e.JobID, &poolStr, &e.Attempt, &e.EnqueuedAt, &e.PublishTries, &e.CoreVersion); err != nil {
+		if err := rows.Scan(&e.OutboxID, &e.JobID, &poolStr, &e.Attempt, &e.EnqueuedAt, &e.PublishTries, &e.CoreVersion, &e.BaseFQBN); err != nil {
 			return nil, err
 		}
 		e.ArchPool = boards.ArchPool(poolStr)

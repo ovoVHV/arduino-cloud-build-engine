@@ -201,8 +201,13 @@ func TestLivePostgresJetStreamMaxDeliverRecovery(t *testing.T) {
 	subCtx, subCancel := context.WithCancel(ctx)
 	defer subCancel()
 	subDone := make(chan error, 1)
+	read, release, err := broker.BindRoute(subCtx, queue.Route{Pool: boards.PoolAVR, Board: "arduino:avr:uno"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
 	go func() {
-		subDone <- broker.SubscribePool(subCtx, boards.PoolAVR, "test_worker_"+suffix, func(hctx context.Context, del queue.Delivery) error {
+		subDone <- read(subCtx, func(hctx context.Context, del queue.Delivery) error {
 			if del.Message().JobID != jobID {
 				_ = del.Ack()
 				return nil
@@ -641,8 +646,13 @@ func TestLivePostgresJetStreamSustainedBacklogReconciliation(t *testing.T) {
 	subCtx, subCancel := context.WithCancel(ctx)
 	defer subCancel()
 	subDone := make(chan error, 1)
+	read, release, err := broker.BindRoute(subCtx, queue.Route{Pool: boards.PoolAVR, Board: "arduino:avr:uno"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
 	go func() {
-		subDone <- broker.SubscribePool(subCtx, boards.PoolAVR, "backlog_worker_"+suffix, func(hctx context.Context, del queue.Delivery) error {
+		subDone <- read(subCtx, func(hctx context.Context, del queue.Delivery) error {
 			if del.Message().JobID != jobID {
 				_ = del.Ack()
 				return nil

@@ -132,6 +132,7 @@ func (s *RecoverySweeper) DispatchOutboxOnce(ctx context.Context) (int, error) {
 			JobID:       entry.JobID,
 			ArchPool:    entry.ArchPool,
 			CoreVersion: entry.CoreVersion,
+			BaseFQBN:    entry.BaseFQBN,
 			Attempt:     entry.Attempt,
 			EnqueuedAt:  entry.EnqueuedAt,
 		})
@@ -235,11 +236,20 @@ func (s *RecoverySweeper) SweepOnce(ctx context.Context) ([]RecoveryAction, erro
 	var firstErr error
 	for _, act := range actions {
 		if act.Outcome == "requeued" && s.broker != nil {
+			job, err := s.repo.GetJob(ctx, act.JobID)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
 			if pubErr := s.broker.PublishJob(ctx, queue.JobMessage{
-				JobID:      act.JobID,
-				ArchPool:   act.ArchPool,
-				Attempt:    act.Attempt,
-				EnqueuedAt: now,
+				JobID:       act.JobID,
+				ArchPool:    act.ArchPool,
+				CoreVersion: job.CoreVersion,
+				BaseFQBN:    job.BaseFQBN,
+				Attempt:     act.Attempt,
+				EnqueuedAt:  now,
 			}); pubErr != nil && firstErr == nil {
 				firstErr = pubErr
 			}

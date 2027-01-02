@@ -5,11 +5,51 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/queue"
 )
 
-// Keep the original durable consumer for old messages and unversioned jobs.
-// Explicit ESP32 versions never compete with incompatible SDK installations.
+// Mirror supportsJob using the audited board set for each individual runtime.
+// Keep the old pool/core consumers during a worker-first rolling upgrade.
+func (a *Agent) routes() []queue.Route {
+	pool := a.cfg.ArchPool
+	set := map[queue.Route]bool{{Pool: pool}: true}
+	add := func(core, board string, isDefault bool) {
+		if pool == boards.PoolAVR {
+			core = "" // API normalizes the sole AVR version to an empty string.
+		}
+		set[queue.Route{Pool: pool, Core: core, Board: board}] = true
+		if pool.IsESP32() {
+			set[queue.Route{Pool: pool, Core: core}] = true
+			if isDefault {
+				set[queue.Route{Pool: pool, Board: board}] = true
+			}
+		}
+	}
+	if len(a.runtimes) > 0 {
+		for ver, rt := range a.runtimes {
+			for board := range rt.envs {
+				add(ver, board, ver == a.defaultCoreVersion)
+			}
+		}
+	} else {
+		for board, env := range a.cfg.Envs {
+			add(env.CoreVersion, board, true)
+		}
+	}
+	var routes []queue.Route
+	for route := range set {
+		routes = append(routes, route)
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Core != routes[j].Core {
+			return routes[i].Core < routes[j].Core
+		}
+		return routes[i].Board < routes[j].Board
+	})
+	return routes
+}
+
 func (a *Agent) bindReaders(ctx context.Context) ([]queue.Consume, func(), error) {
 	pool := a.cfg.ArchPool
 	broker, ok := a.cfg.Broker.(queue.RoutedBroker)
@@ -18,23 +58,6 @@ func (a *Agent) bindReaders(ctx context.Context) ([]queue.Consume, func(), error
 			return a.cfg.Broker.SubscribePool(ctx, pool, "worker_"+string(pool), h)
 		}}, func() {}, nil
 	}
-	versions := map[string]bool{"": true}
-	if pool.IsESP32() {
-		if len(a.runtimes) > 0 {
-			for ver := range a.runtimes {
-				versions[ver] = true
-			}
-		} else {
-			for _, env := range a.cfg.Envs {
-				versions[env.CoreVersion] = true
-			}
-		}
-	}
-	var routes []string
-	for v := range versions {
-		routes = append(routes, v)
-	}
-	sort.Strings(routes)
 	var readers []queue.Consume
 	var releases []func()
 	release := func() {
@@ -42,8 +65,8 @@ func (a *Agent) bindReaders(ctx context.Context) ([]queue.Consume, func(), error
 			closeRoute()
 		}
 	}
-	for _, version := range routes {
-		read, closeRoute, err := broker.BindRoute(ctx, pool, version)
+	for _, route := range a.routes() {
+		read, closeRoute, err := broker.BindRoute(ctx, route)
 		if err != nil {
 			release()
 			return nil, nil, err

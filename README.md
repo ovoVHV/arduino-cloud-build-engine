@@ -44,7 +44,7 @@ flowchart TB
     Board["开发板"]
     API["api-server · 嵌入网页 / HTTP / SSE"]
     DB[("PostgreSQL · 任务 / 事件 / Outbox / 缓存索引")]
-    MQ["NATS JetStream · 按架构分池，ESP32 按 Core 分发"]
+    MQ["NATS JetStream · 架构池 + Core + 板型"]
     Worker["worker-agent · 租约 / 槽位 / 调度"]
     Box["Linux 沙箱 · SDK / 编译 / 链接 / 打包"]
     Store[("本地目录或对象存储 · 固件")]
@@ -63,10 +63,10 @@ flowchart TB
 ### 一次编译怎样完成
 
 1. **接收**：[API](internal/api/) 校验会话或 API Key、文件名、容量、板型和选项，并执行限流。PostgreSQL 在同一事务里写入任务和待投递记录；消息发布失败时可补发。
-2. **派发**：[队列](internal/queue/)按架构分流。[Worker](internal/worker/) 领取租约，核对构建指纹和产物缓存。未命中时申请编译槽；租约失效的旧进程不能覆盖新结果。
+2. **派发**：[队列](internal/queue/)按架构池、Core 和基础板型分流。提交前明确没有匹配节点时，API 返回 `503` 和 `Retry-After`，不创建新任务。[Worker](internal/worker/) 领取租约，核对构建指纹和产物缓存。未命中时申请编译槽；租约失效的旧进程不能覆盖新结果。
 3. **编译**：[编译器](internal/compiler/) 解析项目和库依赖，选择适用的快速路径或 Arduino CLI。生产环境通过 [bubblewrap 与 cgroup v2](internal/sandbox/) 隔离网络、工具链、临时目录和资源。
 4. **发布**：Worker 记录[构建清单](internal/bom/)，将固件写入[存储](internal/storage/)，提交结果和事件。浏览器通过 SSE 跟踪进度，断线可按任务号恢复，不必重新提交。
-5. **写入**：浏览器检查固件长度、SHA-256 和工程快照，再走目标板的写入流程。服务器不直接访问用户的 USB 设备。
+5. **写入**：浏览器检查固件长度、SHA-256 和工程快照，再走目标板的写入流程。ESP32 合并固件在打包后和写入前都校验分区表校验和、对齐、边界、重叠及应用镜像长度。服务器不直接访问用户的 USB 设备。
 
 五个逻辑池是 `avr`、`esp32_xtensa`、`esp32_riscv`、`stm32` 和 `extended`。常见单机布局是前三池共用一个进程，STM32 和扩展板各用独立进程。**池数不等于主机数，也不等于并发槽数。**
 
@@ -212,7 +212,9 @@ node --test internal/web/*_test.mjs
 
 浏览器测试使用 Node.js、Chromium 和 Playwright，完整启动命令见[验证工作流](.github/workflows/board-validation.yml)。真实 SDK 测试需独立工具链；[模拟器回归](tools/board-regress/README.md)和[实板验收](tools/board-regress/HARDWARE.md)回答不同问题。不要在生产环境做破坏性缓存测试。
 
-工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；任务与分析测试均要求数据库名以 `acbe_test_` 开头。指定 `ACBE_TEST_LAYOUT_SDK` 后可在带隔离工具链的 Linux 环境运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`，检查宏和分区表；实际链接模式以日志为准。
+工作流覆盖两个正式分支、验证分支及面向正式分支的 PR。集成测试必须使用独立 PostgreSQL 和 JetStream；任务、分析及 Worker 路由测试均要求数据库名以 `acbe_test_` 开头。
+
+在带隔离工具链的 Linux 环境指定 `ACBE_TEST_LAYOUT_SDK`，运行 `go test ./internal/compiler -run '^TestPartitionParity$' -count=1 -v`。每个配置依次检查官方 CLI、标准快速链接、预热和分体链接的宏与分区表。预热允许回退，最后一次必须实际命中 Split-Link。可将 `ACBE_TEST_LAYOUT_EXPORT` 设为独立空目录，再用同一变量运行 `node --test internal/web/flash_layout_test.mjs`，让网页校验器读取这 12 份固件。通过不等于已实板烧录或串口验收。
 
 反馈问题时请提供板型、内核、选项、最小复现代码、错误信息，以及首次编译和修改后编译的耗时。请移除源码中的敏感信息。[提交 Issue](https://github.com/ovoVHV/arduino-cloud-build-engine/issues)
 

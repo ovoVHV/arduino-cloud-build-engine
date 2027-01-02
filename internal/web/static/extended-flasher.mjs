@@ -1,4 +1,4 @@
-import { PICO, MINIMA, R4_WIFI } from './firmware.mjs?v=10';
+import { PICO, MINIMA, R4_WIFI } from './firmware.mjs?v=11';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const view = b => new DataView(b.buffer, b.byteOffset, b.byteLength);

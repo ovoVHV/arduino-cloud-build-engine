@@ -1,3 +1,5 @@
+import { md5 } from './partition-md5.mjs';
+
 const verified = new Map();
 
 // Snapshot the whole project, not just the active tab or its save timestamp.
@@ -128,15 +130,56 @@ export function validateBoardLayout(menus, options) {
   }
 }
 
+function erased(bytes, start, end) {
+  for (let i = start; i < end; i++) if (bytes[i] !== 0xff) return false;
+  return true;
+}
+
+// CLI images may be padded to flash capacity. Count the segment headers,
+// payload, aligned checksum and optional digest against the actual app slot.
+async function validApp(bytes, view, capacity) {
+  const app = 0x10000, limit = Math.min(bytes.length, app + capacity);
+  const count = bytes[app+1], hash = bytes[app+23];
+  if (app+24 > limit || !count || count > 16 || hash > 1) return false;
+  let pos = app+24, checksum = 0xef;
+  for (let i = 0; i < count; i++) {
+    if (pos+8 > limit) return false;
+    const size = view.getUint32(pos+4, true);
+    pos += 8;
+    const end = pos+size;
+    if (size % 4 || end > limit) return false;
+    for (; pos < end; pos++) checksum ^= bytes[pos];
+  }
+  pos = Math.ceil((pos+1)/16)*16;
+  if (pos > limit || bytes[pos-1] !== checksum) return false;
+  if (hash) {
+    if (pos+32 > limit || !globalThis.crypto?.subtle) return false;
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.subarray(app, pos)));
+    if (!digest.every((v, i) => v === bytes[pos+i])) return false;
+    pos += 32;
+  }
+  return erased(bytes, pos, bytes.length);
+}
+
 function validPartitions(bytes, limit) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let app = false;
+  const spans = [];
+  let capacity = 0;
   for (let i = 0x8000; i < 0x8c00; i += 32) {
     const magic = view.getUint16(i, true);
-    if (magic === 0xebeb || magic === 0xffff) return app;
+    if (magic === 0xebeb) {
+      if (!capacity || !erased(bytes, i+2, i+16) || !erased(bytes, i+32, 0x8c00)) return false;
+      const sum = md5(bytes.subarray(0x8000, i));
+      if (!sum.every((v, j) => v === bytes[i+16+j])) return false;
+      return validApp(bytes, view, capacity);
+    }
     const start = view.getUint32(i + 4, true), len = view.getUint32(i + 8, true);
     if (magic !== 0x50aa || !len || start < 0x9000 || start + len > limit) return false;
-    if (bytes[i+2] === 0 && start === 0x10000) app = true;
+    const app = bytes[i+2] === 0;
+    if (start % (app ? 0x10000 : 0x1000)) return false;
+    if (spans.some(([lo, hi]) => start < hi && lo < start+len)) return false;
+    spans.push([start, start+len]);
+    if (app && start === 0x10000 && [0, 0x10].includes(bytes[i+3])) capacity = len;
   }
   return false;
 }
@@ -156,7 +199,7 @@ export async function verifyEspModel(fw, loader) {
       b.length < app + 24 || b.length > mb * 1048576 || b[boot] !== 0xe9 || b[app] !== 0xe9 ||
       (legacy ? (b[3] >> 4) !== (mb === 1 ? 2 : 4) || b.length > (mb === 1 ? 0xeb000 : 0x100000)
         : [boot, app].some(i => b[i+12] !== chipId || b[i+13] !== 0) ||
-          2 ** (b[boot+3] >> 4) !== mb || !validPartitions(b, mb * 1048576))) {
+          2 ** (b[boot+3] >> 4) !== mb || !(await validPartitions(b, mb * 1048576)))) {
     throw new Error('固件格式、地址或芯片标识不匹配，未写入。');
   }
   let size;

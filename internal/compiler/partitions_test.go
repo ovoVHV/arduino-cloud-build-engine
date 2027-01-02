@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 
@@ -13,17 +14,65 @@ func TestWholeMergedTableLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := make([]byte, 0x10020)
-	copy(data[0x8000:], []byte{0xaa, 0x50, 0, 0, 0, 0, 1, 0, 0, 0, 16, 0})
-	copy(data[0x8020:], []byte{0xaa, 0x50, 1, 0, 0, 0, 63, 0, 0, 0, 1, 0})
-	copy(data[0x8040:], []byte{0xeb, 0xeb})
+	// Deliberately unsorted adjacent entries. The app image (including
+	// the digest) fits the 4 KiB factory slot exactly, followed by erased bytes.
+	table, err := CompilePartitionCSV("data,data,nvs,0x11000,4K\napp,app,factory,0x10000,4K\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, 0x12000)
+	copy(data[0x8000:], table.Data)
+	app := data[0x10000:]
+	app[0], app[1], app[12], app[23] = 0xe9, 1, 9, 1
+	binary.LittleEndian.PutUint32(app[28:], 4096-80)
+	app[4096-33] = 0xef
+	digest := sha256.Sum256(app[:4096-32])
+	copy(app[4096-32:], digest[:])
+	for i := 4096; i < len(app); i++ {
+		app[i] = 0xff
+	}
 	if err := checkMergedLayout(input, data); err != nil {
 		t.Fatal(err)
 	}
-	for _, start := range []uint32{0x3f0001, 0xfffffff0} {
-		binary.LittleEndian.PutUint32(data[0x8024:], start)
-		if checkMergedLayout(input, data) == nil {
-			t.Fatal("accepted data partition past flash")
+	for _, tc := range []struct {
+		name   string
+		offset int
+		value  uint32
+	}{
+		{"past flash", 0x8004, 0x400000},
+		{"overflow", 0x8004, 0xfffff000},
+		{"overlap", 0x8028, 0x2000},
+		{"unaligned data", 0x8004, 0x12001},
+		{"unaligned second app", 0x8002, 0x10000000},
+		{"data instead of app", 0x8022, 1},
+		{"ota_1 instead of factory or ota_0", 0x8022, 0x1100},
+		{"digest outside app", 0x8028, 4095},
+		{"segment outside app", 0x1001c, 8192},
+		{"segment length overflow", 0x1001c, 0xfffffffc},
+		{"missing app", 0x10000, 0},
+		{"no segments", 0x10000, 0xe9},
+		{"app checksum", 0x10020, 1},
+		{"app digest", 0x10ff0, 1},
+		{"unexpected trailing bytes", 0x11000, 0},
+		{"missing table digest", 0x8040, 0xffffffff},
+		{"table digest", 0x8050, 0},
+		{"garbage after digest", 0x8060, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := append([]byte(nil), data...)
+			binary.LittleEndian.PutUint32(b[tc.offset:], tc.value)
+			if tc.offset < 0x8040 {
+				sum := md5.Sum(b[0x8000:0x8040])
+				copy(b[0x8050:], sum[:])
+			}
+			if checkMergedLayout(input, b) == nil {
+				t.Fatal("accepted invalid image")
+			}
+		})
+	}
+	for _, end := range []int{0x8c00, 0x10018, 0x1001f, 0x10fff} {
+		if checkMergedLayout(input, data[:end]) == nil {
+			t.Fatalf("accepted truncation at %#x", end)
 		}
 	}
 }

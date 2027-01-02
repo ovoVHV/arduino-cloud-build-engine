@@ -1,6 +1,6 @@
 import { ESPLoader, Transport } from '/static/esptool.bundle.js';
 import { flashAvrUno, flashMega2560, flashCaterina, caterinaMode, caterinaBootPort, caterinaFilters } from '/static/avr-flasher.js?v=6';
-import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=3';
+import { flashPico, flashMinima, flashR4WiFi } from './extended-flasher.mjs?v=4';
 import { BLUE_PILL, BLUE_PILL_TARGET, bluePillTarget, flashBluePill } from './stm32-flasher.mjs?v=2';
 import { initTelemetry, trackEvent, trackCodeEditOnce, normalizeClientErrorCode } from './telemetry.mjs?v=5';
 import {
@@ -14,7 +14,7 @@ import { TEMPLATES } from '/static/templates.js?v=8';
 import { highlightCpp, parseGccDiagnostic } from '/static/highlighter.js?v=2';
 import { computeEditorKeyEdit, findMatchingBracket, applyEditorEdit } from '/static/editor-assist.mjs?v=1';
 import { buildInputs, sameBuild, ensureFirmware, snapshotTarget, flashRestriction, verifyEspModel, firmwareFilename, isMega2560, isAVR32U4, isBoardModel,
-  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=10';
+  isExtended, flashHint, proConfig, PICO, MINIMA, R4_WIFI, PRO, validateBoardLayout } from '/static/firmware.mjs?v=11';
 
 import { waitForJob, deliveryTiming, transportDetail } from '/static/job-delivery.mjs?v=2';
 import { SOURCE_NAME } from '/static/projects.mjs?v=2';

@@ -16,8 +16,8 @@ import (
 
 type offlineCore struct{ *queue.MemoryBroker }
 
-func (b offlineCore) CoreOffline(_ context.Context, pool boards.ArchPool, core string) bool {
-	return pool == boards.PoolESP32Xtensa && core == "4.0.0"
+func (b offlineCore) RouteOffline(_ context.Context, route queue.Route) bool {
+	return route.Pool == boards.PoolESP32Xtensa && (route.Core == "4.0.0" || route.Board == "esp32:esp32:esp32cam")
 }
 
 func TestOfflineCoreDoesNotStrandJobs(t *testing.T) {
@@ -29,17 +29,19 @@ func TestOfflineCoreDoesNotStrandJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	cores, _ := boards.ParseESP32CoreVersions("4.0.0,3.3.13")
-	srv, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store, ESP32CoreVersions: cores, SpoolDir: t.TempDir()})
+	srv, err := NewServer(Config{Repo: repo, Broker: broker, Storage: store, ESP32CoreVersions: cores, EnableModels: true, SpoolDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		suffix string
-		status int
+		board, suffix string
+		status        int
 	}{
-		{"", 503}, {`,"core_version":"3.3.13"`, 202},
+		{"esp32s3", "", 503},
+		{"esp32cam", `,"core_version":"3.3.13"`, 503},
+		{"esp32", `,"core_version":"3.3.13"`, 202},
 	} {
-		req := httptest.NewRequest("POST", "/v1/jobs", strings.NewReader(`{"fqbn":"esp32:esp32:esp32s3","code":"void setup(){} void loop(){}"`+tc.suffix+"}"))
+		req := httptest.NewRequest("POST", "/v1/jobs", strings.NewReader(`{"fqbn":"esp32:esp32:`+tc.board+`","code":"void setup(){} void loop(){}"`+tc.suffix+"}"))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)

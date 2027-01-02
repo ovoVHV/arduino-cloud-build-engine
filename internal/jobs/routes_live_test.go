@@ -43,31 +43,37 @@ func TestLivePostgresCoreRoutes(t *testing.T) {
 	const pool = boards.PoolESP32Xtensa
 	const board = "esp32:esp32:esp32s3"
 	const newCore = "4.0.0"
-	if !broker.CoreOffline(ctx, pool, newCore) {
+	target := queue.Route{Pool: pool, Core: newCore, Board: board}
+	if !broker.RouteOffline(ctx, target) {
 		t.Fatal("no worker is bound yet")
 	}
 	type observed struct {
-		route string
+		route queue.Route
 		msg   queue.JobMessage
 	}
 	deliveries := make(chan observed, 6)
 	readCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	done := make(chan error, 3)
-	for _, core := range []string{"", "3.3.13", newCore} {
-		read, release, err := broker.BindRoute(ctx, pool, core)
+	old := queue.Route{Pool: pool, Core: "3.3.13"}
+	plain := queue.Route{Pool: pool, Core: "3.3.13", Board: "esp32:esp32:esp32"}
+	cam := queue.Route{Pool: pool, Core: "3.3.13", Board: "esp32:esp32:esp32cam"}
+	routes := []queue.Route{{Pool: pool}, old, plain, target}
+	done := make(chan error, len(routes))
+	for _, route := range routes {
+		read, release, err := broker.BindRoute(ctx, route)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer release()
 		go func() {
 			done <- read(readCtx, func(_ context.Context, d queue.Delivery) error {
-				deliveries <- observed{core, d.Message()}
+				deliveries <- observed{route, d.Message()}
 				return d.Ack()
 			})
 		}()
 	}
-	if broker.CoreOffline(ctx, pool, newCore) || !broker.CoreOffline(ctx, boards.PoolESP32RISCV, newCore) {
+	if broker.RouteOffline(ctx, target) || broker.RouteOffline(ctx, plain) || !broker.RouteOffline(ctx, cam) ||
+		!broker.RouteOffline(ctx, queue.Route{Pool: pool, Core: newCore, Board: plain.Board}) {
 		t.Fatal("wrong worker availability")
 	}
 	// Publish a versioned job only through the outbox. Sending the same envelope
@@ -82,7 +88,8 @@ func TestLivePostgresCoreRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range []queue.JobMessage{
-		{JobID: id, ArchPool: pool, CoreVersion: newCore, EnqueuedAt: j.CreatedAt},
+		{JobID: id, ArchPool: pool, CoreVersion: newCore, BaseFQBN: board, EnqueuedAt: j.CreatedAt},
+		{JobID: "plain", ArchPool: pool, CoreVersion: plain.Core, BaseFQBN: plain.Board},
 		{JobID: "legacy", ArchPool: pool},
 		{JobID: "older", ArchPool: pool, CoreVersion: "3.3.13"},
 	} {
@@ -90,13 +97,13 @@ func TestLivePostgresCoreRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	expected := map[string]string{id: newCore, "legacy": "", "older": "3.3.13"}
+	expected := map[string]queue.Route{id: target, "legacy": {Pool: pool}, "older": old, "plain": plain}
 	for len(expected) > 0 {
 		select {
 		case got := <-deliveries:
 			want, ok := expected[got.msg.JobID]
-			if !ok || got.route != want || got.msg.CoreVersion != want {
-				t.Fatalf("bad route %+v want %q", got, want)
+			if !ok || got.route != want || got.msg.CoreVersion != want.Core || got.msg.BaseFQBN != want.Board {
+				t.Fatalf("bad route %+v want %+v", got, want)
 			}
 			delete(expected, got.msg.JobID)
 		case err := <-done:
@@ -106,7 +113,7 @@ func TestLivePostgresCoreRoutes(t *testing.T) {
 		}
 	}
 	stop()
-	for i := 0; i < 3; i++ {
+	for range routes {
 		select {
 		case <-done:
 		case <-ctx.Done():

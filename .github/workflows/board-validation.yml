@@ -33,7 +33,7 @@ jobs:
         run: |
           docker run --rm -d --name test-nats -p 127.0.0.1:4222:4222 nats:2.10-alpine -js
           trap 'docker stop test-nats' EXIT
-          go test -p 1 -count=1 -run '^TestLivePostgres' ./internal/jobs ./internal/analytics
+          go test -p 1 -count=1 -run '^TestLivePostgres' ./internal/jobs ./internal/analytics ./internal/worker
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

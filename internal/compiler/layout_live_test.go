@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/boards"
 	"github.com/ovoVHV/arduino-cloud-build-engine/internal/sandbox"
-	"os"
-	"testing"
 )
 
 func TestPartitionParity(t *testing.T) {
@@ -40,26 +42,32 @@ func TestPartitionParity(t *testing.T) {
 				t.Fatal(err)
 			}
 			var table []byte
-			for i := 0; i < 3; i++ {
-				r, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: true, EnableFastPath: i != 0, EnableSplitLink: i == 2, ManagedCache: true, Incremental: true,
+			for _, path := range []string{"cli", "standard", "warmup", "split"} {
+				enableSplit := path == "warmup" || path == "split"
+				r, err := NewRunner(RunnerConfig{BaseDir: base, TmpBase: tmp, RequireTmpfs: true, EnableFastPath: path != "cli", EnableSplitLink: enableSplit, ManagedCache: true, Incremental: true,
 					Sandbox: sandbox.Config{BaseDir: base, EnableBwrap: true, EnableCgroupV2: true}})
 				if err != nil {
 					t.Fatal(err)
 				}
-				out, err := r.Compile(context.Background(), CompileInput{OwnerID: "layout-regression", JobID: fmt.Sprintf("layout-%s-%d", tc.chip, i), Input: input})
+				out, err := r.Compile(context.Background(), CompileInput{OwnerID: "layout-regression", JobID: fmt.Sprintf("layout-%s-%s", tc.chip, path), Input: input})
 				r.WaitPendingMaterializations()
-				if err != nil || out == nil || out.FastPath != (i != 0) {
+				if err != nil || out == nil || out.FastPath != (path != "cli") || (path != "warmup" && out.SplitLink != enableSplit) {
 					if out != nil {
-						t.Log(out.Logs)
+						t.Logf("fast=%t split=%t logs=%s", out.FastPath, out.SplitLink, out.Logs)
 					}
-					t.Fatalf("path %d compile: %v", i, err)
+					t.Fatalf("path %s failed or unexpected fallback: %v", path, err)
 				}
 				image := out.FirmwareBytes
-				if len(image) < 0x10018 || (i > 0 && !bytes.Equal(table, image[0x8000:0x8c00])) {
+				if len(image) < 0x10018 || (path != "cli" && !bytes.Equal(table, image[0x8000:0x8c00])) {
 					t.Fatal("partition mismatch")
 				}
 				table = image[0x8000:0x8c00]
-				t.Logf("%s fast=%t split=%t sha=%s elapsed=%s", input.FullFQBN, out.FastPath, out.SplitLink, out.SHA256, out.CompileTime)
+				if dir := os.Getenv("ACBE_TEST_LAYOUT_EXPORT"); dir != "" {
+					if err := os.WriteFile(filepath.Join(dir, tc.scheme+"-"+path+".merged.bin"), image, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Logf("%s %s fast=%t split=%t sha=%s elapsed=%s", path, input.FullFQBN, out.FastPath, out.SplitLink, out.SHA256, out.CompileTime)
 			}
 		})
 	}

@@ -1011,54 +1011,54 @@ func TestWorkerRejectsCacheAndCompileWhenToolchainDriftsOnDisk(t *testing.T) {
 	}
 }
 
+func makeMockESP32Base(t *testing.T, ver string) (string, *bom.EnvironmentManifest) {
+	t.Helper()
+	base := t.TempDir()
+	wf := func(rel, body string) {
+		full := filepath.Join(base, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wf("bin/arduino-cli", "cli-"+ver)
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/boards.txt", "esp32.name=ESP32\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/platform.txt", "version="+ver+"\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/cores/esp32/Arduino.h", "#define CORE_VER \""+ver+"\"\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/variants/esp32/pins_arduino.h", "#pragma once\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/gen_esp32part.py", "# part\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/configure_link_libs.sh", "#!/bin/sh\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/boot_app0.bin", "boot_app0")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/default.csv", "nvs,data,nvs,0x9000,0x5000\n")
+	wf("data/packages/esp32/hardware/esp32/"+ver+"/libraries/BLE/src/BLE.h", "// ble-"+ver+"\n")
+	wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-g++", "g++-"+ver)
+	wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-ld", "ld-"+ver)
+	wf("data/packages/esp32/tools/esptool_py/5.3.1/esptool", "esptool-"+ver)
+	wf("data/packages/esp32/tools/esp32-libs/"+ver+"/sdkconfig", "CONFIG_IDF_TARGET_ESP32=y\n")
+	wf("data/packages/esp32/tools/esp32-libs/"+ver+"/flags/defines", "-DESP32\n")
+	wf("data/packages/esp32/tools/esp32-libs/"+ver+"/ld/esp32.ld", "/* ld */\n")
+	wf("data/packages/esp32/tools/esp32-libs/"+ver+"/lib/libcore.a", "archive-"+ver)
+	wf("data/packages/esp32/tools/esp32-libs/"+ver+"/bin/bootloader_qio_80m.elf", "bl-"+ver)
+	wf("precompiled-cores/cores/esp32_esp32_esp32_abc/core.a", "corea-"+ver)
+
+	spec, _ := boards.Lookup("esp32:esp32:esp32")
+	env, err := bom.CollectEnvironment(bom.CollectorOptions{
+		BaseDir:                base,
+		RequirePrecompiledCore: true,
+		SkipVersionExec:        true,
+	}, spec)
+	if err != nil {
+		t.Fatalf("CollectEnvironment(%s): %v", ver, err)
+	}
+	return base, env
+}
+
 func TestWorkerRoutesMultipleCoreVersionsWithIsolatedBoMCacheAndDrift(t *testing.T) {
 	ctx := context.Background()
-	makeMockESP32Base := func(ver string) (string, *bom.EnvironmentManifest) {
-		t.Helper()
-		base := t.TempDir()
-		wf := func(rel, body string) {
-			full := filepath.Join(base, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(full, []byte(body), 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		wf("bin/arduino-cli", "cli-"+ver)
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/boards.txt", "esp32.name=ESP32\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/platform.txt", "version="+ver+"\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/cores/esp32/Arduino.h", "#define CORE_VER \""+ver+"\"\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/variants/esp32/pins_arduino.h", "#pragma once\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/gen_esp32part.py", "# part\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/configure_link_libs.sh", "#!/bin/sh\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/boot_app0.bin", "boot_app0")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/tools/partitions/default.csv", "nvs,data,nvs,0x9000,0x5000\n")
-		wf("data/packages/esp32/hardware/esp32/"+ver+"/libraries/BLE/src/BLE.h", "// ble-"+ver+"\n")
-		wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-g++", "g++-"+ver)
-		wf("data/packages/esp32/tools/esp-x32/2512/bin/xtensa-esp32-elf-ld", "ld-"+ver)
-		wf("data/packages/esp32/tools/esptool_py/5.3.1/esptool", "esptool-"+ver)
-		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/sdkconfig", "CONFIG_IDF_TARGET_ESP32=y\n")
-		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/flags/defines", "-DESP32\n")
-		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/ld/esp32.ld", "/* ld */\n")
-		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/lib/libcore.a", "archive-"+ver)
-		wf("data/packages/esp32/tools/esp32-libs/"+ver+"/bin/bootloader_qio_80m.elf", "bl-"+ver)
-		wf("precompiled-cores/cores/esp32_esp32_esp32_abc/core.a", "corea-"+ver)
-
-		spec, _ := boards.Lookup("esp32:esp32:esp32")
-		env, err := bom.CollectEnvironment(bom.CollectorOptions{
-			BaseDir:                base,
-			RequirePrecompiledCore: true,
-			SkipVersionExec:        true,
-		}, spec)
-		if err != nil {
-			t.Fatalf("CollectEnvironment(%s): %v", ver, err)
-		}
-		return base, env
-	}
-
-	base3, env3 := makeMockESP32Base("3.3.13")
-	base4, env4 := makeMockESP32Base("4.0.0")
+	base3, env3 := makeMockESP32Base(t, "3.3.13")
+	base4, env4 := makeMockESP32Base(t, "4.0.0")
 	if env3.EnvironmentDigest == env4.EnvironmentDigest {
 		t.Fatal("expected distinct environment digests for 3.3.13 vs 4.0.0")
 	}

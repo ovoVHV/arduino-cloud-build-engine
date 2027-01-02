@@ -19,6 +19,7 @@ type JobMessage struct {
 	JobID       string          `json:"job_id"`
 	ArchPool    boards.ArchPool `json:"arch_pool"`
 	CoreVersion string          `json:"core_version,omitempty"`
+	BaseFQBN    string          `json:"base_fqbn,omitempty"`
 	Attempt     int             `json:"attempt"`
 	EnqueuedAt  time.Time       `json:"enqueued_at"`
 }
@@ -45,10 +46,16 @@ type Broker interface {
 	Close() error
 }
 
+// An empty board is reserved for consuming pre-upgrade pool and core subjects.
+type Route struct {
+	Pool  boards.ArchPool
+	Core  string
+	Board string
+}
+
 // RoutedBroker binds durable readers once, before a worker reports ready.
-// An empty core is the original pool subject, also used during rolling upgrades.
 type RoutedBroker interface {
-	BindRoute(ctx context.Context, pool boards.ArchPool, core string) (Consume, func(), error)
+	BindRoute(ctx context.Context, route Route) (Consume, func(), error)
 }
 
 type Consume func(context.Context, func(context.Context, Delivery) error) error
