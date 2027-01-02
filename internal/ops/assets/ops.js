@@ -1124,6 +1124,16 @@ function libraryBadges(row) {
     ? '<div class="soft" style="margin-top:6px;font-size:12px">库任务可与草图并行，单库耗时不累加到总耗时。</div>' : ''}`;
 }
 
+function diagnosticHTML(row, compact = false) {
+  const [first, ...rest] = (row.log_excerpt || '').split('\n');
+  const note = row.log_note || (!first ? '暂无具体诊断。' : '');
+  const more = rest.length && compact
+    ? `<details><summary>另 ${rest.length} 条诊断</summary>${esc(rest.join('\n'))}</details>`
+    : '';
+  return `<div class="diagnostic ${compact ? 'mono' : 'code-box'}">${esc(compact ? first : row.log_excerpt)}${more}</div>` +
+    (note ? `<div class="soft diagnostic-note">${esc(note)}</div>` : '');
+}
+
 function openBuildInspector(row, onMutated) {
   const optHTML = RECLASSIFY_OPTIONS.map((o) =>
     `<option value="${o.val}" ${o.val === row.traffic_class ? 'selected' : ''}>${esc(o.label)}</option>`
@@ -1156,6 +1166,16 @@ function openBuildInspector(row, onMutated) {
       ${row.no_cache ? '<span class="tag tag-amber">强制重编 no_cache</span>' : ''}
       ${(row.signals || []).map((s) => `<span class="tag">${esc(s)}</span>`).join('')}
     </div>
+
+    ${row.status === 'failed' ? `
+      <div class="failure-diagnosis">
+        <div class="drawer-section-title">诊断与日志摘要
+          ${row.failure_category ? `<span class="tag tag-red">${esc(row.failure_label)}</span>` : ''}
+          ${row.missing_header ? `<span class="tag mono">${esc(row.missing_header)}</span>` : ''}
+        </div>
+        ${diagnosticHTML(row)}
+      </div>
+    ` : ''}
 
     <!-- 1-Click Retroactive Reclassification -->
     <div class="collapsible-box" style="margin-bottom:16px">
@@ -1203,16 +1223,16 @@ function openBuildInspector(row, onMutated) {
       ${libsHTML}
     </div>
 
-    ${(row.status === 'failed' || row.log_excerpt) ? `
+    ${row.status !== 'failed' && row.log_excerpt ? `
       <div class="drawer-section">
-        <div class="drawer-section-title">诊断与日志摘要</div>
-        ${row.failure_category ? `<div style="margin-bottom:8px"><span class="tag tag-red">${esc(row.failure_label)}</span>${row.missing_header ? ` <span class="tag mono">${esc(row.missing_header)}</span>` : ''}</div>` : ''}
-        <div class="code-box" style="white-space:pre-wrap">${esc(row.log_excerpt || '（原始日志已过 7 天保留期，结构化诊断已永久留存）')}</div>
+        <div class="drawer-section-title">日志摘要</div>
+        ${diagnosticHTML(row)}
       </div>
     ` : ''}
   `;
 
   openDrawer(`编译详情 · ${row.job_short}`, html);
+  $('drawerBody').scrollTop = 0;
 
   const doReclass = async (scope, targetId) => {
     const newClass = $('biTargetClass').value;
@@ -1421,7 +1441,9 @@ function renderBuildAuditTab(host, d) {
             const st = r.status === 'succeeded'
               ? `<span class="tag tag-green">成功</span>`
               : `<span class="tag tag-red" title="${esc(r.failure_label)}">${esc(r.failure_label || '失败')}</span>`;
-            return `<div style="display:flex;align-items:center;gap:6px">${st}<b>${fmtMS(r.compile_ms)}</b><span class="soft" style="font-size:11px">总${fmtMS(r.e2e_ms)}</span></div>${renderStageMiniBar(r)}`;
+            const first = r.status === 'failed' && (r.log_excerpt || r.log_note || '').split('\n')[0];
+            const reason = first ? `<div class="mono diagnostic-preview" title="${esc(first)}">${esc(first)}</div>` : '';
+            return `<div style="display:flex;align-items:center;gap:6px">${st}<b>${fmtMS(r.compile_ms)}</b><span class="soft" style="font-size:11px">总${fmtMS(r.e2e_ms)}</span></div>${reason}${renderStageMiniBar(r)}`;
           },
         },
         {
@@ -3193,7 +3215,7 @@ function renderSysOpsTab(host, h, live) {
         { key: 'category_label', label: '归类', render: (r) => `<span class="tag tag-red">${esc(r.category_label)}</span>` },
         { key: 'missing_header', label: '缺失头文件', render: (r) => r.missing_header ? `<span class="mono">${esc(r.missing_header)}</span>` : '—' },
         { key: 'compile_ms', label: '耗时', num: true, render: (r) => fmtMS(r.compile_ms) },
-        { key: 'log_excerpt', label: '诊断摘要', render: (r) => `<span class="mono" style="white-space:pre-wrap;font-size:11.5px">${esc(r.log_excerpt || '（原始日志已过7天保留期，保留归类统计）')}</span>` },
+        { key: 'log_excerpt', label: '诊断摘要', render: (r) => diagnosticHTML(r, true) },
       ],
       rows: h.recent_failures || [],
       pageSize: 12,

@@ -556,6 +556,7 @@ type FailureDiagRow struct {
 	TrafficClass    string `json:"traffic_class"`
 	CompileMS       int    `json:"compile_ms"`
 	LogExcerpt      string `json:"log_excerpt"`
+	LogNote         string `json:"log_note,omitempty"`
 }
 
 type TableStorageRow struct {
@@ -739,7 +740,7 @@ func (s *Store) QuerySysOpsHistory(ctx context.Context, dr DateRange, tf Traffic
 		SELECT f.job_id,
 		       to_char(f.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS'),
 		       f.base_fqbn, f.core_version, f.failure_category, f.missing_header, f.traffic_class, f.compile_ms,
-		       COALESCE(LEFT(NULLIF(j.error_message, ''), 200), LEFT(COALESCE(j.log_tail, ''), 200), '')
+		       `+buildLogColumns+`
 		FROM analytics_build_facts f
 		LEFT JOIN build_jobs j ON j.job_id = f.job_id
 		WHERE f.bj_day BETWEEN $1::date AND $2::date
@@ -750,8 +751,10 @@ func (s *Store) QuerySysOpsHistory(ctx context.Context, dr DateRange, tf Traffic
 		defer rows.Close()
 		for rows.Next() {
 			var d FailureDiagRow
+			var log buildLog
 			if rows.Scan(&d.JobID, &d.CreatedAt, &d.BaseFQBN, &d.CoreVersion, &d.FailureCategory,
-				&d.MissingHeader, &d.TrafficClass, &d.CompileMS, &d.LogExcerpt) == nil {
+				&d.MissingHeader, &d.TrafficClass, &d.CompileMS, &log.tail, &log.message, &log.truncated) == nil {
+				d.LogExcerpt, d.LogNote = log.excerpt(true)
 				d.BoardName = FriendlyBoardName(d.BaseFQBN)
 				d.CategoryLabel = FriendlyFailureCategory(d.FailureCategory)
 				resp.RecentFailures = append(resp.RecentFailures, d)

@@ -598,4 +598,52 @@ func TestLivePostgresAnalyticsSuite(t *testing.T) {
 	if int64(ovRealAfter.KPIs.Builds.Current) != 4 {
 		t.Fatalf("expected FilterRealOnly builds to drop from 12 to 4 after reclassify, got %.0f", ovRealAfter.KPIs.Builds.Current)
 	}
+
+	t.Run("failed job diagnostics before and after GC", func(t *testing.T) {
+		job, _, err := repo2.CreateJob(ctx, &jobs.Job{
+			JobID: "job_diag_01", OwnerID: "sess:diag", RequestHash: "reqhash_diag_01",
+			BaseFQBN: "arduino:avr:uno", FullFQBN: "arduino:avr:uno", ArchPool: boards.PoolAVR,
+			SourceFiles: map[string]string{"sketch.ino": "void setup(){}"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := repo2.ClaimJob(ctx, job.JobID, "w-test", 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "sketch.ino:5:7: error: expected ';'"
+		_, err = repo2.FailJob(ctx, job.JobID, "w-test", claimed.LeaseToken, jobs.FailureResult{
+			ErrorMessage: "exit status 1", LogTruncated: true,
+			LogTail: strings.Repeat("warning\n", 300) + "/tmp/demo/" + want + "\n5 | private code\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store2.BackfillFromBuildJobs(ctx, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		check := func(excerpt, note string) {
+			t.Helper()
+			a, err := store2.QueryBuildAudit(ctx, dr30, analytics.FilterAll, analytics.BuildAuditFilter{Query: job.JobID})
+			if err != nil || len(a.Builds) != 1 || a.Builds[0].LogExcerpt != excerpt || !strings.Contains(a.Builds[0].LogNote, note) {
+				t.Fatalf("audit diagnostics: %+v %v", a.Builds, err)
+			}
+			h, err := store2.QuerySysOpsHistory(ctx, dr30, analytics.FilterAll)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range h.RecentFailures {
+				if r.JobID == job.JobID && r.LogExcerpt == excerpt && r.LogNote == a.Builds[0].LogNote {
+					return
+				}
+			}
+			t.Fatal("recent failures and audit diagnostics differ")
+		}
+		check(want, "截断")
+		if _, err := repo2.Pool().Exec(ctx, "DELETE FROM build_jobs WHERE job_id=$1", job.JobID); err != nil {
+			t.Fatal(err)
+		}
+		check("", "历史归类")
+	})
 }

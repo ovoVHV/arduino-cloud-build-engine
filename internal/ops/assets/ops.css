@@ -1280,6 +1280,18 @@ table.ops-table td.num, table.ops-table th.num { text-align: right; }
   word-break: break-all;
   line-height: 1.5;
 }
+.failure-diagnosis { margin-bottom: 16px; }
+.failure-diagnosis .drawer-section-title { flex-wrap: wrap; }
+.failure-diagnosis .tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.diagnostic { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.diagnostic:empty { display: none; }
+.diagnostic.mono { min-width: 200px; max-width: 560px; }
+.diagnostic summary { cursor: pointer; color: var(--accent); margin-top: 4px; }
+.diagnostic-note { margin-top: 4px; font-size: 12px; }
+.diagnostic-preview {
+  max-width: 260px; margin-top: 4px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .detail-kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

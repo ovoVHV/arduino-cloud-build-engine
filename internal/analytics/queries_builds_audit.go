@@ -67,6 +67,7 @@ type BuildAuditRow struct {
 	FailureLabel   string   `json:"failure_label"`
 	MissingHeader  string   `json:"missing_header"`
 	LogExcerpt     string   `json:"log_excerpt"`
+	LogNote        string   `json:"log_note,omitempty"`
 	Downloaded     bool     `json:"downloaded"`
 	DownloadCount  int      `json:"download_count"`
 	FlashStarted   bool     `json:"flash_started"`
@@ -381,7 +382,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 		       f.compile_ms, f.queue_ms, f.prepare_ms, f.gate_ms, f.publish_ms, f.e2e_ms,
 		       f.firmware_size, f.flash_bytes, f.ram_bytes, f.libraries,
 		       f.failure_category, f.missing_header,
-		       COALESCE(LEFT(NULLIF(j.error_message, ''), 240), LEFT(COALESCE(j.log_tail, ''), 240), ''),
+		       `+buildLogColumns+`,
 		       f.downloaded, f.download_count, f.flash_started, f.flash_succeeded, f.flash_failed,
 		       f.device_type, f.os_family, f.browser_family, f.channel, f.backfilled,
 		       COALESCE(vp.pvs, 0), f.compile_stages
@@ -397,6 +398,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 		defer rows.Close()
 		for rows.Next() {
 			var r BuildAuditRow
+			var log buildLog
 			var ownerHash string
 			var visPVs int64
 			if rows.Scan(
@@ -406,7 +408,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 				&r.Status, &r.NoCache, &r.CacheHit, &r.StandardLink, &r.LinkMode, &r.LinkReason, &r.PCHClass,
 				&r.CompileMS, &r.QueueMS, &r.PrepareMS, &r.GateMS, &r.PublishMS, &r.E2EMS,
 				&r.FirmwareSize, &r.FlashBytes, &r.RAMBytes, &r.Libraries,
-				&r.FailureCat, &r.MissingHeader, &r.LogExcerpt,
+				&r.FailureCat, &r.MissingHeader, &log.tail, &log.message, &log.truncated,
 				&r.Downloaded, &r.DownloadCount, &r.FlashStarted, &r.FlashSucceeded, &r.FlashFailed,
 				&r.DeviceType, &r.OSFamily, &r.BrowserFamily, &r.Channel, &r.Backfilled, &visPVs, &r.Stages,
 			) == nil {
@@ -419,6 +421,7 @@ func (s *Store) QueryBuildAudit(ctx context.Context, dr DateRange, tf TrafficFil
 				r.LinkModeLabel = FriendlyLinkModeLabel(r.LinkMode, r.CacheHit)
 				r.PCHLabel = FriendlyPCHLabel(r.PCHClass)
 				r.FailureLabel = FriendlyFailureCategory(r.FailureCat)
+				r.LogExcerpt, r.LogNote = log.excerpt(r.Status == "failed")
 				r.ChannelLabel = FriendlyChannelName(r.Channel)
 				if r.Libraries == nil {
 					r.Libraries = []string{}
